@@ -56,7 +56,7 @@ from pathlib import Path
 KEY = "cold"
 AREAS = ("anchors", "archived")
 DIR = ".cold"
-SPLIT = False  # 2.34.0: split pages are read and written, never made
+SPLIT = True  # 2.35.0: release only once 2.34.0 (which reads every split page) is live
 GRACE = 3600  # seconds a replaced generation stays for readers that named it
 PAGES = "cold-pages.txt"
 # Below this many cold items a page keeps one file.
