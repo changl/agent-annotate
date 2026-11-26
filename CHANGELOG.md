@@ -2,8 +2,13 @@
 
 ## Unreleased (2.34.0)
 
-- Settled feedback from older versions leaves comments.json (agent-annotate-uzd.9). Only settled items move out: done, answered, and not waiting on anyone. They go to `.cold/<content hash>.json`, and comments.json names that hash. Every read checks the hash, and a mismatch stops reads and writes with an error. Replaced generations move to `.cold/attic/` and are never deleted. Pages under 200 items stay one file.
-- Rollback: `annotate cold off` joins every split page back into one comments.json under its lock and stops further splits; `annotate cold on` re-enables them. `scripts/rollout.py` runs `cold off` before it installs any version older than 2.34.0, because older releases cannot read a split page.
+- Every reader and writer handles a split page (agent-annotate-uzd.9, first of two releases). This release never splits: writers still write one comments.json. 2.35.0 turns splitting on, so rolling 2.35.0 back to this release touches no data.
+- A split page keeps settled feedback from older versions (done, answered, not waiting on anyone) in `.cold/<n>.json`. Generations are numbered, read-only, written once, and never renamed or reused; comments.json names one and its digest. The digest is checked on the first read and the parse is cached by the file's stat; every cache over merged data includes that stat. A generation is removed an hour after comments.json stopped naming it; the server keeps at most two parsed generations per page.
+- A missing or changed generation is one error, `earlier feedback is unreadable`. The server answers 500 and refuses writes. `annotate eval`, `annotate metrics`, the CLI and the comment-bus hook report the page as unreadable rather than as a page with fewer comments.
+- A comments.json that exists but cannot be read or parsed no longer reads as empty to a writer: the save fails with an error and nothing is written. In 2.33.0 an I/O error there made the next save replace the whole store with one item. Readers still see such a page as empty.
+- `scripts/rollout.py` applies a release that splits (2.35.0 or later) only over 2.34.0 or later. Once one is installed it keeps a floor of 2.34.0 on that Mac and refuses anything older, whether or not a page is split yet.
+- Save receipts and bus events show the request's own write, never a later writer's (also in 2.33.0).
+- `annotate close` archives a card only if it is still unanswered and old enough when its archive is written; a card answered meanwhile is left for Send and listed.
 
 ## 2.33.0
 

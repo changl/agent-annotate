@@ -148,15 +148,42 @@ def restart(project, slug, **options):
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-COLD_STORE = (2, 34, 0)  # the first release that splits pages (cold.py); older readers see only comments.json
+COLD_STORE = (2, 34, 0)  # the first release that reads split pages (cold.py); older ones see only comments.json
+SPLITS = (2, 35, 0)  # the first release that splits them
+FLOOR = HOME / "floor.json"
 
 
-def join_cold():
-    """`annotate cold off` on the installed runtime: splitting stops and every split page is
-    one comments.json again, each under its store lock. A runtime without the command split nothing."""
-    if run([PYTHON, "-I", "-m", "agent_annotate.cli", "cold", "--help"], timeout=120).returncode:
+def dotted(version):
+    return ".".join(map(str, version))
+
+
+def floor():
+    """The oldest release this Mac may run: 2.34.0 once a splitting release went on. Never lowered."""
+    try:
+        return vtuple(json.loads(FLOOR.read_text())["version"])
+    except FileNotFoundError:
+        return (0, 0, 0)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit) as exc:
+        raise Failed("floor", f"{FLOOR} is unreadable ({exc}); fix it before installing anything") from None
+
+
+def raise_floor(version):
+    if vtuple(version) <= floor():
         return
-    run([PYTHON, "-I", "-m", "agent_annotate.cli", "cold", "off"], timeout=1800, step="cold off")
+    HOME.mkdir(parents=True, exist_ok=True)
+    temporary = FLOOR.with_name(f".floor-{os.getpid()}")
+    with temporary.open("w") as handle:
+        handle.write(json.dumps({"version": version}) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, FLOOR)
+
+
+def refuse_below_floor(version):
+    lowest = floor()
+    if vtuple(version) < lowest:
+        raise Failed("floor", f"{version} cannot read pages that {dotted(SPLITS)} or later split on this Mac; "
+                     f"roll back to {dotted(lowest)} or later")
 
 
 def disable_databases(pages):
@@ -268,8 +295,7 @@ def log(entry):
 
 def restore(folder, record, pages):
     """Old wheel, skills tarball, restart `pages`, check. Returns 'doctor ok' or raises Failed."""
-    if vtuple(record["version"]) < COLD_STORE:
-        join_cold()  # before db off, so page.db exports the joined store too
+    refuse_below_floor(record["version"])  # before anything changes
     if record.get("page_db"):
         disable_databases(pages)  # Release N exports current JSON before the old runtime is installed.
     install(record["wheel_url"])
@@ -306,11 +332,17 @@ def apply(mac, target, approval, hold_json=(), move_page=None):
         return 1, f"{mac} FAILED at preflight ({info['problem']}) · nothing changed"
     old = info["version"]
     action = "move" if move_page and old == target else "apply"
+    if vtuple(target) >= SPLITS and vtuple(old) < COLD_STORE:  # a failed apply must roll back to a reader
+        return 2, (f"{mac} refused: {target} splits pages and {old} cannot read them; "
+                   f"apply {dotted(COLD_STORE)} first")
     try:
         preflight(target)
+        refuse_below_floor(target)
+        if vtuple(target) >= SPLITS:
+            raise_floor(dotted(COLD_STORE))  # before the install: durable even if it stops halfway
     except (Failed, OSError) as exc:
-        detail = exc.detail if isinstance(exc, Failed) else str(exc)
-        return 1, f"{mac} FAILED at preflight ({detail}) · nothing changed"
+        step, detail = (exc.step, exc.detail) if isinstance(exc, Failed) else ("preflight", str(exc))
+        return 1, f"{mac} FAILED at {step} ({detail}) · nothing changed"
     folder, record = backup(info)
     touched = []
     json_pages = []
@@ -363,6 +395,9 @@ def rollback(mac, approval):
     folder = Path(last["backup"])
     record = json.loads((folder / "backup.json").read_text())
     try:
+        if vtuple(record["version"]) < COLD_STORE:  # a splitting release put on outside rollout raises the floor too
+            if vtuple(inspect()["version"]) >= SPLITS:
+                raise_floor(dotted(COLD_STORE))
         state = restore(folder, record, record["pages"])
     except Failed as exc:
         line = f"{mac} FAILED at rollback {exc.step} ({exc.detail})"

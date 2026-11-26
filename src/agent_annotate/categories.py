@@ -137,11 +137,12 @@ def save_findings_sets(page_dir: Path | str, findings_sets: list[dict]) -> dict:
     return data
 
 
-def _comments(page_dir):
-    """comments.json as a cold.Hot (findings never go cold; labels count the cold items)."""
+def _comments(page_dir, strict=False):
+    """comments.json as a cold.Hot (findings never go cold; labels count the cold items).
+    `strict`: a writer's read (store.read_json_strict)."""
     from .cold import attach
     from .sync_server import _load_v2_store
-    return attach(page_dir, _load_v2_store(safe_path(page_dir, "comments.json")))
+    return attach(page_dir, _load_v2_store(safe_path(page_dir, "comments.json"), strict=strict))
 
 
 def _finding(store: dict, identifier, current_version=None) -> dict:
@@ -247,8 +248,8 @@ def mark_finding_fixed(page_dir: Path | str, number_or_id, *, by: str, note: str
         raise ValueError("fixed note must be text of at most 10000 characters")
     proof = validate_proof(page_dir, proof)
     with _locked_store(page_dir):
-        store = _comments(page_dir)
-        comment = _finding(store, number_or_id, _json(safe_path(page_dir, "current.meta.json"), {}).get("current"))
+        store = _comments(page_dir, strict=True)
+        comment = _finding(store, number_or_id,_json(safe_path(page_dir, "current.meta.json"), {}).get("current"))
         now = datetime.now(timezone.utc).isoformat()
         if comment.get("fixed"):
             comment.setdefault("fixed_history", []).append(comment["fixed"])
@@ -266,7 +267,7 @@ def reopen_finding(page_dir: Path | str, comment_id: str, *, by: str, text: str)
     from .store import write_json as _atomic_write_json
     by, text = _text(by, "reopen by", 500), _text(text, "reopen text", 10000)
     with _locked_store(page_dir):
-        store = _comments(page_dir)
+        store = _comments(page_dir, strict=True)
         comment = _finding(store, comment_id)
         if comment.get("round_pending") and comment.get("reopened", [])[-1].get("by") != by:
             raise PermissionError("another reviewer owns the pending reopen")

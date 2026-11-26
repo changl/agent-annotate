@@ -38,14 +38,18 @@ class FakeMac:
         wheel = b"wheel 2.29.0"
         self.assets = {"v2.29.0/agent_annotate-2.29.0-py3-none-any.whl": wheel,
                        "v2.29.0/SHA256SUMS": f"{hashlib.sha256(wheel).hexdigest()}  agent_annotate-2.29.0-py3-none-any.whl\n".encode()}
-        for version in ("2.30.0",):
+        for version in ("2.30.0", "2.33.0", "2.34.0", "2.35.0"):
             wheel = version.encode()
             self.assets[f"v{version}/agent_annotate-{version}-py3-none-any.whl"] = wheel
             self.assets[f"v{version}/SHA256SUMS"] = (
                 f"{hashlib.sha256(wheel).hexdigest()}  agent_annotate-{version}-py3-none-any.whl\n".encode())
-        for name in ("inspect", "fetch", "free_bytes", "install", "sync_skills", "restart", "doctor", "capabilities", "disable_databases",
-                     "join_cold"):
+        for name in ("inspect", "fetch", "free_bytes", "install", "sync_skills", "restart", "doctor", "capabilities", "disable_databases"):
             setattr(rollout, name, getattr(self, name))
+
+    def on(self, version):
+        self.version = version
+        self.pages = dict.fromkeys(self.pages, version)
+        return self
 
     def _maybe_fail(self, step):
         self.calls.append(step)
@@ -94,9 +98,6 @@ class FakeMac:
             self.backends[slug] = "json" if reason else "page.db"
             return {"storage": {"backend": self.backends[slug], "reason": reason}}
 
-    def join_cold(self):
-        self.calls.append("cold off")
-
     def disable_databases(self, pages):
         self.calls.append("db off")
         for _project, slug, _port, _base in pages:
@@ -143,10 +144,48 @@ def test_page_db_rollback_disables_before_install(rollout, tmp_path):
     assert rollout.apply("M1", "2.30.0", "")[0] == 0
     mac.calls.clear()
     assert rollout.rollback("M1", "")[0] == 0
-    # uzd.9: the old release reads only comments.json: join every split page first.
-    assert mac.calls[:3] == ["cold off", "db off", "install"]
+    assert mac.calls[:2] == ["db off", "install"]
     assert set(mac.backends.values()) == {"json"}
     mac.assert_old()
+
+
+# uzd.9: 2.34.0 reads split pages, 2.35.0 makes them; 2.33.0 and older read comments.json alone.
+
+def test_a_splitting_release_goes_only_onto_a_reader(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    code, line = rollout.apply("M1", "2.35.0", "")
+    assert (code, line) == (2, "M1 refused: 2.35.0 splits pages and 2.33.0 cannot read them; apply 2.34.0 first")
+    assert mac.version == "2.33.0" and mac.calls == [] and not rollout.FLOOR.exists()
+    assert rollout.apply("M1", "2.34.0", "")[0] == 0 and not rollout.FLOOR.exists()  # a reader sets no floor
+    assert rollout.apply("M1", "2.35.0", "")[0] == 0 and mac.version == "2.35.0"
+
+
+def test_a_splitting_release_sets_a_floor_nothing_goes_below(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout, fail="restart p1").on("2.34.0")
+    code, line = rollout.apply("M1", "2.35.0", "")
+    assert code == 1 and "rolled back to 2.34.0 · doctor ok" in line  # 2.35 -> 2.34 touches no data
+    assert json.loads(rollout.FLOOR.read_text()) == {"version": "2.34.0"} and mac.version == "2.34.0"
+    mac.calls.clear()
+    old = {"version": "2.33.0", "wheel_url": "unused", "skills": [], "pages": []}
+    with pytest.raises(rollout.Failed, match="2.33.0 cannot read pages that 2.35.0 or later split on this Mac; "
+                                             "roll back to 2.34.0 or later"):
+        rollout.restore(tmp_path, old, [])  # whether or not a split file exists
+    assert mac.calls == [] and mac.version == "2.34.0"
+    rollout.raise_floor("2.20.0")  # never lowered
+    assert json.loads(rollout.FLOOR.read_text()) == {"version": "2.34.0"}
+    rollout.FLOOR.write_text("{")
+    assert rollout.apply("M1", "2.35.0", "")[1].startswith("M1 FAILED at floor (")  # unreadable: nothing installs
+    assert mac.version == "2.34.0"
+
+
+def test_rollback_below_the_reader_from_a_splitting_release_installed_by_hand(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    assert rollout.apply("M1", "2.34.0", "")[0] == 0
+    mac.on("2.35.0")  # `uv tool install` outside rollout: no floor yet
+    mac.calls.clear()
+    code, line = rollout.rollback("M1", "")
+    assert code == 1 and line.startswith("M1 FAILED at rollback floor (2.33.0 cannot read")
+    assert mac.calls == [] and mac.version == "2.35.0" and rollout.floor() == (2, 34, 0)
 
 
 def test_page_db_failed_mac_check_disables_before_old_wheel(rollout, tmp_path):
