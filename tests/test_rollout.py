@@ -5,6 +5,9 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -38,14 +41,18 @@ class FakeMac:
         wheel = b"wheel 2.29.0"
         self.assets = {"v2.29.0/agent_annotate-2.29.0-py3-none-any.whl": wheel,
                        "v2.29.0/SHA256SUMS": f"{hashlib.sha256(wheel).hexdigest()}  agent_annotate-2.29.0-py3-none-any.whl\n".encode()}
-        for version in ("2.30.0",):
+        for version in ("2.30.0", "2.33.0", "2.34.0", "2.35.0"):
             wheel = version.encode()
             self.assets[f"v{version}/agent_annotate-{version}-py3-none-any.whl"] = wheel
             self.assets[f"v{version}/SHA256SUMS"] = (
                 f"{hashlib.sha256(wheel).hexdigest()}  agent_annotate-{version}-py3-none-any.whl\n".encode())
-        for name in ("inspect", "fetch", "free_bytes", "install", "sync_skills", "restart", "doctor", "capabilities", "disable_databases",
-                     "join_cold"):
+        for name in ("inspect", "fetch", "free_bytes", "install", "sync_skills", "restart", "doctor", "capabilities", "disable_databases"):
             setattr(rollout, name, getattr(self, name))
+
+    def on(self, version):
+        self.version = version
+        self.pages = dict.fromkeys(self.pages, version)
+        return self
 
     def _maybe_fail(self, step):
         self.calls.append(step)
@@ -94,9 +101,6 @@ class FakeMac:
             self.backends[slug] = "json" if reason else "page.db"
             return {"storage": {"backend": self.backends[slug], "reason": reason}}
 
-    def join_cold(self):
-        self.calls.append("cold off")
-
     def disable_databases(self, pages):
         self.calls.append("db off")
         for _project, slug, _port, _base in pages:
@@ -143,10 +147,94 @@ def test_page_db_rollback_disables_before_install(rollout, tmp_path):
     assert rollout.apply("M1", "2.30.0", "")[0] == 0
     mac.calls.clear()
     assert rollout.rollback("M1", "")[0] == 0
-    # uzd.9: the old release reads only comments.json: join every split page first.
-    assert mac.calls[:3] == ["cold off", "db off", "install"]
+    assert mac.calls[:2] == ["db off", "install"]
     assert set(mac.backends.values()) == {"json"}
     mac.assert_old()
+
+
+# uzd.9: 2.34.0 reads split pages, 2.35.0 makes them; 2.33.0 and older read comments.json alone.
+
+def test_a_splitting_release_goes_only_onto_a_reader(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    code, line = rollout.apply("M1", "2.35.0", "")
+    assert (code, line) == (2, "M1 refused: 2.35.0 splits pages and 2.33.0 cannot read them; apply 2.34.0 first")
+    assert mac.version == "2.33.0" and mac.calls == [] and not rollout.FLOOR.exists()
+    assert rollout.apply("M1", "2.34.0", "")[0] == 0 and not rollout.FLOOR.exists()  # a reader sets no floor
+    assert rollout.apply("M1", "2.35.0", "")[0] == 0 and mac.version == "2.35.0"
+
+
+def test_a_splitting_release_sets_a_floor_nothing_goes_below(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout, fail="restart p1").on("2.34.0")
+    code, line = rollout.apply("M1", "2.35.0", "")
+    assert code == 1 and "rolled back to 2.34.0 · doctor ok" in line  # 2.35 -> 2.34 touches no data
+    assert json.loads(rollout.FLOOR.read_text()) == {"version": "2.34.0"} and mac.version == "2.34.0"
+    mac.calls.clear()
+    old = {"version": "2.33.0", "wheel_url": "unused", "skills": [], "pages": []}
+    with pytest.raises(rollout.Failed, match="2.33.0 cannot read pages that 2.35.0 or later split on this Mac; "
+                                             "roll back to 2.34.0 or later"):
+        rollout.restore(tmp_path, old, [])  # whether or not a split file exists
+    assert mac.calls == [] and mac.version == "2.34.0"
+    rollout.raise_floor("2.20.0")  # never lowered
+    assert json.loads(rollout.FLOOR.read_text()) == {"version": "2.34.0"}
+    rollout.FLOOR.write_text("{")
+    code, line = rollout.apply("M1", "2.35.0", "")
+    assert code == 1 and "floor.json is unreadable" in line and line.endswith("nothing changed")
+    assert mac.version == "2.34.0"
+
+
+def test_one_apply_or_rollback_at_a_time(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    assert rollout.apply("M1", "2.34.0", "")[0] == 0
+    entered, resume, install, result = threading.Event(), threading.Event(), rollout.install, {}
+
+    def paused(url):  # the rollback has passed its floor check and is about to install 2.33.0
+        entered.set()
+        resume.wait(10)
+        install(url)
+
+    rollout.install = paused
+    worker = threading.Thread(target=lambda: result.update(rollback=rollout.rollback("M1", "")))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        rollout.install = install
+        refused = (2, "M1 refused: another apply or rollback is running on this Mac; try again when it ends")
+        assert rollout.apply("M1", "2.35.0", "") == refused
+        assert rollout.rollback("M1", "") == refused
+        assert mac.version == "2.34.0" and not rollout.FLOOR.exists()
+    finally:
+        resume.set()
+        worker.join(10)
+    assert result["rollback"][0] == 0 and mac.version == "2.33.0"
+    assert "2.33.0 cannot read them" in rollout.apply("M1", "2.35.0", "")[1]  # the lock went with the rollback
+
+
+def test_plan_says_what_apply_refuses(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.30.0")
+    rollout.raise_floor("2.34.0")
+    assert rollout.plan("M1", "2.33.0")["line"].endswith(
+        "not ready: 2.33.0 cannot read pages that 2.35.0 or later split on this Mac; roll back to 2.34.0 or later")
+    mac.on("2.33.0")
+    assert rollout.plan("M1", "2.35.0")["line"].endswith(
+        "not ready: 2.35.0 splits pages and 2.33.0 cannot read them; apply 2.34.0 first")
+    assert rollout.plan("M1", "2.34.0")["line"].endswith("ready")
+
+
+def test_the_floor_survives_power_loss(rollout, monkeypatch):
+    synced, real = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(stat.S_ISDIR(os.fstat(fd).st_mode)), real(fd))[1])
+    rollout.raise_floor("2.34.0")
+    assert synced == [False, True]  # the file, then its directory after the rename
+
+
+def test_rollback_below_the_reader_from_a_splitting_release_installed_by_hand(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    assert rollout.apply("M1", "2.34.0", "")[0] == 0
+    mac.on("2.35.0")  # `uv tool install` outside rollout: no floor yet
+    mac.calls.clear()
+    code, line = rollout.rollback("M1", "")
+    assert code == 1 and line.startswith("M1 FAILED at rollback floor (2.33.0 cannot read")
+    assert mac.calls == [] and mac.version == "2.35.0" and rollout.floor() == (2, 34, 0)
 
 
 def test_page_db_failed_mac_check_disables_before_old_wheel(rollout, tmp_path):
@@ -258,7 +346,7 @@ def test_preflight_changes_nothing(rollout, tmp_path, capsys, fail):
     mac = FakeMac(tmp_path, rollout, fail=fail)
     assert rollout.main(["apply", "2.29.0", "--mac", "M1"]) == 1
     assert "FAILED at preflight" in capsys.readouterr().out
-    assert mac.calls == [] and not (tmp_path / "rollout").exists()
+    assert mac.calls == [] and [p.name for p in (tmp_path / "rollout").iterdir()] == ["rollout.lock"]
     mac.assert_old()
 
 
@@ -306,18 +394,139 @@ def test_remote_apply_with_approval(rollout, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(rollout.uuid, "uuid4", lambda: type("U", (), {"hex": "abc123def456" * 3})())
     marker = "ROLLOUT-END-abc123def456"
     calls = fake_orca(tmp_path, monkeypatch, [
-        "python3 -I ~/.local/share/annotate-rollout/rollout.py apply 2.29.0 --mac M5 --local; echo ROLLOUT\"\"-END-abc123def456",
-        "rollout.py: OK", "M5 2.29.0 ok · 4 pages restarted · 2 skipped · doctor ok · rollback kept: 2.28.2", marker])
-    assert rollout.main(["apply", "2.29.0", "--mac", "M5", "--approval", "card #212"]) == 0
-    assert capsys.readouterr().out.strip().startswith("M5 2.29.0 ok · 4 pages restarted")
+        "if test -f ~/.local/share/annotate-rollout/controller.json; then true; else ...",
+        "rollout.py: OK", "M5 2.35.0 ok · 4 pages restarted · 2 skipped · doctor ok · rollback kept: 2.34.0", marker])
+    assert rollout.main(["apply", "2.35.0", "--mac", "M5", "--approval", "card #212"]) == 0
+    assert capsys.readouterr().out.strip().startswith("M5 2.35.0 ok · 4 pages restarted")
     sent = calls.read_text().splitlines()
     assert sent[:4] == ["--environment", "M5Max", "terminal", "create"]
     command = sent[sent.index("--command") + 1]
     assert "$" not in command and "--local --approval 'card #212'" in command
-    assert "shasum -a 256 -c -" in command and "/v2.29.0/rollout.py" in command
+    # Only where no controller is: fetched, checked and placed whole; otherwise the controller there decides.
+    assert command.startswith("if test -f ~/.local/share/annotate-rollout/controller.json; then true; else mkdir")
+    assert "shasum -a 256 -c -" in command and "/v2.35.0/rollout.py" in command
+    assert "mv ../.rollout.py.new ../rollout.py && echo '{\"version\": \"2.35.0\"}' > ../controller.json; fi && " in command
     assert "close" in sent
     entry = json.loads((tmp_path / "rollout/log.ndjson").read_text())
-    assert entry["approval"] == "card #212" and entry["version"] == "2.29.0"
+    assert entry["approval"] == "card #212" and entry["version"] == "2.35.0"
+
+
+def _remote_text(rollout, tmp_path, monkeypatch, argv):
+    """The text remote() types on M5 for `argv`."""
+    calls = fake_orca(tmp_path, monkeypatch, ["ROLLOUT-END-abc123def456"])
+    monkeypatch.setattr(rollout.uuid, "uuid4", lambda: type("U", (), {"hex": "abc123def456" * 3})())
+    rollout.main([*argv, "--mac", "M5", "--approval", "card #1"])
+    sent = calls.read_text().splitlines()
+    return sent[len(sent) - sent[::-1].index("--command")]  # the latest call's
+
+
+def test_remote_older_plan_never_replaces_the_controller_across_a_concurrent_apply(rollout, tmp_path, monkeypatch):
+    """Review 5: plan 2.33.0 paused where the old text sat between its floor check and its copy; a 2.35.0
+    apply raises the floor; the plan resumes. The controller stays, and the rollback is refused."""
+    mac = FakeMac(tmp_path, rollout).on("2.33.0")
+    assert rollout.apply("M5", "2.34.0", "")[0] == 0  # the last good apply's backup is 2.33.0; no floor yet
+    controller, record = SCRIPT.read_bytes(), rollout.HOME / "controller.json"
+    (rollout.HOME / "rollout.py").write_bytes(controller)
+    record.write_text('{"version": "2.34.0"}\n')
+    home, assets, bin_dir = tmp_path / "m5", tmp_path / "assets", tmp_path / "m5bin"
+    for path in (home / ".local/share", assets, bin_dir):
+        path.mkdir(parents=True)
+    (home / ".local/share/annotate-rollout").symlink_to(rollout.HOME)  # M5's state is this test's
+    old = b"print('M5 2.33.0 updater: back on 2.33.0')\n"
+    (assets / "rollout.py").write_bytes(old)
+    (assets / "SHA256SUMS").write_text(f"{hashlib.sha256(old).hexdigest()}  rollout.py\n")
+    curl = bin_dir / "curl"  # parks until `go` exists: the window between the floor check and the copy
+    curl.write_text(f'#!/bin/sh\nfor a; do last=$a; done\necho "$last" >> {tmp_path}/curl-calls\n'
+                    f'i=0; while [ ! -f {tmp_path}/go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n'
+                    f'cp {assets}/"$(basename "$last")" .\n')
+    curl.chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "ANNOTATE_ROLLOUT_MAC": "M5",
+           "UV_TOOL_DIR": str(tmp_path / "no-tools"), "UV_TOOL_BIN_DIR": str(tmp_path / "no-bin")}
+    plan = subprocess.Popen(["/bin/sh", "-c", _remote_text(rollout, tmp_path, monkeypatch, ["plan", "2.33.0"])],
+                            cwd=home, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(300):
+            if (tmp_path / "curl-calls").exists() or plan.poll() is not None:
+                break
+            threading.Event().wait(0.1)
+        mac.fail = "restart p1"  # 2.35.0 splits its first page, fails, and recovers to 2.34.0
+        assert "rolled back to 2.34.0" in rollout.apply("M5", "2.35.0", "")[1]
+        assert rollout.floor() == (2, 34, 0)
+    finally:
+        (tmp_path / "go").write_text("")
+        output = plan.communicate(timeout=60)[0]
+    assert (rollout.HOME / "rollout.py").read_bytes() == controller, output
+    assert "M5 FAILED at plan (agent-annotate is not installed" in output  # the guarded controller ran the plan
+    assert json.loads(record.read_text()) == {"version": "2.34.0"}
+    rollback = subprocess.run(["/bin/sh", "-c", _remote_text(rollout, tmp_path, monkeypatch, ["rollback"])],
+                              cwd=home, env=env, capture_output=True, text=True, timeout=60)
+    assert "M5 FAILED at rollback floor (2.33.0 cannot read pages" in rollback.stdout, rollback.stdout + rollback.stderr
+    assert mac.version == "2.34.0"
+
+
+def test_the_controller_is_replaced_only_under_the_lock_and_only_upward(rollout, tmp_path):
+    mac = FakeMac(tmp_path, rollout).on("2.34.0")
+    for version in ("2.33.0", "2.34.0", "2.35.0"):
+        body = f"controller {version}".encode()
+        mac.assets[f"v{version}/rollout.py"] = body
+        mac.assets[f"v{version}/SHA256SUMS"] += f"{hashlib.sha256(body).hexdigest()}  rollout.py\n".encode()
+    rollout.CONTROLLER.parent.mkdir(parents=True)
+    rollout.CONTROLLER.write_bytes(b"guarded 2.34.0")
+    rollout.CONTROLLER_RECORD.write_text('{"version": "2.34.0"}\n')
+    assert rollout.update_controller("M1", "2.33.0") == rollout.update_controller("M1", "2.34.0") == (0, "kept")
+    assert rollout.CONTROLLER.read_bytes() == b"guarded 2.34.0"
+    entered, resume, fetch, result = threading.Event(), threading.Event(), rollout.fetch, {}
+
+    def paused(url):  # checked against the floor and this controller; about to fetch the new one
+        if url.endswith("/rollout.py"):
+            entered.set()
+            resume.wait(10)
+        return fetch(url)
+
+    rollout.fetch = paused
+    worker = threading.Thread(target=lambda: result.update(update=rollout.update_controller("M1", "2.35.0")))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        refused = (2, "M1 refused: another apply or rollback is running on this Mac; try again when it ends")
+        assert rollout.apply("M1", "2.35.0", "") == rollout.rollback("M1", "") == refused
+    finally:
+        resume.set()
+        worker.join(10)
+    assert result["update"] == (0, "replaced") and rollout.CONTROLLER.read_bytes() == b"controller 2.35.0"
+    assert json.loads(rollout.CONTROLLER_RECORD.read_text()) == {"version": "2.35.0"}
+    mac.assets["v2.35.0/rollout.py"] = b"tampered"
+    rollout.CONTROLLER_RECORD.write_text('{"version": "2.34.0"}\n')
+    with pytest.raises(rollout.Failed, match="rollout.py does not match its SHA256SUMS"):
+        rollout.update_controller("M1", "2.35.0")
+    assert rollout.CONTROLLER.read_bytes() == b"controller 2.35.0"
+
+
+def test_a_newer_release_takes_over_the_controller_and_runs_the_request(tmp_path):
+    home, releases = tmp_path / "home", tmp_path / "releases"
+    folder = home / ".local/share/annotate-rollout"
+    folder.mkdir(parents=True)
+    (folder / "rollout.py").write_bytes(SCRIPT.read_bytes())
+    (folder / "controller.json").write_text('{"version": "2.34.0"}\n')
+    new = b"import sys; print('M5 2.35.0 controller ran', *sys.argv[1:])\n"
+    (releases / "v2.35.0").mkdir(parents=True)
+    (releases / "v2.35.0/rollout.py").write_bytes(new)
+    (releases / "v2.35.0/SHA256SUMS").write_text(f"{hashlib.sha256(new).hexdigest()}  rollout.py\n")
+    proc = subprocess.run([sys.executable, "-I", str(folder / "rollout.py"), "plan", "2.35.0", "--mac", "M5", "--local"],
+                          capture_output=True, text=True, timeout=60,
+                          env={"HOME": str(home), "PATH": os.environ["PATH"], "ANNOTATE_ROLLOUT_MAC": "M5",
+                               "ANNOTATE_ROLLOUT_RELEASES": releases.as_uri(), "UV_TOOL_DIR": str(tmp_path / "t"),
+                               "UV_TOOL_BIN_DIR": str(tmp_path / "b")})
+    assert proc.stdout == "M5 2.35.0 controller ran plan 2.35.0 --mac M5 --local\n", proc.stdout + proc.stderr
+    assert (folder / "rollout.py").read_bytes() == new
+    assert json.loads((folder / "controller.json").read_text()) == {"version": "2.35.0"}
+
+
+def test_remote_without_a_floor_keeping_controller_runs_nothing_older(rollout, tmp_path, monkeypatch):
+    for argv in (["plan", "2.33.0"], ["rollback"]):
+        text = _remote_text(rollout, tmp_path, monkeypatch, argv)
+        assert "curl" not in text and "else echo 'M5 refused: no floor-keeping rollout.py there yet; apply' " \
+                                      "2.34.0 or later first; false; fi && python3 -I" in text
 
 
 def test_status_reads_remote_versions_from_the_log(rollout, tmp_path, capsys):
