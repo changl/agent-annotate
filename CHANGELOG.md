@@ -2,8 +2,12 @@
 
 ## Unreleased (2.34.0)
 
-- Settled feedback from older versions leaves comments.json (agent-annotate-uzd.9). Only settled items move out: done, answered, and not waiting on anyone. They go to `.cold/<content hash>.json`, and comments.json names that hash. Every read checks the hash, and a mismatch stops reads and writes with an error. Replaced generations move to `.cold/attic/` and are never deleted. Pages under 200 items stay one file.
-- Rollback: `annotate cold off` joins every split page back into one comments.json under its lock and stops further splits; `annotate cold on` re-enables them. `scripts/rollout.py` runs `cold off` before it installs any version older than 2.34.0, because older releases cannot read a split page.
+- Every reader and writer handles a split page (agent-annotate-uzd.9, first of two releases). This release never splits: writers still write one comments.json. 2.35.0 turns splitting on, so rolling 2.35.0 back to this release touches no data.
+- A split page keeps settled feedback from older versions (done, answered, not waiting on anyone) in `.cold/<n>.json`. Generations are numbered, written once, and never renamed or reused; comments.json names one and its digest. The digest is checked on the first read and the parse is cached by the file's stat; every cache over merged data includes that stat. Replaced generations are removed an hour after the next one is written.
+- A missing or changed generation is one error, `earlier feedback is unreadable`. The server answers 500 and refuses writes. `annotate eval`, `annotate metrics`, the CLI and the comment-bus hook report the page as unreadable rather than as a page with fewer comments.
+- `scripts/rollout.py` refuses to install a version older than 2.34.0 on a Mac with split pages, and names them.
+- Save receipts and bus events show the request's own write, never a later writer's (also in 2.33.0).
+- `annotate close` archives a card only if it is still unanswered and old enough when its archive is written; a card answered meanwhile is left for Send and listed.
 
 ## 2.33.0
 

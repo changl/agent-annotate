@@ -148,15 +148,27 @@ def restart(project, slug, **options):
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-COLD_STORE = (2, 34, 0)  # the first release that splits pages (cold.py); older readers see only comments.json
+COLD_STORE = (2, 34, 0)  # the first release that reads split pages (cold.py); older ones see only comments.json
+SPLIT_PAGES = ("import json\ntry:\n    from agent_annotate.cold import split_pages\n"
+               "except ImportError:  # a runtime without the cold store split nothing\n    split_pages = list\n"
+               "print(json.dumps(split_pages()))\n")
 
 
-def join_cold():
-    """`annotate cold off` on the installed runtime: splitting stops and every split page is
-    one comments.json again, each under its store lock. A runtime without the command split nothing."""
-    if run([PYTHON, "-I", "-m", "agent_annotate.cli", "cold", "--help"], timeout=120).returncode:
+def split_pages():
+    """The page directories the installed runtime split (cold.PAGES)."""
+    proc = run([PYTHON, "-I", "-c", SPLIT_PAGES], timeout=120, step="split pages")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def refuse_split(version):
+    """Nothing older than 2.34.0 goes on a Mac with split pages: it would read only part of each."""
+    if vtuple(version) >= COLD_STORE:
         return
-    run([PYTHON, "-I", "-m", "agent_annotate.cli", "cold", "off"], timeout=1800, step="cold off")
+    pages = split_pages()
+    if pages:
+        raise Failed("cold store", f"{len(pages)} page(s) keep earlier feedback in .cold/ ({pages[0]}"
+                     + (f" +{len(pages) - 1}" if len(pages) > 1 else "") + f"), which {version} cannot read; "
+                     f"roll back to {'.'.join(map(str, COLD_STORE))} or later")
 
 
 def disable_databases(pages):
@@ -268,8 +280,7 @@ def log(entry):
 
 def restore(folder, record, pages):
     """Old wheel, skills tarball, restart `pages`, check. Returns 'doctor ok' or raises Failed."""
-    if vtuple(record["version"]) < COLD_STORE:
-        join_cold()  # before db off, so page.db exports the joined store too
+    refuse_split(record["version"])  # before anything changes
     if record.get("page_db"):
         disable_databases(pages)  # Release N exports current JSON before the old runtime is installed.
     install(record["wheel_url"])

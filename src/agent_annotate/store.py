@@ -5,8 +5,8 @@ Record files of a page directory: comments.json, current.meta.json,
 categories.json, plan-topics.json, cards.json and rounds.ndjson. Outside it:
 the page's bus <bus root>/<project>/<slug>.ndjson and its delivery journal
 <state>/deliveries/<project>/<slug>.json. Settled feedback from older versions
-lives in immutable generations under .cold/ (cold.py): written only by the page
-server, never mirrored into page.db, and merged back in by read_comments.
+lives in numbered write-once generations under .cold/ (cold.py): written only by
+the page server, never mirrored into page.db, and merged back in by read_comments.
 
 Every writer goes through this module, so the storage behind a page can
 change in one place. This is the JSON backend: each function does exactly
@@ -110,7 +110,7 @@ class DbSnapshot(Snapshot):
             from .cold import merged
             from .sync_server import _validate_store
             value = self._value("comments.json", None)
-            # The generation this commit names stays readable (in place or in the attic).
+            # The generation this commit names stays readable (cold.cleanup waits GRACE seconds).
             self._parsed["comments"] = (merged(self.dir, _validate_store(value)) if isinstance(value, dict)
                                         else json.loads(json.dumps(_EMPTY_STORE)))
         return self._parsed["comments"]
@@ -145,12 +145,14 @@ def snapshot(slug_dir) -> Snapshot:
     connection committed."""
     if backend(slug_dir) != "sqlite":
         return Snapshot(slug_dir)
+    from .cold import stamp
     key = str(Path(slug_dir).resolve() / DB_NAME)
     with _SNAPSHOT_LOCK:
         conn, version, cached = _SNAPSHOTS.get(key, (None, None, None))
         if conn is None:
             conn = connect(key)
-        current = conn.execute("PRAGMA data_version").fetchone()[0]
+        # The cold generations' stat too: their merged copy is cached with the records.
+        current = (conn.execute("PRAGMA data_version").fetchone()[0], stamp(slug_dir))
         if cached is None or current != version:
             conn.execute("BEGIN")
             try:

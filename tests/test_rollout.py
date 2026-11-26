@@ -43,8 +43,9 @@ class FakeMac:
             self.assets[f"v{version}/agent_annotate-{version}-py3-none-any.whl"] = wheel
             self.assets[f"v{version}/SHA256SUMS"] = (
                 f"{hashlib.sha256(wheel).hexdigest()}  agent_annotate-{version}-py3-none-any.whl\n".encode())
+        self.split = []
         for name in ("inspect", "fetch", "free_bytes", "install", "sync_skills", "restart", "doctor", "capabilities", "disable_databases",
-                     "join_cold"):
+                     "split_pages"):
             setattr(rollout, name, getattr(self, name))
 
     def _maybe_fail(self, step):
@@ -94,8 +95,9 @@ class FakeMac:
             self.backends[slug] = "json" if reason else "page.db"
             return {"storage": {"backend": self.backends[slug], "reason": reason}}
 
-    def join_cold(self):
-        self.calls.append("cold off")
+    def split_pages(self):
+        self.calls.append("split pages")
+        return self.split
 
     def disable_databases(self, pages):
         self.calls.append("db off")
@@ -143,10 +145,26 @@ def test_page_db_rollback_disables_before_install(rollout, tmp_path):
     assert rollout.apply("M1", "2.30.0", "")[0] == 0
     mac.calls.clear()
     assert rollout.rollback("M1", "")[0] == 0
-    # uzd.9: the old release reads only comments.json: join every split page first.
-    assert mac.calls[:3] == ["cold off", "db off", "install"]
+    assert mac.calls[:3] == ["split pages", "db off", "install"]
     assert set(mac.backends.values()) == {"json"}
     mac.assert_old()
+
+
+def test_rollback_below_the_cold_store_refuses_on_a_mac_with_split_pages(rollout, tmp_path):
+    # uzd.9: 2.33.0 and older read only comments.json; nothing is joined, so nothing is installed.
+    mac = FakeMac(tmp_path, rollout)
+    assert rollout.apply("M1", "2.30.0", "")[0] == 0
+    mac.calls.clear()
+    mac.split = ["/pages/a", "/pages/b"]
+    code, line = rollout.rollback("M1", "")
+    assert code == 1 and mac.calls == ["split pages"]
+    assert line == ("M1 FAILED at rollback cold store (2 page(s) keep earlier feedback in .cold/ (/pages/a +1), "
+                    "which 2.28.2 cannot read; roll back to 2.34.0 or later)")
+    assert mac.version == "2.30.0"
+    for version in ("2.34.0", "2.35.1"):  # from 2.35 to 2.34 touches no data: no check at all
+        mac.calls.clear()
+        rollout.refuse_split(version)
+        assert mac.calls == []
 
 
 def test_page_db_failed_mac_check_disables_before_old_wheel(rollout, tmp_path):
