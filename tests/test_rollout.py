@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -394,18 +395,19 @@ def test_remote_apply_with_approval(rollout, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(rollout.uuid, "uuid4", lambda: type("U", (), {"hex": "abc123def456" * 3})())
     marker = "ROLLOUT-END-abc123def456"
     calls = fake_orca(tmp_path, monkeypatch, [
-        "if test -f ~/.local/share/annotate-rollout/controller.json; then true; else ...",
-        "rollout.py: OK", "M5 2.35.0 ok · 4 pages restarted · 2 skipped · doctor ok · rollback kept: 2.34.0", marker])
+        "mkdir -p ~/.local/share/annotate-rollout/stage-abc123def456 && ...", "rollout.py: OK", "M5 2.35.0 ok · 4 pages restarted · 2 skipped · doctor ok · rollback kept: 2.34.0", marker])
     assert rollout.main(["apply", "2.35.0", "--mac", "M5", "--approval", "card #212"]) == 0
     assert capsys.readouterr().out.strip().startswith("M5 2.35.0 ok · 4 pages restarted")
     sent = calls.read_text().splitlines()
     assert sent[:4] == ["--environment", "M5Max", "terminal", "create"]
     command = sent[sent.index("--command") + 1]
     assert "$" not in command and "--local --approval 'card #212'" in command
-    # Only where no controller is: fetched, checked and placed whole; otherwise the controller there decides.
-    assert command.startswith("if test -f ~/.local/share/annotate-rollout/controller.json; then true; else mkdir")
+    # Downloaded into this request's own folder and checked; bootstrap places it only where none is placed.
+    stage = "~/.local/share/annotate-rollout/stage-abc123def456"
+    assert command.startswith(f"mkdir -p {stage} && cd {stage} && curl")
     assert "shasum -a 256 -c -" in command and "/v2.35.0/rollout.py" in command
-    assert "mv ../.rollout.py.new ../rollout.py && echo '{\"version\": \"2.35.0\"}' > ../controller.json; fi && " in command
+    assert (f"python3 -I {stage}/rollout.py bootstrap 2.35.0 --mac M5 --local && "
+            "python3 -I ~/.local/share/annotate-rollout/rollout.py apply 2.35.0") in command
     assert "close" in sent
     entry = json.loads((tmp_path / "rollout/log.ndjson").read_text())
     assert entry["approval"] == "card #212" and entry["version"] == "2.35.0"
@@ -525,8 +527,136 @@ def test_a_newer_release_takes_over_the_controller_and_runs_the_request(tmp_path
 def test_remote_without_a_floor_keeping_controller_runs_nothing_older(rollout, tmp_path, monkeypatch):
     for argv in (["plan", "2.33.0"], ["rollback"]):
         text = _remote_text(rollout, tmp_path, monkeypatch, argv)
-        assert "curl" not in text and "else echo 'M5 refused: no floor-keeping rollout.py there yet; apply' " \
-                                      "2.34.0 or later first; false; fi && python3 -I" in text
+        assert "curl" not in text and "bootstrap" not in text
+        assert text.startswith("if test -f ~/.local/share/annotate-rollout/controller.json; then true; else echo "
+                               "'M5 refused: no floor-keeping rollout.py there yet; apply' 2.34.0 or later first; "
+                               "false; fi && python3 -I")
+
+
+def _m5_shell(rollout, tmp_path):
+    """M5 as its terminal sees it: its rollout folder is this test's HOME, with no controller placed;
+    curl serves release 2.34.0's rollout.py (this one) and its SHA256SUMS. Returns (home, env, bin)."""
+    home, assets, bin_dir = tmp_path / "m5", tmp_path / "assets", tmp_path / "m5bin"
+    for path in (home / ".local/share", assets, bin_dir, rollout.HOME):
+        path.mkdir(parents=True, exist_ok=True)
+    (home / ".local/share/annotate-rollout").symlink_to(rollout.HOME)
+    (assets / "rollout.py").write_bytes(SCRIPT.read_bytes())
+    (assets / "SHA256SUMS").write_text(f"{hashlib.sha256(SCRIPT.read_bytes()).hexdigest()}  rollout.py\n")
+    curl = bin_dir / "curl"
+    curl.write_text(f'#!/bin/sh\nfor a; do last=$a; done\n/bin/cp {assets}/"$(basename "$last")" .\n')
+    curl.chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "ANNOTATE_ROLLOUT_MAC": "M5",
+           "UV_TOOL_DIR": str(tmp_path / "no-tools"), "UV_TOOL_BIN_DIR": str(tmp_path / "no-bin")}
+    return home, env, bin_dir
+
+
+def _until(done):
+    for _ in range(300):
+        if done():
+            return
+        threading.Event().wait(0.1)
+
+
+def test_two_first_applies_place_one_whole_controller(rollout, tmp_path, monkeypatch):
+    """Review 6: two first applies on a Mac with no controller. The first pauses after its copy; the second
+    opens the same copy target and is killed there; the first publishes and runs. Whatever they leave, the
+    controller is the release's whole rollout.py, both runs used it, and a retry runs it."""
+    home, env, bin_dir = _m5_shell(rollout, tmp_path)
+    cp = bin_dir / "cp"  # the first copy waits after copying; the second truncates its target and hangs
+    cp.write_text("#!/bin/sh\nfor a; do last=$a; done\n"
+                  f"if mkdir {tmp_path}/cp1 2>/dev/null; then /bin/cp \"$@\"; touch {tmp_path}/cp1/done; wait=go1\n"
+                  f"else : > \"$last\"; touch {tmp_path}/cp2; wait=go2; fi\n"
+                  f"i=0; while [ ! -f {tmp_path}/$wait ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n")
+    cp.chmod(0o755)
+    text = _remote_text(rollout, tmp_path, monkeypatch, ["apply", "2.34.0"])
+
+    def start(stage):  # each request names its own download folder
+        return subprocess.Popen(["/bin/sh", "-c", text.replace("stage-abc123def456", stage)], cwd=home, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    first = start("stage-first")
+    _until(lambda: (tmp_path / "cp1/done").exists() or first.poll() is not None)
+    second = start("stage-second")
+    _until(lambda: (tmp_path / "cp2").exists() or second.poll() is not None)
+    (tmp_path / "go1").write_text("")
+    first_out = first.communicate(timeout=60)[0]
+    if second.poll() is None:
+        os.killpg(second.pid, signal.SIGKILL)  # the second copy is interrupted
+    second_out = second.communicate(timeout=60)[0]
+    retry = subprocess.run(["/bin/sh", "-c", text.replace("stage-abc123def456", "stage-retry")], cwd=home, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    assert rollout.CONTROLLER.read_bytes() == SCRIPT.read_bytes(), first_out
+    assert json.loads(rollout.CONTROLLER_RECORD.read_text()) == {"version": "2.34.0"}
+    for output in (first_out, second_out, retry.stdout):  # the controller ran the apply: no tool installed here
+        assert "agent-annotate is not installed" in output, output
+    assert not list(rollout.HOME.glob("stage-*"))
+
+
+@pytest.mark.parametrize("record", ["", '{"version": "2.3'], ids=["stopped-after-the-rename", "truncated"])
+def test_a_bootstrap_cut_short_is_placed_again(rollout, tmp_path, monkeypatch, record):
+    """Review 6: the controller is in place but its record is empty (the run stopped after the rename, with the
+    record opened) or cut off. That is no controller: rollback and older releases are refused, and the next
+    apply of a floor-keeping release places it again and runs on it."""
+    home, env, _bin = _m5_shell(rollout, tmp_path)
+    rollout.CONTROLLER.write_bytes(SCRIPT.read_bytes())
+    rollout.CONTROLLER_RECORD.write_text(record)
+
+    def run(argv):
+        return subprocess.run(["/bin/sh", "-c", _remote_text(rollout, tmp_path, monkeypatch, argv)], cwd=home,
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout
+
+    for argv in (["rollback"], ["plan", "2.33.0"]):
+        assert "M5 refused: no floor-keeping rollout.py there yet; apply 2.34.0 or later first" in run(argv)
+    output = run(["apply", "2.34.0"])
+    assert "agent-annotate is not installed" in output, output
+    assert json.loads(rollout.CONTROLLER_RECORD.read_text()) == {"version": "2.34.0"}
+    assert rollout.CONTROLLER.read_bytes() == SCRIPT.read_bytes()
+
+
+def test_bootstrap_places_one_checked_controller_under_the_lock_record_last(rollout, monkeypatch):
+    def release(name, body, listed=None):
+        stage = rollout.HOME / name
+        stage.mkdir(parents=True)
+        (stage / "rollout.py").write_bytes(body)
+        (stage / "SHA256SUMS").write_text(f"{hashlib.sha256(listed or body).hexdigest()}  rollout.py\n")
+        return stage / "rollout.py"
+
+    tampered = release("stage-tampered", b"tampered", listed=b"controller 2.34.0")
+    assert rollout.bootstrap("M5", "2.34.0", tampered) == (
+        1, "M5 FAILED at bootstrap (downloaded v2.34.0 rollout.py does not match its SHA256SUMS) · no controller placed")
+    assert not rollout.CONTROLLER.exists() and not rollout.CONTROLLER_RECORD.exists()
+    write_atomic, first = rollout.write_atomic, release("stage-first", b"controller 2.34.0")
+
+    def crash(path, data):  # power lost after the controller's rename, before its record
+        if path == rollout.CONTROLLER_RECORD:
+            raise OSError("power lost")
+        write_atomic(path, data)
+
+    monkeypatch.setattr(rollout, "write_atomic", crash)
+    assert rollout.bootstrap("M5", "2.34.0", first)[1] == "M5 FAILED at bootstrap (power lost) · no controller placed"
+    assert rollout.CONTROLLER.read_bytes() == b"controller 2.34.0" and rollout.controller_version() is None
+    entered, resume, result = threading.Event(), threading.Event(), {}
+
+    def paused(path, data):  # the first run, about to publish
+        if path == rollout.CONTROLLER:
+            entered.set()
+            resume.wait(10)
+        write_atomic(path, data)
+
+    monkeypatch.setattr(rollout, "write_atomic", paused)
+    worker = threading.Thread(target=lambda: result.update(first=rollout.bootstrap("M5", "2.34.0", first)))
+    worker.start()
+    second = release("stage-second", b"controller 2.34.0, second download")
+    try:
+        assert entered.wait(10)
+        assert rollout.bootstrap("M5", "2.34.0", second) == (
+            2, "M5 refused: another apply or rollback is running on this Mac; try again when it ends")
+    finally:
+        resume.set()
+        worker.join(10)
+    assert result["first"] == (0, "") and rollout.controller_version() == (2, 34, 0)
+    assert rollout.bootstrap("M5", "2.34.0", second) == (0, "")  # rechecked under the lock: one is placed
+    assert rollout.CONTROLLER.read_bytes() == b"controller 2.34.0"
 
 
 def test_status_reads_remote_versions_from_the_log(rollout, tmp_path, capsys):
