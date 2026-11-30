@@ -1,0 +1,116 @@
+diff --git a/a/cleanup_hourly.py b/b/cleanup_hourly.py
+index 2260e71..c9106ac 100644
+--- a/a/cleanup_hourly.py
++++ b/b/cleanup_hourly.py
+@@ -31,11 +31,16 @@ MACS = ('M1Max16', 'M5Max', 'M1Max')
+ REFRESH_PROJECTS = True  # lead switched on 2026-11-11 (W2 dry receipt: 28 projects, idle project = one 0.014 s command); False reverts.
+ # Lead's M5Max Orca shell is not for unattended use (coordinator msg_fd72b307f6a9): ssh for both remote Macs.
+ REMOTE = {'M1Max': ['python3', '-'],
+-          'M1Max16': ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm1max16', '/opt/homebrew/bin/python3', '-'],  # ssh PATH python3 is 3.9
++          'M1Max16': ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm1max16', '/opt/homebrew/bin/python3', '-'],  # ssh PATH python3 is 3.9
+           'M5Max': ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm5max', '/opt/homebrew/bin/python3', '-']}
+ # Lead 2026-11-21: the M5Max travels with Chang. A step that failed only because it could not reach it is skipped 'mac_away'
+ # (away_only); a Mac that answers and then fails is still an error. 10 s connect timeout, so an away Mac costs 10 s per call.
+-AWAY_OK = ('M5Max',)
++AWAY_OK = ('M5Max', 'M1Max16')
++# agent-annotate-0ko (coordinator 2026-11-30): the M1Max16 should always answer, but one hourly failure per run while it was
++# off the tailnet (66 failed runs in 72 h) said nothing new. Away is skipped like the M5Max; an always-on Mac still away
++# after ALWAYS_ON hours fails one run per absence (AWAY_SINCE), so the real outage is still reported once.
++ALWAYS_ON = {'M1Max16': 3}
++AWAY_SINCE = STATE / 'away-since.json'  # mac -> {'since': iso, 'alerted': bool}; cleared by the first run that reaches it
+ CONNECT = re.compile(r'ssh: connect to host \S+ port \d+: (Operation timed out|Connection refused|No route to host|Host is down|'
+                      r'Network is unreachable)|ssh: Could not resolve hostname|Connection timed out during banner exchange|'
+                      r'Timeout, server \S+ not responding')  # keepalive drop mid-step; unreachable() still has to confirm the Mac is gone
+@@ -642,7 +647,7 @@ CLEANUP_PY = {'M1Max': '/Users/changlee/projects/multimac-orch/scripts/storage/c
+               'M5Max': '/Users/changlee/Library/Application Support/storage-cleanup/cleanup.py'}
+ CLEANUP_SHA = 'a9f6a0e9805fc15a2f1fba2b59a50be70ec955b52521ee15cb0ed313a8f330f1'  # 2026-11-15: a clean nested copy of a primary repo no longer keeps a test clone
+ CLONE_APPLY = STATE / 'clone-apply-macs.json'  # Macs the lead cleared for --apply (launchd job booted out there)
+-SSH = {'M1Max16': ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm1max16'], 'M5Max': ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm5max']}  # keepalive: a dead link fails in ~60 s, not at the 55 min timer
++SSH = {'M1Max16': ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm1max16'], 'M5Max': ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', 'm5max']}  # keepalive: a dead link fails in ~60 s, not at the 55 min timer
+ 
+ 
+ def clones(mode, section):
+@@ -762,6 +767,7 @@ def main(mode):
+     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+     OUT.mkdir(mode=0o700, parents=True, exist_ok=True)
+     receipt = {'at': now().isoformat(), 'mode': mode, 'outcome': 'done', 'skip_reason': None, 'steps': {}}
++    away_since = None  # an overlapping run leaves the away clock to the running one
+     with LOCK.open('a') as lock:
+         try:
+             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+@@ -798,6 +804,7 @@ def main(mode):
+             started = time.monotonic()
+             receipt['left'] = left_per_mac() if T0 + HARD_STOP_S - started > 180 else {m: 'not_read_run_time_limit' for m in MACS}
+             receipt['left_seconds'] = round(time.monotonic() - started, 1)
++            away_since = away_alert(receipt)
+             outcomes = {s['outcome'] for s in receipt['steps'].values()}
+             receipt['outcome'] = 'error' if 'error' in outcomes else 'done'
+     FINISH.acquire()  # held to exit: a watchdog firing now waits, then finds the run finished
+@@ -834,6 +841,9 @@ def main(mode):
+           ','.join([word.get(n, n) + '=' + value(n, s) for n, s in receipt['steps'].items()
+                     if (n in counts or s['outcome'] != 'done' or s.get('did')) and s.get('skip_reason') != 'run_time_limit']
+                    + ([f'late={late}'] if late else [])), flush=True)  # plain ok and late steps stay off the line (length); a repair shows
++    # shortcut: the alert counts as sent once this line is printed; if the Windmill job then fails to read the
++    # screen, this absence's alert is lost (the receipt still shows mac_away). Upgrade: the job acks, then save.
++    save_away(away_since)
+     FINISH.release()
+ 
+ 
+@@ -997,10 +1007,42 @@ def unreachable(mac):
+         argv = SSH[mac][:-1] + ['-o', 'ConnectTimeout=10', SSH[mac][-1], 'true']
+         try:
+             r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+-            AWAY[mac] = r.returncode == 255 and bool(CONNECT.search(r.stderr))
+-        except subprocess.TimeoutExpired:  # connected, then hung: that Mac answers, so not away
+-            AWAY[mac] = False
+-    return AWAY[mac]
++            # True: cannot connect. False: `true` ran there. None (any other failure, e.g. a local ssh config error):
++            # not away for the steps, but no proof it is back
++            AWAY[mac] = True if r.returncode == 255 and CONNECT.search(r.stderr) else False if r.returncode == 0 else None
++        except subprocess.TimeoutExpired:  # connected, then hung: unknown as well
++            AWAY[mac] = None
++    return bool(AWAY[mac])
++
++
++def away_alert(receipt, at=None):
++    """Record when each Mac went away; add one 'mac_away' error step when an ALWAYS_ON Mac has been away for its hours.
++    Every step reaches every Mac, so a Mac this run never found unreachable answered and its absence is over."""
++    at = at or now()
++    try:
++        since = json.loads(AWAY_SINCE.read_text())
++    except (OSError, ValueError):
++        since = {}
++    gone = {m for m, v in AWAY.items() if v}
++    # an absence ends only when ssh ran `true` there; an unknown probe (None) proves nothing, so the clock keeps running
++    gone |= {m for m in since if m not in gone and m in SSH and (unreachable(m) or AWAY[m] is None)}
++    since = {m: x for m, x in since.items() if m in gone}
++    for mac in sorted(gone):
++        x = since.setdefault(mac, {'since': at.isoformat(), 'alerted': False})
++        hours = (at - datetime.datetime.fromisoformat(x['since'])).total_seconds() / 3600
++        if mac in ALWAYS_ON and hours >= ALWAYS_ON[mac] and not x['alerted']:
++            x['alerted'] = True
++            receipt['steps']['mac_away'] = {'outcome': 'error', 'skip_reason': None,
++                                            'errors': [f'{mac} unreachable by ssh since {x["since"]} ({hours:.1f} h)']}
++    return since  # main saves it after printing the result line, so a run that dies first alerts again next hour
++
++
++def save_away(since):
++    if since is not None:
++        try:
++            AWAY_SINCE.write_text(json.dumps(since) + '\n')
++        except OSError:
++            pass  # the next run starts the clock again: it may alert later, never twice
+ 
+ 
+ def away_only(section, away):
+@@ -1018,7 +1060,9 @@ def away_only(section, away):
+         elif isinstance(x, str) and x and key in ('error', 'errors'):
+             texts.append(x)
+     walk(section)
+-    return bool(texts) and all((CONNECT.search(t) or any(m in t for m in away)) and not any(m in t for m in others) for t in texts)
++    named = lambda mac, t: re.search(rf'(?<![A-Za-z0-9]){mac}(?![A-Za-z0-9])', t)  # 'M1Max' is not in 'M1Max16'
++    return bool(texts) and all((CONNECT.search(t) or any(named(m, t) for m in away)) and not any(named(m, t) for m in others)
++                               for t in texts)
+ 
+ 
+ def drive_retention(mode, section):

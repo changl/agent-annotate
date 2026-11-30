@@ -37,6 +37,7 @@ CENSUS_S = 30
 READ_S = 360  # every read stops by then, leaving the 120 s upload inside launchd's 10 min interval
 MAC_ADMIT = pathlib.Path.home() / ".local/bin/mac-admit"
 PRESSURE = pathlib.Path.home() / ".local/state/annotate-host-backlog/pressure.json"
+PERF = pathlib.Path.home() / ".local/state/windmill-perf/latest.json"  # scripts/windmill/perf_check.py, daily
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 PS = {"M1Max": [], "M5Max": SSH + ["m5max"], "M1Max16": SSH + ["m1max16"]}  # this script runs on the M1 Max
 ASLEEP = "ssh_host_offline_or_asleep"
@@ -306,10 +307,23 @@ def registered(project: str) -> set:
         return set()
 
 
+def windmill_perf(now) -> dict:
+    """Problems from scripts/windmill/perf_check.py's daily run, while that run is under 26 h old."""
+    try:
+        report = json.loads(PERF.read_text())
+        if age_min(report["at"], now) > 26 * 60:
+            return {"windmill:perf-quiet": "The daily Windmill cost check has not run for over 26 h"}
+        return dict(report.get("problems") or {})
+    except FileNotFoundError:
+        return {}  # never installed here
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"windmill:perf-unreadable": "The daily Windmill cost check left an unreadable result"}
+
+
 def collect(now, save: bool = True) -> dict:
     with ThreadPoolExecutor(1) as pool:
         macs = pool.submit(mac_pressure, now, save)  # sampling the Macs over SSH overlaps the queue reads
-        problems = queues(now, time.monotonic() + READ_S)
+        problems = queues(now, time.monotonic() + READ_S) | windmill_perf(now)
         try:
             problems |= macs.result()
         except Exception as error:  # noqa: BLE001 - the Mac check is extra and must never cost the queue report

@@ -1,0 +1,69 @@
+diff --git a/a/member-sheet-check.py b/b/member-sheet-check.py
+index bf7d6ed..a688365 100644
+--- a/a/member-sheet-check.py
++++ b/b/member-sheet-check.py
+@@ -343,10 +343,38 @@ def run(*argv, timeout=120):
+     return p.stdout
+ 
+ 
++# agent-annotate-0ko: the M5Max travels with Chang. ssh failing to reach it (9 failed runs in 72 h) is 'mac_away': the run
++# ends with no counts and succeeds; the next run two hours later checks again. Only when the copy and then a fresh connect
++# probe both fail before any session (connect, resolve, banner, pre-auth close): a Mac that answers and then fails still fails.
++AWAY = re.compile(r'ssh: connect to host \S+ port \d+: |Could not resolve hostname|'
++                  r'Connection timed out during banner exchange|Connection closed by \S+ port \d+|'
++                  r'kex_exchange_identification')
++
++
++def m5max_away():
++    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'm5max', 'true'],
++                       capture_output=True, text=True, timeout=60)
++    return p.returncode == 255 and bool(AWAY.search(p.stderr))
++
++
++def away_result(stamp, why):
++    result = {'counts': None, 'skipped': 'mac_away', 'at': stamp, 'why': why[-200:]}
++    if os.environ.get('RUN_DIR'):
++        pathlib.Path(os.environ['RUN_DIR']).mkdir(parents=True, exist_ok=True)
++        pathlib.Path(os.environ['RESULT_FILE']).write_text(json.dumps(result))
++    print(json.dumps(result))
++
++
+ def host(dry=False):
+     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
+     out = '%s/out-%d.json' % (REMOTE_DIR, time.time())
+-    run('scp', '-q', __file__, os.path.dirname(os.path.abspath(__file__)) + '/admin-todo-check.py', 'm5max:' + REMOTE_DIR + '/')
++    try:
++        run('scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', __file__,
++            os.path.dirname(os.path.abspath(__file__)) + '/admin-todo-check.py', 'm5max:' + REMOTE_DIR + '/')
++    except RuntimeError as error:
++        if AWAY.search(str(error)) and m5max_away():  # the copy could not connect, and a fresh probe cannot either
++            return away_result(stamp, str(error))
++        raise
+     made = run('orca', 'terminal', 'create', '--environment', 'M5Max', '--worktree', 'path:/Users/changlee/projects', '--title', 'member sheet check (no AI)',
+                '--command', shlex.join(['python3', REMOTE_DIR + '/member-sheet-check.py', '--remote', out]), '--json')
+     deadline = time.monotonic() + 300
+@@ -396,6 +424,24 @@ def host(dry=False):
+ 
+ 
+ def selftest():
++    for text in ("Connection closed by 100.64.0.9 port 22\r\n", "kex_exchange_identification: read: Connection reset by peer",
++                 "ssh: connect to host 100.64.0.9 port 22: Operation timed out"):
++        assert AWAY.search(text), text
++    for text in ("scp: /Users/x/member-sheet: Permission denied", "client_loop: send disconnect: Broken pipe\r\nlost connection"):
++        assert not AWAY.search(text), text
++    # a copy that failed for another reason still fails, even if the M5Max then goes away
++    saved = {k: globals()[k] for k in ('run', 'm5max_away')}
++
++    def denied(*argv, **kwargs):
++        raise RuntimeError("['scp', '-q'] exited 1: scp: /Users/x/member-sheet: Permission denied")
++    globals().update(run=denied, m5max_away=lambda: True)
++    try:
++        host(dry=True)
++        raise AssertionError('a permission error must not count as away')
++    except RuntimeError as error:
++        assert 'Permission denied' in str(error), error
++    finally:
++        globals().update(saved)
+     members = [{'id': 1, 'status': 'active', 'invitedAt': 'x', 'name': 'Ann A', 'h': h('a@x.io')},
+                {'id': 2, 'status': 'active', 'invitedAt': None, 'name': 'Bob B', 'h': h('b@x.io')}]
+     by_hash = {m['h']: m for m in members}

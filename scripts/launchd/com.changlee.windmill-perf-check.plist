@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Daily Windmill cost and speed check on M1, 05:20 (scripts/windmill/perf_check.py; bead agent-annotate-265).
+     No AI. Install: copy scripts/windmill/perf_check.py and scripts/windmill/start_delay.py to
+     ~/.local/share/annotate-sweeps/windmill/ and this file to ~/Library/LaunchAgents/, then
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.changlee.windmill-perf-check.plist
+     Problems reach the mail through scripts/host_backlog.py and f/ops/backlog_watch.
+     Stop: launchctl bootout gui/$(id -u)/com.changlee.windmill-perf-check and move the file to ~/attic. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.changlee.windmill-perf-check</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/python3</string>
+        <string>-I</string>
+        <string>/Users/changlee/.local/share/annotate-sweeps/windmill/perf_check.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/changlee</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>5</integer>
+        <key>Minute</key>
+        <integer>20</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/changlee/Library/Logs/windmill-perf-check.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/changlee/Library/Logs/windmill-perf-check.err.log</string>
+</dict>
+</plist>

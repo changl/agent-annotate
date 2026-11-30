@@ -4,6 +4,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 spec = importlib.util.spec_from_file_location("host_backlog", Path(__file__).parents[1] / "scripts" / "host_backlog.py")
 hb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hb)
@@ -13,6 +15,21 @@ NOW = datetime.datetime(2026, 11, 26, 8, 0, tzinfo=datetime.UTC)
 
 def ago(minutes):
     return (NOW - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.fixture(autouse=True)
+def no_real_perf_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(hb, "PERF", tmp_path / "perf-latest.json")  # never this Mac's real daily result
+
+
+def test_windmill_perf_problems_pass_while_fresh_and_report_a_quiet_check():
+    assert hb.windmill_perf(NOW) == {}  # never installed: nothing to say
+    hb.PERF.write_text(json.dumps({"at": ago(60), "problems": {"windmill:cpu": "high"}}))
+    assert hb.windmill_perf(NOW) == {"windmill:cpu": "high"}
+    hb.PERF.write_text(json.dumps({"at": ago(27 * 60), "problems": {}}))
+    assert list(hb.windmill_perf(NOW)) == ["windmill:perf-quiet"]
+    hb.PERF.write_text("{")
+    assert list(hb.windmill_perf(NOW)) == ["windmill:perf-unreadable"]
 
 
 def test_a_send_waits_until_a_later_send_is_read():

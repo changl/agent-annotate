@@ -1,0 +1,52 @@
+diff --git a/a/mergewatch.py b/b/mergewatch.py
+index 41675ba..c012a4c 100644
+--- a/a/mergewatch.py
++++ b/b/mergewatch.py
+@@ -2,15 +2,19 @@
+ import datetime
+ import fcntl
+ import json
++import time
+ from .core import ROOT, load, git, main_ref
+ from .windmill import api
+ from .locks import DEFAULT_ROOT
+ from .results import read_receipt, repo_result
+ from .staging_hold import status
+ 
++FREE_RETRIES = 3
+ 
+-def tick_batch(states, observations, enabled, invoke=api):
++
++def tick_batch(states, observations, enabled, invoke=api, now=None):
+     """Reconcile all jobs first, then admit at most one batch of ready repos."""
++    now = time.time() if now is None else now
+     for name, (remote, local) in observations.items():
+         states.setdefault(name, {})['observed'] = {
+             'local': local['commit'], 'ref': local['ref'], 'remote': remote}
+@@ -45,6 +49,13 @@ def tick_batch(states, observations, enabled, invoke=api):
+                 if pending['retries'] >= 2:
+                     state['blocked'] = pending['commit']
+                     state['pending'] = None
++            else:
++                # Checked but not processed (e.g. blocked, retryable): the next 3 ticks retry at once (staging lag),
++                # then it waits before the same commit runs again, doubling from 10 min to 6 h. Before this, it
++                # re-ran every tick: 775 runs of one commit in 3 days.
++                pending['waits'] = pending.get('waits', 0) + 1
++                if pending['waits'] > FREE_RETRIES:
++                    pending['not_before'] = now + min(600 * 2 ** (pending['waits'] - FREE_RETRIES - 1), 6 * 3600)
+     ready = []
+     for name, (remote, local) in observations.items():
+         state = states[name]
+@@ -55,7 +66,12 @@ def tick_batch(states, observations, enabled, invoke=api):
+             pending = {'before': state.get('completed'), 'commit': remote, 'job': None, 'retries': 0}
+             state['pending'] = pending
+         elif not pending.get('job'):
++            if pending['commit'] != remote:  # a new commit starts its own waits
++                pending.pop('waits', None)
++                pending.pop('not_before', None)
+             pending['commit'] = remote
++        if pending.get('not_before', 0) > now:
++            continue
+         if not pending.get('job') and local['commit'] == pending['commit']:
+             ready.append({'repo': name, 'before': pending['before'], 'commit': pending['commit']})
+     if not ready or in_flight:

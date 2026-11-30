@@ -1,0 +1,188 @@
+diff --git a/a/bill_alerts.py b/b/bill_alerts.py
+index d8a1aa8..a3a79e4 100644
+--- a/a/bill_alerts.py
++++ b/b/bill_alerts.py
+@@ -10,13 +10,16 @@ planning/operations/bill-alerts/reads/<job>.json on the M1Max (mounted read-only
+ The schedule runs hourly; a real read happens once per UTC day (catches up after the M5Max sleeps).
+ Mail: the existing FLD SendGrid path of f/fld_ops/down_alert (live FLD_SMTP_PASSWORD is not set yet, #39010).
+ """
++import base64
+ import json
+ import os
++import socket
+ import statistics
+ import subprocess
+ import time
++import urllib.parse
+ import urllib.request
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ 
+ import wmill  # plain top-level import: Windmill installs only what it sees here (selftest stubs it)
+ 
+@@ -164,6 +167,28 @@ def send(subject, body, test):
+         return {'status': r.status, 'x_message_id': r.headers.get('X-Message-Id')}
+ 
+ 
++class MacAway(RuntimeError):
++    """The M5Max could not be reached (asleep or travelling): skipped, not a failure."""
++
++
++def endpoint(code):
++    """(host, port) of an Orca pairing code: orca://pair?code=<base64url JSON with 'endpoint': 'ws://host:port'>."""
++    code = code.strip()
++    if code.startswith('orca://'):  # ?code=P, #code=P or #P: the forms Orca accepts
++        url = urllib.parse.urlsplit(code)
++        found = urllib.parse.parse_qs(url.query).get('code') or urllib.parse.parse_qs(url.fragment).get('code')
++        payload = found[0] if found else url.fragment
++        if not payload:
++            raise RuntimeError('M5Max pairing code has no payload')
++    else:
++        payload = code
++    url = urllib.parse.urlsplit(json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['endpoint'])
++    return url.hostname, url.port or (443 if url.scheme == 'wss' else 80)
++
++
++AWAY_LIMIT = timedelta(days=3)  # no read for this long fails the run, away or not
++
++
+ def collect(job_id, wait=300):
+     """Start the collector on the M5Max through its Orca and wait for its JSON on the M1Max."""
+     base = os.environ['BASE_INTERNAL_URL'].rstrip('/')
+@@ -176,11 +201,26 @@ def collect(job_id, wait=300):
+     env = dict(os.environ)
+     env.pop('NODE_OPTIONS', None)
+     env.update(ORCA_NODE_OPTIONS='', ORCA_PAIRING_CODE=pairing['pairing_code'])
+-    p = subprocess.run(['node', '/orca-out/cli/index.js', 'terminal', 'create', '--worktree', WORKTREE,
+-                        '--title', 'Bill read (no AI)', '--command', f'{COLLECTOR} {job_id}; exit', '--json'],
+-                       env=env, capture_output=True, text=True, timeout=90)
+-    if p.returncode or not json.loads(p.stdout or '{}').get('ok'):
+-        raise RuntimeError('M5Max Orca refused the collector terminal (asleep or offline?)')
++    # Away only when a TCP connect to the M5Max's Orca endpoint fails: no byte reached Orca, so nothing started.
++    # Once it connects, any Orca failure (a transport code or a timeout too) may follow a dispatch and fails the run.
++    host, port = endpoint(pairing['pairing_code'])
++    try:
++        socket.create_connection((host, port), timeout=10).close()
++    except OSError as error:  # refused, timed out, no route: asleep, offline or Orca closed
++        raise MacAway(f'M5Max Orca endpoint unreachable ({type(error).__name__})') from None
++    try:  # longer than the CLI's own request timeouts, so it reports its structured error first
++        p = subprocess.run(['node', '/orca-out/cli/index.js', 'terminal', 'create', '--worktree', WORKTREE,
++                            '--title', 'Bill read (no AI)', '--command', f'{COLLECTOR} {job_id}; exit', '--json'],
++                           env=env, capture_output=True, text=True, timeout=150)
++    except subprocess.TimeoutExpired:
++        raise RuntimeError('M5Max Orca did not answer terminal create in 150 s (the collector may have started)') from None
++    try:
++        out = json.loads(p.stdout or '{}')
++    except ValueError:
++        out = {}
++    if p.returncode or not out.get('ok'):
++        code = str((out.get('error') or {}).get('code') or f'rc={p.returncode}')
++        raise RuntimeError(f'M5Max Orca refused the collector terminal ({code})')
+     path = f'{READS}/{job_id}.json'
+     deadline = time.monotonic() + wait
+     while time.monotonic() < deadline:
+@@ -211,7 +251,18 @@ def main(dry_run: bool = False, test: bool = False, state_name: str = 'live', sa
+         return {'read': 'skipped', 'reason': 'already read today', 'last_read_at': state.get('last_read_at')}
+     if sample is None and today.endswith('-01') and datetime.now(timezone.utc).hour < 2:
+         return {'read': 'skipped', 'reason': 'month boundary: Railway still shows last period until ~01:33Z'}
+-    read = sample if sample is not None else collect(os.environ['WM_JOB_ID'])
++    try:
++        read = sample if sample is not None else collect(os.environ['WM_JOB_ID'])
++    except MacAway as away:  # agent-annotate-0ko: the M5Max travels; the next hourly run reads it when it is back
++        now = datetime.now(timezone.utc)
++        state.setdefault('first_away_at', now.isoformat())
++        base = state.get('last_read_at') or state['first_away_at']
++        if now - datetime.fromisoformat(base.replace('Z', '+00:00')) >= AWAY_LIMIT:
++            raise  # 3 days without a read: a lasting outage, not a trip
++        if not dry_run:
++            wmill.set_variable(var, json.dumps(state))
++        return {'read': 'skipped', 'reason': 'mac_away', 'detail': str(away), 'last_read_at': state.get('last_read_at'),
++                'away_since': state['first_away_at']}
+     errors = {s: read[s]['error'] for s in ('railway', 'mapbox', 'github', 'gcloud') if 'error' in (read.get(s) or {'error': 'missing'})}
+     if (read.get('railway') or {}).get('invoices_error'):
+         errors['railway_invoices'] = read['railway']['invoices_error']  # past-due line could not be checked
+@@ -222,6 +273,7 @@ def main(dry_run: bool = False, test: bool = False, state_name: str = 'live', sa
+         return result
+     if len(errors) < 4:  # retry within the day if nothing could be read
+         state.update(last_read_day=day_of(read['read_at']), last_read_at=read['read_at'])
++        state.pop('first_away_at', None)
+     if new:
+         # Reserve before sending, so a failed state save can never repeat the email; undo if the send fails.
+         for k, _ in new:
+@@ -268,6 +320,76 @@ def selftest():
+     r3 = json.loads(json.dumps(read))
+     r3['read_at'] = '2026-12-02T00:00:00Z'
+     assert new_lines(r3, st)[0], 'a new month sends again'
++    # away M5Max: skipped; 3 days without a read still fails
++    def away(job_id):
++        raise MacAway('M5Max Orca refused the collector terminal (asleep or offline?)')
++    real, globals()['collect'] = collect, away
++    real_set = getattr(wmill, 'set_variable', None)
++    saved = {}
++    wmill.set_variable = lambda k, v: saved.update({k: json.loads(v)})
++    os.environ.setdefault('WM_JOB_ID', 'selftest')
++    try:
++        ago = lambda d: (datetime.now(timezone.utc) - timedelta(days=d, minutes=1)).isoformat()
++        assert main(state_override={'last_read_at': ago(1)}, force_read=True)['reason'] == 'mac_away'
++        for st in ({'last_read_at': ago(4)}, {'first_away_at': ago(4)}):  # never read and away 4 days fails too
++            try:
++                main(state_override=st, force_read=True)
++                raise AssertionError('4 days without a read must fail')
++            except MacAway:
++                pass
++        r = main(state_override={}, force_read=True)  # fresh state: the first away time is kept for the 3-day limit
++        assert r['reason'] == 'mac_away' and saved['f/fld_ops/bill_alerts_state_live']['first_away_at'] == r['away_since']
++    finally:
++        globals()['collect'] = real
++        if real_set is None:
++            del wmill.set_variable
++        else:
++            wmill.set_variable = real_set
++    # collect: away only when the TCP connect to the endpoint fails; any Orca failure after it connected fails the run
++    code = 'orca://pair?code=' + base64.urlsafe_b64encode(json.dumps({'endpoint': 'ws://100.64.0.9:6768'}).encode()).decode().rstrip('=')
++    assert endpoint(code) == ('100.64.0.9', 6768), endpoint(code)
++    assert endpoint(' ' + code.replace('?code=', '#code=') + '\n') == ('100.64.0.9', 6768)  # fragment form, padded
++    assert endpoint(code.split('code=', 1)[1]) == ('100.64.0.9', 6768)  # bare payload
++    assert endpoint(code.replace('?code=', '#')) == ('100.64.0.9', 6768)  # raw fragment
++
++    class Pairing:
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *a):
++            return False
++
++        def read(self):
++            return json.dumps({'orca_host': 'M5Max', 'pairing_code': code}).encode()
++
++    class Sock:
++        def close(self):
++            pass
++    real_run, real_open, real_connect = subprocess.run, urllib.request.urlopen, socket.create_connection
++    for k, v in (('BASE_INTERNAL_URL', 'http://selftest'), ('WM_WORKSPACE', 'x'), ('WM_TOKEN', 'x')):
++        os.environ.setdefault(k, v)
++    down = {'ok': False, 'error': {'code': 'runtime_timeout'}}
++    try:
++        urllib.request.urlopen = lambda *a, **k: Pairing()
++        for tcp, reply, want in ((ConnectionRefusedError(), None, MacAway), (TimeoutError(), None, MacAway),
++                                 (None, down, RuntimeError), (None, 'hang', RuntimeError)):
++            def connect(address, timeout):
++                if tcp:
++                    raise tcp
++                return Sock()
++
++            def run(argv, **k):
++                if reply == 'hang':
++                    raise subprocess.TimeoutExpired(argv, k['timeout'])
++                return type('P', (), {'returncode': 1, 'stdout': json.dumps(reply)})()
++            socket.create_connection, subprocess.run = connect, run
++            try:
++                collect('selftest', wait=0)
++                raise AssertionError('must raise')
++            except RuntimeError as e:
++                assert type(e) is want, (want, e)
++    finally:
++        subprocess.run, urllib.request.urlopen, socket.create_connection = real_run, real_open, real_connect
+     print('selftest ok')
+ 
+ 
