@@ -9,7 +9,9 @@ For each container of the `windmill` compose project, over one window (default 1
 Postgres itself is the `db` row: its CPU and wakeups include serving everyone else's statements.
 
 usage: measure_polling.py [--seconds N] [--no-db] [--json]
-Read-only apart from the temporary log_statement=all (ALTER SYSTEM ... RESET restores the previous file).
+Read-only apart from the temporary statement logging: ALTER SYSTEM sets log_statement=all, a client-address prefix
+and log_parameter_max_length=0 (no bind values), then puts each back (a value set before by ALTER SYSTEM is restored,
+otherwise RESET); if any step fails it says so loudly. The statement texts stay in the db container log.
 """
 import argparse
 import json
@@ -62,6 +64,37 @@ def psql(sql: str) -> str:
     return sh("docker", "exec", DB, "psql", "-U", "postgres", "-d", "windmill", "-At", "-c", sql)
 
 
+# Set for the window only. log_parameter_max_length=0 keeps bind values (job args, tokens) out of the log.
+LOGGING = {"log_line_prefix": "%m [%p] %h ", "log_statement": "all", "log_parameter_max_length": "0"}
+
+
+def literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def saved_settings() -> dict:
+    """name -> value for each LOGGING setting already set by ALTER SYSTEM (postgresql.auto.conf), to put back."""
+    names = ",".join(literal(n) for n in LOGGING)
+    rows = psql(f"SELECT name, setting FROM pg_settings WHERE name IN ({names}) AND sourcefile LIKE '%postgresql.auto.conf'")
+    return dict(line.split("|", 1) for line in rows.splitlines() if line)
+
+
+def restore(saved: dict) -> None:
+    """Put every LOGGING setting back, each on its own, then reload; raise after trying all of them."""
+    errors = []
+    for name in LOGGING:
+        try:
+            psql(f"ALTER SYSTEM SET {name} = {literal(saved[name])}" if name in saved else f"ALTER SYSTEM RESET {name}")
+        except Exception as error:  # noqa: BLE001 - keep restoring the rest
+            errors.append(f"{name}: {error}")
+    try:
+        psql("SELECT pg_reload_conf()")
+    except Exception as error:  # noqa: BLE001
+        errors.append(f"reload: {error}")
+    if errors:
+        raise RuntimeError("Postgres logging NOT fully restored; check postgresql.auto.conf: " + "; ".join(errors))
+
+
 def parse_statements(log_text: str) -> Counter:
     """client address -> statement count, from Postgres log lines with prefix '%m [%p] %h '."""
     counts = Counter()
@@ -77,21 +110,19 @@ def measure(seconds: int, db: bool) -> dict:
     by_ip = {ip: name for name, ip in ips.items()}
     before_cpu = {n: cpu_usec(n) for n in ips}
     before_sw = {n: switches(n) for n in ips}
-    since = None
-    if db:
-        psql("ALTER SYSTEM SET log_line_prefix = '%m [%p] %h '")
-        psql("ALTER SYSTEM SET log_statement = 'all'")
-        psql("SELECT pg_reload_conf()")
-        since = sh("date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip()
+    since = sh("date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip()
+    saved = saved_settings() if db else {}
     try:
+        if db:
+            for name, value in LOGGING.items():
+                psql(f"ALTER SYSTEM SET {name} = {literal(value)}")
+            psql("SELECT pg_reload_conf()")
         started = time.monotonic()
         time.sleep(seconds)
         elapsed = time.monotonic() - started
     finally:
         if db:
-            psql("ALTER SYSTEM RESET log_statement")
-            psql("ALTER SYSTEM RESET log_line_prefix")
-            psql("SELECT pg_reload_conf()")
+            restore(saved)
     after_cpu = {n: cpu_usec(n) for n in ips}
     after_sw = {n: switches(n) for n in ips}
     statements = Counter()
@@ -117,6 +148,24 @@ def selftest():
               "2026-11-30 03:50:00.124 UTC [78] 172.18.0.6 LOG:  statement: SELECT 1\n"
               "2026-11-30 03:50:00.125 UTC [78] 172.18.0.6 DETAIL:  parameters: $1 = 'x'\n")
     assert parse_statements(sample) == Counter({"172.18.0.5": 1, "172.18.0.6": 1}), parse_statements(sample)
+    global psql
+    real, sent = psql, []
+
+    def fake(sql):
+        sent.append(sql)
+        if "RESET log_statement" in sql:
+            raise RuntimeError("boom")
+        return ""
+    psql = fake
+    try:
+        restore({"log_line_prefix": "%m it's "})
+        raise AssertionError("a failed RESET must raise")
+    except RuntimeError as error:
+        assert "NOT fully restored" in str(error) and "log_statement" in str(error), error
+    finally:
+        psql = real
+    assert sent == ["ALTER SYSTEM SET log_line_prefix = '%m it''s '", "ALTER SYSTEM RESET log_statement",
+                    "ALTER SYSTEM RESET log_parameter_max_length", "SELECT pg_reload_conf()"], sent
 
 
 def main() -> int:
