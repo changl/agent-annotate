@@ -79,19 +79,22 @@ def main() -> int:
               + (f"  ({late} not finished after {a.wait:.0f} s; counted as waiting so far)" if late else "")
               + (f"  ({a.n - len(got)} submitted jobs not found)" if len(got) < a.n else ""))
     id_list = ",".join(f"'{i}'" for i in ids["flow"])
-    got = rows(f"select j.parent_job, extract(epoch from c.started_at)::float8, extract(epoch from c.completed_at)::float8 "
-               f"from v2_job j join v2_job_completed c on c.id=j.id where j.parent_job in ({id_list})")
-    if len(got) < 3 * a.n:
-        print(f"flow      {3 * a.n - len(got)} of {3 * a.n} steps not finished after {a.wait:.0f} s; left out below")
+    # a running step has its start in the queue; a step not started (or not created yet) has none
+    got = rows(f"select j.parent_job, extract(epoch from coalesce(c.started_at, q.started_at))::float8, "
+               f"extract(epoch from c.completed_at)::float8 from v2_job j left join v2_job_completed c on c.id=j.id "
+               f"left join v2_job_queue q on q.id=j.id where j.parent_job in ({id_list})")
+    started = [r for r in got if r[1]]
+    if len(started) < 3 * a.n:
+        print(f"flow      {3 * a.n - len(started)} of {3 * a.n} steps not started after {a.wait:.0f} s; left out below")
     first, hand = [], []
     created = dict(rows(f"select id, extract(epoch from created_at)::float8 from v2_job where id in ({id_list})"))
     steps = {}
-    for parent, start, end in got:
-        steps.setdefault(parent, []).append((float(start), float(end)))
+    for parent, start, end in started:
+        steps.setdefault(parent, []).append((float(start), float(end) if end else None))
     for parent, s in steps.items():
         s.sort()
         first.append(s[0][0] - float(created[parent]))
-        hand += [s[i][0] - s[i - 1][1] for i in range(1, len(s))]
+        hand += [s[i][0] - s[i - 1][1] for i in range(1, len(s)) if s[i - 1][1] is not None]
     print(f"flow      first step: {summary(first)}")
     print(f"flow      step hand-off: {summary(hand)}")
     return 0
