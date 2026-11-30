@@ -1,6 +1,7 @@
 import datetime
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,16 +21,25 @@ def ago(minutes):
 @pytest.fixture(autouse=True)
 def no_real_perf_file(tmp_path, monkeypatch):
     monkeypatch.setattr(hb, "PERF", tmp_path / "perf-latest.json")  # never this Mac's real daily result
+    monkeypatch.setattr(hb, "PERF_AGENT", tmp_path / "perf-agent.plist")
 
 
 def test_windmill_perf_problems_pass_while_fresh_and_report_a_quiet_check():
     assert hb.windmill_perf(NOW) == {}  # never installed: nothing to say
+    hb.PERF_AGENT.write_text("")
+    os.utime(hb.PERF_AGENT, (NOW.timestamp() - 3600,) * 2)
+    assert hb.windmill_perf(NOW) == {}  # installed an hour ago: its first run is not due yet
+    os.utime(hb.PERF_AGENT, (NOW.timestamp() - 27 * 3600,) * 2)
+    assert list(hb.windmill_perf(NOW)) == ["windmill:perf-quiet"]  # installed, never produced a result
     hb.PERF.write_text(json.dumps({"at": ago(60), "problems": {"windmill:cpu": "high"}}))
     assert hb.windmill_perf(NOW) == {"windmill:cpu": "high"}
     hb.PERF.write_text(json.dumps({"at": ago(27 * 60), "problems": {}}))
     assert list(hb.windmill_perf(NOW)) == ["windmill:perf-quiet"]
-    hb.PERF.write_text("{")
-    assert list(hb.windmill_perf(NOW)) == ["windmill:perf-unreadable"]
+    for bad in ("{", json.dumps({"at": None, "problems": {}}), json.dumps({"at": 5, "problems": {}}),
+                json.dumps({"at": ago(-600), "problems": {}}), json.dumps({"at": ago(60), "problems": ["x"]}),
+                json.dumps({"at": ago(60), "problems": {"k": 1}})):
+        hb.PERF.write_text(bad)
+        assert list(hb.windmill_perf(NOW)) == ["windmill:perf-unreadable"], bad
 
 
 def test_a_send_waits_until_a_later_send_is_read():

@@ -38,6 +38,7 @@ READ_S = 360  # every read stops by then, leaving the 120 s upload inside launch
 MAC_ADMIT = pathlib.Path.home() / ".local/bin/mac-admit"
 PRESSURE = pathlib.Path.home() / ".local/state/annotate-host-backlog/pressure.json"
 PERF = pathlib.Path.home() / ".local/state/windmill-perf/latest.json"  # scripts/windmill/perf_check.py, daily
+PERF_AGENT = pathlib.Path.home() / "Library/LaunchAgents/com.changlee.windmill-perf-check.plist"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 PS = {"M1Max": [], "M5Max": SSH + ["m5max"], "M1Max16": SSH + ["m1max16"]}  # this script runs on the M1 Max
 ASLEEP = "ssh_host_offline_or_asleep"
@@ -309,14 +310,23 @@ def registered(project: str) -> set:
 
 def windmill_perf(now) -> dict:
     """Problems from scripts/windmill/perf_check.py's daily run, while that run is under 26 h old."""
+    quiet = {"windmill:perf-quiet": "The daily Windmill cost check has not run for over 26 h"}
     try:
         report = json.loads(PERF.read_text())
-        if age_min(report["at"], now) > 26 * 60:
-            return {"windmill:perf-quiet": "The daily Windmill cost check has not run for over 26 h"}
-        return dict(report.get("problems") or {})
+        problems = report["problems"]
+        if not isinstance(problems, dict) or not all(isinstance(v, str) for v in problems.values()):
+            raise TypeError
+        age = age_min(report["at"], now)
+        if age < -5:
+            raise ValueError  # a result from the future would stay fresh forever
+        return quiet if age > 26 * 60 else {str(k): v for k, v in problems.items()}
     except FileNotFoundError:
-        return {}  # never installed here
-    except (OSError, ValueError, KeyError, TypeError):
+        try:  # installed but no result yet: give its first run 26 h
+            installed = (now.timestamp() - PERF_AGENT.stat().st_mtime) / 60
+        except FileNotFoundError:
+            return {}  # not installed on this Mac
+        return quiet if installed > 26 * 60 else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"windmill:perf-unreadable": "The daily Windmill cost check left an unreadable result"}
 
 

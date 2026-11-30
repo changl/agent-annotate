@@ -1,5 +1,5 @@
 diff --git a/a/mergewatch.py b/b/mergewatch.py
-index 41675ba..c012a4c 100644
+index 41675ba..31a2e0b 100644
 --- a/a/mergewatch.py
 +++ b/b/mergewatch.py
 @@ -2,15 +2,19 @@
@@ -37,13 +37,14 @@ index 41675ba..c012a4c 100644
      ready = []
      for name, (remote, local) in observations.items():
          state = states[name]
-@@ -55,7 +66,12 @@ def tick_batch(states, observations, enabled, invoke=api):
+@@ -55,7 +66,13 @@ def tick_batch(states, observations, enabled, invoke=api):
              pending = {'before': state.get('completed'), 'commit': remote, 'job': None, 'retries': 0}
              state['pending'] = pending
          elif not pending.get('job'):
-+            if pending['commit'] != remote:  # a new commit starts its own waits
++            if pending['commit'] != remote:  # a new commit starts its own waits and failure count
 +                pending.pop('waits', None)
 +                pending.pop('not_before', None)
++                pending['retries'] = 0
              pending['commit'] = remote
 +        if pending.get('not_before', 0) > now:
 +            continue

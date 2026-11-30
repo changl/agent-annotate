@@ -10,7 +10,7 @@ Over the last 24 h:
   waits    jobs that waited over 5 min for a worker
 Writes ~/.local/state/windmill-perf/latest.json {"at", "numbers", "problems"} and appends history.jsonl.
 scripts/host_backlog.py carries the problems to f/ops/backlog_watch, which mails them.
-usage: perf_check.py [--window 600] [--dry-run]   (dry run: print, write nothing)
+usage: perf_check.py [--window 600] [--dry-run]   (dry run: print, save no result; it still runs the preview jobs)
 """
 import argparse
 import datetime
@@ -33,12 +33,22 @@ COUNTERS = """select json_build_object(
  'queue_scans', (select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) from pg_stat_user_tables where relname = 'v2_job_queue'),
  'pings', (select n_tup_upd from pg_stat_user_tables where relname = 'worker_ping'))"""
 REPEATS = """select coalesce(j.runnable_path, '?'), count(*) from v2_job j
+ left join v2_job_completed c on c.id = j.id left join v2_job_queue q on q.id = j.id
  where j.created_at > now() - interval '24 hours' and j.parent_job is null
    and coalesce(j.trigger_kind::text, '') <> 'schedule' and j.runnable_path is not null
+   and coalesce(c.started_at, q.started_at) is not null
  group by j.runnable_path, md5(coalesce(j.args::text, '')) having count(*) > {n} order by 2 desc limit 5"""
-WAITS = """select coalesce(j.runnable_path, j.kind::text), count(*) from v2_job j join v2_job_completed c on c.id = j.id
- where j.created_at > now() - interval '24 hours' and coalesce(j.trigger_kind::text, '') <> 'schedule'
-   and c.started_at - j.created_at > interval '5 minutes' group by 1 order by 2 desc limit 5"""
+# Finished jobs: wait from creation, so scheduled ones are left out (they are created a run ahead, and
+# shortcut: Windmill 1.893 drops scheduled_for once a job completes, so a scheduled job's past wait is lost;
+# only scheduled jobs still waiting now are counted, from the queue).
+# Third column: the total over all paths, before the 5 shown.
+WAITS = """select path, n, sum(n) over () from (
+  select coalesce(j.runnable_path, j.kind::text) path, count(*) n from v2_job j
+  left join v2_job_completed c on c.id = j.id left join v2_job_queue q on q.id = j.id
+  where (j.created_at > now() - interval '24 hours' and coalesce(j.trigger_kind::text, '') <> 'schedule'
+         and coalesce(c.started_at, q.started_at, now()) - j.created_at > interval '5 minutes')
+     or (q.id is not null and coalesce(q.started_at, now()) - q.scheduled_for > interval '5 minutes')
+  group by 1) w order by n desc limit 5"""
 
 
 def host_cpu() -> float:
@@ -86,11 +96,12 @@ def problems_of(numbers: dict, repeats: list, waits: list) -> dict:
         if worst is None or worst > LIMITS["start_max_s"]:
             out[f"windmill:start:{kind}"] = (f"A new {kind} job waited {worst} s for a worker "
                                              f"(normal under 4 s; limit {LIMITS['start_max_s']:.0f} s)")
-    for path, n in repeats:
-        out[f"windmill:repeat:{path}"] = f"{path} ran {n} times in 24 h with the same input (limit {LIMITS['repeats_per_day']})"
-    late = sum(int(n) for _, n in waits)
+    for path, n in repeats:  # largest first; keep that one when a path has several inputs
+        out.setdefault(f"windmill:repeat:{path}",
+                       f"{path} ran {n} times in 24 h with the same input (limit {LIMITS['repeats_per_day']})")
+    late = int(waits[0][2]) if waits else 0
     if late > LIMITS["waits_over_5min"]:
-        names = ", ".join(f"{p} ({n})" for p, n in waits)
+        names = ", ".join(f"{p} ({n})" for p, n, _ in waits)
         out["windmill:waits"] = f"{late} jobs waited over 5 min for a worker in 24 h: {names}"
     return out
 

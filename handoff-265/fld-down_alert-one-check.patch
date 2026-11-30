@@ -1,5 +1,5 @@
 diff --git a/a/down_alert.py b/b/down_alert.py
-index 01fc01d..0b187d6 100644
+index 01fc01d..ca188f9 100644
 --- a/a/down_alert.py
 +++ b/b/down_alert.py
 @@ -1,6 +1,7 @@
@@ -28,8 +28,8 @@ index 01fc01d..0b187d6 100644
 +        if current != saved:  # save each change at once so a killed run keeps its state; skip identical writes
 +            wmill.set_variable(path, json.dumps(s))
 +            saved = current
-+        if kind == 'ok':  # healthy: one check per minute; failing or busy: keep checking every 10 s as before
-+            break
++        if kind == 'ok' and not s.get('alerted'):  # healthy and no unsent recovery mail: one check per minute;
++            break                                   # otherwise keep checking every 10 s as before
      if errors:
          raise RuntimeError(f'alert email failed: {errors[-1]}; checks: {json.dumps(log)}')
      return {'state': s, 'checks': log}
