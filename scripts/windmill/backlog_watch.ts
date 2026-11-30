@@ -1,6 +1,7 @@
 //native
 // Windmill f/ops/backlog_watch (Chang, 2026-11-26: "alert and surface ... queues that are building up and not
-// getting addressed"). Every 5 min on the native workers, so a full python queue cannot hold the watch back.
+// getting addressed"). Every 10 min (the host feed's own interval; agent-annotate-0ko) on the light worker that serves
+// the native tags, so a full python queue cannot hold the watch back.
 // Mails Chang when a problem lasts two checks, again only for something new or every 6 h while it lasts, and once
 // when all is clear. No AI. Off: disable schedule f/ops/backlog_watch.
 const STATE = "f/ops/backlog_watch_state";
@@ -57,7 +58,7 @@ export function decide(state: State, current: Record<string, string>, now: numbe
       "Pages and Orca: a Send, a coordinator's mail or a worker's question untouched for 30 min, or a worker Orca marks stuck.",
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
-      "Sent by Windmill f/ops/backlog_watch every 5 min (no AI)."].join("\n");
+      "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
     return { next: { seen, mailed: confirmed, mail_at: now }, mail: { subject, body } };
   }
   // Clear only when nothing at all is waiting, not while a new problem is still being confirmed.
