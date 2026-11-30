@@ -77,9 +77,11 @@ def literal(value: str) -> str:
 
 
 def saved_settings() -> dict:
-    """name -> value for each LOGGING setting already set by ALTER SYSTEM (postgresql.auto.conf), to put back."""
+    """name -> value for each LOGGING setting saved by ALTER SYSTEM in postgresql.auto.conf, to put back. Read from the
+    file (pg_file_settings), not the live values: a run killed between ALTER SYSTEM and reload leaves them unequal."""
     names = ",".join(literal(n) for n in LOGGING)
-    rows = psql(f"SELECT name, setting FROM pg_settings WHERE name IN ({names}) AND sourcefile LIKE '%postgresql.auto.conf'")
+    rows = psql(f"SELECT DISTINCT ON (name) name, setting FROM pg_file_settings WHERE name IN ({names}) "
+                f"AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY name, seqno DESC")
     return dict(line.split("|", 1) for line in rows.splitlines() if line)
 
 
@@ -130,8 +132,8 @@ def measure(seconds: int, db: bool) -> dict:
     before_sw = {n: switches(n) for n in ips}
     since = sh("date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip()
     saved = saved_settings() if db else {}
-    if saved.get("log_statement") == "all":  # a killed run (SIGKILL skips the restore) left logging on
-        raise RuntimeError("log_statement=all is already set by ALTER SYSTEM; reset it by hand first")
+    if saved.get("log_statement") == "all":  # a killed run (SIGKILL skips the restore) left logging on, live or pending
+        raise RuntimeError("log_statement=all is already saved by ALTER SYSTEM; reset it by hand first")
     try:
         if db:
             # bind cap first, so statement logging is never on with bind values shown
@@ -188,6 +190,11 @@ def selftest():
     # statement logging could not be put back: the bind cap is not touched, the rest is
     assert sent == ["ALTER SYSTEM RESET log_statement", "ALTER SYSTEM SET log_line_prefix = '%m it''s '",
                     "SELECT pg_reload_conf()"], sent
+    psql = lambda sql: "log_statement|all\n" if "pg_file_settings" in sql else ""  # noqa: E731 - saved, not yet live
+    try:
+        assert saved_settings() == {"log_statement": "all"}
+    finally:
+        psql = real
     psql = lambda sql: "f" if "pg_reload_conf" in sql else ""  # noqa: E731
     try:
         restore({})
