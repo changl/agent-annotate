@@ -1,0 +1,35 @@
+diff --git a/a/down_alert.py b/b/down_alert.py
+index 01fc01d..ca188f9 100644
+--- a/a/down_alert.py
++++ b/b/down_alert.py
+@@ -1,6 +1,7 @@
+ """Email Chang when the live FLD server is down (2 failed checks ~10 s apart) and once when it is back.
+ 
+-Run every minute by schedule f/fld_ops/down_alert_schedule; each run checks every 10 s for its minute.
++Run every minute by schedule f/fld_ops/down_alert_schedule; a run stops at its first OK check, and while checks
++fail or report busy it keeps checking every 10 s for its minute.
+ Rules: 200 = ok. 503 {state:busy} = saturated but answering, emails only if busy lasts 60 s.
+ Anything else (503 unavailable, other status, timeout, connection error) = failed check.
+ A failed check is re-checked against outside HTTPS endpoints at once; if none answer it is the M1Max's own
+@@ -134,6 +135,7 @@ def main(url: str = LIVE, state_name: str = 'live', test: bool = False, seconds:
+     except Exception:
+         s = {}
+     start, log, errors = time.time(), [], []
++    saved = {k: v for k, v in s.items() if k not in ('last', 'last_at')}
+     for i in range(max(1, seconds // interval)):
+         wait = start + i * interval - time.time()
+         if wait > 0:
+@@ -159,7 +161,12 @@ def main(url: str = LIVE, state_name: str = 'live', test: bool = False, seconds:
+                 entry['email_error'] = f'{type(e).__name__}: {str(e)[:160]}'
+                 errors.append(entry['email_error'])
+         log.append(entry)
+-        wmill.set_variable(path, json.dumps(s))  # save every check so a killed run keeps its state
++        current = {k: v for k, v in s.items() if k not in ('last', 'last_at')}
++        if current != saved:  # save each change at once so a killed run keeps its state; skip identical writes
++            wmill.set_variable(path, json.dumps(s))
++            saved = current
++        if kind == 'ok' and not s.get('alerted'):  # healthy and no unsent recovery mail: one check per minute;
++            break                                   # otherwise keep checking every 10 s as before
+     if errors:
+         raise RuntimeError(f'alert email failed: {errors[-1]}; checks: {json.dumps(log)}')
+     return {'state': s, 'checks': log}

@@ -1,0 +1,18 @@
+diff --git a/a/cleanup_hourly.py b/b/cleanup_hourly.py
+index b6b73de..9e599e5 100644
+--- a/a/cleanup_hourly.py
++++ b/b/cleanup_hourly.py
+@@ -53,8 +53,12 @@ def main(mode: str):
+     if code or receipt.get('ok') is not True or receipt.get('_meta', {}).get('runtimeId') != runtime or not handle:
+         raise RuntimeError('host_launch_failed_or_uncertain')
+     deadline = time.monotonic() + 3300
++    code = 0
+     while time.monotonic() < deadline:
+-        time.sleep(30)
++        # Each read starts a Node Orca CLI in the worker (~1.1 s CPU); a run lasts ~15 min, so 30 s cost ~30 reads.
++        # 120 s between reads; after a timed-out read (up to 60 s) retry in 30 s, so a result seen just after a
++        # read still gets a second read well inside the 300 s the tab lives after the result line.
++        time.sleep(30 if code == 124 else 120)
+         code, page = orca('terminal', 'read', '--terminal', handle, '--screen')
+         for line in page.get('result', {}).get('terminal', {}).get('tail', []):
+             if line.startswith('CLEANUP_HOURLY '):

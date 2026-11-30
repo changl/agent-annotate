@@ -1,0 +1,114 @@
+diff --git a/a/job_failed_notice.py b/b/job_failed_notice.py
+index 858a920..013d9af 100644
+--- a/a/job_failed_notice.py
++++ b/b/job_failed_notice.py
+@@ -1,7 +1,10 @@
+-"""Poll workspace failures without AI; notify the usage-audit Run once per path per six hours."""
++"""Poll workspace failures without AI; notify the usage-audit Run once per cause (error and Mac) while it lasts."""
++import ast
+ import fcntl
++import hashlib
+ import json
+ import os
++import re
+ from datetime import datetime, timezone
+ from pathlib import Path
+ import subprocess
+@@ -13,13 +16,53 @@ import urllib.request
+ STATE = 'f/ops/job_failed_notice_state'
+ HANDLER = 'f/ops/job_failed_notice'
+ RUN = 'run:run_3822be7d9cd9'
+-WINDOW = 6 * 60 * 60
++REPEAT_FLOOR = 60 * 60  # the same cause notices again after a success, but at most hourly (a flapping job)
++MACS = re.compile(r'm1\s*max\s*16|m5\s*max|m1\s*max', re.I)
+ 
+ 
+ class NoticeError(Exception):
+     pass
+ 
+ 
++VARYING = re.compile(r'\d{4}-\d\d-\d\d[t ][\d:.]+(z|[+-]\d\d:?\d\d)?|'
++                     r'[0-9a-f]{8,}(-[0-9a-f]{4,})*|\d+(\.\d+)+|\d{4,}')  # times, ids, addresses/versions/durations, counters
++
++
++BAD_RESULT = ('failed', 'needs_attention', 'unknown')  # mac_daily_update's own "bad" statuses
++FLEET = 'Mac daily update failed:'  # the prefix of its fleet receipt errors
++
++
++def failing_hosts(text):
++    """A mac_daily_update fleet receipt ('...: {..., 'hosts': [{host, exit_code, error, report: {results}}]}') counts
++    only its failing hosts: name, exit code, error, and the names and statuses of their failed components, so a
++    healthy host's changing report never makes a new cause. Any other message, or another shape, counts whole."""
++    if not text.startswith(FLEET):
++        return text
++    try:  # any shape surprise counts the whole message: a notice key must never stop the poll
++        hosts = ast.literal_eval(text[len(FLEET):].strip())['hosts']
++        bad = []
++        for h in hosts:
++            if h.get('alert') or not h.get('away') and (h.get('exit_code') or h.get('report', 0) is None):
++                results = (h.get('report') or {}).get('results', [])
++                if not isinstance(results, list):
++                    return text
++                parts = sorted((str(r['name']), str(r['status'])) for r in results if r.get('status') in BAD_RESULT)
++                bad.append((str(h['host']), str(h.get('exit_code')), str(h.get('error') or ''), parts))
++        return repr(sorted(bad)) if bad else text
++    except Exception:  # noqa: BLE001
++        return text
++
++
++def cause(error):
++    """'<failing Macs>|<error name>|<hash of the message, run-to-run values blanked>': one cause across runs.
++    The whole message, not its start: a fleet receipt names every Mac, and the failing one comes last."""
++    text = failing_hosts(str(error.get('message') or ''))
++    macs = sorted({re.sub(r'\s', '', m).lower() for m in MACS.findall(text)})
++    shape = VARYING.sub('#', text.lower())
++    return ','.join(macs or ['-']) + '|' + str(error.get('name') or 'Error') + '|' + \
++        hashlib.sha1(shape.encode()).hexdigest()[:12]
++
++
+ def api(endpoint, method='GET', data=None):
+     base = os.environ['BASE_INTERNAL_URL'].rstrip('/') + '/api/w/' + os.environ['WM_WORKSPACE'] + '/'
+     req = urllib.request.Request(base + endpoint, method=method,
+@@ -105,15 +148,6 @@ def handle(workspace_id, job_id, path, is_flow, started_at, schedule_path, error
+     item['total_failures'] += 1
+     item['last_job_id'] = job_id
+     item['last_failed_at'] = started_at
+-    now = time.time()
+-    due = now - item['last_mail_at'] >= WINDOW
+-    if due:
+-        # Reserve before sending: an uncertain transport result must never cause a duplicate mail.
+-        item['last_mail_at'] = now
+-        item['mail_status'] = 'reserved'
+-    api('variables/update/' + STATE, 'POST', {'value': json.dumps(state)})
+-    if not due:
+-        return {'handled': True, 'mailed': False, 'reason': 'six_hour_window', 'state': item}
+     if not error:
+         result = api('jobs_u/get/' + job_id).get('result')
+         error = result.get('error', {}) if isinstance(result, dict) else {'message': str(result)}
+@@ -122,7 +156,25 @@ def handle(workspace_id, job_id, path, is_flow, started_at, schedule_path, error
+     if not isinstance(error, dict):
+         error = {'message': str(error)}
+     first = lambda value: str(value or '').split('\n', 1)[0].replace('\r', '')
+-    item['consecutive_failures'] = max(1, streak(path, started_at))
++    # agent-annotate-0ko: one notice per cause (error shape + Mac) while it lasts, not one per run or per 6 h. A success of
++    # the path ends every cause; a new cause, or the same one after a success (at most hourly), notices again.
++    before = streak(path, started_at)  # failures since the last success, this one excluded
++    if before == 0:
++        item['mailed_causes'] = {}
++    item['consecutive_failures'] = before + 1
++    key = cause(error)
++    now = time.time()
++    due = key not in item.setdefault('mailed_causes', {}) and now - item.get('cause_mail_at', {}).get(key, 0) >= REPEAT_FLOOR
++    if due:
++        # Reserve before sending: an uncertain transport result must never cause a duplicate mail.
++        item['mailed_causes'][key] = now
++        item.setdefault('cause_mail_at', {})[key] = now
++        item['cause_mail_at'] = dict(sorted(item['cause_mail_at'].items(), key=lambda kv: kv[1])[-20:])
++        item['last_mail_at'] = now
++        item['mail_status'] = 'reserved'
++    api('variables/update/' + STATE, 'POST', {'value': json.dumps(state)})
++    if not due:
++        return {'handled': True, 'mailed': False, 'reason': 'cause_already_noticed', 'cause': key, 'state': item}
+     counted = item['failures_since_mail']
+     body = '\n'.join([
+         'Path: ' + first(path),
