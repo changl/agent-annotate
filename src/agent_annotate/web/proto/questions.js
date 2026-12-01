@@ -17,6 +17,8 @@
   const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   const drafts = () => ctx.prefs.get('q:drafts', {});
   const draft = id => drafts()[id] || {};
+  // r16 attach (attach.js): files on an answer or on Note, kept on the server; a page without attach.js has none
+  const AT = window.annotateAttach || {ui: () => '', n: () => 0, busy: () => false, what: () => '', text: () => '', sent: async () => {}, load: async () => false};
   function setDraft(id, patch) {
     const all = drafts(), w = Object.assign({}, all[id], patch), d = {...w}, q = D && D.questions.find(x => x.id === id);
     for (const k of ['p', 'pl', 'n']) delete d[k];
@@ -68,6 +70,8 @@
   addEventListener('online', () => { if (ctx) syncSoon(); });
   // each card's plain mark: Saved once the server holds what he typed
   function marks() { if (root && D) root.querySelectorAll('[data-nsv]').forEach(el => { const q = qOf(el.dataset.nsv); if (q) el.innerHTML = saveLine(q); }); }
+  // a file added, uploaded or removed (attach.js): the card's Saved line, the counts and Send follow
+  function attChanged() { if (!ctx) return; marks(); ctx.refreshChips(); updateBar(); if (host && (S.armed || S.pending)) drawHost(); }
   async function who() {
     if (who.q != null) return who.q;
     try { const i = await ctx.api.identity(); who.q = i && i.email ? '?author=' + encodeURIComponent(i.name && i.name !== i.email ? `${i.name} <${i.email}>` : i.email) : ''; } catch { who.q = ''; }
@@ -78,6 +82,7 @@
   const ib = (k, label, attrs) => `<button class="ib sm" title="${esc(label)}" aria-label="${esc(label)}" ${attrs}>${ic(k)}</button>`;
   const ASKFILE = 'Please file a task on the board for this question and link it on the card.';
   const gen = () => ctx.prefs.get('q:general', '');
+  const genOn = () => !!(gen().trim() || AT.n('note'));  // Note goes with Send: its words, its files, or both
   /* ---------- one note lifecycle for every tab: Questions, Reference and Pages & links call these (r12 fix17) ---------- */
   // Re-open on a note the agent addressed goes with the next Send as its own row: a draft (id → its status) until Send writes it,
   // (the store says open at once, as today; the row tells the agent with the next Send)
@@ -688,7 +693,7 @@
 
   /* ---------- state of a question ---------- */
   const optLabel = (q, id) => (q.options.find(o => o.id === id) || {}).label || id;
-  const isDraft = q => { const d = draft(q.id); return !!(d.pick || (d.words || '').trim()); };
+  const isDraft = q => { const d = draft(q.id); return !!(d.pick || (d.words || '').trim() || AT.n(q.id)); };
   const isClosing = q => !q.closed && !isDraft(q) && !!draft(q.id).close;  // Close goes with Send, Undo until then (#23); an answer outranks it, so one card is one decision (r12 audit3 #01)
   const hasReply = q => !!(draft(q.id).reply || '').trim();
   // his answer pending in the store is answered too, and any pending row is To send: the groups read Send's one pending list (r12 audit37 questions 5)
@@ -748,7 +753,7 @@
   }
   // counted from the very rows the Send sheet lists, plus General feedback, so the number and the rows never disagree (r12 audit13 reference 1)
   // what Send delivers, so the counts before it match the receipt: every listed item but another reviewer's note (lead, r12 fix28)
-  const sendCount = () => sendItems().filter(x => !x[4]).length + (gen().trim() ? 1 : 0);
+  const sendCount = () => sendItems().filter(x => !x[4]).length + (genOn() ? 1 : 0);
 
   function stateOf(q) {
     const d = draft(q.id), w = (d.words || '').trim();
@@ -926,13 +931,14 @@
   // the plain mark under each answer: what goes, and Saved once the server holds it
   function saveLine(q) {
     const d = draft(q.id), w = (d.words || '').trim();
-    if (!d.pick && !w) { const pd = pendA(q); return pd ? `${ic('tick')} ${pendW(q, pd)} · goes with Send` : ''; }
-    const st = !syncOn() ? 'off' : synced(q.id) ? 'ok' : SY.err ? 'err' : 'busy';
+    const fl = AT.what(q.id), up = AT.busy(q.id);  // his files: on the server once uploaded, whatever the drafts setting (r16 attach)
+    if (!d.pick && !w && !fl) { const pd = pendA(q); return up ? '<span class="mut">Saving…</span>' : pd ? `${ic('tick')} ${pendW(q, pd)} · goes with Send` : ''; }
+    const st = up ? 'busy' : !d.pick && !w ? 'ok' : !syncOn() ? 'off' : synced(q.id) ? 'ok' : SY.err ? 'err' : 'busy';
     const mark = {ok: `<span class="nok">${ic('tick')} Saved</span>`, busy: '<span class="mut">Saving…</span>',
       err: '<span class="nwarn">Kept in this browser; not on the server yet, trying again</span>',
       off: '<span class="mut">Kept in this tab only: "Unsent answers" is off in Settings</span>'}[st];
-    const what = d.pick ? `<b>${esc(cut(optLabel(q, d.pick), 60))}</b>${w ? ' + your words' : ''}` : 'Your words';
-    return `${mark} · ${what} · goes with Send <button class="lk small" data-undo="${q.id}">Undo</button>`;
+    const what = [d.pick && `<b>${esc(cut(optLabel(q, d.pick), 60))}</b>`, w && (d.pick || fl ? 'your words' : 'Your words'), fl].filter(Boolean).join(' + ');
+    return `${mark} · ${what} · goes with Send${d.pick || w ? ` <button class="lk small" data-undo="${q.id}">Undo</button>` : ''}`;
   }
   function nyCard(q) {
     const k = kindOf(q), d = draft(q.id), c = q.card || {}, rp = d.replyOpen || (d.reply || '').trim();
@@ -946,7 +952,7 @@
     return `<article class="nc${k === 'fact' ? ' short' : ''}${S.hl === q.id ? ' hl' : ''}" id="q-${q.id}" data-q="${q.id}" data-kind="${k}">
       <div class="nc-h"><div class="q">${k ? `<div class="tag">${ASK[k]}</div>` : ''}<h3>${esc(q.prompt)}</h3>${lead}</div>${acts}</div>
       ${q.card ? nyBody(q, k) : evPics(q)}
-      <div class="ans">${opts}<textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea></div>
+      <div class="ans">${opts}<div class="sayw" data-attbox="${q.id}"><textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea>${AT.ui(q.id)}</div></div>
       <p class="nsv" data-nsv="${q.id}" aria-live="polite">${saveLine(q)}</p>
       ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}
     </article>`;
@@ -1435,7 +1441,7 @@
   function genSheet() {
     if (!S.gen) return '';
     const g = gen();
-    return `<div class="qgen" role="dialog" aria-label="General feedback"><b>General feedback</b><textarea class="qwords" data-general placeholder="Not tied to one spot; goes first in your next Send">${esc(g)}</textarea><p class="hint">Saved as you type.</p><div class="acts"><button class="btn sm pri" data-genclose>Done</button>${g.trim() ? '<button class="lk small" data-ungen>Remove</button>' : ''}</div></div>`;
+    return `<div class="qgen" role="dialog" aria-label="General feedback" data-attbox="note"><b>General feedback</b><textarea class="qwords" data-general placeholder="Not tied to one spot; goes first in your next Send">${esc(g)}</textarea><div class="sayw">${AT.ui('note')}</div><p class="hint">Saved as you type.</p><div class="acts"><button class="btn sm pri" data-genclose>Done</button>${g.trim() ? '<button class="lk small" data-ungen>Remove</button>' : ''}</div></div>`;
   }
   // The one path for a write a failed round left in the store undelivered: his answer pending there (decision.round_pending) and
   // his card replies not yet sent (sent_at none; an Ask to file a task is one). Each is his row until a round delivers it, on any
@@ -1459,8 +1465,10 @@
       if (pd) it.push(['Answers', `${qn(q)} → ${pendW(q, pd)}`, 'qp:' + q.id, '', false, q.id]);
       for (const [r, j] of pendR(q)) it.push(['Replies to the agent', `On Q ${esc(q.n)}: “${esc(cut(r.text, 120))}”`, `qr${j}:${q.id}`, '', false, q.id]);
       if (q.closed) { if (d.close) it.push(['Answers', `${qn(q)} → <b>Closed: no answer needed</b>`, 'c:' + q.id, 'close:' + q.id]); continue; }
-      if (d.pick) it.push(['Answers', `${qn(q)} → <b>${esc(q.pre ? d.pl || 'your choice' : optLabel(q, d.pick))}</b>${w ? ` + “${esc(w)}”` : ''}`, 'q:' + q.id, 'ans:' + q.id]);  // his words whole: he sees every answer as it goes (r16)
-      else if (w) it.push(['Answers', `${qn(q)} → in words: “${esc(w)}”`, 'q:' + q.id, 'ans:' + q.id]);
+      const fl = AT.what(q.id), fp = fl ? ` + ${fl}` : '';  // his files go with the answer (r16 attach)
+      if (d.pick) it.push(['Answers', `${qn(q)} → <b>${esc(q.pre ? d.pl || 'your choice' : optLabel(q, d.pick))}</b>${w ? ` + “${esc(w)}”` : ''}${fp}`, 'q:' + q.id, 'ans:' + q.id]);  // his words whole: he sees every answer as it goes (r16)
+      else if (w) it.push(['Answers', `${qn(q)} → in words: “${esc(w)}”${fp}`, 'q:' + q.id, 'ans:' + q.id]);
+      else if (fl && !q.pre) it.push(['Answers', `${qn(q)} → ${fl}`, 'q:' + q.id, '']);  // no Remove here: × on the card takes a file off
       if (isClosing(q)) it.push(['Answers', `${qn(q)} → <b>Closed: no answer needed</b>`, 'c:' + q.id, 'close:' + q.id]);
     }
     for (const q of qs) if (!q.closed && hasReply(q)) it.push(['Replies to the agent', `On ${q.pre ? qn(q) : 'Q ' + esc(q.n)}: “${esc(cut(draft(q.id).reply, 120))}”`, 'r:' + q.id, 'reply:' + q.id]);
@@ -1502,7 +1510,7 @@
   // typed or edited, every note row's words and General feedback. Send's round check compares it with what the sheet listed
   const fullSig = () => JSON.stringify([(D ? D.questions : []).filter(q => !q.closed).map(q => { const d = draft(q.id); return [q.id, d.pick || '', d.words || '', d.reply || '', !!d.close]; }),
     (S.note || ctx.prefs.get('q:newnote', null) || {}).text || '', notesNow(Q()).map(n => [n.id, NK.say({...n, text: editText(n)})]), abPicks(), gen().trim()]);
-  const deliverable = () => [...sendItems().filter(x => !x[4]).map(x => x[2]), ...(gen().trim() ? ['gen'] : [])];
+  const deliverable = () => [...sendItems().filter(x => !x[4]).map(x => x[2]), ...(genOn() ? ['gen'] : [])];
   // "Nothing ready yet" only once every read the sheet waits on (Questions, Reference, Pages & links) is in, none failed (r12 audit26 running 2)
   // every Questions read counts, a warm refresh too: a note saved since, a read on its way or a failed one leaves the
   // listed rows out of date (r12 audit27 questions 1)
@@ -1547,7 +1555,7 @@
     return `<div class="qsheet" data-sendclose><div class="qsend" role="dialog" aria-label="Send"><h2>Send to the agent · ${pl(n, 'item', 'items')}</h2>${decidedLine()}
       <p class="small mut">${S.copyOf ? `Would go to the ${esc(S.copyOf)} agent session; this read-only copy only shows the steps.` : S.copyOf === '' ? 'Goes to the FastLane Drive agent session.' : ''} Nothing goes until you press Send. ${P.inertMark()}</p>
       ${S.sendKey && ok ? `<div class="qsendkey" role="status">${ic('send')} Press <kbd>⌘↵</kbd> again to send ${pl(n, 'item', 'items')} · <kbd>Esc</kbd> keeps editing</div>` : ''}
-      <h4>General feedback · goes first</h4><textarea class="qwords" data-general placeholder="Not tied to one spot (optional)">${esc(gen())}</textarea>
+      <h4>General feedback · goes first</h4><textarea class="qwords" data-general placeholder="Not tied to one spot (optional)">${esc(gen())}</textarea><div class="sayw" data-attbox="note">${AT.ui('note')}</div>
       ${Object.entries(g).map(([t, l]) => `<h4>${esc(t)} · ${l.length}</h4><ul class="qhist">${l.map(([, h, go, rm, pe]) => `<li${pe ? ' data-speer' : ''}>${h}${pe ? ' <span class="small mut">· another reviewer’s, not sent</span>' : ''} <button class="lk small" data-sgo="${esc(go)}">Go to it</button>${rm ? ` · <button class="lk small" data-srm="${esc(rm)}">Remove</button>` : ''}</li>`).join('')}</ul>`).join('') || (settled() ? `<p class="small mut" data-snone${gen().trim() ? ' hidden' : ''}>Nothing ready yet.</p>` : '')}
       ${oin() ? '' : oerr() ? `<p class="small" role="alert" data-sothers><span class="warn-t">The notes on ${oerr()} could not be read: Send waits for them.</span> <button class="lk small" data-sothersretry>Try again</button></p>`
         : `<p class="small mut" aria-busy="true" data-sothers>Reading the notes on ${OTHERS.filter(([a]) => rs(a) !== 'done').map(x => x[1]).join(' and ')}…</p>`}
@@ -1797,7 +1805,7 @@
     const answers = D.questions.filter(q => isDraft(q) && !q.closed), replies = D.questions.filter(q => hasReply(q) && !q.closed), closes = D.questions.filter(q => isClosing(q) || (q.closed && !!draft(q.id).close));  // a Close archived by a failed round goes again, words only (r12 audit36 frame 5)
     // his unsent notes this Send lists ([5]): one the server's round leaves out went first from another client of his
     // every row on a note, whichever tab lists it (a release draft, a peer's draft or reply): the round's ids say which went
-    const rows = sendItems(), notes = rows.map(x => x[5]).filter(Boolean), all = rows.length + (gen().trim() ? 1 : 0), n = sendCount(), keys = new Set(deliverable());
+    const rows = sendItems(), notes = rows.map(x => x[5]).filter(Boolean), all = rows.length + (genOn() ? 1 : 0), n = sendCount(), keys = new Set(deliverable());
     S.armed = false; S.sendKey = false;
     if (!n) return draw(true);
     // the other tabs' rows as listed, by their full words: a change during Undo stops the round, and a round clears only these, unchanged (r12 audit31 running 1)
@@ -1854,7 +1862,8 @@
       // a saved note open in its editor goes with its new words only when the sheet listed its row (r12 audit31 frame 2)
       const en = ed && ed.edit && listed.keys.has('n:' + ed.edit) && D.notes.find(x => x.id === ed.edit);
       const snap = new Map([...answers, ...replies].map(q => [q.id, {...draft(q.id)}])), same = (id, ks) => ks.every(k => (draft(id)[k] || null) === (snap.get(id)[k] || null));
-      const abs = Object.entries(abPicks()), reo = Object.keys(NK.reo(ctx)), fb = gen().trim() || undefined;
+      const abs = Object.entries(abPicks()), reo = Object.keys(NK.reo(ctx)), fbW = gen().trim() || undefined;
+      const fbF = AT.text('note'), fb = [fbW, fbF].filter(Boolean).join('\n\n') || undefined;  // Note's files go with its words, each by its path (r16 attach)
       // every listed row that is no note and no typed draft (a task status or comment, a recovery request, an approval, a Copy library
       // choice, a reopened finding) goes in the round's words, so the round stores and delivers it (r12 audit30 running 1, audit31 running 3)
       const words = x => x.say || (x.html || '').replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
@@ -1874,7 +1883,7 @@
       for (const x of [...left]) { const w = await x.save(); wroteFor('x:' + x.key, w); left = left.filter(y => y !== x);
         if (w && w.id && w.id in NK.loc()) L0[w.id] = JSON.stringify(NK.loc()[w.id]); }  // its kit record is this round's own write, never a change after the check
       for (const q of answers) {
-        const d = snap.get(q.id), w = (d.words || '').trim();
+        const d = snap.get(q.id), w = [(d.words || '').trim(), AT.text(q.id)].filter(Boolean).join('\n\n');  // his files, each by its path, with the answer (r16 attach)
         const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, defer_push: true} : {verdict: 'comment', text: w, defer_push: true};
         await call(`api/comments/${encodeURIComponent(q.id)}/decision`, body, undefined, true); WROTEQ.add(q.id);
         if (same(q.id, ['pick', 'words'])) setDraft(q.id, {pick: null, words: null});
@@ -1909,7 +1918,8 @@
       const ids = r && Array.isArray(r.comment_ids) ? new Set(r.comment_ids) : null;
       // a noop round took no note, but a listed row that is no note (a task status or comment) went with this Send (r12 audit30 running 1)
       const got = again ? 0 : r && r.delivery === 'noop' ? Math.max(0, listed.all - listed.notes.length - answers.length - replies.length - closes.length - (fb ? 1 : 0)) : ids ? Math.max(0, listed.all - listed.notes.filter(id => !ids.has(id)).length) + [...ids].filter(id => !known.has(id)).length : n;
-      if ((gen().trim() || undefined) === fb) ctx.prefs.set('q:general', '');  // feedback typed after the countdown waits for the next Send
+      if ((gen().trim() || undefined) === fbW) ctx.prefs.set('q:general', '');  // feedback typed after the countdown waits for the next Send
+      await AT.sent([...answers.map(q => q.id), ...(fbF ? ['note'] : [])]);  // delivered: the files stay in attachments/, the answers start empty
       // delivered now, not at its write: a Close's draft and a pending answer's row end here, never when the archive or POST landed (r12 audit36)
       for (const q of new Set([...closes, ...shut2])) if (!q.closed) {
         try { await call(`api/comments/${encodeURIComponent(q.id)}/archive`, {}, undefined, true); q.closed = true; } catch (x) { console.warn('close after Send', x); } }
@@ -2368,8 +2378,10 @@
       if (q0) reveal(q0);
       el.onclick = onClick; el.oninput = onInput; el.onchange = onChange; el.onmouseover = onHover; evLit = '';
       const pull = syncPull();  // answers saved from another device or tab: drawn when they are in
+      const files = AT.load(ctx, attChanged);  // and the files on them (r16 attach)
       await draw();
-      if (await pull) { await draw(true); ctx.refreshChips(); updateBar(); }
+      const [got1, got2] = await Promise.all([pull, files]);
+      if (got1 || got2) { await draw(true); ctx.refreshChips(); updateBar(); }
       // Go to it from another tab: its folded section is known only once the document is drawn (audit6 frame #02)
       if (q0 && S.view === 'doc') { const was = [...S.open].join(); reveal(q0); if ([...S.open].join() !== was) await draw(true); }
       if (S.goFig) { const a = S.goFig; S.goFig = null; if (openFor(a)) await draw(true); setTimeout(() => litFig(a), 80); }
@@ -2448,7 +2460,7 @@
     sig: () => JSON.stringify(sendItems().map(x => [x[2], x[3]])),
     waiting: async c => { await load(c); return waitingCount(); },  // the top bar and Home read this page's waiting from here
     open: openSheet,
-    note: openNote, noted: () => !!ctx && !!gen().trim(),
+    note: openNote, noted: () => !!ctx && genOn(),
   });
   // the Document and Cards only views open from Reference, the state filters from History (r16 fix): on this tab, at that view
   P.qOpen = (c, view, filter) => { if (filter) S.filter = filter; S.vy[S.view] = scrollY; S.view = view; c.prefs.set('q:vw', view); c.go('questions'); };
@@ -2475,6 +2487,7 @@
     ctx = ctx || c;
     if (S.armed || S.pending) return;  // the open Send has General feedback at its head
     S.gen = !S.gen;
+    if (S.gen) await AT.load(ctx, attChanged);  // Note's files, when it opens over another tab (r16 attach)
     if (!(onQ() && D)) mkHost();
     await draw(true);
     const ta = document.querySelector('.qgen textarea'); if (ta) ta.focus();
