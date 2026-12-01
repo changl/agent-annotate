@@ -41,16 +41,39 @@ def notice(cwd: Path, session_id: str | None = None) -> str | None:
     return f"annotate: this project's page {page_name(record)} {url} · {waiting} waiting on you"
 
 
+def _may_wait(c) -> bool:
+    """False when comment_view's copy cannot need the reviewer. Without a snapshot, a pending
+    or discarded decision or a pending reopen, the view keeps status and decision and drops
+    only answer_later and unsent reviewer replies (it keeps every agent reply)."""
+    from agent_annotate.categories import comment_needs_reviewer
+    from agent_annotate.submitted import human
+    if not isinstance(c, dict):
+        return False
+    decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+    if ("agent_snapshot" in c or c.get("round_pending") or decision.get("round_pending")
+            or decision.get("discarded")):
+        return True
+    replies = c.get("replies") if isinstance(c.get("replies"), list) else []
+    return comment_needs_reviewer({**c, "answer_later": None, "replies": [
+        r for r in replies if isinstance(r, dict) and not human(r.get("author"))]})
+
+
 def waiting_count(directory: Path) -> int:
     """Read without the server's normalizing/writing store loader."""
     from agent_annotate.categories import comment_category, comment_needs_reviewer
     from agent_annotate.copy_state import load_copy
+    from agent_annotate.hooks.check_comment_bus import _only
     try:
         from agent_annotate.cold import merged
         store = merged(directory, json.loads((directory / "comments.json").read_text(encoding="utf-8")))
     except (OSError, ValueError):
         store = {}
     from agent_annotate.submitted import copy_view, store_view
+    if isinstance(store, dict):
+        # store_view deep-copies every item; FLD's 10,000 settled ones took 2 s at load 175.
+        # Only a snapshot can move an archived item into the counted anchors.
+        keep = {"anchors": _may_wait, "archived": lambda c: isinstance(c, dict) and "agent_snapshot" in c}
+        store = {**store, **{area: _only(store[area], keep[area], lambda c: c) for area in keep if area in store}}
     store = store_view(store)
     count = 0
     for comments in (store.get("anchors") or {}).values():

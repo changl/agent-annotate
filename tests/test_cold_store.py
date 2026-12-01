@@ -635,6 +635,61 @@ def test_review_8_open_feedback_on_old_versions_stays_hot(tmp_path, monkeypatch)
     assert {"open-old", "mixed-open"} <= _ids(_raw(root))
 
 
+def test_session_start_count_skips_settled_items_with_the_same_result(tmp_path, monkeypatch):
+    """w5qi: SessionStart's count deep-copied FLD's whole store (2.0 s at load 175). Only items whose
+    view may wait reach store_view, cold ones included, and the count is exactly the full one."""
+    from agent_annotate import submitted
+    from agent_annotate.copy_state import save_copy
+    from agent_annotate.hooks import session_start
+    monkeypatch.setattr(cold, "MIN_ITEMS", 5)
+    data = _store()
+    agent = {"author": "agent:test", "text": "Done?", "ts": "2026-01-01T00:00:00Z"}
+    unsent = {"author": "reviewer@example.test", "text": "draft", "ts": "2026-01-02T00:00:00Z", "sent_at": None}
+    data["anchors"]["d:w5qi"] = [
+        # Settled, cold, and waiting in the agent's view: an archive draft over an open card...
+        {**_q("snap-old", "d:w5qi", "v1", "Snapshot?", 90, status="archived"),
+         "agent_snapshot": _q("snap-old", "d:w5qi", "v1", "Snapshot?", 90)},
+        # ...and a discarded first answer.
+        _q("discard-old", "d:w5qi", "v1", "Discarded?", 91, status="user_confirmed",
+           decision={**ANSWERED, "discarded": True}),
+        _q("aside-old", "d:w5qi", "v1", "Later?", 92, answer_later=True),  # the agent's view drops answer_later
+        _note("agent-last", "d:w5qi", "v3", 93, status="open", flagged_for_session=True, replies=[agent, unsent]),
+        _note("human-last", "d:w5qi", "v3", 94, status="open", flagged_for_session=True,
+              replies=[agent, {**unsent, "sent_at": "2026-01-02T00:00:00Z"}]),
+        _note("unflagged", "d:w5qi", "v3", 97, status="open", replies=[agent]),
+    ]
+    data["anchors"]["copy:hero"] = [
+        _q("lib-open", "copy:hero", "v3", "Library?", 95, category="library"),
+        _q("lib-revision", "copy:hero", "v3", "Revision?", 96, category="library",
+           target={"copy_revision": "r1"}),
+    ]
+    data["archived"]["d:w5qi"] = [
+        _q("bad-status", "d:w5qi", "v3", "Malformed?", 98, status=[]),  # never counted, never read
+        {**_q("archive-snap", "d:w5qi", "v3", "Archived draft?", 99, status="archived"),
+         "agent_snapshot": _q("archive-snap", "d:w5qi", "v3", "Archived draft?", 99)},
+    ]
+    root = _page(tmp_path / "p", data)
+    save_copy(root, {"blocks": [{"id": "hero", "title": "Hero", "current": "r1", "status": "needs_you",
+        "revisions": [{"id": "r1", "created_at": "2026-10-02T00:00:00Z", "author": {"id": "agent:builder"},
+                       "status": "draft", "delta": {"ops": [{"insert": "Current\n"}]}}]}]})
+    _split_with(root, None, monkeypatch)
+    assert {"snap-old", "discard-old", "settled"} <= _ids(_cold_data(root)) - _ids(_raw(root))
+
+    fast = session_start.waiting_count(root)
+    from agent_annotate.hooks import check_comment_bus
+    monkeypatch.setattr(check_comment_bus, "_only", lambda groups, keep, slim: groups)  # reference: the view of everything
+    reference = session_start.waiting_count(root)
+    monkeypatch.undo()
+
+    seen = []
+    real_view = submitted.comment_view
+    monkeypatch.setattr(submitted, "comment_view", lambda c: seen.append(c["id"]) or real_view(c))
+    # now, open-old, mixed-open, snap-old, discard-old, aside-old, agent-last, lib-open, archive-snap, the copy block.
+    assert session_start.waiting_count(root) == fast == reference == 10
+    assert {"snap-old", "discard-old", "agent-last", "archive-snap"} <= set(seen)
+    assert not {"settled", "gone", "old-q-1", "peer", "bad-status"} & set(seen)
+
+
 def test_review_9_a_deleted_cold_item_frees_its_id(tmp_path, sandbox):
     root = _page(tmp_path / "p")
     httpd, _ = sandbox(root, "proj")
