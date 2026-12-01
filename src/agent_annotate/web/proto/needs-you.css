@@ -1,8 +1,8 @@
 /* r16 Needs you: one card per kind of ask (round15/needs-you/mock/nyou.css), scoped to the view; the log lines also sit in Running. */
 .ny{max-width:1100px}
-.ny .nyhead{display:flex;align-items:baseline;gap:12px;margin:4px 0 10px;flex-wrap:wrap}
+.ny .nyhead{display:flex;align-items:baseline;gap:12px;margin:4px 0 10px}  /* Plain list stays on the order line's row, small, on a phone too (r16 fix) */
 .ny .order{margin:0;font-size:var(--fs-md);color:var(--muted);flex:1;min-width:0}
-.ny .nyset{display:flex;gap:6px;align-items:center;color:var(--muted);cursor:pointer}
+.ny .nyset{display:flex;gap:6px;align-items:center;color:var(--muted);cursor:pointer;white-space:nowrap}
 .ny .grp{margin:18px 0 6px;font-size:var(--fs-md);font-weight:600;color:var(--muted)}
 .ny .nyhead+.grp{margin-top:0}
 .nc{background:var(--color-base-100);border:1px solid var(--line);border-radius:10px;padding:14px 18px 16px;margin:0 0 14px;max-width:1040px;min-width:0}

@@ -17,8 +17,9 @@ def test_state_colours_are_the_mocks():
 
 
 def test_waiting_counts_say_questions_and_the_merge_note_stays():
-    assert FRAME.count("pl(x.waiting, 'question waiting', 'questions waiting')") == 1
-    assert "pl(w, 'question waiting', 'questions waiting')" in FRAME and "${w} waiting" not in FRAME
+    # r16 fix: the picker's count says "N need you", as the tab is named
+    assert FRAME.count("${x.waiting.toLocaleString()} need you") == 1
+    assert "${w.toLocaleString()} need you" in FRAME and "${w} waiting" not in FRAME
     assert "<b class=\"err-t\">${pl(r.waiting, 'question', 'questions')}</b>" in FRAME
     assert "; the orchestrator merges every other change itself" in RUN
 

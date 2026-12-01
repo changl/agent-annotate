@@ -376,6 +376,9 @@
 
   /* ---------- the tab ---------- */
   let D = null, R = null;
+  // this version's questions by state, each opening Needs you's Cards only at it (r16 fix: the filters left Needs you for History)
+  const QST = [['need', 'Waiting'], ['later', 'Answer later'], ['ready', 'To send'], ['wait', 'Sent'], ['arch', 'Closed']];
+  const qStates = () => `<div class="h-qst" role="group" aria-label="This version's questions by state"><span class="small mut">This version's questions:</span>${(P.qChips && P.qChips() || QST).map(([k, t]) => `<button class="chipb" data-qst="${k}" title="Open them in Needs you, as cards">${t}</button>`).join('')}</div>`;
   async function render(el, ctx, anchor) {
     P.notes.slot(S, 'history', 'cmove');  // S.cmove is the kit's one Move; navigating here ended any earlier one (r12 audit17 reference 4, fix20)
     // the newest versions first, from a small slice; the whole read draws in its place. What he types in the slice's search box
@@ -402,7 +405,8 @@
       .map(([k, t, i]) => `<button class="chipb" data-hf="${k}" aria-pressed="${S.f === k}">${i ? icon(i) : ''}${t}</button>`).join('');
     el.innerHTML = `<div class="h-wrap"><div class="h-bar"><input type="search" id="h-q" placeholder="Find a past decision" aria-label="Find a past decision" value="${esc(S.q)}">
       <span class="h-chips" role="group" aria-label="Show">${chips}</span><span class="spacer"></span>
-      <span class="small mut">${pl(D.count, 'answer', 'answers')} in ${pl(D.sends, 'Send', 'Sends')} · read-only</span></div><div id="h-list"></div></div>`;
+      <span class="small mut">${pl(D.count, 'answer', 'answers')} in ${pl(D.sends, 'Send', 'Sends')} · read-only</span></div>${qStates()}<div id="h-list"></div></div>`;
+    const qs = el.querySelector('.h-qst'); if (qs) qs.onclick = e => { const b = e.target.closest('[data-qst]'); if (b) P.qOpen(ctx, 'list', b.dataset.qst); };
     const input = el.querySelector('#h-q');
     let t;
     input.oninput = () => { clearTimeout(t); t = setTimeout(() => { S.q = input.value.trim(); S.nv = 20; draw(el, ctx); }, 120); };

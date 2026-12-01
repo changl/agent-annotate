@@ -19,9 +19,11 @@
 .btn.rec{border-color:var(--rec-line);background:var(--rec-bg)}
 .ph-only{display:none}
 
-/* General feedback: a small sheet under the bar (#11) */
-.qgen{position:sticky;top:136px;z-index:6;margin:6px 0 0 auto;width:min(520px,100%);padding:10px 14px;border:1px solid var(--color-primary);border-radius:var(--radius-box);background:var(--color-base-100);box-shadow:0 8px 24px color-mix(in oklab,var(--color-base-content) 15%,transparent)}
+.qsend .sdec{display:flex;margin:-4px 0 8px}  /* the decided count heads the Send list (r16 fix) */
+/* General feedback: a small sheet under the top bar's Note, over any tab (#11; r16 fix) */
+.qgen{position:fixed;top:96px;right:16px;z-index:30;margin:0;width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:10px 14px;border:1px solid var(--color-primary);border-radius:var(--radius-box);background:var(--color-base-100);box-shadow:0 8px 24px color-mix(in oklab,var(--color-base-content) 15%,transparent)}
 .qgen .acts{display:flex;align-items:center;gap:12px}
+@media (max-width:900px){.qgen{top:50px}}
 
 /* Send: the whole summary, each item with Go to it and Remove (the mock's sheet, #09 #10) */
 .qsheet{position:fixed;inset:0;z-index:40;background:color-mix(in oklab,var(--color-base-content) 30%,transparent);display:flex;justify-content:center;align-items:flex-start;padding:70px 16px 16px;overflow:auto}

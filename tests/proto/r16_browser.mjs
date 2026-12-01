@@ -87,6 +87,68 @@ try {
     out.phone = await ph.ev(`const de = D.documentElement, over = [...D.querySelectorAll('.nc')].flatMap(c => { const r = Math.min(390, c.getBoundingClientRect().right) + 0.5; return [c, ...c.querySelectorAll('*')].filter(e => e.getClientRects().length && (e.getBoundingClientRect().right > (e === c ? 390.5 : r) || (e.clientWidth && e.scrollWidth > e.clientWidth + 1 && !/TEXTAREA|svg|text/.test(e.tagName)))).map(e => (e.className && e.className.baseVal === undefined ? e.className : e.tagName) + ' in ' + c.dataset.q); });  // past the screen, past its card, or text clipped in a box
       return {scrollW: de.scrollWidth, clientW: de.clientWidth, over: over.slice(0, 8), cards: D.querySelectorAll('.nc').length,
         setAsideLabels: [...D.querySelectorAll('.nc [data-later] .tl')].every(t => t.getBoundingClientRect().width > 0)};`);
+  } else if (MODE === 'fix' || MODE === 'fixshots') {
+    // r16 fix: Needs you has no bar of its own; each thing it held is where the round15 proposal puts it
+    const shots = MODE === 'fixshots';
+    const p = await page(1440, 'light');
+    await p.nav(BASE + '#questions');
+    await p.until(`D.querySelector('#p-top [data-gnote]')`);
+    out.ny = await p.ev(`return {bar: !!D.querySelector('#p-main .qbar'), sends: D.querySelectorAll('#p-main [data-sendopen], #p-main .qbsend').length,
+      gen: !!D.querySelector('#p-main [data-genopen]'), note: D.querySelector('#p-top [data-gnote]').textContent.trim(),
+      plainRow: (() => { const o = D.querySelector('.ny .order').getBoundingClientRect(), s = D.querySelector('.ny .nyset').getBoundingClientRect(); return Math.abs(o.top - s.top) < 12 && D.querySelector('.ny .nyset').classList.contains('small'); })(),
+      picker: (D.querySelector('#p-top .dd .badge.qw') || {}).textContent};`);
+    if (shots) await p.shoot('needs-you-1440-light.png');
+    // Note: General feedback, typed and kept; it heads the next Send
+    await click(p, '#p-top [data-gnote]');
+    await p.until(`D.querySelector('.qgen textarea')`);
+    await type(p, '.qgen textarea', 'Please keep the same tests for the next round.');
+    if (shots) await p.shoot('note-1440-light.png');
+    await click(p, '.qgen [data-genclose]');
+    await p.until(`!D.querySelector('.qgen') && D.querySelector('#p-top [data-gnote][aria-label*=written]')`, 10000);
+    // the decided count heads the Send list
+    await click(p, '#p-top [data-send]');
+    await p.until(`D.querySelector('.qsend .sdec')`);
+    out.send = await p.ev(`return {dec: D.querySelector('.qsend .sdec').textContent, gen: D.querySelector('.qsend [data-general]').value, buttons: D.querySelectorAll('[data-send]').length};`);
+    if (shots) await p.shoot('send-1440-light.png');
+    await click(p, '.qsend [data-sendclose].btn');
+    await p.until(`!D.querySelector('.qsend')`);
+    // Reference: the review document's two views
+    await p.nav(BASE + '#reference', `D.querySelector('.rf-qdoc')`);
+    out.ref = await p.ev(`return [...D.querySelectorAll('.rf-qdoc [data-qview]')].map(b => b.textContent.trim());`);
+    if (shots) await p.shoot('reference-1440-light.png');
+    // Note over another tab
+    await click(p, '#p-top [data-gnote]');
+    await p.until(`D.querySelector('.qhost .qgen textarea')`);
+    out.noteOver = await p.ev(`return {words: D.querySelector('.qhost .qgen textarea').value, tab: location.hash};`);
+    await click(p, '.qgen [data-genclose]');
+    await click(p, '.rf-qdoc [data-qview="doc"]');
+    await p.until(`D.querySelector('#p-main .aa.qdoc') && D.querySelector('#p-main .qbar [data-view="doc"][aria-pressed="true"]')`);
+    out.doc = await p.ev(`return {hash: location.hash, back: !!D.querySelector('#p-main .qbar [data-view="ny"]')};`);
+    // History: the state filters, each opening Cards only at it
+    await p.nav(BASE + '#history', `D.querySelector('.h-qst')`);
+    out.hist = await p.ev(`return [...D.querySelectorAll('.h-qst [data-qst]')].map(b => b.textContent.trim());`);
+    if (shots) await p.shoot('history-1440-light.png');
+    await click(p, '.h-qst [data-qst="wait"]');
+    await p.until(`D.querySelector('#p-main .qbar [data-filter="wait"][aria-pressed="true"]')`);
+    out.filter = await p.ev(`return {hash: location.hash, view: !!D.querySelector('#p-main .qbar [data-view="list"][aria-pressed="true"]')};`);
+    // back to Needs you, for the next open
+    await click(p, '#p-main .qbar [data-view="ny"]');
+    await p.until(`D.querySelector('.ny')`);
+    out.kinds = await p.ev(`return Object.fromEntries([...D.querySelectorAll('.nc')].map(c => [c.dataset.q, (c.querySelector('.tag') || {}).textContent || '']));`);
+    await p.close();
+    const ph = await page(390, 'light');
+    await ph.nav(BASE + '#questions');
+    out.phone = await ph.ev(`const de = D.documentElement; return {bar: !!D.querySelector('#p-main .qbar'), note: !!D.querySelector('#p-top [data-gnote]') && D.querySelector('#p-top [data-gnote]').getBoundingClientRect().right <= 390,
+      scrollW: de.scrollWidth, clientW: de.clientWidth, plainRow: Math.abs(D.querySelector('.ny .order').getBoundingClientRect().top - D.querySelector('.ny .nyset').getBoundingClientRect().top) < 12};`);
+    if (shots) {
+      await ph.shoot('needs-you-390-light.png');
+      await ph.ev(`D.querySelector('#p-top [data-gnote]').click(); return 1;`); await ph.until(`D.querySelector('.qgen textarea')`);
+      await ph.shoot('note-390-light.png');
+      await ph.ev(`D.querySelector('.qgen [data-genclose]').click(); return 1;`);
+      await ph.ev(`D.querySelector('#p-top [data-menu="nav"]').click(); return 1;`); await ph.until(`D.querySelector('#p-layer .mi, #p-layer [data-proj], #p-layer [data-gothis]')`);
+      await ph.shoot('menu-390-light.png');
+    }
+    await ph.close();
   } else if (MODE === 'probe') {
     const p = await page(1440, 'light');
     await p.nav(BASE + '#running', 'D.body');

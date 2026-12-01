@@ -854,8 +854,19 @@
   /* ---------- r16 Needs you: only what waits on him, grouped by the work, one card per kind of ask (round15/needs-you) ---------- */
   const ASK = {look: 'Approve what you see', action: 'Allow an action', agent_rule: 'Set how the server runs', product: 'Decide how it behaves',
     fact: 'Only you know', pick_look: 'Pick one', plan: 'Approve a plan before work'};
-  // a question posted without its kind: words alone is "Only you know", choices are "Pick one"
-  const kindOf = q => ASK[q.kind] ? q.kind : q.options.length ? 'pick_look' : 'fact';
+  // a question posted without its kind (r16 fix): read from the card, and no label rather than a wrong one.
+  // "Should … go in / merge / ship" with go and not-yet choices allows an action (or approves what it shows, with pictures);
+  // words alone is "Only you know"; several choices that are not yes/no, with pictures, are looks to pick from
+  const GOQ = /\b(go in|go live|merge|merged|ship|land)\b/i, GO = /^(yes|approve|allow|go|merge|ship|ok)\b/i, NOTYET = /^(not yet|no\b|hold|wait|later|keep|change|send back|don'?t)/i;
+  // null: not known until the document is read (its evidence's pictures); no label meanwhile, so it never flips from a wrong one
+  const hasPics = q => q.card ? !!(q.card.pics && q.card.pics.length) : DOC ? evImgs(q).length > 0 : null;  // the pictures the card shows
+  function kindOf(q) {
+    if (ASK[q.kind]) return q.kind;
+    if (!q.options.length) return 'fact';
+    const yn = q.options.some(o => GO.test(o.label) || NOTYET.test(o.label)), p = hasPics(q);
+    if (GOQ.test(q.prompt) && q.options.some(o => GO.test(o.label)) && q.options.some(o => NOTYET.test(o.label))) return p ? 'look' : p === false ? 'action' : '';
+    return !yn && q.options.length > 1 && p ? 'pick_look' : '';
+  }
   // waiting on him: not sent, closed, set aside, held or decided without him; an answer not sent yet stays, marked Saved
   const asks = q => !q.closed && !q.later && !isClosing(q) && !(q.sent && !isDraft(q)) && !q.held && !q.decided;
   const workOf = q => q.work || secTitle(q) || 'Other questions';
@@ -893,7 +904,7 @@
     fact: ['list', 'pics'], pick_look: ['pics'], plan: ['rules', 'tvp', 'kv']};
   function nyBody(q, k) {
     const c = q.card, has = b => b === 'side' ? !!(c.pics && c.pics.length) : c[b] != null && (!Array.isArray(c[b]) || c[b].length > 0), used = new Set(['ba']), out = [];
-    for (const b of [...ORDER[k], 'list', 'steps', 'nums', 'pics', 'scn', 'tvp', 'kv', 'checks', 'rules']) {
+    for (const b of [...(ORDER[k] || []), 'list', 'steps', 'nums', 'pics', 'scn', 'tvp', 'kv', 'checks', 'rules']) {
       if (used.has(b) || !NB[b] && b !== 'side' || !has(b)) continue;
       // the behaviour card: its screen beside who, when and the rules on a desk; stacked on a phone. Shortcut: one picture beside them, the rest after
       if (b === 'side') { const inner = ['scn', 'kv', 'rules'].filter(has); inner.forEach(x => used.add(x)); used.add('pics');
@@ -903,10 +914,13 @@
     return out.join('');
   }
   // a question posted without its own blocks: the first two pictures of its evidence in the document
-  function evPics(q) {
-    if (!DOC) return '';
+  function evImgs(q) {
     const imgs = [];
-    for (const ev of q.evidence || []) { const el = DOC.querySelector(`[data-anchor-id="${CSS.escape(ev.anchor)}"]`); if (el) imgs.push(...(el.tagName === 'IMG' ? [el] : el.querySelectorAll('img'))); if (imgs.length >= 2) break; }
+    if (DOC) for (const ev of q.evidence || []) { const el = DOC.querySelector(`[data-anchor-id="${CSS.escape(ev.anchor)}"]`); if (el) imgs.push(...(el.tagName === 'IMG' ? [el] : el.querySelectorAll('img'))); if (imgs.length >= 2) break; }
+    return imgs;
+  }
+  function evPics(q) {
+    const imgs = evImgs(q);
     return imgs.length ? `<div class="row2">${imgs.slice(0, 2).map(i => fig({src: i.getAttribute('src'), alt: i.alt, cap: cut(i.alt || ((i.closest('figure') || {}).textContent || '').trim(), 80)})).join('')}</div>` : '';
   }
   // the plain mark under each answer: what goes, and Saved once the server holds it
@@ -930,7 +944,7 @@
     const more = `<details class="nmore"><summary class="btn ghost sm" title="More" aria-label="More: open in the document, copy a link, reply, not needed">${ic('more')}</summary><div class="nmenu">${q.evidence.length ? `<button class="lk" data-indoc="${q.id}">${ic('place')} Open in the document</button>` : ''}<button class="lk" data-link="${q.id}">${ic('link')} ${S.copied === q.id ? 'Link copied' : 'Copy a link'}</button><button class="lk" data-reply="${q.id}" aria-pressed="${!!rp}">${ic('reply')} Reply without answering</button><button class="lk" data-close="${q.id}">${ic('archive')} Not needed</button></div></details>`;
     const acts = `<div class="nc-acts">${pendR(q).length ? '' : `<button class="btn ghost sm" data-later="${q.id}" title="Set it aside: it waits under Held for you, in Running">${ic('later')}<span class="tl">Set aside</span></button>`}${more}</div>`;
     return `<article class="nc${k === 'fact' ? ' short' : ''}${S.hl === q.id ? ' hl' : ''}" id="q-${q.id}" data-q="${q.id}" data-kind="${k}">
-      <div class="nc-h"><div class="q"><div class="tag">${ASK[k]}</div><h3>${esc(q.prompt)}</h3>${lead}</div>${acts}</div>
+      <div class="nc-h"><div class="q">${k ? `<div class="tag">${ASK[k]}</div>` : ''}<h3>${esc(q.prompt)}</h3>${lead}</div>${acts}</div>
       ${q.card ? nyBody(q, k) : evPics(q)}
       <div class="ans">${opts}<textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea></div>
       <p class="nsv" data-nsv="${q.id}" aria-live="polite">${saveLine(q)}</p>
@@ -1402,18 +1416,22 @@
     need: q => !q.sent && !q.later && !q.closed && !isClosing(q),
     later: q => q.later && !q.closed && !isDraft(q) && !q.sent,
     ready: q => isDraft(q) || isClosing(q) || hasReply(q) || pending(q), wait: q => q.sent, arch: q => q.closed || isClosing(q)};
+  // the state chips, for Cards only's bar and History's (r16 fix: the filters live in History)
+  const qChips = () => { const cnt = k => D.questions.filter(FILTERS[k]).length + (k === 'arch' ? closedNotes().length : 0);
+    return [['need', `Waiting ${waitingCount()}`], ['later', `<span class="hide-ph">Answer later</span><span class="ph-only">Later</span> ${cnt('later')}`], ['ready', `To send ${cnt('ready')}`], ['wait', `Sent ${cnt('wait')}`], ['arch', `Closed ${cnt('arch')}`]]; };
+  // r16 fix: Needs you has no bar of its own (round15 proposal, "Where everything else lives"): the views open from Reference,
+  // the filters from History, General feedback is Note in the top bar, the decided count heads Send, and Send is the top bar's alone
   function bar() {
-    const cnt = k => D.questions.filter(FILTERS[k]).length + (k === 'arch' ? closedNotes().length : 0), lv = S.view === 'list';
-    const decided = D.questions.filter(q => !isWaiting(q) && !q.later).length, all = D.questions.length;
-    const chips = [['need', `Waiting ${waitingCount()}`], ['later', `<span class="hide-ph">Answer later</span><span class="ph-only">Later</span> ${cnt('later')}`], ['ready', `To send ${cnt('ready')}`], ['wait', `Sent ${cnt('wait')}`], ['arch', `Closed ${cnt('arch')}`]];
+    const n = sendCount();
+    if (S.view === 'ny') return genSheet() + sendPanel(n);
+    const lv = S.view === 'list', chips = qChips();
     const vsw = `<span class="qseg" role="group" aria-label="View">${[['ny', 'q', 'Needs you', 'Only what waits on you, one card per question'], ['doc', 'doc', 'Document', 'The review document, each card at its evidence'], ['list', 'list', 'Cards only', 'Only the cards, open; each folds once answered']].map(([v, k, t, tip]) => `<button data-view="${v}" aria-pressed="${S.view === v}" title="${tip}">${ic(k)}<span class="hide-ph">${t}</span></button>`).join('')}</span>`;
-    const n = sendCount(), g = gen().trim();
     return `<div class="qbar">${vsw}<span class="qchips">${chips.map(([k, t]) => `<button class="chipb" data-filter="${k}" aria-pressed="${lv && S.filter === k}"${lv ? '' : ' title="Show these in Cards only"'}>${t}</button>`).join('')}<button class="chipb" data-done title="Your answers from earlier versions, in History">Done ${Number(D.done || 0).toLocaleString()} ›</button></span>
-      <span class="prog" title="${decided} of ${all} questions decided">${decided} of ${all}<span class="hide-ph"> decided</span><i><b style="width:${all ? Math.round(decided / all * 100) : 0}%"></b></i></span>
-      <span class="spacer"></span>${lv ? `<span class="qseg" role="group" aria-label="Open or fold the cards">${ib('expand', 'Expand all: open every card in this list', 'data-all="expand"')}${ib('collapse', 'Collapse all: fold every card in this list to its line', 'data-all="collapse"')}${ib('colans', 'Collapse answered: fold the cards you answered, closed or set aside', 'data-all="answered"')}</span>` : ''}
-      <button class="btn sm${g ? ' rec' : ''}" data-genopen aria-pressed="${S.gen}">${g ? `${ic('tick')} General feedback · Edit` : 'General feedback'}</button>
-      <button class="btn sm qbsend${n ? ' pri' : ''}" data-sendopen ${n ? '' : 'disabled'} title="Send your answers and notes · ⌘↵ twice">${ic('send')} Send${n ? ' ' + n : ''}</button></div>${genSheet()}${sendPanel(n)}`;
+      <span class="spacer"></span>${lv ? `<span class="qseg" role="group" aria-label="Open or fold the cards">${ib('expand', 'Expand all: open every card in this list', 'data-all="expand"')}${ib('collapse', 'Collapse all: fold every card in this list to its line', 'data-all="collapse"')}${ib('colans', 'Collapse answered: fold the cards you answered, closed or set aside', 'data-all="answered"')}</span>` : ''}</div>${genSheet()}${sendPanel(n)}`;
   }
+  // how many of this version's questions are decided: the head of the Send list (r16 fix)
+  const decidedLine = () => { if (!D) return ''; const dn = D.questions.filter(q => !isWaiting(q) && !q.later).length, all = D.questions.length;
+    return `<p class="prog sdec" title="${dn} of ${all} questions decided">${dn} of ${all} decided<i><b style="width:${all ? Math.round(dn / all * 100) : 0}%"></b></i></p>`; };
   function genSheet() {
     if (!S.gen) return '';
     const g = gen();
@@ -1526,7 +1544,7 @@
     const ok = sendOn(n), rd = ok || !n ? '' : ` title="${esc(waitMsg())}"`;  // they act on the questions read; listing and Remove do not wait (r12 audit11)
     const ORD = ['Answers', 'Replies to the agent', 'Notes', 'Reference', 'Tasks'], at = k => (ORD.indexOf(k) + 1 || 99);  // the mock's order, whatever order the tabs loaded in
     it.slice().sort((a, b) => at(a[0]) - at(b[0])).forEach(x => (g[x[0]] = g[x[0]] || []).push(x));
-    return `<div class="qsheet" data-sendclose><div class="qsend" role="dialog" aria-label="Send"><h2>Send to the agent · ${pl(n, 'item', 'items')}</h2>
+    return `<div class="qsheet" data-sendclose><div class="qsend" role="dialog" aria-label="Send"><h2>Send to the agent · ${pl(n, 'item', 'items')}</h2>${decidedLine()}
       <p class="small mut">${S.copyOf ? `Would go to the ${esc(S.copyOf)} agent session; this read-only copy only shows the steps.` : S.copyOf === '' ? 'Goes to the FastLane Drive agent session.' : ''} Nothing goes until you press Send. ${P.inertMark()}</p>
       ${S.sendKey && ok ? `<div class="qsendkey" role="status">${ic('send')} Press <kbd>⌘↵</kbd> again to send ${pl(n, 'item', 'items')} · <kbd>Esc</kbd> keeps editing</div>` : ''}
       <h4>General feedback · goes first</h4><textarea class="qwords" data-general placeholder="Not tied to one spot (optional)">${esc(gen())}</textarea>
@@ -1549,8 +1567,8 @@
   const typeOn = k => { const e = k && document.querySelector(k.sel); if (e && e !== document.activeElement) { e.focus({preventScroll: true}); e.setSelectionRange(k.a, k.b, k.d); } };
   function drawHost() {
     const k = typingIn();
-    if (!S.armed && !S.pending) { host.remove(); host = null; }
-    else { host.innerHTML = sendPanel(sendCount()); typeOn(k); }
+    if (!S.armed && !S.pending && !S.gen) { host.remove(); host = null; }
+    else { host.innerHTML = S.armed || S.pending ? sendPanel(sendCount()) : genSheet(); typeOn(k); }  // or Note over another tab (r16 fix)
     document.body.classList.toggle('qsheet-open', !!(host && S.armed));
     ctx.refreshChips();  // a Remove or Undo over another tab moves the Questions count too
   }
@@ -2251,9 +2269,9 @@
     if (ctx.refreshTop) ctx.refreshTop();
   }
   function updateBar() {
-    const b = root && root.querySelector('.qbar'); if (!b) return;
-    const tmp = document.createElement('div'); tmp.innerHTML = bar(); b.replaceWith(tmp.querySelector('.qbar'));
-    if (ctx.refreshTop) ctx.refreshTop();
+    const b = root && root.querySelector('.qbar');
+    if (b) { const tmp = document.createElement('div'); tmp.innerHTML = bar(); b.replaceWith(tmp.querySelector('.qbar')); }
+    if (ctx.refreshTop) ctx.refreshTop();  // Needs you has no bar: the top bar's Send and Note follow
   }
   function onKey(e) {
     if (host && e.key === 'Escape' && S.armed) { e.preventDefault(); S.armed = false; S.sendKey = false; return drawHost(); }
@@ -2430,7 +2448,11 @@
     sig: () => JSON.stringify(sendItems().map(x => [x[2], x[3]])),
     waiting: async c => { await load(c); return waitingCount(); },  // the top bar and Home read this page's waiting from here
     open: openSheet,
+    note: openNote, noted: () => !!ctx && !!gen().trim(),
   });
+  // the Document and Cards only views open from Reference, the state filters from History (r16 fix): on this tab, at that view
+  P.qOpen = (c, view, filter) => { if (filter) S.filter = filter; S.vy[S.view] = scrollY; S.view = view; c.prefs.set('q:vw', view); c.go('questions'); };
+  P.qChips = () => D ? qChips() : null;  // [filter, label with its count]; null until the questions are read
   // key: opened by ⌘↵, which asks for a second press; a second ⌘↵ sends. Off Questions the sheet opens over the tab on screen (r12 fix7 frame 1, 5)
   // it opens at once, listing what was saved; the questions' own items join once read (r12 audit11 frame 1, questions 1)
   function openSheet(c, key) {
@@ -2441,10 +2463,21 @@
     readOthers(c);
     if (S.copyOf === undefined) findCopy(c).then(relist);
     if (onQ() && D) return draw(true);
+    mkHost(); drawHost();
+    const b = key && host.querySelector('[data-send]:not([disabled])'); if (b) b.focus();
+  }
+  function mkHost() {
     host = host || document.body.appendChild(Object.assign(document.createElement('div'), {className: 'area-questions tab-questions qhost'}));
     host.onclick = onClick; host.oninput = onInput;
-    drawHost();
-    const b = key && host.querySelector('[data-send]:not([disabled])'); if (b) b.focus();
+  }
+  // Note, in the top bar: General feedback, not about one question; over any tab, as Send opens (r16 fix)
+  async function openNote(c) {
+    ctx = ctx || c;
+    if (S.armed || S.pending) return;  // the open Send has General feedback at its head
+    S.gen = !S.gen;
+    if (!(onQ() && D)) mkHost();
+    await draw(true);
+    const ta = document.querySelector('.qgen textarea'); if (ta) ta.focus();
   }
   // shortcut: exposed for tests in a browser console only
   P.questionsState = () => ({S, D, RS});

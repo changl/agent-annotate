@@ -432,7 +432,7 @@
     : `<button class="${cls}" ${tag} ${x.this ? 'data-gothis' : `data-proj="${esc(x.key)}"`}>${inner}</button>`;
   function projRows() {
     return projs().map(x => { const st = (workersOf(x.code) || []).filter(w => w.s === 'stuck').length;
-      return projOpen(x, `role="menuitem"${isCur(x) ? ' aria-current="page"' : ''}`, 'mi', `<span class="nm">${esc(x.name)}</span>${x.waiting ? `<span class="badge qw" title="${pl(x.waiting, 'question waits', 'questions wait')} for your answer">${pl(x.waiting, 'question waiting', 'questions waiting')}</span>` : ''}${st ? `<span class="badge warn" title="${pl(st, 'worker has', 'workers have')} shown no sign of life">${st} no sign of life</span>` : ''}`); }).join('');
+      return projOpen(x, `role="menuitem"${isCur(x) ? ' aria-current="page"' : ''}`, 'mi', `<span class="nm">${esc(x.name)}</span>${x.waiting ? `<span class="badge qw" title="${pl(x.waiting, 'question waits', 'questions wait')} for your answer">${x.waiting.toLocaleString()} need you</span>` : ''}${st ? `<span class="badge warn" title="${pl(st, 'worker has', 'workers have')} shown no sign of life">${st} no sign of life</span>` : ''}`); }).join('');
   }
 
   /* ---------- workers and scheduled jobs, from Running's data (mock: workerDots, wkCard) ---------- */
@@ -590,18 +590,20 @@
     const cur = byKey[S.tab] || TABS[0];
     const mb = `<button class="mbtn" data-menu="nav" aria-haspopup="dialog" aria-expanded="${S.menu === 'nav'}" title="Menu: tabs, projects and settings" aria-label="Menu: tabs, projects and settings">${I(S.menu === 'nav' ? 'x' : 'menu')}</button>`;
     const allW = projs().reduce((s, x) => s + (x.waiting || 0), 0);
-    const pt = `<button class="ptitle" data-menu="nav" aria-label="Menu: tabs, projects and settings">${S.home ? `<b>All projects</b><span class="tn">${pl(allW, 'question waiting', 'questions waiting')}</span>` : `<b>${esc(curName())}</b><span class="tn">${esc(cur.label)}<span data-chip="${cur.key}">${chipHtml(chipOf(cur.key))}</span></span>`}</button>`;
+    const pt = `<button class="ptitle" data-menu="nav" aria-label="Menu: tabs, projects and settings">${S.home ? `<b>All projects</b><span class="tn">${allW.toLocaleString()} need you</span>` : `<b>${esc(curName())}</b><span class="tn">${esc(cur.label)}<span data-chip="${cur.key}">${chipHtml(chipOf(cur.key))}</span></span>`}</button>`;
     const brand = `<a class="brand" href="#home" title="Home: every project" aria-label="Home: every project"${S.home ? ' aria-current="page"' : ''}>${I('home')}<span class="full">Agent Annotate</span></a>`;
     const projMenu = S.menu === 'proj' ? `<div class="menu" role="menu" aria-label="Projects"><h3>Your projects</h3>${projRows()}<div class="sep"></div><button class="mi" data-home><span class="nm">All projects (home)</span></button></div>` : '';
     const me = S.menu === 'me' ? `<div class="menu right smenu" role="menu" aria-label="Settings">${settingsBody()}</div>` : '';
     const who = `<div class="dd"><button class="btn ghost who" data-menu="me" aria-haspopup="menu" aria-expanded="${S.menu === 'me'}" title="Settings, people and sign out"><span class="av" aria-hidden="true">${esc(myName()[0])}</span><span class="hide-ph">${esc(myName())}</span> ▾</button>${me}</div>`;
-    const dd = `<div class="dd hide-ph"><button class="btn" data-menu="proj" aria-haspopup="menu" aria-expanded="${S.menu === 'proj'}"><b>${S.home ? 'All projects' : esc(curName())}</b>${!S.home && w ? `<span class="badge qw" title="${pl(w, 'question waits', 'questions wait')} for your answer on this project">${pl(w, 'question waiting', 'questions waiting')}</span>` : ''} ▾</button>${projMenu}</div>`;
+    const dd = `<div class="dd hide-ph"><button class="btn" data-menu="proj" aria-haspopup="menu" aria-expanded="${S.menu === 'proj'}"><b>${S.home ? 'All projects' : esc(curName())}</b>${!S.home && w ? `<span class="badge qw" title="${pl(w, 'question waits', 'questions wait')} for your answer on this project">${w.toLocaleString()} need you</span>` : ''} ▾</button>${projMenu}</div>`;
     if (S.home) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; return; }
     if (S.other) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; drawBar(); return; }
     const hv = S.tab === 'history' && S.meta ? decodeURIComponent(location.hash.split('/')[1] || '') : '';  // an older version open in History, as the mock's header marks it
     const ver = S.meta && S.loadedV ? `<span class="chip hide-ph verchip" title="The version on screen">Version ${esc(String(S.meta.current || '').replace(/^v/, ''))}${/^v\d+$/.test(hv) && hv !== S.meta.current ? ` · viewing ${esc(hv.slice(1))} (older)` : ''}</span>` : '';
     // the top bar keeps only what is about him: the board and the workers sit at the top of Running (r15, his #172)
-    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${sendBtn('hide-ph')}${who}`;
+    // Note: General feedback, a word to the agent not about one question (r16 fix, round15's "Where everything else lives")
+    const nt = sendable() && sendP.note ? `<button class="btn ghost" data-gnote title="A note for the agent that isn't about one question; goes first in your next Send" aria-label="Note: general feedback for the agent${sendP.noted() ? ', written' : ''}">${I(sendP.noted() ? 'tick' : 'pen')}<span class="bl">Note</span></button>` : '';
+    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${nt}${sendBtn('hide-ph')}${who}`;
     drawBar();
     keepPaint();
   }
@@ -937,6 +939,7 @@
       return openSend();
     }
     if (t.id === 'p-fab') return openSend();
+    if (d.gnote !== undefined && t.closest('#p-top')) { S.menu = ''; return sendable() && Promise.resolve(sendP.note(ctx)).catch(err => toast('Note could not open: ' + err.message)); }
     if (d.recheck !== undefined) {
       // every tab's counts follow the new version at once: Questions re-reads, then the badges repaint (audit6 running #04, frame #03)
       // the version, Send, the waiting badge and the Questions chip change in one paint, and only then does it say so (r12 fix10 running 2)

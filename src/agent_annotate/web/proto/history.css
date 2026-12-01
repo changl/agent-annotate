@@ -1,5 +1,6 @@
 /* History tab, and the read-only version view Pages & links shares. Look from round9/final/mock.html. */
 .h-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:4px 0 10px;border-bottom:1px solid var(--line);margin-bottom:8px}
+.h-qst{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}
 .h-bar input[type=search]{flex:0 1 340px;min-width:0;border:1px solid var(--line);border-radius:var(--radius-field);background:var(--color-base-100);padding:6px 10px}
 .h-chips{display:inline-flex;gap:6px;flex-wrap:wrap}
 .h-chips .chipb{display:inline-flex;align-items:center;gap:5px}

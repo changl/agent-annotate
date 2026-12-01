@@ -3,6 +3,7 @@
 .tab-reference .r8bar{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:4px 0 8px}
 .tab-reference .r8bar input[type=search]{flex:1 1 280px;max-width:420px;min-width:0;border:1px solid var(--line);border-radius:var(--radius-field);background:var(--color-base-100);padding:5px 10px}
 .tab-reference .rf-chips{display:flex;flex-wrap:wrap;gap:4px}
+.tab-reference .rf-qdoc{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:0 0 8px}
 .tab-reference .r8bar .sep{width:1px;height:20px;background:var(--line);margin:0 4px}
 .tab-reference .chipb{display:inline-flex;align-items:center;gap:4px}
 .tab-reference .chipb .n{font-weight:400;color:var(--muted)}.tab-reference .chipb[aria-pressed=true] .n{color:inherit}

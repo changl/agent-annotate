@@ -306,7 +306,8 @@
     const bar = `<div class="r8bar"><input type="search" id="rf-q" placeholder="Find a plan, checklist, design or workflow" aria-label="Find in Reference" value="${esc(S.q)}">
       <span class="rf-chips" role="group" aria-label="State">${['all', 'prop', 'ok', 'ref'].map(s => `<button class="chipb" data-sec="${s}" aria-pressed="${S.sec === s}" title="${s === 'all' ? 'Every item' : esc(SN[s][1])}">${s === 'all' ? 'All' : SN[s][0]} <span class="n">${stN(s)}</span></button>`).join('')}</span>
       <span class="sep" aria-hidden="true"></span><span class="rf-chips" role="group" aria-label="Kind">${kinds.map(k => `<button class="chipb" data-kind="${k}" aria-pressed="${S.kind === k}" title="Only ${KN[k].toLowerCase()}">${ico(k)}${KN[k]} <span class="n">${kN(k)}</span></button>`).join('')}</span>
-      <span class="spacer"></span><span class="small mut rf-chl">${nch ? `${chg} ${pl(nch, 'item changed', 'items changed')} since you last looked` :'Nothing changed since you last looked'}</span></div>`;
+      <span class="spacer"></span><span class="small mut rf-chl">${nch ? `${chg} ${pl(nch, 'item changed', 'items changed')} since you last looked` :'Nothing changed since you last looked'}</span></div>
+      <div class="rf-qdoc" role="group" aria-label="The review document"><span class="small mut">This version's review document:</span><button class="chipb" data-qview="doc" title="The whole document, each question at its evidence">${ico('doc')}Document</button><button class="chipb" data-qview="list" title="Only the question cards, with their evidence">${ico('list')}Cards only</button></div>`;
     const lst = gs.length ? `<div class="r8list">${gs.map(g => { const rs = shown.filter(r => r.g === g);
       return `<div class="r8g">${g[0] === 't' ? topicHead(g.slice(2), rs.length) : `<div class="r8gh">${ico(g === 'k:decision' ? 'plan' : g.slice(2))}<span class="gt">${KG[g.slice(2)]}</span><span class="n">${rs.length}</span></div>`}${(g === 'k:decision' && !q && !S.open.has(g) ? rs.slice(0, 6) : rs).map(r => r.kind === 'flow' ? flowRow(r) : row(r)).join('')}${g === 'k:decision' && !q && rs.length > 6 ? `<button class="lk small rf-more" data-fold="${g}">${S.open.has(g) ? 'Show the first 6' : `Show all ${rs.length}`}</button>` : ''}</div>`; }).join('')}</div>` : '<p class="mut">Nothing matches.</p>';
     return bar + lst;
@@ -546,6 +547,7 @@
     if (d.unreopen) { if (P.going('ro:' + d.unreopen)) return; const fk = d.unreopen, t = S.reopen.get(fk); S.reopen.delete(fk); draw(); return ctx.inert('Reopen taken back', () => { S.reopen.set(fk, t); draw(); }, 'ro:' + fk); }
     if (d.wmopen) return ctx.toast(`Opens “${d.wmopen}” in Windmill, in a new tab`, {inert: true});
     if (d.sec) { S.sec = d.sec; return draw(); }
+    if (d.qview) return P.qOpen(ctx, d.qview);  // the review document's two views, in Needs you's tab (r16 fix)
     if (d.kind) { S.kind = S.kind === d.kind ? '' : d.kind; return draw(); }
     if (d.fx) { S.fx.has(d.fx) ? S.fx.delete(d.fx) : S.fx.add(d.fx); return draw(); }
     if (d.rv !== undefined) { S.rv[S.sel] = +d.rv; return draw(); }

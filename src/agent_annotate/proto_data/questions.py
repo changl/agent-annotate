@@ -19,6 +19,19 @@ from .. import store
 from . import scrub
 
 BEAD = re.compile(r"\bFLD-[a-z0-9]+(?:\.\d+)*\b")
+# the seven kinds of ask Needs you draws (questions.js ASK); an ```ask fence sets one with a `kind:` line before its options,
+# which today's fence reader keeps as a line of the context: this reader takes it out (r16 fix)
+KINDS = ("look", "action", "agent_rule", "product", "fact", "pick_look", "plan")
+_KIND = re.compile(r"(?:^|(?<=\s))kind:\s*(" + "|".join(KINDS) + r")(?=\s|$)", re.IGNORECASE)
+
+
+def ask_kind(dr: dict) -> tuple[str | None, str]:
+    """(kind, context): the kind the agent posted, else the fence's `kind:` line, taken out of the context."""
+    ctx = dr.get("context") or ""
+    if dr.get("kind") in KINDS:
+        return dr["kind"], ctx
+    m = _KIND.search(ctx)
+    return (m.group(1).lower(), " ".join((ctx[:m.start()] + ctx[m.end():]).split())) if m else (None, ctx)
 # shortcut: the board path is fixed to FastLane Drive's checkout; take it from the project record when other pages use this UI
 BOARD = os.environ.get("ANNOTATE_PROTO_BOARD", "/Users/changlee/projects/FastLane Drive/fld-main")
 STATE = {"closed": "done", "in_progress": "progress", "blocked": "blocked", "deferred": "none", "open": "waiting"}
@@ -336,7 +349,7 @@ def build(page_dir: Path) -> dict:
             if (row["v"], row["q"]) not in seen:
                 seen.add((row["v"], row["q"]))
                 earlier.append(row)
-        ev = dr.get("evidence") or []
+        ev, (ak, actx) = dr.get("evidence") or [], ask_kind(dr)
         bead = (named[0] if named else None) or tbeads.get(c.get("number"))
         if bead:
             ids.add(bead)
@@ -345,7 +358,7 @@ def build(page_dir: Path) -> dict:
         qs.append({
             "id": c["id"], "n": c.get("number"), "anchor": c.get("anchor_id"), "status": c.get("status"),
             "closed": f["closed"],
-            "prompt": _mask(dr.get("prompt") or c.get("text")), "context": _mask(dr.get("context") or ""),
+            "prompt": _mask(dr.get("prompt") or c.get("text")), "context": _mask(actx),
             "options": [{"id": o.get("id"), "label": _mask(o.get("label")), "c": _mask(o.get("consequence") or "")} for o in dr.get("options") or []],
             "rec": dr.get("recommendation"), "impact": dr.get("impact"), "blocking": blocking,
             "evidence": ev, "later": f["later"], "decision": d, "replies": replies,
@@ -353,7 +366,7 @@ def build(page_dir: Path) -> dict:
             "bead": bead,
             # r16 Needs you: the kind of ask, the work it belongs to, the card's own facts, and the Running line when it is
             # held (failed a check) or decided without him (his rules settle it); all optional, as the agent posts them
-            **{k: dr[k] for k in ("kind", "work", "card", "held", "decided") if dr.get(k)}, "ts": c.get("created_at"),
+            **{k: dr[k] for k in ("work", "card", "held", "decided") if dr.get(k)}, **({"kind": ak} if ak else {}), "ts": c.get("created_at"),
             # his own earlier picks on this card, a sent answer he changed (decision_history), first
             "earlier": [{"v": c.get("version"), "t": str(h.get("ts") or "")[:10], "q": _mask(dr.get("prompt", "")),
                          "a": _mask((h.get("text") or "").split("\n\n")[0]), "own": True}
