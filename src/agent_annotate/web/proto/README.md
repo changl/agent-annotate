@@ -45,6 +45,8 @@ Proto.tab({key: 'questions',                     // questions|reference|running|
 - The top bar keeps only what is about him. The task board (Beads ready and waiting, with its hover card) and the worker dots and failing jobs (with theirs) moved to the top of Running: Running draws `div#p-runtop` from `Proto.runTop()`, and the frame repaints it with every Running read. On the phone the board's buttons replace the hover chip there; the phone menu no longer carries them.
 - The Questions tab is labelled **Needs you** (his #171) everywhere he reads it. Its key, `#questions` and the data stay, so old links still open it.
 
+**Added in round 16 (track):** `watch` loads like an area but has no tab. `watch.js` draws Keeping an eye on through three hooks: `Proto.watchHTML(ctx)` (Needs you, above the order line), `Proto.watchItem(q)` (first item of each card's ⋯) and `Proto.watchHistory(el, ctx)` (History). Rows come from `proto_data/watch.py`: the agent's ```` ```watch ```` fences in `source/<current>.md` (syntax: `watch.GUIDE`) and his marks in `proto-watch.json`, written through `POST proto/watch`. His marks and stops go in the round's words through `Proto.queue`.
+
 **ctx**
 - `base`: the page's URL, ending in `/`. Use relative paths.
 - `data(area, fresh)`: promise of `GET proto/data/<area>.json`, cached until Reload or `fresh`.

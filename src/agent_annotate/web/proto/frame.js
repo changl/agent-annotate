@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const P = window.Proto = window.Proto || {};
-  const AREAS = ['questions', 'reference', 'running', 'history', 'links'];
+  const AREAS = ['questions', 'reference', 'running', 'history', 'links', 'watch'];  // watch: Keeping an eye on, drawn into Needs you (r16 track)
   // Built-in order and defaults; an area's Proto.tab({key, ...}) fills in render and chip.
   const TABS = [
     {key: 'questions', label: 'Needs you', icon: 'q', area: 'questions', tone: 'k-q'},  // the key and #questions stay, so old links open it (r15, his #171)

@@ -1456,6 +1456,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if route_path == "/proto/drafts" and self._is_proto():  # the prototype's unsent answers, kept as he types (r16)
             from .proto_data import drafts
             return drafts.post(self)
+        if route_path == "/proto/watch" and self._is_proto():  # his Keeping an eye on marks (r16 track)
+            from .proto_data import watch
+            return watch.post(self)
         if route_path == "/api/comments/batch":
             return self._v2_post_comments_batch(parsed)
         if route_path == "/api/rounds/submit":

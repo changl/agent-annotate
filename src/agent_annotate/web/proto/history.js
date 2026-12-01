@@ -405,7 +405,8 @@
       .map(([k, t, i]) => `<button class="chipb" data-hf="${k}" aria-pressed="${S.f === k}">${i ? icon(i) : ''}${t}</button>`).join('');
     el.innerHTML = `<div class="h-wrap"><div class="h-bar"><input type="search" id="h-q" placeholder="Find a past decision" aria-label="Find a past decision" value="${esc(S.q)}">
       <span class="h-chips" role="group" aria-label="Show">${chips}</span><span class="spacer"></span>
-      <span class="small mut">${pl(D.count, 'answer', 'answers')} in ${pl(D.sends, 'Send', 'Sends')} · read-only</span></div>${qStates()}<div id="h-list"></div></div>`;
+      <span class="small mut">${pl(D.count, 'answer', 'answers')} in ${pl(D.sends, 'Send', 'Sends')} · read-only</span></div>${qStates()}<div id="h-watch"></div><div id="h-list"></div></div>`;
+    if (P.watchHistory) P.watchHistory(el.querySelector('#h-watch'), ctx);  // Keeping an eye on rows that reached Done (watch.js)
     const qs = el.querySelector('.h-qst'); if (qs) qs.onclick = e => { const b = e.target.closest('[data-qst]'); if (b) P.qOpen(ctx, 'list', b.dataset.qst); };
     const input = el.querySelector('#h-q');
     let t;
