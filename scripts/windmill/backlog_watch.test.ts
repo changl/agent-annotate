@@ -81,19 +81,27 @@ test("passes on the host check's problems, and says when it goes quiet", () => {
     .toEqual({ "host:quiet": "The M1Max host check (page Sends, Orca mail) has not reported for an unknown number of min" });
 });
 
-test("mails each new failure of our schedules once, skipping steps, cancels, others' jobs and old news", () => {
-  const runs = {
-    "u/chang/mac_daily_update": [{ id: "s1", success: false, parent_job: "r2" }, { id: "r2", success: false }],
-    "f/ops/offmac_backup_daily": [{ id: "c3", success: false, canceled: true }, { id: "b3", success: true }],
-    "f/fld_ops/down_alert_schedule": [{ id: "x", success: false }], // FLD's: not ours
+test("mails each new failed root run of our schedules once, skipping cancels, others' jobs and old news", () => {
+  // lists as jobs/completed/list?success=false&has_null_parent=true returns them, newest first
+  const lists = {
+    "u/chang/mac_daily_update": [{ id: "r2" }, { id: "r1" }],
+    "f/ops/offmac_backup_daily": [{ id: "c3", canceled: true }],
+    "f/fld_ops/down_alert_schedule": [{ id: "x" }], // FLD's: not ours
   };
-  const first = newFailures(runs, undefined);
+  const first = newFailures(lists, undefined);
   expect(first.out).toEqual([]); // the first check only records
-  expect(first.failed).toEqual({ "u/chang/mac_daily_update": "r2" });
-  expect(newFailures(runs, first.failed).out).toEqual([]); // already mailed
-  const later = newFailures({ ...runs, "u/chang/mac_daily_update": [{ id: "r4", success: false }] }, first.failed);
-  expect(later.out).toEqual([{ schedule: "u/chang/mac_daily_update", id: "r4" }]);
-  expect(newFailures({ "u/chang/mac_daily_update": [{ id: "r5", success: true }] }, later.failed).out).toEqual([]);
+  expect(first.failed["u/chang/mac_daily_update"]).toEqual(["r2", "r1"]);
+  expect(newFailures(lists, first.failed).out).toEqual([]); // already seen
+  // two failures between checks are both mailed, even with a success in between (the list holds failures only)
+  const later = newFailures({ ...lists, "u/chang/mac_daily_update": [{ id: "r4" }, { id: "r3" }, { id: "r2" }] }, first.failed);
+  expect(later.out).toEqual([{ schedule: "u/chang/mac_daily_update", id: "r4" }, { schedule: "u/chang/mac_daily_update", id: "r3" }]);
+  // a schedule never seen before (or the old one-id state) is seeded on its own, without mail
+  const weekly = { "u/chang/windmill_weekly_update": [{ id: "old-id" }, { id: "older" }] };
+  const legacy = newFailures({ ...weekly, "f/ops/offmac_backup_weekly": [{ id: "w1" }] },
+    { "f/ops/offmac_backup_weekly": undefined, "u/chang/windmill_weekly_update": "old-id" });
+  expect(legacy.out).toEqual([]);
+  expect(newFailures({ ...weekly, "f/ops/offmac_backup_weekly": [{ id: "w2" }, { id: "w1" }] }, legacy.failed).out)
+    .toEqual([{ schedule: "f/ops/offmac_backup_weekly", id: "w2" }]);
 });
 
 test("a failure mail leads with the error's first line and carries any backlog mail", () => {

@@ -17,8 +17,9 @@ export const OURS = ["u/chang/mac_daily_update", "u/chang/windmill_weekly_update
 export const LIMITS = { waitMin: 5, runMin: 60, failStreak: 3, confirmChecks: 2, remindHours: 6, hostQuietMin: 30 };
 
 type Job = { id: string; script_path?: string; running: boolean; scheduled_for: string; started_at?: string | null };
-type Run = { id?: string; success: boolean; canceled?: boolean; parent_job?: string | null };
-type State = { seen?: Record<string, number>; mailed?: string[]; mail_at?: number; failed?: Record<string, string> };
+type Run = { success: boolean; canceled?: boolean };
+// failed: per OURS schedule, the ids of its newest failed root runs already seen (mailed, or recorded at first sight)
+type State = { seen?: Record<string, number>; mailed?: string[]; mail_at?: number; failed?: Record<string, unknown> };
 
 // A full worker pool shows as waiting work; the job token may not read workers/list (403), so no pool check.
 export function problems(queue: Job[], runs: Record<string, Run[]>, now: number) {
@@ -74,18 +75,20 @@ export function decide(state: State, current: Record<string, string>, now: numbe
   return { next: { seen, mailed: confirmed.length ? mailed : state.mailed ?? [], mail_at: state.mail_at }, mail: null };
 }
 
-// Our schedules whose newest finished run failed and is not yet mailed. The first check only records (no old news).
-export function newFailures(runs: Record<string, Run[]>, failed: Record<string, string> | undefined) {
+// Failed root runs of our schedules (newest first, FAILED_WINDOW per schedule) not yet seen. A schedule seen for the
+// first time is only recorded, so no old news is mailed.
+export function newFailures(lists: Record<string, { id: string; canceled?: boolean }[]>, failed: Record<string, unknown> | undefined) {
   const out: { schedule: string; id: string }[] = [];
-  const next = { ...failed };
+  const next: Record<string, string[]> = {};
   for (const schedule of OURS) {
-    const last = (runs[schedule] ?? []).find((r) => !r.canceled && !r.parent_job);
-    if (!last?.id || last.success || next[schedule] === last.id) continue;
-    next[schedule] = last.id;
-    if (failed) out.push({ schedule, id: last.id });
+    const ids = (lists[schedule] ?? []).filter((r) => !r.canceled).map((r) => r.id);
+    const known = failed?.[schedule];
+    if (Array.isArray(known)) out.push(...ids.filter((id) => !known.includes(id)).map((id) => ({ schedule, id })));
+    next[schedule] = ids;
   }
   return { out, failed: next };
 }
+export const FAILED_WINDOW = 20;
 
 export function failureMail(lines: { schedule: string; line: string; url: string }[], backlog: { subject: string; body: string } | null) {
   const cut = (s: string) => (s.length > 120 ? s.slice(0, 119) + "…" : s);
@@ -111,8 +114,9 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify({ to: [TO], subject: mail.subject, text: mail.body, labels: ["backlog-watch"] }) });
     if (!r.ok) throw new Error(`agentmail HTTP ${r.status}`);
-    return (await r.json()).message_id as string;
+    return ((await r.json().catch(() => null))?.message_id ?? "accepted, unreadable reply") as string; // sent: never retry
   };
+  if (dry_run && test_mail) throw new Error("dry_run and test_mail together: pick one");
   if (test_mail) // a manual run's proof that the mail path works; touches no state
     return { message_id: await send({ subject: "Test: Windmill alerts now come from changbot@agentmail.to",
       body: "One test mail from Windmill f/ops/backlog_watch (no AI). Backlog and job-failure alerts now send from changbot@agentmail.to." }) };
@@ -124,21 +128,29 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
     [s.path, await call(`w/${ws}/jobs/completed/list?schedule_path=${encodeURIComponent(s.path)}&per_page=${LIMITS.failStreak + 7}`)])));
   let host: unknown = null;
   try { host = await call(`w/${ws}/variables/get_value/${HOST}`); } catch { /* missing reads as quiet */ }
-  const current = { ...problems(queue, runs, now), ...hostProblems(host, now) };
+  const current: Record<string, string> = { ...problems(queue, runs, now), ...hostProblems(host, now) };
+  for (const p of OURS.filter((p) => !schedules.some((s: any) => s.path === p))) // renamed or deleted: say so
+    current[`missing:${p}`] = `Schedule ${p} is gone, so its failures are no longer mailed (f/ops/backlog_watch OURS)`;
+  // Failed root runs of our schedules, enabled or not; a job of a disabled schedule can still be run by hand.
+  const failedRuns = Object.fromEntries(await Promise.all(OURS.map(async (p) => [p, await call(
+    `w/${ws}/jobs/completed/list?schedule_path=${encodeURIComponent(p)}&success=false&has_null_parent=true&per_page=${FAILED_WINDOW}`)])));
   let state: State = {};
   let exists = true;
   try { state = JSON.parse(await call(`w/${ws}/variables/get_value/${STATE}`)); } catch { exists = false; }
   const decided = decide(state, current, now);
-  const fails = newFailures(runs, state.failed);
+  const fails = newFailures(failedRuns, state.failed);
   const next: State = { ...decided.next, failed: fails.failed };
   let mail = decided.mail;
   if (fails.out.length) {
     const site = (process.env.BASE_URL || "").replace(/\/$/, "");
     mail = failureMail(await Promise.all(fails.out.map(async (f) => {
-      const job = await call(`w/${ws}/jobs_u/get/${f.id}`);
-      let error = job?.result?.error ?? job?.result;
-      if (error?.error) error = error.error;
-      const line = String(error?.message ?? error ?? "no error message").split("\n")[0].trim() || "no error message";
+      let line = "its error could not be read; open the run";
+      try {
+        const job = await call(`w/${ws}/jobs_u/get/${f.id}`);
+        let error = job?.result?.error ?? job?.result;
+        if (error?.error) error = error.error;
+        line = String(error?.message ?? error ?? "").split("\n")[0].trim() || "no error message";
+      } catch { /* one unreadable job must not hold back the other alerts */ }
       return { schedule: f.schedule, line, url: `${site}/run/${f.id}?workspace=${ws}` };
     })), mail);
   }
@@ -149,6 +161,9 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
           description: "f/ops/backlog_watch: checks each problem has lasted, and what was already mailed" }));
     exists = true;
   };
+  // shortcut: a save that applies but loses its reply, or a failed rollback below, drops that one mail; and two runs at
+  // once could mail twice. Only the 10-min schedule runs it (manual runs are test_mail or dry_run, which save nothing);
+  // add a pending-mail queue if alerts are ever found missing.
   await save(next); // before the mail: if saving fails, no mail goes out, so a sent mail is never repeated
   let message_id: string | null = null;
   if (mail) {
