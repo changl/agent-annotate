@@ -61,15 +61,63 @@ def test_mail_flags_unread_coordinator_mail_and_open_questions_from_running_work
     mail = [
         msg("m1", 50, read=0),                                       # unread, old
         msg("m2", 5, read=0),                                        # unread, fresh
-        msg("m3", 40, type="question", thread_id="m3", payload=json.dumps({"dispatchId": "ctx_live"})),
-        msg("m4", 40, type="question", thread_id="m4", payload=json.dumps({"dispatchId": "ctx_gone"})),
-        msg("m5", 40, type="question", thread_id="m5", payload=json.dumps({"dispatchId": "ctx_live"})),
-        msg("r5", 35, to_handle="dispatch:ctx_live", thread_id="m5"),  # the answer to m5
+        msg("m3", 70, type="question", thread_id="m3", payload=json.dumps({"dispatchId": "ctx_live"})),
+        msg("m4", 70, type="question", thread_id="m4", payload=json.dumps({"dispatchId": "ctx_gone"})),
+        msg("m5", 70, type="question", thread_id="m5", payload=json.dumps({"dispatchId": "ctx_other"})),
+        msg("r5", 65, to_handle="dispatch:ctx_other", thread_id="m5"),  # the answer to m5
         msg("f3", 30, thread_id="m3"),                                 # the worker's own follow-up: not an answer
+        msg("r9", 75, to_handle="dispatch:ctx_live"),                  # mail to it before m3 does not answer m3
     ]
-    got = hb.orca_mail(mail, {"ctx_live": "run_x"}, {"run_x": "Rebex"}, NOW)
+    got = hb.orca_mail(mail, {"ctx_live": "run_x", "ctx_other": "run_x"}, {"run_x": "Rebex"}, NOW)
     assert sorted(got) == ["question:m3", "unread:m1"]
     assert "Rebex" in got["question:m3"]
+
+
+def q(i, minutes, dispatch="ctx_live", **kw):
+    return {"id": i, "created_at": ago(minutes), "run_id": "run_x", "read": 1, "type": "question", "subject": "Ask",
+            "from_handle": f"dispatch:{dispatch}", "to_handle": "run:run_x", "thread_id": None,
+            "payload": json.dumps({"dispatchId": dispatch}), **kw}
+
+
+def test_an_answer_sent_with_send_to_the_worker_settles_its_question():
+    # WAIT-761-ROOT-1: msg_ee3f9d1435f7 asked at 09:45:38Z with no thread; the coordinator answered at 09:49:12Z
+    # with `send --to dispatch:ctx_16f21da61677` (thread_id None). It was mailed to Chang as waiting 761 min.
+    mail = [{"id": "a1", "created_at": ago(810), "run_id": "run_x", "read": 1, "type": "status",
+             "to_handle": "dispatch:ctx_live", "thread_id": None, "subject": "Re: which BL specs are running?"},
+            q("q1", 814)]
+    assert hb.orca_mail(mail, {"ctx_live": "run_x"}, {"run_x": "FLD"}, NOW) == {}
+
+
+def test_an_open_question_reaches_its_coordinator_at_30_min_and_chang_only_at_60(tmp_path):
+    sent, path = [], tmp_path / "reminded.json"
+
+    def send(run, subject, body):
+        sent.append((run, subject, body))
+
+    active = {"ctx_live": "run_x"}
+    young = [q("q1", 29)]
+    hb.remind_coordinators(young, active, NOW, send, path)
+    assert sent == [] and hb.orca_mail(young, active, {}, NOW) == {}
+    due = [q("q1", 31)]
+    hb.remind_coordinators(due, active, NOW, send, path)
+    assert [s[:1] for s in sent] == [("run_x",)] and "orca orchestration reply --id q1" in sent[0][2]
+    assert hb.orca_mail(due, active, {}, NOW) == {}  # the coordinator first; Chang not yet
+    hb.remind_coordinators([q("q1", 41)], active, NOW, send, path)
+    assert len(sent) == 1  # once per question
+    assert list(hb.orca_mail([q("q1", 61)], active, {}, NOW)) == ["question:q1"]
+
+
+def test_a_failed_reminder_is_tried_again(tmp_path):
+    calls, path = [], tmp_path / "reminded.json"
+
+    def flaky(run, subject, body):
+        calls.append(run)
+        if len(calls) == 1:
+            raise TimeoutError("orca busy")
+
+    for _ in range(3):
+        hb.remind_coordinators([q("q1", 35)], {"ctx_live": "run_x"}, NOW, flaky, path)
+    assert calls == ["run_x", "run_x"]
 
 
 def test_workers_flag_only_those_asking_for_action():
@@ -165,7 +213,7 @@ def test_a_failed_memory_census_keeps_the_busy_warning_and_the_cpu_census(tmp_pa
     hb.PRESSURE.write_text(json.dumps({"M1Max16": {"since": ago(30), "last": ago(10), "checks": 3, "busy": 3}}))
     monkeypatch.setattr(hb, "PS", {"M1Max16": [sys.executable, str(ps)]})
     monkeypatch.setattr(hb, "sample_macs", lambda: [sample("M1Max16", 5, load=15)])
-    monkeypatch.setattr(hb, "queues", lambda now, end: {"send:reviews/a": "waiting"})
+    monkeypatch.setattr(hb, "queues", lambda now, end, save=False: {"send:reviews/a": "waiting"})
     got = hb.collect(NOW, save=False)
     assert got["send:reviews/a"] == "waiting" and "worker about 2.0 cores" in got["busy:M1Max16"], got
     monkeypatch.setattr(hb, "memory_users", lambda text: 1 / 0)
@@ -268,7 +316,7 @@ def test_a_failed_mac_check_keeps_the_queue_report_and_the_clocks(tmp_path, monk
     monkeypatch.setattr(hb, "PRESSURE", tmp_path / "pressure.json")
     hb.PRESSURE.write_text(clocks)
     monkeypatch.setattr(hb, "MAC_ADMIT", tmp_path / "missing-mac-admit")
-    monkeypatch.setattr(hb, "queues", lambda now, end: {"send:reviews/a": "waiting"})
+    monkeypatch.setattr(hb, "queues", lambda now, end, save=False: {"send:reviews/a": "waiting"})
     got = hb.collect(NOW)
     assert got["send:reviews/a"] == "waiting" and got["macs:unreadable"].startswith("The host check could not sample")
     assert hb.PRESSURE.read_text() == clocks
@@ -282,7 +330,7 @@ def test_a_failed_mac_check_keeps_the_queue_report_and_the_clocks(tmp_path, monk
 def test_a_mac_that_mac_admit_leaves_out_is_reported_and_keeps_its_clock(tmp_path, monkeypatch):
     monkeypatch.setattr(hb, "PRESSURE", tmp_path / "pressure.json")
     hb.PRESSURE.write_text(json.dumps({"M1Max16": {"since": ago(20), "last": ago(10), "checks": 2, "busy": 2}}))
-    monkeypatch.setattr(hb, "queues", lambda now, end: {})
+    monkeypatch.setattr(hb, "queues", lambda now, end, save=False: {})
     monkeypatch.setattr(hb, "sample_macs", lambda: [sample("M1Max", 50), sample("M5Max", 50)])
     assert hb.collect(NOW) == {"reach:M1Max16": "The host check cannot sample the M1Max16: "
                                                 "it is not in the wm-test config"}
