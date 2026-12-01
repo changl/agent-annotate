@@ -1,6 +1,6 @@
 // bun test scripts/windmill
 import { expect, test } from "bun:test";
-import { decide, hostProblems, problems } from "./backlog_watch";
+import { decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
 
 const now = Date.parse("2026-11-26T07:30:00Z");
 const ago = (min: number) => new Date(now - min * 60000).toISOString();
@@ -79,4 +79,29 @@ test("passes on the host check's problems, and says when it goes quiet", () => {
   expect(Object.keys(hostProblems("not json", now))).toEqual(["host:quiet"]);
   expect(hostProblems({ at: "bad", problems: {} }, now))
     .toEqual({ "host:quiet": "The M1Max host check (page Sends, Orca mail) has not reported for an unknown number of min" });
+});
+
+test("mails each new failure of our schedules once, skipping steps, cancels, others' jobs and old news", () => {
+  const runs = {
+    "u/chang/mac_daily_update": [{ id: "s1", success: false, parent_job: "r2" }, { id: "r2", success: false }],
+    "f/ops/offmac_backup_daily": [{ id: "c3", success: false, canceled: true }, { id: "b3", success: true }],
+    "f/fld_ops/down_alert_schedule": [{ id: "x", success: false }], // FLD's: not ours
+  };
+  const first = newFailures(runs, undefined);
+  expect(first.out).toEqual([]); // the first check only records
+  expect(first.failed).toEqual({ "u/chang/mac_daily_update": "r2" });
+  expect(newFailures(runs, first.failed).out).toEqual([]); // already mailed
+  const later = newFailures({ ...runs, "u/chang/mac_daily_update": [{ id: "r4", success: false }] }, first.failed);
+  expect(later.out).toEqual([{ schedule: "u/chang/mac_daily_update", id: "r4" }]);
+  expect(newFailures({ "u/chang/mac_daily_update": [{ id: "r5", success: true }] }, later.failed).out).toEqual([]);
+});
+
+test("a failure mail leads with the error's first line and carries any backlog mail", () => {
+  const notice = "Tailscale key of the M5 Max expires on 2026-12-14 (in 14 days). Renew: put a one-off auth key from the Tailscale admin console in Infisical";
+  const m = failureMail([{ schedule: "u/chang/mac_daily_update", line: notice, url: "http://w/run/r4?workspace=chang" }],
+    { subject: "Work is piling up: 1 problem", body: "- f/a" });
+  expect(m.subject).toBe(notice.slice(0, 119) + "…");
+  expect(m.body).toContain("u/chang/mac_daily_update failed: " + notice);
+  expect(m.body).toContain("http://w/run/r4?workspace=chang");
+  expect(m.body).toContain("Work is piling up: 1 problem\n- f/a");
 });
