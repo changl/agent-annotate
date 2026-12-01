@@ -98,7 +98,8 @@
           : S.ask === j.path ? `<span class="small">Rerun now?</span><button class="btn sm" data-rerun="${esc(j.path)}">Rerun</button><button class="lk small" data-ask="">Keep</button>${P.inertMark()}`
           : `<button class="ib" data-ask="${esc(j.path)}" title="Rerun ${esc(j.name)}" aria-label="Rerun ${esc(j.name)}">${ic('rerun')}</button>`}</div>`; };
     const prs = Array.isArray(d.prs) ? d.prs : [], po = S.open.has('prs'), opn = prs.filter(p => p.state === 'open').length;
-    return `${waits}
+    // the task board count and the worker status, moved here from the top bar (r15, his #172): the frame draws and repaints them
+    return `<div class="rn-top" id="p-runtop">${P.runTop ? P.runTop() : ''}</div>${waits}
       <section class="rsec" id="workers"><h2 class="ph">Workers <span class="cnt">${ws.length}</span> <span class="small mut nb">live on the three Macs</span></h2>${W.error ? `<p class="mut">Orca could not be read just now.</p>` : wsec}</section>
       <div class="rgrid"><section class="rsec" id="tasks">${d.board && d.board.error
           // an unread board has no count: never show zero for it (audit11 running 2)

@@ -473,7 +473,7 @@
   // ⌘↵ in an open edit saves it, on any tab
   document.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && e.target.matches && e.target.matches('[data-nedtext]')) {
     const b = e.target.closest('[data-nedbox]').querySelector('[data-nedsave]'); e.preventDefault(); e.stopPropagation(); b.click(); } }, true);
-  const TABN = {questions: 'Questions', reference: 'Reference', links: 'Pages & links', history: 'Questions asked per version'};
+  const TABN = {questions: 'Needs you', reference: 'Reference', links: 'Pages & links', history: 'Questions asked per version'};
   // an open Reply, and an open Edit on a sent note, from the draft store: one Send row each, which Send delivers as its own write
   // (2.32.8's Send posts a reply draft too). Its draft clears only once delivered as listed, or on Remove (r12 audit31 running 5, questions 5)
   // An Edit on a never-sent note is kept the same way but has no row: the note's own row goes, and the editor keeps the words
@@ -684,7 +684,7 @@
   const pruneQ = () => { const t = NK.prune(ctx, D.notes, 'q:newnote', QB, d => !d.edit && (d.a || d.anchor));
     if (t && S.note && !S.note.edit && S.note.anchor === t.anchor && S.note.text === t.text) S.note = null; };
   if (P.queue) P.queue({items: c => NK.backs.all(c, QB).filter(b => !NK.hit(D && D.notes, b, undefined, true)).map(b => ({key: 'qnb:' + b.a + ' ' + JSON.stringify(b.tgt || null), spot: b.a, tgt: b.target, group: 'Notes', say: b.text.trim(),
-    html: `On “${esc(cut((b.target && b.target.quote) || b.label || 'Questions', 50))}”: ${esc(cut(b.text.trim(), 140))}`,
+    html: `On “${esc(cut((b.target && b.target.quote) || b.label || 'Needs you', 50))}”: ${esc(cut(b.text.trim(), 140))}`,
     // Go to it: the composer he was typing in stays a draft at its own spot; shortcut: an open Edit of a saved note is replaced, as the 'nn:' row's Go to it does
     go: () => { const now = typingNote(); if (now && NK.other(qSpot(now), b.a, b.tgt)) NK.backs.put(c, QB, qSpot(now));
       NK.backs.drop(c, QB, b.a, b.tgt); S.note = qNote(b); c.prefs.set('q:newnote', S.note); return sendGo('nn:'); },
@@ -1372,7 +1372,7 @@
       ${oin() ? '' : oerr() ? `<p class="small" role="alert" data-sothers><span class="warn-t">The notes on ${oerr()} could not be read: Send waits for them.</span> <button class="lk small" data-sothersretry>Try again</button></p>`
         : `<p class="small mut" aria-busy="true" data-sothers>Reading the notes on ${OTHERS.filter(([a]) => rs(a) !== 'done').map(x => x[1]).join(' and ')}…</p>`}
       ${WRITING.size ? '<p class="small mut" aria-busy="true" data-swriting>Saving your note: Send waits for it…</p>' : ''}
-      <h4>Not in this Send</h4><p class="small">${!qIn() ? qerr() ? `<span class="warn-t">The questions and your notes on them could not be read.</span> <button class="lk small" data-sretry>Try again</button>` : `<span class="mut" aria-busy="true">Reading the questions and your notes on them…</span>` : un || lat ? `${un ? `<span class="warn-t">${pl(un, 'question still waits', 'questions still wait')}</span>; ` : ''}${lat} set aside. They stay for next time. <button class="lk small" data-sgo="need">Open Questions</button>` : 'Every question has an answer.'}</p>
+      <h4>Not in this Send</h4><p class="small">${!qIn() ? qerr() ? `<span class="warn-t">The questions and your notes on them could not be read.</span> <button class="lk small" data-sretry>Try again</button>` : `<span class="mut" aria-busy="true">Reading the questions and your notes on them…</span>` : un || lat ? `${un ? `<span class="warn-t">${pl(un, 'question still waits', 'questions still wait')}</span>; ` : ''}${lat} set aside. They stay for next time. <button class="lk small" data-sgo="need">Open Needs you</button>` : 'Every question has an answer.'}</p>
       <div class="acts"><button class="btn pri" data-send ${ok ? '' : 'disabled'}${rd}>${ic('send')} Send ${n} <kbd>⌘↵</kbd></button><button class="btn" data-discard ${ok ? '' : 'disabled'}${rd}>Discard all</button><button class="btn ghost" data-sendclose>Keep editing</button><span class="small mut" data-shint${ok ? '' : ' hidden'}><kbd>⌘↵</kbd> sends</span></div></div></div>`;
   }
 

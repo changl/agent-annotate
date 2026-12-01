@@ -211,12 +211,12 @@ def test_second_audit_fixes_stay():
     assert "const jobsOf = code =>" in js
     # 10 no desk width hides the last Send
     assert "sentchip" not in css
-    # 12 the overview opens on hover and focus; the phone keeps a failing job's red mark
-    assert ".hov:hover>.hpop,.hov:focus-within>.hpop{display:block}" in css and ".wdots .wsep+.wd.jd{display:inline-grid}" in css
+    # 12 the overview opens on hover and focus; since r15 every dot shows on the phone (on Running), so no failing job mark is hidden
+    assert ".hov:hover>.hpop,.hov:focus-within>.hpop{display:block}" in css and "nth-child(n+5)" not in css
     # 13, then r13 running 17: #116 dropped the Older/Newer bar and its arrow keys, so ← → neither step versions nor are listed
     assert "['← →'" not in js and "historyKey" not in js
     # RR1 a read-only copy shows its own (simulated) Send in the header, never "Read-only copy"
-    assert "const sendable = () => !!sendP;" in js and "roChip" not in js and "${beadsCtl()}${sendBtn('hide-ph')}" in js
+    assert "const sendable = () => !!sendP;" in js and "roChip" not in js and "${reloadBtn()}${sendBtn('hide-ph')}" in js
     # fix3: the phone toast takes the screen's width (not half of it), wraps its links whole and sits above the floating Send
     assert ".p-toastwrap{position:fixed;left:12px;right:12px;bottom:18px;width:fit-content;margin:0 auto" in css
     assert "gap:12px;row-gap:4px" in css and "text-decoration:underline;white-space:nowrap" in css and ".p-toastwrap{bottom:82px}" in css
@@ -229,7 +229,7 @@ def test_fourth_check_frame_fixes_stay():
     # frame 2: People opens the sample denial screen, with a way back
     assert "data-denied>See what someone without access sees" in js and "data-signin=\"back\">Back to the page" in js
     # frame 3: the phone menu carries the last Send
-    assert "beadsCtl(true) + lastSendChip('')" in js
+    assert "sendBtn('') + lastSendChip('')" in js
     # frame 5: zero waiting still reads "0 waiting", never "N later"
     assert "text: `${n} waiting`, tone: n ? 'red' : 'green'" in q and " later`, title" not in q
     # frame 6: Owner keeps its own row on the phone, unwrapped

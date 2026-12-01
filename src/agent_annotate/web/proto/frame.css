@@ -54,8 +54,6 @@ a.btn{color:inherit;font-weight:400}
 .who{font-weight:600}
 .av{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--color-primary);color:var(--color-primary-content);font-size:var(--fs-xs);font-weight:700;flex:none}
 .av.big{width:36px;height:36px;font-size:var(--fs-lg)}
-.p-bar{display:inline-flex;align-items:center;flex:none}
-.p-bar:empty{display:none}
 .rl2{display:inline-flex;align-items:center;gap:4px;border:1px solid transparent;background:none;border-radius:var(--radius-field);padding:3px 6px;cursor:pointer;color:var(--muted);min-height:30px}
 .rl2 svg.pi{width:18px;height:18px}
 .rl2:hover{background:var(--excerpt-bg)}
@@ -185,7 +183,12 @@ a.btn{color:inherit;font-weight:400}
 .hleg span{display:inline-flex;align-items:center;gap:5px}
 .stack.ws i{opacity:1}.stack.ws i.working{background:var(--s-working)}.stack.ws i.stuck{background:var(--s-stuck)}.stack.ws i.failed{background:var(--s-failed)}.stack.ws i.done{background:var(--s-done)}
 
-/* top bar: workers and failing jobs beside the version, with a hover card (mock: workerDots, wkCard) */
+/* the top of Running: the task board and the workers, moved from the top bar (r15, his #172); each keeps its hover card (mock: workerDots, wkCard) */
+.rn-top{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 10px}.rn-top:empty{display:none}
+.rt-box{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);border-radius:var(--radius-box);background:var(--color-base-100);padding:8px 12px}
+.rt-h{font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:700}
+.rt-b{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.rt-box .bdchip>.hpop{left:0;right:auto}  /* opens rightward: the box sits at the left of the page */
 .wdots{display:inline-flex;align-items:center;gap:1px;padding:2px 4px;border-radius:var(--radius-field)}
 .wd{border:0;background:none;padding:4px 2px;cursor:pointer;display:inline-grid;place-items:center;position:relative;border-radius:4px}.wd:hover{background:var(--excerpt-bg)}
 .wsep{width:1px;height:14px;background:var(--line);margin:0 5px}
@@ -252,9 +255,9 @@ body:has(.qsend.sending [data-sendundo]) .p-toastwrap{display:none}  /* an earli
 /* the mock's desk steps: the brand keeps its house to 1500, the version and his name go at 1300; the last Send stays (#10) */
 @media (min-width:901px) and (max-width:1500px){.brand .full{display:none}}
 @media (min-width:901px) and (max-width:1300px){.verchip,.who .hide-ph{display:none}}
-@media (min-width:901px) and (max-width:1500px){.wcnt .tot:not(.jf){display:none}.top{gap:6px}.bdchip>.btn+.btn{padding-inline:2px}}
+@media (min-width:901px) and (max-width:1500px){.top{gap:6px}}
 /* below iPad landscape (1024) the desk header and six tabs fit once the words beside their icons go; titles and labels keep them (#8) */
-@media (min-width:901px) and (max-width:1023px){.top .wcnt,.top .bl,.tab svg.pi{display:none}.tab{padding:0 9px}}
+@media (min-width:901px) and (max-width:1023px){.top .bl,.tab svg.pi{display:none}.tab{padding:0 9px}}
 /* jumps and skips land below the pinned top bar and tabs (#6, #7) */
 html{scroll-padding-top:98px}
 a.mi{text-decoration:none}
@@ -288,10 +291,8 @@ a.mi{text-decoration:none}
   .pm-tab{display:flex;align-items:center;gap:10px;width:100%;border:0;background:none;padding:9px 8px;border-radius:var(--radius-field);cursor:pointer;color:inherit;text-align:left;font-weight:600;min-height:44px}
   .pm-tab>span.pl{flex:none}  /* the count sits next to its tab name (mock) */
   .top .dd:has(>.who){display:none}  /* Settings live in the menu on a phone (mock) */
-  .wdots{gap:0;padding:0}.wd{padding:4px 1px}.wdots .wd:nth-child(n+5){display:none}
-  .wdots .wsep+.wd.jd{display:inline-grid}  /* a failing job keeps its red mark however many workers come first (#12) */
-  .wkg{--c:3px;padding:2px}.wcnt .tot{display:none}
-  .wdots>.hpop.wcard{display:none!important}  /* no hover on a phone: a tap opens Running */
+  .wdots>.hpop.wcard{display:none!important}  /* no hover on a phone: a tap opens the workers below */
+  .rt-box .rt-ph{display:inline-flex!important;flex-wrap:wrap;gap:6px}  /* the phone's board buttons, where the desk's hover chip was */
   .pm-tab svg.pi{width:20px;height:20px;stroke:var(--ac);stroke-width:1.8}
   .pm-tab[aria-selected=true]{background:color-mix(in oklab,var(--ac) 12%,var(--color-base-100));box-shadow:inset 3px 0 0 var(--ac)}
   .pm-acts{display:flex;flex-wrap:wrap;gap:8px;padding:8px 4px 2px}

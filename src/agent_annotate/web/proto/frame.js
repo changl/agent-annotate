@@ -5,7 +5,7 @@
   const AREAS = ['questions', 'reference', 'running', 'history', 'links'];
   // Built-in order and defaults; an area's Proto.tab({key, ...}) fills in render and chip.
   const TABS = [
-    {key: 'questions', label: 'Questions', icon: 'q', area: 'questions', tone: 'k-q'},
+    {key: 'questions', label: 'Needs you', icon: 'q', area: 'questions', tone: 'k-q'},  // the key and #questions stay, so old links open it (r15, his #171)
     {key: 'reference', label: 'Reference', icon: 'ref', area: 'reference', tone: 'k-ref'},
     {key: 'running', label: 'Running', icon: 'run', area: 'running', tone: 'k-run'},
     {key: 'analytics', label: 'Analytics', icon: 'an', area: 'running', tone: 'k-an'},
@@ -597,10 +597,11 @@
     const who = `<div class="dd"><button class="btn ghost who" data-menu="me" aria-haspopup="menu" aria-expanded="${S.menu === 'me'}" title="Settings, people and sign out"><span class="av" aria-hidden="true">${esc(myName()[0])}</span><span class="hide-ph">${esc(myName())}</span> ▾</button>${me}</div>`;
     const dd = `<div class="dd hide-ph"><button class="btn" data-menu="proj" aria-haspopup="menu" aria-expanded="${S.menu === 'proj'}"><b>${S.home ? 'All projects' : esc(curName())}</b>${!S.home && w ? `<span class="badge qw" title="${pl(w, 'question waits', 'questions wait')} for your answer on this project">${pl(w, 'question waiting', 'questions waiting')}</span>` : ''} ▾</button>${projMenu}</div>`;
     if (S.home) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; return; }
-    if (S.other) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="p-bar" id="p-bar">${workerDots()}</span><span class="spacer"></span>${who}`; return; }
+    if (S.other) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; drawBar(); return; }
     const hv = S.tab === 'history' && S.meta ? decodeURIComponent(location.hash.split('/')[1] || '') : '';  // an older version open in History, as the mock's header marks it
     const ver = S.meta && S.loadedV ? `<span class="chip hide-ph verchip" title="The version on screen">Version ${esc(String(S.meta.current || '').replace(/^v/, ''))}${/^v\d+$/.test(hv) && hv !== S.meta.current ? ` · viewing ${esc(hv.slice(1))} (older)` : ''}</span>` : '';
-    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="p-bar" id="p-bar"></span><span class="spacer"></span>${lastSendChip()}${reloadBtn()}${beadsCtl()}${sendBtn('hide-ph')}${who}`;
+    // the top bar keeps only what is about him: the board and the workers sit at the top of Running (r15, his #172)
+    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${sendBtn('hide-ph')}${who}`;
     drawBar();
     keepPaint();
   }
@@ -611,9 +612,17 @@
     const k = JSON.stringify({v: S.loadedV, n: S.sendN, w: S.qWait, chip: S.chips.questions || null});
     if (k !== kept) { kept = k; prefs.set('firstPaint', JSON.parse(k)); }
   }
+  // the task board and the workers, at the top of Running: Running draws the box (#p-runtop), the frame fills it and repaints it with every read
+  // the desk's hover cards and the phone's buttons are both drawn; CSS shows one (hide-ph, ph-only)
+  function runTop() {
+    const bd = beadsCtl(), wk = workerDots();
+    const box = (h, body) => `<div class="rt-box"><span class="rt-h">${h}</span><span class="rt-b">${body}</span></div>`;
+    return (bd ? box('Task board', `${bd}<span class="ph-only rt-ph">${beadsCtl(true)}</span>`) : '') + (wk ? box('Workers', wk) : '');
+  }
+  P.runTop = runTop;
   function drawBar() {
-    const el = document.getElementById('p-bar');
-    if (el && !S.home) el.innerHTML = workerDots();
+    const el = document.getElementById('p-runtop');
+    if (el && !S.home) el.innerHTML = runTop();
   }
   function drawFab() {
     const f = document.getElementById('p-fab');
@@ -735,10 +744,10 @@
   /* ---------- the phone's menu, People and keyboard shortcuts ---------- */
   function navMenu() {
     const tabs = S.home ? '' : `<nav aria-label="Tabs">${TABS.map(t => { const c = chipOf(t.key); return `<button class="pm-tab ${t.tone}${c && c.empty ? ' empty' : ''}" role="tab" data-tab="${t.key}" aria-selected="${S.tab === t.key}">${I(t.icon)}<span class="pl">${esc(t.label)}</span><span data-chip="${t.key}">${chipHtml(c)}</span></button>`; }).join('')}</nav>
-      ${S.other ? '' : `<div class="pm-acts">${sendBtn('') + beadsCtl(true) + lastSendChip('')}</div>`}`;
+      ${S.other ? '' : `<div class="pm-acts">${sendBtn('') + lastSendChip('')}</div>`}`;
     return `<div class="pmenu" role="dialog" aria-label="Menu">${tabs}<h3>Projects</h3>${projRows()}<button class="mi" data-home${S.home ? ' aria-current="page"' : ''}><span class="nm ri8">${I('home')} All projects</span></button><div class="smb">${settingsBody()}</div></div>`;
   }
-  const KEYS = [['F', 'next question'], ['A', 'previous question'], ['1–9', 'pick that choice on the highlighted question'], ['C', 'write words on the highlighted question'],
+  const KEYS = [['F', 'next question; from another tab it opens Needs you'], ['A', 'previous question; from another tab it opens Needs you'], ['1–9', 'pick that choice on the highlighted question'], ['C', 'write words on the highlighted question'],
     ['⌘↵', 'open the Send summary, from anywhere, even while typing an answer; in a note box it saves the note'], ['⌘↵ again', 'send, once the Send summary is open'],
     ['Esc', 'close a menu, sheet or picture'], ['J K', 'next or previous task, while a task is open'], ['?', 'this list']];
   const keysSheet = () => `<div class="sheet" data-scrim><div class="box" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts"><h2 class="ph">${I('keys')} Keyboard shortcuts</h2><ul class="keys">${KEYS.map(([k, t]) => `<li><kbd>${k}</kbd><span>${t}</span></li>`).join('')}</ul><div class="acts"><button class="btn" data-close>Close</button></div></div></div>`;
@@ -813,7 +822,7 @@
     el.className = 'p-main other tab-' + t.key;
     const what = {questions: 'questions', reference: 'reference material', running: 'workers and tasks', analytics: 'analytics', history: 'history', links: 'pages and links'}[t.key];
     const own = o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">Open ${esc(o.name)}'s own page ↗</a>` : `${esc(o.name)} has no page address on this Mac.`;
-    el.innerHTML = `<section class="p-other"><h2 class="ph">${I(t.icon)} ${esc(o.name)} · ${esc(t.label)}</h2>
+    el.innerHTML = `${t.key === 'running' ? `<div class="rn-top" id="p-runtop">${runTop()}</div>` : ''}<section class="p-other"><h2 class="ph">${I(t.icon)} ${esc(o.name)} · ${esc(t.label)}</h2>
       <p class="mut dim">Nothing yet: ${esc(o.name)}'s ${what} are not copied into this prototype, which carries ${esc(projs().filter(x => x.href != null).map(x => x.name).join(', '))} only. ${own}</p>
       <p class="acts"><button class="btn ghost" data-home>${I('home')} All projects</button></p></section>`;
   }
@@ -900,7 +909,7 @@
   /* ---------- clicks and keys ---------- */
   function onClick(e) {
     // Only the frame's own controls: an area's buttons (its own data-send, data-close, ...) are never caught here.
-    const t = e.target.closest('#p-top button, #p-top a, #p-layer button, #p-layer a, #p-layer [data-scrim], #p-fab, #p-tabs button, .p-main.home button, .p-main.other button, #p-gate button, #p-stall button, a.skip');
+    const t = e.target.closest('#p-top button, #p-top a, #p-layer button, #p-layer a, #p-layer [data-scrim], #p-fab, #p-tabs button, .p-main.home button, .p-main.other button, #p-gate button, #p-stall button, #p-runtop button, a.skip');
     if (!t) {
       if (S.menu && S.menu !== 'nav' && !e.target.closest('.menu')) { S.menu = ''; drawAll(); }
       return;
