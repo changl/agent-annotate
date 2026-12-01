@@ -54,7 +54,14 @@ LOG_FILE = os.path.join(STATE, "logs", "check-comment-bus.log")
 
 DRY_RUN = os.environ.get("ANNOTATE_HOOK_DRY_RUN") == "1"
 
-STALE_LOCK_SECONDS = 60
+# Claude Code kills the hook at 5 s, so an older lock is a killed run's leftover.
+STALE_LOCK_SECONDS = 10
+# Card details (verdicts, undecided counts) must be ready this many seconds after
+# the hook starts, or the notice goes out without them: a loaded Mac (load 250)
+# took FLD's 22 MB store past the 5 s kill, and a killed hook says nothing.
+DETAIL_BUDGET = 2.0
+_STARTED = time.monotonic()
+_deadline = None  # set by main(): in-process callers of _scan get no budget
 # The notice is prepended to a prompt, so it is charged to every turn. A page
 # with twenty verdicts must not spend two kilobytes of context saying so; the
 # ids are there to be acted on, and `inbox --unread` has the rest.
@@ -246,6 +253,80 @@ def _load_registry() -> dict:
     return out
 
 
+# Bulk no card field is computed from: store_view deep-copies every item it is given.
+_UNREAD_KEYS = ("text", "carry_history", "replies", "response_text", "reopened")
+_REQUEST = {"slim": True}  # stands in for a decision_request: only "is a non-empty dict" is read
+
+
+_SETTLED = ("archived", "resolved_in_version")
+
+
+def _may_be_card(c) -> bool:
+    """False when comment_view's copy cannot be a live card: it never adds a
+    decision_request, and only undoes a settled status for an unsent draft
+    (pending decision, reopen) or an agent's fix over a snapshot."""
+    if not isinstance(c, dict):
+        return False
+    if "agent_snapshot" in c:
+        view = c["agent_snapshot"]
+        return (isinstance(view, dict) and isinstance(view.get("decision_request"), dict)
+                and not (view.get("status") in _SETTLED and c.get("status") in _SETTLED))
+    decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+    return (isinstance(c.get("decision_request"), dict)
+            and not (c.get("status") in _SETTLED and not c.get("round_pending")
+                     and not decision.get("round_pending") and not decision.get("discarded")))
+
+
+def _slim(c: dict) -> dict:
+    c = {k: v for k, v in c.items() if k not in _UNREAD_KEYS}
+    if isinstance(c.get("decision_request"), dict):
+        c["decision_request"] = _REQUEST
+    if isinstance(c.get("agent_snapshot"), dict):
+        c["agent_snapshot"] = _slim(c["agent_snapshot"])
+    return c
+
+
+def _cards_only(groups):
+    """An area's items (store_view's shapes: list, {anchor: list} or {anchor: item}), cards only, slimmed."""
+    if isinstance(groups, list):
+        return [_slim(c) for c in groups if _may_be_card(c)]
+    if not isinstance(groups, dict):
+        return groups
+    return {k: [_slim(c) for c in v if _may_be_card(c)] if isinstance(v, list) else _slim(v)
+            for k, v in groups.items() if isinstance(v, list) or _may_be_card(v)}
+
+
+class _OutOfTime(BaseException):  # no `except Exception` on the way may swallow it
+    pass
+
+
+def _cards_in_budget(slug_dir: str) -> dict:
+    """_load_cards, or {} once the deadline has passed: the notice then goes out plain."""
+    if _deadline is None:
+        return _load_cards(slug_dir)
+    left = _deadline - time.monotonic()
+    if left <= 0:
+        return {}
+
+    def _late(signum, frame):
+        raise _OutOfTime
+
+    try:
+        previous = signal.signal(signal.SIGALRM, _late)
+    except ValueError:  # not the main thread (tests): no alarm, no budget
+        return _load_cards(slug_dir)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, left)
+        try:
+            return _load_cards(slug_dir)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except _OutOfTime:
+        return {}
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+
+
 def _load_cards(slug_dir: str) -> dict:
     """Decision cards from comments.json, keyed by comment id.
 
@@ -267,6 +348,9 @@ def _load_cards(slug_dir: str) -> dict:
     except (OSError, ValueError):
         return cards
     from agent_annotate.submitted import store_view
+    if isinstance(store, dict):
+        # store_view deep-copies every item; only decision cards can become cards here.
+        store = {**store, **{area: _cards_only(store[area]) for area in ("anchors", "archived") if area in store}}
     store = store_view(store)
     anchors = store.get("anchors", store) if isinstance(store, dict) else None
     if not isinstance(anchors, dict):
@@ -365,7 +449,9 @@ def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
     return line
 
 
-def _scan(session_id: str) -> list:
+def _scan(session_id: str, cursors: list | None = None) -> list:
+    """Notice lines. With `cursors`, the moved cursors are appended there for the
+    caller to write once the lines are out, so a killed hook re-announces."""
     lines = []
     try:
         projects = sorted(os.listdir(BUS_ROOT))
@@ -479,7 +565,7 @@ def _scan(session_id: str) -> list:
             if events:
                 from agent_annotate.cold import Unreadable
                 try:
-                    cards = _load_cards(record.get("slug_dir") or "")
+                    cards = _cards_in_budget(record.get("slug_dir") or "")
                 except Unreadable as exc:
                     cards = {}
                     lines.append(f"[annotate] {page_name(record)}: {exc}")
@@ -498,13 +584,17 @@ def _scan(session_id: str) -> list:
                 except OSError:
                     pass
 
-            _write_offset(hook_offset_file, size)
+            if cursors is None:
+                _write_offset(hook_offset_file, size)
+            else:
+                cursors.append((hook_offset_file, size))
 
     return lines
 
 
 def main():
-    global _lock_dir
+    global _lock_dir, _deadline
+    _deadline = _STARTED + DETAIL_BUDGET
 
     payload = _read_stdin_payload()
     session_id = _session_id(payload)
@@ -551,17 +641,23 @@ def main():
         except (ValueError, OSError):
             pass
 
+    cursors = []
     try:
-        lines = _scan(session_id)
-    except Exception:
-        # Never block a prompt on a bug in here.
-        lines = []
+        try:
+            lines = _scan(session_id, cursors)
+        except Exception:
+            # Never block a prompt on a bug in here; no cursor moves, so nothing is skipped.
+            lines, cursors = [], []
+        for line in lines:
+            sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        # Only now: a hook killed before this point leaves its cursors, and the next prompt re-announces.
+        for path, value in cursors:
+            _write_offset(path, value)
     finally:
         _release_lock()
 
     if lines:
-        for line in lines:
-            sys.stdout.write(line + "\n")
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if DRY_RUN:
             _quiet_exit()
