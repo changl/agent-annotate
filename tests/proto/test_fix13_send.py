@@ -23,7 +23,10 @@ def node(tmp_path, js):
     if not exe:
         pytest.skip("node not installed")
     f = tmp_path / "t.js"
-    f.write_text(js)
+    # r16 attach: the lifted Send code reads AT (attach.js) and genOn; a harness with no files has none. Hoisted, so a harness's
+    # own `gen` is read when they run, never at this line.
+    f.write_text("var AT = {n: () => 0, what: () => '', text: () => '', busy: () => false, sent: async () => {}};\n"
+                 "function genOn() { return !!gen().trim(); }\n" + js)
     r = subprocess.run([exe, str(f)], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr + r.stdout
 
