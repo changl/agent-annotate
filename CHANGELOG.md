@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.38.1
 
 - Session start counts what waits on you without copying the whole store (agent-annotate-w5qi). Every Claude Code and Codex start deep-copied all of FLD's 11,500 items to find 13; it now copies only items that can still wait, as `hook-check` does. The cold part is still read: a reviewer's unsent archive or discarded first answer can wait from there. On a copy of FLD: 0.54 to 0.21 s alone; under a bounded busy load (load 55–64), 7.2–9.6 to 3.2–4.5 s. The count is the same on all 22 pages on the M1 Max.
 
