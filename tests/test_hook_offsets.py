@@ -430,8 +430,15 @@ def test_the_budget_holds_through_a_parse_no_signal_interrupts(tmp_path, monkeyp
     monkeypatch.setattr(hook, "_load_cards", lambda d: {"aaaaaaaaaaaa": {"verdict": "accept"}})
     assert hook._cards_in_budget(str(tmp_path)) == {"aaaaaaaaaaaa": {"verdict": "accept"}}
 
+    def no_fork():
+        raise OSError("fork: resource temporarily unavailable")
+
+    monkeypatch.setattr(os, "fork", no_fork)  # details are optional: the notice still goes out
+    assert hook._cards_in_budget(str(tmp_path)) == {}
+
 
 def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
+    import select
     import signal
     import time
 
@@ -463,9 +470,11 @@ def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
     assert writer is not None, "the hook never reached the slow store"
     proc.send_signal(signal.SIGTERM)  # Claude Code's timeout
     proc.wait(timeout=20)
-    os.close(writer)
+    # The card reader is still stalled on the store: it must not hold the hook's stdout open.
+    assert select.select([proc.stdout], [], [], 10)[0], "no EOF after the hook was killed"
     out = proc.stdout.read()
     proc.stdout.close()
+    os.close(writer)
 
     assert "reviewer event" not in out
     assert not list((state / "hook-offsets").rglob("*.offset")), "a killed hook skipped a notice"

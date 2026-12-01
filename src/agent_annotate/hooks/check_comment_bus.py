@@ -90,6 +90,7 @@ BOOKKEEPING_EVENTS = {
 }
 
 _lock_fd = None
+_child = None  # the card reader's pid while it runs
 
 
 def _quiet_exit(code=0):
@@ -106,7 +107,21 @@ def _release_lock():
         _lock_fd = None
 
 
+def _stop_child():
+    """Kill the card reader and reap it if it is already gone; never wait: a read
+    stuck in the kernel (a stalled mount) outlives SIGKILL for a while."""
+    global _child
+    if _child is not None:
+        try:
+            os.kill(_child, signal.SIGKILL)
+            os.waitpid(_child, os.WNOHANG)
+        except OSError:
+            pass
+        _child = None
+
+
 def _on_signal(signum, frame):
+    _stop_child()
     _release_lock()
     os._exit(0)
 
@@ -302,16 +317,31 @@ def _cards_in_budget(slug_dir: str) -> dict:
 
     In a forked child: no signal interrupts the C JSON decoder, and it never
     releases the GIL, so only another process can be abandoned mid-parse."""
+    global _child
     if _deadline is None:
         return _load_cards(slug_dir)
     from agent_annotate.store import Unreadable
-    read, write = os.pipe()
-    pid = os.fork()
+    if _deadline <= time.monotonic():
+        return {}
+    try:
+        read, write = os.pipe()
+    except OSError:
+        return {}  # details are optional; the notice is not
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read)
+        os.close(write)
+        return {}
     if pid == 0:
         try:
             os.close(read)
             if _lock_fd is not None:
                 os.close(_lock_fd)  # the parent's flock must end with the parent
+            # Off the hook's stdio: the caller waits for EOF there, and must get it when the hook ends.
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
             try:
                 body = {"cards": _load_cards(slug_dir)}
             except Unreadable as exc:
@@ -321,6 +351,7 @@ def _cards_in_budget(slug_dir: str) -> dict:
                 data = data[os.write(write, data):]
         finally:
             os._exit(0)
+    _child = pid
     os.close(write)
     chunks = []
     try:
@@ -334,11 +365,7 @@ def _cards_in_budget(slug_dir: str) -> dict:
             chunks.append(chunk)
     finally:
         os.close(read)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-        os.waitpid(pid, 0)
+        _stop_child()
     try:
         body = json.loads(b"".join(chunks))
     except ValueError:
