@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.38.2
 
 - Publish names a card it takes off the page (agent-annotate-bjdl). On a page over 40 sections, an unchanged topic whose card already has an answer moves to an archive page, and the card leaves the round. A re-posted question keeps its earlier answer, so FLD's standing card #39405 left v1206, v1213 and v1217 whenever its text did not change, with no message. Publish now warns when a card the previous version asked leaves this way, with the fix: change its topic this version.
 
