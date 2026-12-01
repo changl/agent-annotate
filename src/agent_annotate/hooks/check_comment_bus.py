@@ -10,6 +10,7 @@ the installed release (version_guard; module invocation only).
 ANNOTATE_HOOK_DRY_RUN=1 writes nothing; ANNOTATE_HOOK_ALL=1 is diagnostic only.
 """
 
+import fcntl
 import json
 import os
 import select
@@ -54,8 +55,6 @@ LOG_FILE = os.path.join(STATE, "logs", "check-comment-bus.log")
 
 DRY_RUN = os.environ.get("ANNOTATE_HOOK_DRY_RUN") == "1"
 
-# Claude Code kills the hook at 5 s, so an older lock is a killed run's leftover.
-STALE_LOCK_SECONDS = 10
 # Card details (verdicts, undecided counts) must be ready this many seconds after
 # the hook starts, or the notice goes out without them: a loaded Mac (load 250)
 # took FLD's 22 MB store past the 5 s kill, and a killed hook says nothing.
@@ -90,7 +89,7 @@ BOOKKEEPING_EVENTS = {
     "round_discarded",
 }
 
-_lock_dir = None
+_lock_fd = None
 
 
 def _quiet_exit(code=0):
@@ -98,11 +97,13 @@ def _quiet_exit(code=0):
 
 
 def _release_lock():
-    if _lock_dir:
+    global _lock_fd
+    if _lock_fd is not None:
         try:
-            os.rmdir(_lock_dir)
+            os.close(_lock_fd)  # the flock goes with it; the OS also drops it if we are killed
         except OSError:
             pass
+        _lock_fd = None
 
 
 def _on_signal(signum, frame):
@@ -296,35 +297,55 @@ def _cards_only(groups):
             for k, v in groups.items() if isinstance(v, list) or _may_be_card(v)}
 
 
-class _OutOfTime(BaseException):  # no `except Exception` on the way may swallow it
-    pass
-
-
 def _cards_in_budget(slug_dir: str) -> dict:
-    """_load_cards, or {} once the deadline has passed: the notice then goes out plain."""
+    """_load_cards, or {} once the deadline has passed: the notice then goes out plain.
+
+    In a forked child: no signal interrupts the C JSON decoder, and it never
+    releases the GIL, so only another process can be abandoned mid-parse."""
     if _deadline is None:
         return _load_cards(slug_dir)
-    left = _deadline - time.monotonic()
-    if left <= 0:
-        return {}
-
-    def _late(signum, frame):
-        raise _OutOfTime
-
-    try:
-        previous = signal.signal(signal.SIGALRM, _late)
-    except ValueError:  # not the main thread (tests): no alarm, no budget
-        return _load_cards(slug_dir)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, left)
+    from agent_annotate.store import Unreadable
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
         try:
-            return _load_cards(slug_dir)
+            os.close(read)
+            if _lock_fd is not None:
+                os.close(_lock_fd)  # the parent's flock must end with the parent
+            try:
+                body = {"cards": _load_cards(slug_dir)}
+            except Unreadable as exc:
+                body = {"unreadable": str(exc)}
+            data = json.dumps(body).encode()
+            while data:
+                data = data[os.write(write, data):]
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-    except _OutOfTime:
-        return {}
+            os._exit(0)
+    os.close(write)
+    chunks = []
+    try:
+        while True:
+            left = _deadline - time.monotonic()
+            if left <= 0 or not select.select([read], [], [], left)[0]:
+                return {}
+            chunk = os.read(read, 1 << 16)
+            if not chunk:
+                break
+            chunks.append(chunk)
     finally:
-        signal.signal(signal.SIGALRM, previous)
+        os.close(read)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(pid, 0)
+    try:
+        body = json.loads(b"".join(chunks))
+    except ValueError:
+        return {}  # the child died before it finished
+    if "unreadable" in body:
+        raise Unreadable(body["unreadable"])
+    return body.get("cards") or {}
 
 
 def _load_cards(slug_dir: str) -> dict:
@@ -563,7 +584,7 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                     announced_ids.add(ev["comment_id"])
 
             if events:
-                from agent_annotate.cold import Unreadable
+                from agent_annotate.store import Unreadable  # cold's, or as the child passed it on
                 try:
                     cards = _cards_in_budget(record.get("slug_dir") or "")
                 except Unreadable as exc:
@@ -593,7 +614,7 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
 
 
 def main():
-    global _lock_dir, _deadline
+    global _lock_fd, _deadline
     _deadline = _STARTED + DETAIL_BUDGET
 
     payload = _read_stdin_payload()
@@ -621,18 +642,14 @@ def main():
         _quiet_exit()
 
     # Single-flight, per session: two prompts in the same session must not scan
-    # at once, but one session's scan must never silence another's.
-    _lock_dir = os.path.join(LOCK_ROOT, _safe_component(session_id) + ".lock.d")
+    # at once, but one session's scan must never silence another's. An flock, not
+    # a lock directory: a killed hook's lock is gone at once, a live one is never taken.
     try:
-        age = time.time() - os.stat(_lock_dir).st_mtime
-        if age > STALE_LOCK_SECONDS:
-            os.rmdir(_lock_dir)
+        _lock_fd = os.open(os.path.join(LOCK_ROOT, _safe_component(session_id) + ".lock"),
+                           os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        pass
-    try:
-        os.mkdir(_lock_dir)
-    except OSError:
-        _lock_dir = None
+        _release_lock()
         _quiet_exit()
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

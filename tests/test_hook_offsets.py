@@ -393,6 +393,44 @@ def test_a_slow_store_still_gets_the_notice_out_without_details(tmp_path):
     assert _hook_cursor(state, "sess-A").exists()
 
 
+def test_a_live_lock_is_never_taken_and_a_dead_one_never_blocks(tmp_path):
+    import fcntl
+
+    bus_root, state, _ = _estate(tmp_path, owner="sess-A")
+    path = state / "hook-locks" / "sess-A.lock"
+    path.parent.mkdir(parents=True)
+    with open(path, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert _run(bus_root, state, "sess-A").strip() == ""  # a scan is running: stay out
+    assert "1 reviewer event(s)" in _run(bus_root, state, "sess-A")
+
+
+def test_the_budget_holds_through_a_parse_no_signal_interrupts(tmp_path, monkeypatch):
+    """The C JSON decoder never yields to a signal or a thread; a 23 MB parse ran
+    seconds past a 10 ms alarm. A C-bound call stands in for it."""
+    import time
+
+    from agent_annotate.cold import Unreadable as ColdUnreadable
+    from agent_annotate.hooks import check_comment_bus as hook
+    from agent_annotate.store import Unreadable
+
+    monkeypatch.setattr(hook, "_load_cards", lambda d: {"x": sum(range(10 ** 12))})
+    monkeypatch.setattr(hook, "_deadline", time.monotonic() + 0.3)
+    started = time.monotonic()
+    assert hook._cards_in_budget(str(tmp_path)) == {}
+    assert time.monotonic() - started < 3
+
+    def unreadable(d):
+        raise ColdUnreadable(d, "generation 7 is missing")
+
+    monkeypatch.setattr(hook, "_load_cards", unreadable)
+    monkeypatch.setattr(hook, "_deadline", time.monotonic() + 20)
+    with pytest.raises(Unreadable, match="generation 7 is missing"):
+        hook._cards_in_budget(str(tmp_path))
+    monkeypatch.setattr(hook, "_load_cards", lambda d: {"aaaaaaaaaaaa": {"verdict": "accept"}})
+    assert hook._cards_in_budget(str(tmp_path)) == {"aaaaaaaaaaaa": {"verdict": "accept"}}
+
+
 def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
     import signal
     import time
@@ -415,7 +453,6 @@ def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
     proc.stdin.write(json.dumps({"session_id": "sess-A"}))
     proc.stdin.close()
-    lock = state / "hook-locks" / "sess-A.lock.d"
     deadline = time.monotonic() + 20
     writer = None
     while writer is None and proc.poll() is None and time.monotonic() < deadline:
@@ -432,8 +469,7 @@ def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
 
     assert "reviewer event" not in out
     assert not list((state / "hook-offsets").rglob("*.offset")), "a killed hook skipped a notice"
-    assert not lock.exists()
-    os.replace(real, comments)
+    os.replace(real, comments)  # the next prompt: the killed hook's lock must not silence it
     out = _run(bus_root, state, "sess-A")
     assert out.count("1 reviewer event(s)") == 2 and "undecided: 1 of 2 cards" in out, out
 
