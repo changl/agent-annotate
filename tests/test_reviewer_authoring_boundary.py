@@ -293,6 +293,29 @@ def test_declared_account_alias_can_finish_legacy_drafts_without_relabeling_or_f
     assert after["anchors"]["d:q2"][0] == foreign
 
 
+def test_0xod_a_send_reads_projects_toml_once_not_per_item(reviewer_page, monkeypatch):
+    """FLD: push-session parsed projects.toml ~1,860 times per Send, once per item it looked at."""
+    page = reviewer_page
+    current, legacy = "current@example.invalid", "legacy@example.invalid"
+    config = page.directory.parent / "projects.toml"
+    config.write_text(f'[{page.bus.parent.name}.reviewer_aliases]\n"{current}" = ["{legacy}"]\n')
+    monkeypatch.setattr(sync_server, "PROJECTS_TOML", config)
+    store = json.loads((page.directory / "comments.json").read_text())
+    store["anchors"]["s:many"] = [{"id": f"note-{n}", "anchor_id": "s:many", "text": f"Note {n}", "author": legacy,
+                                   "version": "v1", "status": "open", "replies": [], "created_at": "2026-01-01T00:00:00Z"}
+                                  for n in range(60)]
+    (page.directory / "comments.json").write_text(json.dumps(store))
+    proxy = {"Tailscale-User-Login": current, "Tailscale-User-Name": "Actual account"}
+    parses, loads = [], sync_server.tomllib.loads
+    monkeypatch.setattr(sync_server.tomllib, "loads", lambda text: parses.append(1) or loads(text))
+    status, _, pushed = page.call("POST", "api/push-session", {}, headers=proxy)
+    assert status == 200 and len(pushed["comment_ids"]) >= 60  # the alias's notes go with the Send
+    assert len(parses) <= 1
+    config.write_text(f'[{page.bus.parent.name}.reviewer_aliases]\n"{current}" = []\n')  # an edit is read at once
+    status, _, owner = page.call("GET", "api/identity", headers=proxy)
+    assert status == 200 and owner["reviewer_authors"] == [current]
+
+
 @pytest.mark.parametrize("filename,route,field,signature", [
     ("seen.json", "api/seen", "seen", "whole_hash"),
     ("read-state.json", "api/read-state", "read", "sig"),

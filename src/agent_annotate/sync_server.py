@@ -287,6 +287,20 @@ def _once(key, take):
     return memo[key]
 
 
+_PROJECTS_CONFIG: list = [None, {}]
+_PROJECTS_LOCK = threading.Lock()
+
+
+def _projects_config() -> dict:
+    """projects.toml parsed, re-read only when the file changes: a Send asked once per item (0xod). Read-only."""
+    with _PROJECTS_LOCK:  # an older read never replaces a newer one, and the answer is the entry that matched
+        key = (PROJECTS_TOML, _file_key(PROJECTS_TOML))
+        if key != _PROJECTS_CONFIG[0]:
+            config = tomllib.loads(PROJECTS_TOML.read_text()) if key[1] else {}
+            _PROJECTS_CONFIG[:] = [key, config]
+        return _PROJECTS_CONFIG[1]
+
+
 _GZIPPED = {}  # sha256 of a body -> its gzip: an unchanged poll answer is not compressed again
 
 
@@ -1409,7 +1423,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _access_origins(self) -> set[tuple[str, str, int]]:
         values = list(self.trusted_access_origins)
         try:
-            config = tomllib.loads(PROJECTS_TOML.read_text())
+            config = _projects_config()
             section = config.get(_monitor_project(self.bus_dir), {}) if isinstance(config, dict) else {}
             configured = section.get("trusted_access_origins", []) if isinstance(section, dict) else []
             if isinstance(configured, list):
@@ -4865,7 +4879,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """Operator-declared account aliases preserve legacy draft authors."""
         authors = {author}
         try:
-            config = tomllib.loads(PROJECTS_TOML.read_text())
+            config = _projects_config()
             section = {**config.get("defaults", {}), **config.get(_monitor_project(self.bus_dir), {})}
             aliases = section.get("reviewer_aliases", {}).get(author, [])
             if isinstance(aliases, list) and len(aliases) <= 20:

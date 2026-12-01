@@ -668,14 +668,15 @@ def split(store: dict, rules, keep: set, sig):
 def _reuse(store: Hot, whole, rules, keep, sig, hot, cold, count):
     """The new split against the current generation, or None when a new one is due.
 
-    Items newly eligible stay hot until they reach max(MIN_ITEMS, a tenth) of the split, and stale
+    Items newly eligible stay hot until they reach MIN_ITEMS (0xod: a tenth of FLD's split kept
+    720 settled items, 1.2 MB, in every read and write of comments.json), and stale
     copies (moved back since) may not outnumber the live items: until then no cold bytes are written.
     Item objects still cold are the generation's own (merge hands them out), so identity finds them."""
     where = {id(c): (area, aid, i) for area, aid, i, c in live(store)}
     new = {id(c) for area in AREAS for aid, items in cold[area].items() for c in items
            if where.get(id(c), (None, None))[:2] != (area, aid)}
     kept = count - len(new)
-    if kept < MIN_ITEMS or len(new) >= max(MIN_ITEMS, count // 10) or store.index.size() > 2 * kept:
+    if kept < MIN_ITEMS or len(new) >= MIN_ITEMS or store.index.size() > 2 * kept:
         return None
     if new:
         hot, cold, count = split(whole, rules, keep | new, sig)
