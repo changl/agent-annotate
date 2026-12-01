@@ -302,14 +302,18 @@ def _slim(c: dict) -> dict:
     return c
 
 
-def _cards_only(groups):
-    """An area's items (store_view's shapes: list, {anchor: list} or {anchor: item}), cards only, slimmed."""
+def _only(groups, keep, slim):
+    """An area's items (store_view's shapes: list, {anchor: list} or {anchor: item}), those `keep` passes, slimmed."""
     if isinstance(groups, list):
-        return [_slim(c) for c in groups if _may_be_card(c)]
+        return [slim(c) for c in groups if keep(c)]
     if not isinstance(groups, dict):
         return groups
-    return {k: [_slim(c) for c in v if _may_be_card(c)] if isinstance(v, list) else _slim(v)
-            for k, v in groups.items() if isinstance(v, list) or _may_be_card(v)}
+    return {k: [slim(c) for c in v if keep(c)] if isinstance(v, list) else slim(v)
+            for k, v in groups.items() if isinstance(v, list) or keep(v)}
+
+
+def _cards_only(groups):
+    return _only(groups, _may_be_card, _slim)
 
 
 def _cards_in_budget(slug_dir: str) -> dict:
