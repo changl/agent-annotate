@@ -10,6 +10,7 @@ reads a reload makes after an agent write and the writes a Send makes.
 """
 import argparse
 import cProfile
+import gzip
 import io
 import json
 import os
@@ -84,7 +85,8 @@ def serve(root, page, port, delay, profile, warm=True):
     record = {"slug_dir": str(page), "port": port, "bus_file": str(root / "bus" / f"{root.name}.ndjson"),
               "owner_session": "benchmark", "owner_target": target, "workspace_primary": True}
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    (STATE_DIR / f"{root.name}.json").write_text(json.dumps({"slugs": {root.name: record}}))
+    # The server finds its owner under the bus folder's name (sync_server._registered_record).
+    (STATE_DIR / "bus.json").write_text(json.dumps({"slugs": {root.name: record}}))
     fake = root / "fake-orca"
     fake.write_text('#!/usr/bin/env python3\nimport json,time\n'
                     f'time.sleep({delay})\n'
@@ -104,7 +106,8 @@ def call(base, path, body=None, agent=False):
     request = urllib.request.Request(base + path.lstrip("/"), method="POST" if body is not None else "GET",
                                      data=json.dumps(body).encode() if body is not None else None, headers=headers)
     with urllib.request.urlopen(request, timeout=120) as response:
-        return response.read()
+        body = response.read()
+        return gzip.decompress(body) if response.headers.get("Content-Encoding") == "gzip" else body
 
 
 def agent_write(base, n):
@@ -135,15 +138,13 @@ def sample(page, base, log, n):
     page.evaluate("() => window.AA.rail.reveal()")
     since = time.perf_counter()
     t0 = time.perf_counter()
-    buttons = page.locator("#comment-list .citem .decision-btn")
-    if buttons.count():
-        buttons.first.click()
-    else:  # the copy's open questions already carry answers: add a loose note to Send instead
-        page.locator("#general-feedback-toggle").click()
-        page.locator("#gf-ta").fill(f"Bench note {n}")
-        page.locator("#gf-done").click()
-    page.wait_for_load_state("networkidle", timeout=60000)
+    # A loose note, whatever the copy's questions ask: a draft in the tab, saved by Send itself.
+    page.locator("#general-feedback-toggle").click()
+    page.locator("#gf-ta").fill(f"Bench note {n}")
+    page.locator("#gf-done").click()
+    page.locator("#send-btn:not([disabled])").wait_for(timeout=60000)
     out["answer_ms"] = round((time.perf_counter() - t0) * 1000)
+    page.wait_for_load_state("networkidle", timeout=60000)
     out["answer"] = window(log, since)
 
     page.evaluate("() => { performance.setResourceTimingBufferSize(100000); performance.clearResourceTimings(); }")
@@ -158,6 +159,7 @@ def sample(page, base, log, n):
     out["send_settled_ms"] = round((time.perf_counter() - t0) * 1000)
     out["send_bytes"] = sum(r[3] for r in page.evaluate(RESOURCES))
     out["send"] = window(log, since)
+    out["delivered"] = json.loads(call(base, "api/delivery")).get("latest")  # reached the fake Orca?
     out["load_after"] = os.getloadavg()[0]
     return out
 
@@ -180,11 +182,20 @@ def browser_run(base, log, samples):
     return {"summary": {k: statistics.median(r[k] for r in results) for k in keys}, "samples": results}
 
 
+def recorded(log, count):
+    """The handler logs a request after its response is read: wait for it before counting."""
+    deadline = time.monotonic() + 30
+    while len(log) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(log) >= count, f"{len(log)} of {count} requests recorded"
+
+
 def routes_run(base, log, profiles, samples):
     """Each route alone, after the change that makes it rebuild."""
     reads = ("comments.json?view=page", "api/categories", "api/history?latest=1", "current.meta.json")
     for path in reads:
         call(base, path)
+    recorded(log, len(reads))
     del log[:]
     profiles.clear()
     for n in range(samples):
@@ -195,6 +206,7 @@ def routes_run(base, log, profiles, samples):
         call(base, "api/push-session", {})
         for path in reads:
             call(base, path)
+        recorded(log, (n + 1) * (3 + 2 * len(reads)))
     cpu = {}
     for r in log:
         cpu.setdefault(r["route"], []).append(r["cpu_ms"])

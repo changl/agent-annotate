@@ -288,15 +288,17 @@ def _once(key, take):
 
 
 _PROJECTS_CONFIG: list = [None, {}]
+_PROJECTS_LOCK = threading.Lock()
 
 
 def _projects_config() -> dict:
     """projects.toml parsed, re-read only when the file changes: a Send asked once per item (0xod). Read-only."""
-    key = (PROJECTS_TOML, _file_key(PROJECTS_TOML))
-    if key != _PROJECTS_CONFIG[0]:
-        config = tomllib.loads(PROJECTS_TOML.read_text()) if key[1] else {}
-        _PROJECTS_CONFIG[:] = [key, config]
-    return _PROJECTS_CONFIG[1]
+    with _PROJECTS_LOCK:  # an older read never replaces a newer one, and the answer is the entry that matched
+        key = (PROJECTS_TOML, _file_key(PROJECTS_TOML))
+        if key != _PROJECTS_CONFIG[0]:
+            config = tomllib.loads(PROJECTS_TOML.read_text()) if key[1] else {}
+            _PROJECTS_CONFIG[:] = [key, config]
+        return _PROJECTS_CONFIG[1]
 
 
 _GZIPPED = {}  # sha256 of a body -> its gzip: an unchanged poll answer is not compressed again
