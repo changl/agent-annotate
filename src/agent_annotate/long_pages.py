@@ -15,6 +15,9 @@ never a refusal:
   each archived topic's content hash, so republishing a full page.md neither
   duplicates a topic nor loses one: the same content is dropped, a changed (or
   reopened) topic comes back to the working page and leaves its archive.
+  Cards inside an archived topic leave the round; a re-posted question keeps
+  its earlier answer, so it does not hold its topic open. Publish names each
+  such card the previous version asked.
 - Each large screenshot gets a reduced preview, made once per content hash with
   macOS `sips`; elsewhere the original is used.
 """
@@ -194,6 +197,15 @@ def _open_anchors(page_dir: Path, cards: list[dict]) -> set[str] | None:
         if isinstance(request, dict) and card.get("anchor_id") not in answered and card.get("number") not in answered:
             result |= {card.get("anchor_id")} | evidence(request)
     return result
+
+
+def _last_round(page_dir: Path) -> set:
+    """Card numbers the previous generated version asked (cards.json, rewritten after arrange)."""
+    try:
+        cards = json.loads((page_dir / "cards.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {c.get("number") for c in cards if isinstance(c, dict)} - {None} if isinstance(cards, list) else set()
 
 
 # ── archive index ────────────────────────────────────────────────────────
@@ -381,8 +393,16 @@ def arrange(canvas: str, cards: list[dict], registry: dict, unchanged: list[str]
     full_registry = registry
     if removed:
         gone = set()
+        asked = _last_round(page_dir)
         for _, _, body in removed:
-            gone |= set(_ANCHOR.findall(body))
+            inside = set(_ANCHOR.findall(body))
+            # An answered card goes with its topic; one the last version asked is named, never cut silently.
+            report["warnings"] += [
+                f"card #{c['number']} left this version's round: its question already has an answer and its "
+                f"topic \"{_title(body)}\" is unchanged, so the topic moved to an archive page · fix: to keep "
+                "it on the page, change its topic this version (fresh numbers or a dated line)"
+                for c in cards if c.get("anchor_id") in inside and c.get("number") in asked]
+            gone |= inside
         gone |= {aid for aid, _, _ in removed}
         cards = [c for c in cards if c.get("anchor_id") not in gone]
         registry = {k: v for k, v in registry.items() if k not in gone}

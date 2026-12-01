@@ -168,6 +168,24 @@ def test_over_the_limit_every_finished_topic_moves_to_one_archive_and_republishi
     assert meta["archive"]["sections"] == 43
 
 
+def test_an_answered_card_the_last_version_asked_never_leaves_the_round_silently(tmp_path, no_sips):
+    slug = tmp_path / "slug"
+    asked = [card(1, "s:topic-3")]
+    generate(source(tmp_path, big_page(), asked), slug)
+    complete(slug)
+    # Re-posting the same question carries the earlier answer over (sync_server._share_answer).
+    store(slug, {"d:q1": [{"id": "q1", "number": 1, "author": "agent:claude", "status": "open", "version": "v1",
+                           "decision_request": asked[0]["decision_request"],
+                           "decision": {"verdict": "select", "inherited": True}}]})
+    result = generate(source(tmp_path, big_page(), asked, "v2"), slug)
+    complete(slug)
+    assert result["cards"] == 0
+    assert [w for w in result["warnings"] if w.startswith("card #1 left this version's round")]
+    third = generate(source(tmp_path, big_page(), asked, "v3"), slug)
+    complete(slug)
+    assert not [w for w in third["warnings"] if w.startswith("card #")]   # said once, when it leaves
+
+
 def test_a_reopened_comment_brings_an_archived_topic_back(tmp_path, no_sips):
     slug = tmp_path / "slug"
     generate(source(tmp_path, big_page()), slug)
