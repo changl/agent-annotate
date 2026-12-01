@@ -1,5 +1,11 @@
 # agent-annotate — changelog
 
+## Unreleased
+
+- Send reads projects.toml once, not once per item (agent-annotate-0xod). Each reviewer-alias check parsed the file again, about 1,860 times per Send on FLD. The parse is now kept until the file changes. On a copy of FLD, `api/push-session` drops from 412 to 167 ms server CPU.
+- Settled feedback leaves comments.json in batches of 200 items at most (agent-annotate-0xod). The batch was a tenth of the cold part, so it grew with history: FLD kept 720 settled items (1.2 MB) in every read and write. The next publish moves them out (FLD copy: 1,871 → 1,143 items, 6.3 → 5.2 MB). On a copy of FLD with both changes, at load 42–53: Send 2.26 → 1.48 s, server CPU 1.73 → 1.15 s; reload 2.31 → 1.61 s.
+- `scripts/bench_send_e2e.py` times reload, answer and Send on a private copy of a page in headless Chrome, with each request's wall time and server CPU; `--routes` profiles the routes one at a time.
+
 ## 2.37.0
 
 - `api/categories` after a save counts only comments.json's items (agent-annotate-uzd.10). What the cold generation contributes is counted once per generation and reader kind and reused; on a copy of FLD the call after a save drops from about 220 to 65 ms CPU. Every count and plan is byte-identical to a full recount, for page and agent readers.

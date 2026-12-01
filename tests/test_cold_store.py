@@ -410,6 +410,22 @@ def test_an_item_cold_again_is_read_from_its_new_copy(tmp_path, monkeypatch):
     assert json.dumps(store.read_comments(root)) == json.dumps(expected)
 
 
+def test_0xod_settled_items_left_hot_do_not_grow_with_the_cold_part(tmp_path, monkeypatch):
+    """A tenth of a long page's history (FLD: 720 items) once stayed in every read and write of comments.json."""
+    monkeypatch.setattr(cold, "MIN_ITEMS", 2)
+    root = _page(tmp_path / "p")
+    hot, rules, sig = _split_hot(root, _store())
+    assert hot.index.size() // 10 > cold.MIN_ITEMS  # the old bar would keep these hot
+    done = {"status": "addressed_by_agent", "decision": ANSWERED}
+    for c in cold.anchor_items(hot, "d:open-old", lambda c: True) + cold.anchor_items(hot, "d:old0", lambda c: c["id"] == "mixed-open"):
+        c.update(copy.deepcopy(done))
+    docs = _docs(root)
+    hot = cold.rebalance(root, hot, rules, lambda w: _page_keep(w, docs, rules), sig,
+                         lambda h: store.write_json(root / "comments.json", h))
+    assert {"open-old", "mixed-open"} & _ids(hot) == set()
+    assert {"open-old", "mixed-open"} <= set(hot.index.ids())
+
+
 def test_a_settle_that_moves_nothing_normalizes_once(tmp_path, monkeypatch):
     root = _page(tmp_path / "p")
     hot, rules, sig = _split_hot(root, _store())
