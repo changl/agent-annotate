@@ -25,7 +25,49 @@
     // n and pl: its number and the picked choice's words, so Send names it before the questions are read (r12 audit11 frame 1)
     if (Object.keys(d).length) all[id] = {...d, p: q ? q.prompt : w.p, n: q ? q.n : w.n, ...(d.pick ? {pl: q ? optLabel(q, d.pick) : w.pl} : {})}; else delete all[id];
     ctx.prefs.set('q:drafts', all);
+    if (typeof syncSoon === "function") { syncSoon(); marks(); }  // typeof: the older tests run setDraft on its own
   }
+  /* ---------- r16: his unsent answers on the server too (proto_data/drafts.py) ----------
+     Every keystroke is in this browser at once (prefs) and on the server 0.4 s after he stops, so a reload, a closed tab,
+     another device or a cleared browser finds it again. Send is still the one thing that delivers. */
+  const SY = {timer: 0, busy: false, err: false, pulled: false};
+  const syncOn = () => !!ctx && ctx.remember('drafts') && !/\/proto\/p\//.test(ctx.base);  // "Unsent answers" off, or a read-only copy: nothing leaves the tab
+  const sig = d => JSON.stringify(d || null);
+  const pushed = () => ctx.prefs.get('draft:qsync', {});  // {question id: {s: what the server holds, t}}
+  const synced = id => sig(drafts()[id]) === ((pushed()[id] || {}).s || 'null');
+  function syncSoon() { if (!syncOn()) return; clearTimeout(SY.timer); SY.timer = setTimeout(syncNow, 400); }
+  async function syncNow() {
+    if (SY.busy) return syncSoon();
+    const all = drafts(), out = {};
+    for (const id of new Set([...Object.keys(all), ...Object.keys(pushed())])) if (!synced(id)) out[id] = all[id] || null;
+    if (!Object.keys(out).length) { SY.err = false; return marks(); }
+    const t = Date.now(); SY.busy = true;
+    try {
+      await ctx.api('proto/drafts', {drafts: out, t}, undefined, true);  // the one write wrapper; a tab closed mid-save is pushed on the next open
+      const p = pushed(); for (const [id, d] of Object.entries(out)) p[id] = {s: sig(d), t}; ctx.prefs.set('draft:qsync', p); SY.err = false;
+    } catch { SY.err = true; clearTimeout(SY.timer); SY.timer = setTimeout(syncNow, 5000); }  // a dropped network: kept here, tried again
+    finally { SY.busy = false; }
+    marks();
+    if (!SY.err && Object.keys(drafts()).some(id => !synced(id))) syncSoon();  // typed again while it saved
+  }
+  // on open: an answer saved from another device or tab, newer than this browser's, comes in; one typed here and never saved goes up
+  async function syncPull() {
+    if (SY.pulled || !syncOn()) return false;
+    let srv; try { srv = ((await ctx.data('drafts', true)) || {}).drafts || {}; } catch { return false; }
+    SY.pulled = true;
+    const all = drafts(), p = pushed(); let changed = false;
+    for (const [id, e] of Object.entries(srv)) {
+      if (!e || !synced(id) || (p[id] && e.t <= p[id].t)) continue;  // words typed here since its last save win: they go up next
+      if (sig(all[id]) !== sig(e.d)) { if (e.d) all[id] = e.d; else delete all[id]; changed = true; }
+      p[id] = {s: sig(e.d), t: e.t};
+    }
+    ctx.prefs.set('draft:qsync', p); if (changed) ctx.prefs.set('q:drafts', all);
+    syncSoon();
+    return changed;
+  }
+  addEventListener('online', () => { if (ctx) syncSoon(); });
+  // each card's plain mark: Saved once the server holds what he typed
+  function marks() { if (root && D) root.querySelectorAll('[data-nsv]').forEach(el => { const q = qOf(el.dataset.nsv); if (q) el.innerHTML = saveLine(q); }); }
   async function who() {
     if (who.q != null) return who.q;
     try { const i = await ctx.api.identity(); who.q = i && i.email ? '?author=' + encodeURIComponent(i.name && i.name !== i.email ? `${i.name} <${i.email}>` : i.email) : ''; } catch { who.q = ''; }
@@ -600,7 +642,7 @@
         box[nq.id] = {...box[id], p: words}; delete box[id]; put();
       }
     }
-    if (moved) ctx.prefs.set('q:drafts', all);
+    if (moved) ctx.prefs.set('q:drafts', all);  // the server copy follows on the next save (syncPull pushes it)
     if (simMoved) simSave();
   }
   // a task the board read here missed (slow or failed) takes its title and state from Running's own records (audit9 questions 1)
@@ -652,7 +694,7 @@
   // his answer pending in the store is answered too, and any pending row is To send: the groups read Send's one pending list (r12 audit37 questions 5)
   const isDone = q => q.closed || q.sent || q.later || isDraft(q) || isClosing(q) || !!pendA(q);
   const pending = q => !!pendA(q) || pendR(q).length > 0;
-  const isWaiting = q => !isDone(q);
+  const isWaiting = q => !isDone(q) && !q.held && !q.decided;  // held or decided without him: a Running line, not waiting (r16)
   const cardOpen = q => isDone(q) ? S.open.has(q.id) : !S.shut.has(q.id);
   const waitingCount = () => (D ? D.questions.filter(isWaiting).length : 0);
   // what the other tabs queued for the next Send (frame's P.queue): tasks, replies, Reference changes, their notes
@@ -808,6 +850,126 @@
   // tasks the agent names, in his text: a title link, then bead id and state, no pill (the mock's beadIn, #46; r13 questions 06)
   const beadText = h => h.replace(/\bFLD-[a-z0-9]+(?:\.\d+)*\b/g, m => { const b = (D.beads || {})[m]; return b
     ? `<button class="lk bdl" data-task="${esc(m)}" title="Open task ${esc(m)} here">${esc(cut(b.title, 48))}</button> <span class="bid">${esc(m)}</span><span class="small mut"> · ${esc(b.status.replace('_', ' '))}</span>` : m; });
+
+  /* ---------- r16 Needs you: only what waits on him, grouped by the work, one card per kind of ask (round15/needs-you) ---------- */
+  const ASK = {look: 'Approve what you see', action: 'Allow an action', agent_rule: 'Set how the server runs', product: 'Decide how it behaves',
+    fact: 'Only you know', pick_look: 'Pick one', plan: 'Approve a plan before work'};
+  // a question posted without its kind: words alone is "Only you know", choices are "Pick one"
+  const kindOf = q => ASK[q.kind] ? q.kind : q.options.length ? 'pick_look' : 'fact';
+  // waiting on him: not sent, closed, set aside, held or decided without him; an answer not sent yet stays, marked Saved
+  const asks = q => !q.closed && !q.later && !isClosing(q) && !(q.sent && !isDraft(q)) && !q.held && !q.decided;
+  const workOf = q => q.work || secTitle(q) || 'Other questions';
+  const nyPlain = () => !!ctx.prefs.get('q:nyplain', false);
+  const tx = s => esc(s == null ? '' : s);
+  const TONE = new Set(['warn', 'bad', 'good', 'neutral']);
+  const fig = p => `<figure class="fig${p.ring ? ' ring' : ''}">${p.src ? `<img src="${esc(p.src)}" alt="${tx(p.alt || p.cap || p.b)}" loading="eager" decoding="sync"${p.w ? ` width="${+p.w}" height="${+p.h}"` : ''}>`
+    : `<div class="ph" style="width:${+p.w || 236}px;height:${+p.h || 120}px">${tx(p.ph || 'Placeholder: not drawn yet')}</div>`}<figcaption>${p.b ? `<b>${tx(p.b)}</b>${p.cap ? ' · ' : ''}` : ''}${tx(p.cap)}</figcaption></figure>`;
+  const wrapW = (s, n) => String(s).split(' ').reduce((a, w) => { const l = a[a.length - 1]; if (l && (l + ' ' + w).length <= n) a[a.length - 1] = l + ' ' + w; else a.push(w); return a; }, []);
+  // the waits as a step chart: {title, waits: [[label, shown, number]], end: [label, words], cap: [[bold, words]]}
+  function stepChart(s) {
+    const max = Math.max(1, ...s.waits.map(w => +w[2] || 0)), W = 20 + 55 * s.waits.length + (s.end ? 90 : 10);
+    let x = 20, d = 'M20 96', lab = '';
+    for (const [k, v, n] of s.waits) { const y = Math.round(96 - (+n || 0) / max * 70); d += ` V${y} H${x + 55}`;
+      lab += `<text x="${x + 27}" y="${y - 5}" text-anchor="middle">${tx(v)}</text><text x="${x + 27}" y="110" text-anchor="middle" class="mut">${tx(k)}</text>`; x += 55; }
+    const end = s.end ? `<text x="${x + 42}" y="110" text-anchor="middle" class="mut">${tx(s.end[0])}</text>${wrapW(s.end[1], 11).map((l, i) => `<text x="${x + 42}" y="${49 + i * 13}" text-anchor="middle" class="mut">${tx(l)}</text>`).join('')}` : '';
+    const say = `${s.title}: ${s.waits.map(w => w[1]).join(', ')}${s.end ? '; ' + s.end[1] : ''}`;
+    return `<div class="steps"><svg width="${W}" height="118" viewBox="0 0 ${W} 118" role="img" aria-label="${tx(say)}"><path d="${d} V96 Z" fill="currentColor" opacity=".08"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="2"/><line x1="20" y1="96" x2="${W - 10}" y2="96" stroke="currentColor" opacity=".3"/>${lab}${end}<text x="20" y="10" class="mut">${tx(s.title)}</text></svg>${s.cap ? `<div class="cap">${s.cap.map(([b, v]) => b ? `<b>${tx(b)}:</b> ${tx(v)}` : `<span class="mut">${tx(v)}</span>`).join('<br>')}</div>` : ''}</div>`;
+  }
+  // the card's own blocks, as mock/cards.html draws them; the agent posts only the ones it has facts for
+  const NB = {
+    list: c => `<ul class="checked">${c.list.map(([a, r]) => `<li><span>${tx(a)}${r ? ` <span class="r">→ ${tx(r)}</span>` : ''}</span></li>`).join('')}</ul>`,
+    pics: c => `<div class="row2">${c.pics.map(fig).join('')}${c.ba ? NB.ba(c) : ''}</div>`,
+    ba: c => `<div class="ba"><span class="w bh">When</span><span class="w bh">Today</span><span class="ar bh"></span><span class="w bh">${tx(c.ba.after || 'Fixed')}</span>${c.ba.rows.map(([w, a, b]) => `<span class="w">${tx(w)}</span><span>${tx(a)}</span><span class="ar">→</span><span class="af">${tx(b)}</span>`).join('')}${c.ba.note ? `<span class="note">${tx(c.ba.note)}</span>` : ''}</div>`,
+    checks: c => `<div class="checks">${c.checks.map(k => `<div class="ck ${k.ok ? 'ok' : 'no'}"><i>${k.ok ? '✓' : '✗'}</i>${tx(k.t)}</div>`).join('')}</div>`,
+    nums: c => `<div class="nums">${c.nums.map(n => `<div class="num"><div class="k">${tx(n.k)}</div><div class="v">${n.from != null ? `<s>${tx(n.from)}</s><span class="ar">→</span>` : ''}${tx(n.to)}</div>${n.n ? `<div class="n">${tx(n.n)}</div>` : ''}</div>`).join('')}</div>`,
+    scn: c => `<div class="scn">${c.scn.map(([k, v]) => `<div><div class="k">${tx(k)}</div>${tx(v)}</div>`).join('')}</div>`,
+    kv: c => `<dl class="kv">${c.kv.map(([k, v, tone]) => `<dt>${tx(k)}</dt><dd${TONE.has(tone) ? ` class="${tone}"` : ''}>${tx(v)}</dd>`).join('')}</dl>`,
+    rules: c => `<div class="rules"><span class="mut small">${tx(c.rules.label || 'Your rules:')}</span>${c.rules.chips.map(x => typeof x === 'string' ? `<span class="chip">${tx(x)}</span>` : `<span class="chip${x.bad ? ' bad' : ''}">${x.bad ? '✗ ' : ''}${tx(x.t)}</span>`).join('')}</div>`,
+    tvp: c => `<div class="tvp">${[c.tvp.today, c.tvp.plan].map((p, i) => p ? `<div${i ? ' class="prop"' : ''}><h4>${tx(p.h)}</h4>${p.pic ? `<div class="row2">${fig(p.pic)}</div>` : ''}${tx(p.t)}</div>` : '').join('')}</div>`,
+    steps: c => stepChart(c.steps),
+  };
+  // each kind's own layout first (mock/cards.html); any other block the agent sent follows, so nothing it posted is dropped
+  const ORDER = {look: ['list', 'pics', 'checks'], action: ['steps', 'pics', 'kv'], agent_rule: ['nums', 'kv'], product: ['side'],
+    fact: ['list', 'pics'], pick_look: ['pics'], plan: ['rules', 'tvp', 'kv']};
+  function nyBody(q, k) {
+    const c = q.card, has = b => b === 'side' ? !!(c.pics && c.pics.length) : c[b] != null && (!Array.isArray(c[b]) || c[b].length > 0), used = new Set(['ba']), out = [];
+    for (const b of [...ORDER[k], 'list', 'steps', 'nums', 'pics', 'scn', 'tvp', 'kv', 'checks', 'rules']) {
+      if (used.has(b) || !NB[b] && b !== 'side' || !has(b)) continue;
+      // the behaviour card: its screen beside who, when and the rules on a desk; stacked on a phone. Shortcut: one picture beside them, the rest after
+      if (b === 'side') { const inner = ['scn', 'kv', 'rules'].filter(has); inner.forEach(x => used.add(x)); used.add('pics');
+        out.push(`<div class="row2 side">${fig(c.pics[0])}<div>${inner.map(x => NB[x](c)).join('')}</div></div>${c.pics.length > 1 ? NB.pics({pics: c.pics.slice(1)}) : ''}`); continue; }
+      used.add(b); out.push(NB[b](c));
+    }
+    return out.join('');
+  }
+  // a question posted without its own blocks: the first two pictures of its evidence in the document
+  function evPics(q) {
+    if (!DOC) return '';
+    const imgs = [];
+    for (const ev of q.evidence || []) { const el = DOC.querySelector(`[data-anchor-id="${CSS.escape(ev.anchor)}"]`); if (el) imgs.push(...(el.tagName === 'IMG' ? [el] : el.querySelectorAll('img'))); if (imgs.length >= 2) break; }
+    return imgs.length ? `<div class="row2">${imgs.slice(0, 2).map(i => fig({src: i.getAttribute('src'), alt: i.alt, cap: cut(i.alt || ((i.closest('figure') || {}).textContent || '').trim(), 80)})).join('')}</div>` : '';
+  }
+  // the plain mark under each answer: what goes, and Saved once the server holds it
+  function saveLine(q) {
+    const d = draft(q.id), w = (d.words || '').trim();
+    if (!d.pick && !w) { const pd = pendA(q); return pd ? `${ic('tick')} ${pendW(q, pd)} · goes with Send` : ''; }
+    const st = !syncOn() ? 'off' : synced(q.id) ? 'ok' : SY.err ? 'err' : 'busy';
+    const mark = {ok: `<span class="nok">${ic('tick')} Saved</span>`, busy: '<span class="mut">Saving…</span>',
+      err: '<span class="nwarn">Kept in this browser; not on the server yet, trying again</span>',
+      off: '<span class="mut">Kept in this tab only: "Unsent answers" is off in Settings</span>'}[st];
+    const what = d.pick ? `<b>${esc(cut(optLabel(q, d.pick), 60))}</b>${w ? ' + your words' : ''}` : 'Your words';
+    return `${mark} · ${what} · goes with Send <button class="lk small" data-undo="${q.id}">Undo</button>`;
+  }
+  function nyCard(q) {
+    const k = kindOf(q), d = draft(q.id), c = q.card || {}, rp = d.replyOpen || (d.reply || '').trim();
+    const lead = (q.context || '').split('\n').filter(s => s.trim()).map(p => `<p class="lead">${beadText(esc(p))}</p>`).join('');
+    const opts = q.options.map(o => { const rec = o.id === q.rec, sub = (rec ? 'Recommended' + (o.c ? ' · ' : '') : '') + (o.c || '');
+      return `<button class="btn nopt${rec ? ' rec' : ''}" data-pick="${q.id}" data-opt="${esc(o.id)}" aria-pressed="${d.pick === o.id}">${esc(o.label)}${sub ? `<small>${esc(sub)}</small>` : ''}</button>`; }).join('');
+    // his #178: every card takes his own words; with a choice picked they go with it, as one answer
+    const ph = c.ask || (q.options.length ? 'Or answer in your words. With a choice picked, your words go with it.' : 'Your answer');
+    const more = `<details class="nmore"><summary class="btn ghost sm" title="More" aria-label="More: open in the document, copy a link, reply, not needed">${ic('more')}</summary><div class="nmenu">${q.evidence.length ? `<button class="lk" data-indoc="${q.id}">${ic('place')} Open in the document</button>` : ''}<button class="lk" data-link="${q.id}">${ic('link')} ${S.copied === q.id ? 'Link copied' : 'Copy a link'}</button><button class="lk" data-reply="${q.id}" aria-pressed="${!!rp}">${ic('reply')} Reply without answering</button><button class="lk" data-close="${q.id}">${ic('archive')} Not needed</button></div></details>`;
+    const acts = `<div class="nc-acts">${pendR(q).length ? '' : `<button class="btn ghost sm" data-later="${q.id}" title="Set it aside: it waits under Held for you, in Running">${ic('later')}<span class="tl">Set aside</span></button>`}${more}</div>`;
+    return `<article class="nc${k === 'fact' ? ' short' : ''}${S.hl === q.id ? ' hl' : ''}" id="q-${q.id}" data-q="${q.id}" data-kind="${k}">
+      <div class="nc-h"><div class="q"><div class="tag">${ASK[k]}</div><h3>${esc(q.prompt)}</h3>${lead}</div>${acts}</div>
+      ${q.card ? nyBody(q, k) : evPics(q)}
+      <div class="ans">${opts}<textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea></div>
+      <p class="nsv" data-nsv="${q.id}" aria-live="polite">${saveLine(q)}</p>
+      ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}
+    </article>`;
+  }
+  function nyView() {
+    if (!DOC) loadDoc(D.version).then(h => { if (DOC) return; DOC = document.createElement('div'); DOC.innerHTML = h; if (S.view === 'ny') draw(true); });
+    const list = D.questions.filter(asks).sort((a, b) => (a.n || 0) - (b.n || 0)), plain = nyPlain();
+    const head = `<div class="nyhead"><p class="order">${plain ? 'Oldest first.' : 'Oldest first; questions about the same work sit together.'}</p><label class="nyset small" title="Group the questions by the work they are about, or one list"><input type="checkbox" data-nyplain${plain ? ' checked' : ''}> Plain list</label></div>`;
+    if (!list.length) return `<div class="ny">${head}<p class="mut">Nothing waits on you.</p></div>`;
+    if (plain) return `<div class="ny">${head}${list.map(nyCard).join('')}</div>`;
+    const groups = new Map();  // the list is oldest first, so each group sits where its oldest question does
+    for (const q of list) { const w = workOf(q); if (!groups.has(w)) groups.set(w, []); groups.get(w).push(q); }
+    return `<div class="ny">${head}${[...groups].map(([w, qs]) => `<h2 class="grp">${esc(w)}</h2>${qs.map(nyCard).join('')}`).join('')}</div>`;
+  }
+  // Running's log: held work, questions decided without him, and the ones he set aside, each with its one step-in button.
+  // Running draws the box; this fills it, since the drafts and Send are this tab's (a step-in is a reply that goes with Send)
+  const hm = ts => { const t = new Date(ts || NaN); return isNaN(t) ? '' : t.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false}); };
+  P.nyLog = async (el, c) => {
+    await load(c);
+    const step = (q, label) => { const said = (draft(q.id).reply || '').trim() === label;
+      return said ? `<span class="saved">${ic('tick')} ${esc(label)} · goes with Send</span> <button class="lk small" data-nystep="${q.id}" data-said="1">Undo</button>`
+        : `<button class="btn" data-nystep="${q.id}" data-label="${esc(label)}">${esc(label)}</button>`; };
+    const line = (q, h, o) => `<div class="ln"><span class="t">${esc(hm(q.ts))}</span><span>${o.quote ? `<blockquote>Not sent to you, because you said: “${esc(o.quote)}”</blockquote>` : ''}<b>${esc(o.title || q.prompt)}</b>${o.text ? ' ' + esc(o.text) : ''}<div class="go">${h}</div></span></div>`;
+    const held = D.questions.filter(q => q.held && !q.closed), dec = D.questions.filter(q => q.decided && !q.closed), aside = D.questions.filter(q => q.later && !q.closed);
+    const box = (h4, rows) => rows.length ? `<div class="runlog"><h4>${h4}</h4>${rows.join('')}</div>` : '';
+    el.innerHTML = box('Would not reach you yet', held.map(q => line(q, step(q, q.held.step || 'Show it to me now'), q.held)))
+      + box('Decided without you', dec.map(q => line(q, step(q, q.decided.step || 'Step in'), q.decided)))
+      + box('Held for you', aside.map(q => line(q, `<button class="btn" data-nyback="${q.id}">Bring back</button>`, {title: q.prompt, text: 'Set aside by you.'})));
+    el.onclick = async e => {
+      const b = e.target.closest('[data-nystep],[data-nyback]'); if (!b) return;
+      const q = qOf(b.dataset.nystep || b.dataset.nyback);
+      if (b.dataset.nyback) { await later(q, false); }
+      else if (b.dataset.said) setDraft(q.id, {reply: null, replyOpen: null});
+      else { setDraft(q.id, {reply: b.dataset.label}); c.toast(`${b.dataset.label} · goes with your next Send`); }
+      if (c.refreshTop) c.refreshTop(); P.nyLog(el, c);
+    };
+  };
 
   /* ---------- the document ---------- */
   // Markdown the agent left unrendered: links become links, pictures the page has become pictures (#02)
@@ -1228,7 +1390,7 @@
   }
   const litFig = a => { const el = root.querySelector(`[data-anchor-id="${CSS.escape(a)}"]:not(.qcard)`); if (el) { el.scrollIntoView({block: 'center'}); el.classList.add('qlit'); setTimeout(() => el.classList.remove('qlit'), 2500); } };
   async function goAB(a) {
-    openFor(a); S.view = 'doc'; ctx.prefs.set('q:view', 'doc');
+    openFor(a); S.view = 'doc'; ctx.prefs.set('q:vw', 'doc');
     if (host) { drawHost(); S.goFig = a; return ctx.go('questions'); }
     await draw(true); if (openFor(a)) await draw(true);
     litFig(a);
@@ -1244,7 +1406,7 @@
     const cnt = k => D.questions.filter(FILTERS[k]).length + (k === 'arch' ? closedNotes().length : 0), lv = S.view === 'list';
     const decided = D.questions.filter(q => !isWaiting(q) && !q.later).length, all = D.questions.length;
     const chips = [['need', `Waiting ${waitingCount()}`], ['later', `<span class="hide-ph">Answer later</span><span class="ph-only">Later</span> ${cnt('later')}`], ['ready', `To send ${cnt('ready')}`], ['wait', `Sent ${cnt('wait')}`], ['arch', `Closed ${cnt('arch')}`]];
-    const vsw = `<span class="qseg" role="group" aria-label="View">${[['doc', 'doc', 'Document', 'The review document, each card at its evidence'], ['list', 'list', 'Cards only', 'Only the cards, open; each folds once answered']].map(([v, k, t, tip]) => `<button data-view="${v}" aria-pressed="${S.view === v}" title="${tip}">${ic(k)}<span class="hide-ph">${t}</span></button>`).join('')}</span>`;
+    const vsw = `<span class="qseg" role="group" aria-label="View">${[['ny', 'q', 'Needs you', 'Only what waits on you, one card per question'], ['doc', 'doc', 'Document', 'The review document, each card at its evidence'], ['list', 'list', 'Cards only', 'Only the cards, open; each folds once answered']].map(([v, k, t, tip]) => `<button data-view="${v}" aria-pressed="${S.view === v}" title="${tip}">${ic(k)}<span class="hide-ph">${t}</span></button>`).join('')}</span>`;
     const n = sendCount(), g = gen().trim();
     return `<div class="qbar">${vsw}<span class="qchips">${chips.map(([k, t]) => `<button class="chipb" data-filter="${k}" aria-pressed="${lv && S.filter === k}"${lv ? '' : ' title="Show these in Cards only"'}>${t}</button>`).join('')}<button class="chipb" data-done title="Your answers from earlier versions, in History">Done ${Number(D.done || 0).toLocaleString()} ›</button></span>
       <span class="prog" title="${decided} of ${all} questions decided">${decided} of ${all}<span class="hide-ph"> decided</span><i><b style="width:${all ? Math.round(decided / all * 100) : 0}%"></b></i></span>
@@ -1279,8 +1441,8 @@
       if (pd) it.push(['Answers', `${qn(q)} → ${pendW(q, pd)}`, 'qp:' + q.id, '', false, q.id]);
       for (const [r, j] of pendR(q)) it.push(['Replies to the agent', `On Q ${esc(q.n)}: “${esc(cut(r.text, 120))}”`, `qr${j}:${q.id}`, '', false, q.id]);
       if (q.closed) { if (d.close) it.push(['Answers', `${qn(q)} → <b>Closed: no answer needed</b>`, 'c:' + q.id, 'close:' + q.id]); continue; }
-      if (d.pick) it.push(['Answers', `${qn(q)} → <b>${esc(q.pre ? d.pl || 'your choice' : optLabel(q, d.pick))}</b>${w ? ` + “${esc(cut(w, 80))}”` : ''}`, 'q:' + q.id, 'ans:' + q.id]);
-      else if (w) it.push(['Answers', `${qn(q)} → in words: “${esc(cut(w, 120))}”`, 'q:' + q.id, 'ans:' + q.id]);
+      if (d.pick) it.push(['Answers', `${qn(q)} → <b>${esc(q.pre ? d.pl || 'your choice' : optLabel(q, d.pick))}</b>${w ? ` + “${esc(w)}”` : ''}`, 'q:' + q.id, 'ans:' + q.id]);  // his words whole: he sees every answer as it goes (r16)
+      else if (w) it.push(['Answers', `${qn(q)} → in words: “${esc(w)}”`, 'q:' + q.id, 'ans:' + q.id]);
       if (isClosing(q)) it.push(['Answers', `${qn(q)} → <b>Closed: no answer needed</b>`, 'c:' + q.id, 'close:' + q.id]);
     }
     for (const q of qs) if (!q.closed && hasReply(q)) it.push(['Replies to the agent', `On ${q.pre ? qn(q) : 'Q ' + esc(q.n)}: “${esc(cut(draft(q.id).reply, 120))}”`, 'r:' + q.id, 'reply:' + q.id]);
@@ -1403,7 +1565,7 @@
     // a late redraw (its document or Reference arriving) keeps the answer or reply he is in, as C left it (r12 audit10 frame 3)
     // and the note composer he types in, as an earlier note's Save lands (the kit's hold; a draw a later one replaced passes it on)
     const keep = (!typingIn() && NK.hold(root)) || S.keep, k = typingIn() || HELD; HELD = null; S.keep = keep;
-    const html = S.view === 'list' ? listView() : null;
+    const html = S.view === 'list' ? listView() : S.view === 'ny' ? nyView() : null;
     if (html != null) {
       root.innerHTML = bar() + html; typeOn(k);
       // Cards only: a card's evidence takes notes as the document does; the new one opens under its line in that card (audit5 #03)
@@ -1591,7 +1753,7 @@
   }
   async function jumpTo(id, view, at) {
     const q = qOf(id); if (!q) return;
-    if (view && S.view !== view) { S.vy[S.view] = scrollY; S.view = view; ctx.prefs.set('q:view', view); }
+    if (view && S.view !== view) { S.vy[S.view] = scrollY; S.view = view; ctx.prefs.set('q:vw', view); }
     reveal(q);
     await draw(true);
     const el = document.getElementById('q-' + id); if (!el) return;
@@ -1600,7 +1762,7 @@
     for (const x of [el, ev]) if (x) { x.classList.add('qlit'); setTimeout(() => x.classList.remove('qlit'), 2500); }
   }
   function switchView(v) {
-    S.vy[S.view] = scrollY; S.view = v; ctx.prefs.set('q:view', v);
+    S.vy[S.view] = scrollY; S.view = v; ctx.prefs.set('q:vw', v);
     return draw().then(ok => ok !== false && scrollTo(0, S.vy[v] || 0));  // each view keeps its own place (#22); a superseded draw leaves it to the later one
   }
 
@@ -1789,13 +1951,13 @@
     const all = {};
     for (const [id, d] of Object.entries(keep)) { const r = Object.assign({}, d); for (const k of ['pick', 'words', 'reply', 'replyOpen', 'close']) delete r[k]; if (Object.keys(r).length) all[id] = r; }
     const tn = typingNote(); if (tn) { S.note = null; ctx.prefs.set('q:newnote', null); }
-    ctx.prefs.set('q:drafts', all); ctx.prefs.set('q:general', ''); ctx.prefs.set('draft:qab', {}); S.armed = false; S.sendKey = false;
+    ctx.prefs.set('q:drafts', all); syncSoon(); ctx.prefs.set('q:general', ''); ctx.prefs.set('draft:qab', {}); S.armed = false; S.sendKey = false;
     const undos = (await Promise.all(q.map(x => x.remove && x.remove()))).filter(Boolean);  // each tab takes its own back out; a sent note's edit or reply stays (the server keeps it)
     // kept until Undo is gone: Undo puts back the very notes (a re-opened one is the kit's queue row, removed above)
     const backs = []; for (const n of notes) if (NK.rowRm(n)) backs.push(await delNote(n.id, true));  // only the ones Send could Remove: the server keeps the rest
     await refresh();
     ctx.toast(`Discarded ${pl(total, 'draft', 'drafts')}`, {going: true, undo: async () => {
-      ctx.prefs.set('q:drafts', keep); ctx.prefs.set('q:general', g); ctx.prefs.set('draft:qab', ab);
+      ctx.prefs.set('q:drafts', keep); syncSoon(); ctx.prefs.set('q:general', g); ctx.prefs.set('draft:qab', ab);
       if (tn) { S.note = tn; ctx.prefs.set('q:newnote', tn); }
       await Promise.all(undos.map(u => u()));
       for (const b of backs.reverse()) if (b) await b();  // last out, first back: each returns to its own place
@@ -1839,18 +2001,18 @@
     if (nn) S.note = nn;
     // one typed in a card's evidence in Cards only: the filter that lists the card, the card open (audit8 #02)
     const nq = nn && nn.inq && qOf(nn.inq);
-    if (nq) { S.view = 'list'; ctx.prefs.set('q:view', 'list'); reveal(nq); }
+    if (nq) { S.view = 'list'; ctx.prefs.set('q:vw', 'list'); reveal(nq); }
     if (k.startsWith('n:') || nn) {
       // a note in a folded section (or in Earlier updates): open it first, so the note is on screen (audit5 #04)
       const n = nn || on, at = n && DOC && DOC.querySelector(`[data-anchor-id="${CSS.escape(n.anchor)}"]`);
       const sec = at && topSecs(DOC).find(s => s.contains(at));
       if (sec && !secOpen(sec)) { const o = 'd:' + sec.dataset.anchorId; S.open.has(o) ? S.open.delete(o) : S.open.add(o); }
       if (at && at.closest('details.aa-earlier')) S.open.add('earlier');
-      if (host && !(nn && nn.inq)) { S.view = 'doc'; ctx.prefs.set('q:view', 'doc'); }  // a note lives in the document
+      if (host && !(nn && nn.inq)) { S.view = 'doc'; ctx.prefs.set('q:vw', 'doc'); }  // a note lives in the document
     }
     if (host) {  // opened over another tab: Questions opens at the item
       drawHost(); S.goAt = at; S.goNew = !!nn;
-      if (k === 'need') { S.filter = 'need'; S.view = 'list'; ctx.prefs.set('q:view', 'list'); }
+      if (k === 'need') { S.filter = 'need'; S.view = 'list'; ctx.prefs.set('q:vw', 'list'); }
       return ctx.go('questions', k === 'need' || nn ? undefined : (k[0] === 'q' ? 'q-' : 'n-') + k.slice(2));
     }
     if (nn) return (nn.inq || S.view === 'doc' ? draw(true) : switchView('doc')).then(goNew);
@@ -2019,7 +2181,7 @@
     const n = D.notes.find(x => x.id === id); if (!n || !n.ra) return;
     S.zoom = null; S.spot = null; S.move = null;  // a picture viewer closes first, so the destination is in sight (r12 audit17 reference 3)
     if (n.rv && n.rv !== D.version) return NK.goRes(ctx, n);
-    if (S.view !== 'doc') { S.view = 'doc'; ctx.prefs.set('q:view', 'doc'); }
+    if (S.view !== 'doc') { S.view = 'doc'; ctx.prefs.set('q:vw', 'doc'); }
     openFor(n.ra); await draw(true);
     const el = root.querySelector(`[data-anchor-id="${CSS.escape(n.ra)}"]:not(.qcard)`);
     if (el) { el.scrollIntoView({block: 'center', behavior: 'smooth'}); el.classList.add('qlit'); setTimeout(() => el.classList.remove('qlit'), 2500); }
@@ -2127,6 +2289,7 @@
   }
   function onChange(e) {
     const t = e.target, ds = t.dataset;
+    if (t.hasAttribute('data-nyplain')) { ctx.prefs.set('q:nyplain', t.checked); return draw(true); }  // grouped by work, or the plain list (his #177)
     if (ds.words && isDraft(qOf(ds.words)) && S.view === 'doc') return draw(true);  // a typed answer folds its card when the box is left
     if (t.hasAttribute('data-secjump') && t.value) {
       const el = DOC && DOC.querySelector(`[data-anchor-id="${CSS.escape(t.value)}"]`), sec = el && (el.closest('section.qsec'));
@@ -2173,7 +2336,7 @@
       ctx = c; root = el; S.move = null;  // leaving the tab and coming back cancels Move (r12 audit17 reference 4)
       // listening before the reads: Send can open here while they finish, and its Go to it works on the first click (r12 fix14 questions 2)
       el.onclick = onClick; el.oninput = onInput; el.onchange = onChange; el.onmouseover = onHover;
-      S.view = S.view || ctx.prefs.get('q:view', 'doc');
+      S.view = S.view || ctx.prefs.get('q:vw', 'ny');  // r16: Needs you first (a new key: an older Document or Cards only choice does not hide it)
       el.innerHTML = '<p class="mut">Loading the questions…</p>';
       const fresh = stale; stale = false;
       D = sim(await track('questions', c.data('questions', fresh))); pruneQ();
@@ -2186,7 +2349,9 @@
       const q0 = anchor && anchor.startsWith('q-') && qOf(anchor.slice(2));
       if (q0) reveal(q0);
       el.onclick = onClick; el.oninput = onInput; el.onchange = onChange; el.onmouseover = onHover; evLit = '';
+      const pull = syncPull();  // answers saved from another device or tab: drawn when they are in
       await draw();
+      if (await pull) { await draw(true); ctx.refreshChips(); updateBar(); }
       // Go to it from another tab: its folded section is known only once the document is drawn (audit6 frame #02)
       if (q0 && S.view === 'doc') { const was = [...S.open].join(); reveal(q0); if ([...S.open].join() !== was) await draw(true); }
       if (S.goFig) { const a = S.goFig; S.goFig = null; if (openFor(a)) await draw(true); setTimeout(() => litFig(a), 80); }

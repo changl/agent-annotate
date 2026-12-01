@@ -99,7 +99,8 @@
           : `<button class="ib" data-ask="${esc(j.path)}" title="Rerun ${esc(j.name)}" aria-label="Rerun ${esc(j.name)}">${ic('rerun')}</button>`}</div>`; };
     const prs = Array.isArray(d.prs) ? d.prs : [], po = S.open.has('prs'), opn = prs.filter(p => p.state === 'open').length;
     // the task board count and the worker status, moved here from the top bar (r15, his #172): the frame draws and repaints them
-    return `<div class="rn-top" id="p-runtop">${P.runTop ? P.runTop() : ''}</div>${waits}
+    // r16: held work, questions decided without him and his set-aside ones, as log lines with one step-in button (questions.js fills it)
+    return `<div class="rn-top" id="p-runtop">${P.runTop ? P.runTop() : ''}</div>${waits}<div class="rn-nylog" data-nylog></div>
       <section class="rsec" id="workers"><h2 class="ph">Workers <span class="cnt">${ws.length}</span> <span class="small mut nb">live on the three Macs</span></h2>${W.error ? `<p class="mut">Orca could not be read just now.</p>` : wsec}</section>
       <div class="rgrid"><section class="rsec" id="tasks">${d.board && d.board.error
           // an unread board has no count: never show zero for it (audit11 running 2)
@@ -397,6 +398,7 @@
       const l = [...new Set([...EL.querySelectorAll('[data-task]')].filter(x => !x.closest('.tpanel')).map(x => x.dataset.task).filter(x => x && ((D.board || {}).beads || {})[x]))];
       if (l.includes(S.task) && l.join() !== S.list.join()) { S.list = l; EL.innerHTML = running(); }
     }
+    const lg = EL.querySelector('[data-nylog]'); if (lg && P.nyLog) P.nyLog(lg, CTX).catch(() => {});
     scrollTo(0, y);
     const ps2 = EL.querySelector('.tpanel .tpscroll'); if (ps2) ps2.scrollTop = py;
   }
@@ -494,7 +496,8 @@
     if (was) for (const [k, sig] of was) { const m = /^tst:(.+)$/.exec(k), s = m && /: set to (.+)$/.exec(sig || ''); if (s) sent[m[1]] = s[1]; }  // the row's say, as listed
     for (const id of Object.keys(t)) if (done('tst:' + id) || t[id] === (sent[id] || (B[id] || {}).st)) delete t[id];
     ctx.prefs.set('tstsent', sent); ctx.prefs.set('tst', t); ctx.prefs.keys(/^tcm:/).forEach(k => { if (done(k)) ctx.prefs.set(k, ''); }); redraw(); }});
-  P.tab({key: 'running', chip: async ctx => urgent(own(await ctx.data('running'))), render: (el, ctx, a) => render(el, ctx, a, 'running')});
+  // no count on the Running tab (r15 Needs you): the workers and the board are the agents' state, shown inside it
+  P.tab({key: 'running', render: (el, ctx, a) => render(el, ctx, a, 'running')});
   P.tab({key: 'analytics', render: (el, ctx, a) => render(el, ctx, a, 'analytics')});
   P._running = {urgent, mine, wnm, mdl, isoWk, lchart, cols};  // for tests
 })();

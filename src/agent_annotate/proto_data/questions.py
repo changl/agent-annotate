@@ -208,7 +208,9 @@ def waiting(page_dir: Path) -> int:
     v = store.read_meta(page_dir).get("current")
     # his answer pending in the store (a failed round wrote it) is answered, as Questions' groups count it (r12 audit37 questions 5)
     pend = lambda c: (d := _decision(c.get("decision"))) and d.get("round_pending") and d["mine"]
-    return sum(1 for c in _all(page_dir) if _asked(c, v) and not any(_flags(c).values()) and not pend(c))
+    # held or decided without him: a Running line, not a question waiting on him (r16)
+    aside = lambda c: any(c["decision_request"].get(k) for k in ("held", "decided"))
+    return sum(1 for c in _all(page_dir) if _asked(c, v) and not any(_flags(c).values()) and not pend(c) and not aside(c))
 
 
 STOP = set("the a an to of and or for on in is be it this that with as at by from what who how should do does run".split())
@@ -349,6 +351,9 @@ def build(page_dir: Path) -> dict:
             "evidence": ev, "later": f["later"], "decision": d, "replies": replies,
             "sent": sent, "read": sent and c.get("status") in ("addressed_by_agent", "resolved_in_version"),
             "bead": bead,
+            # r16 Needs you: the kind of ask, the work it belongs to, the card's own facts, and the Running line when it is
+            # held (failed a check) or decided without him (his rules settle it); all optional, as the agent posts them
+            **{k: dr[k] for k in ("kind", "work", "card", "held", "decided") if dr.get(k)}, "ts": c.get("created_at"),
             # his own earlier picks on this card, a sent answer he changed (decision_history), first
             "earlier": [{"v": c.get("version"), "t": str(h.get("ts") or "")[:10], "q": _mask(dr.get("prompt", "")),
                          "a": _mask((h.get("text") or "").split("\n\n")[0]), "own": True}
