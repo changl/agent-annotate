@@ -71,8 +71,9 @@ def waiting_count(directory: Path) -> int:
     from agent_annotate.submitted import copy_view, store_view
     if isinstance(store, dict):
         # store_view deep-copies every item; FLD's 10,000 settled ones took 2 s at load 175.
-        store = {**store, **{area: _only(store[area], _may_wait, lambda c: c)
-                             for area in ("anchors", "archived") if area in store}}
+        # Only a snapshot can move an archived item into the counted anchors.
+        keep = {"anchors": _may_wait, "archived": lambda c: isinstance(c, dict) and "agent_snapshot" in c}
+        store = {**store, **{area: _only(store[area], keep[area], lambda c: c) for area in keep if area in store}}
     store = store_view(store)
     count = 0
     for comments in (store.get("anchors") or {}).values():

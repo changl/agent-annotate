@@ -663,6 +663,11 @@ def test_session_start_count_skips_settled_items_with_the_same_result(tmp_path, 
         _q("lib-revision", "copy:hero", "v3", "Revision?", 96, category="library",
            target={"copy_revision": "r1"}),
     ]
+    data["archived"]["d:w5qi"] = [
+        _q("bad-status", "d:w5qi", "v3", "Malformed?", 98, status=[]),  # never counted, never read
+        {**_q("archive-snap", "d:w5qi", "v3", "Archived draft?", 99, status="archived"),
+         "agent_snapshot": _q("archive-snap", "d:w5qi", "v3", "Archived draft?", 99)},
+    ]
     root = _page(tmp_path / "p", data)
     save_copy(root, {"blocks": [{"id": "hero", "title": "Hero", "current": "r1", "status": "needs_you",
         "revisions": [{"id": "r1", "created_at": "2026-10-02T00:00:00Z", "author": {"id": "agent:builder"},
@@ -671,17 +676,18 @@ def test_session_start_count_skips_settled_items_with_the_same_result(tmp_path, 
     assert {"snap-old", "discard-old", "settled"} <= _ids(_cold_data(root)) - _ids(_raw(root))
 
     fast = session_start.waiting_count(root)
-    monkeypatch.setattr(session_start, "_may_wait", lambda c: True)  # reference: the view of everything
+    from agent_annotate.hooks import check_comment_bus
+    monkeypatch.setattr(check_comment_bus, "_only", lambda groups, keep, slim: groups)  # reference: the view of everything
     reference = session_start.waiting_count(root)
     monkeypatch.undo()
 
     seen = []
     real_view = submitted.comment_view
     monkeypatch.setattr(submitted, "comment_view", lambda c: seen.append(c["id"]) or real_view(c))
-    # now, open-old, mixed-open, snap-old, discard-old, aside-old, agent-last, lib-open and the copy block.
-    assert session_start.waiting_count(root) == fast == reference == 9
-    assert {"snap-old", "discard-old", "agent-last"} <= set(seen)
-    assert not {"settled", "gone", "old-q-1", "peer"} & set(seen)
+    # now, open-old, mixed-open, snap-old, discard-old, aside-old, agent-last, lib-open, archive-snap, the copy block.
+    assert session_start.waiting_count(root) == fast == reference == 10
+    assert {"snap-old", "discard-old", "agent-last", "archive-snap"} <= set(seen)
+    assert not {"settled", "gone", "old-q-1", "peer", "bad-status"} & set(seen)
 
 
 def test_review_9_a_deleted_cold_item_frees_its_id(tmp_path, sandbox):
