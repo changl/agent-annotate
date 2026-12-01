@@ -84,10 +84,13 @@ export function newFailures(lists: Record<string, { id: string; canceled?: boole
     const ids = (lists[schedule] ?? []).filter((r) => !r.canceled).map((r) => r.id);
     const known = failed?.[schedule];
     if (Array.isArray(known)) out.push(...ids.filter((id) => !known.includes(id)).map((id) => ({ schedule, id })));
-    next[schedule] = ids;
+    // keep earlier ids too, so one that drops out of a shorter list and comes back is not mailed again
+    next[schedule] = [...new Set([...ids, ...(Array.isArray(known) ? known : [])])].slice(0, 2 * FAILED_WINDOW);
   }
   return { out, failed: next };
 }
+// shortcut: 20 newest failed roots per check (cancels count too); over 20 new ones in 10 min would drop the oldest.
+// Our schedules run at most daily; page the list if one ever runs often.
 export const FAILED_WINDOW = 20;
 
 export function failureMail(lines: { schedule: string; line: string; url: string }[], backlog: { subject: string; body: string } | null) {
@@ -103,7 +106,7 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
   const call = async (path: string, body?: unknown) => {
     const r = await fetch(base + path, { method: body === undefined ? "GET" : "POST",
       headers: { Authorization: `Bearer ${process.env.WM_TOKEN}`, "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body) });
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
     if (!r.ok) throw new Error(`${path.split("?")[0]}: HTTP ${r.status}`);
     const text = await r.text();
     try { return JSON.parse(text); } catch { return text; }
@@ -170,7 +173,8 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
     try {
       message_id = await send(mail);
     } catch (e) {
-      // retry the mail next check
+      // retry the mail next check. A dropped connection after AgentMail accepted it mails twice: chosen over losing an
+      // alert (the send API has no idempotency key).
       await save({ ...next, mailed: state.mailed ?? [], mail_at: state.mail_at, failed: state.failed ?? fails.failed });
       throw e;
     }

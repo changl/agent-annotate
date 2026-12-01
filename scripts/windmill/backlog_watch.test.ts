@@ -102,6 +102,9 @@ test("mails each new failed root run of our schedules once, skipping cancels, ot
   expect(legacy.out).toEqual([]);
   expect(newFailures({ ...weekly, "f/ops/offmac_backup_weekly": [{ id: "w2" }, { id: "w1" }] }, legacy.failed).out)
     .toEqual([{ schedule: "f/ops/offmac_backup_weekly", id: "w2" }]);
+  // a shorter list (one id gone) then the full list again: nothing is mailed twice
+  const shrunk = newFailures({ "u/chang/mac_daily_update": [{ id: "r4" }] }, later.failed);
+  expect(newFailures({ "u/chang/mac_daily_update": [{ id: "r4" }, { id: "r3" }, { id: "r2" }] }, shrunk.failed).out).toEqual([]);
 });
 
 test("a failure mail leads with the error's first line and carries any backlog mail", () => {
