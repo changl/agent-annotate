@@ -483,6 +483,38 @@ def test_a_killed_hook_moves_no_cursor_and_the_next_prompt_delivers(tmp_path):
     assert out.count("1 reviewer event(s)") == 2 and "undecided: 1 of 2 cards" in out, out
 
 
+def test_a_round_sent_while_the_hook_waits_on_cards_is_announced_next(tmp_path):
+    import time
+
+    bus_root, state, bus = _estate(tmp_path, owner="sess-A")
+    comments, real = _fifo_store(state)
+    env = dict(os.environ, ANNOTATE_BUS_ROOT=str(bus_root), ANNOTATE_STATE_DIR=str(state))
+    env.pop("ANNOTATE_STATE_ROOT", None)
+    proc = subprocess.Popen([sys.executable, "-m", "agent_annotate.hooks.check_comment_bus"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    proc.stdin.write(json.dumps({"session_id": "sess-A"}))
+    proc.stdin.close()
+    deadline = time.monotonic() + 20
+    writer = None
+    while writer is None and proc.poll() is None and time.monotonic() < deadline:
+        try:
+            writer = os.open(comments, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            time.sleep(0.01)
+    assert writer is not None, "the hook never reached the slow store"
+    with bus.open("a") as fh:  # the reviewer sends while the hook reads cards
+        fh.write(json.dumps({"ts": "2026-09-17T11:00:00Z", "event": "session_push", "slug": "demo",
+                             "comment_ids": ["bbbbbbbbbbbb"], "comment_id": "bbbbbbbbbbbb",
+                             "anchor_id": "s:b", "author": "r@x"}) + "\n")
+    os.close(writer)
+    proc.wait(timeout=20)
+    out = proc.stdout.read()
+    proc.stdout.close()
+    assert "1 reviewer event(s)" in out, out
+    os.replace(real, comments)
+    assert "1 reviewer event(s)" in _run(bus_root, state, "sess-A")
+
+
 def test_dry_run_preserves_the_entire_fixture_estate(tmp_path):
     bus_root, state, _ = _estate(tmp_path, owner="sess-owner")
     before = {str(path.relative_to(tmp_path)): path.read_bytes()

@@ -363,6 +363,8 @@ def _cards_in_budget(slug_dir: str) -> dict:
             if not chunk:
                 break
             chunks.append(chunk)
+    except (OSError, ValueError):
+        return {}  # e.g. an fd past select's limit
     finally:
         os.close(read)
         _stop_child()
@@ -413,9 +415,8 @@ def _load_cards(slug_dir: str) -> dict:
             cards[c.get("id")] = {
                 "anchor_id": c.get("anchor_id"),
                 "verdict": (decision or {}).get("verdict"),
-                "text": (decision or {}).get("text") or "",
                 "pending": bool((decision or {}).get("round_pending")),
-                "fixed": c.get("fixed"),
+                "fixed": bool(c.get("fixed")),  # only its truth is read; the proof stays out of the pipe
                 "answer_later": is_set_aside(c),
             }
     return cards
@@ -444,16 +445,21 @@ def _is_reviewer_event(ev: dict) -> bool:
     return not author.startswith("agent:")
 
 
-def _bus_append(bus_path: str, slug: str, event: dict) -> None:
+def _bus_append(bus_path: str, slug: str, event: dict) -> tuple | None:
+    """Append one line; return (start, end) of where it landed, or None."""
     if DRY_RUN:
-        return
+        return None
     payload = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "slug": slug}
     payload.update(event)
+    data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     try:
-        with open(bus_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        with open(bus_path, "ab") as fh:
+            fh.write(data)
+            fh.flush()
+            end = fh.tell()  # after the O_APPEND write: where our line ends, whatever others appended
     except OSError:
-        pass
+        return None
+    return end - len(data), end
 
 
 def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
@@ -619,7 +625,7 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                     lines.append(f"[annotate] {page_name(record)}: {exc}")
                 lines.append(_slug_line(project, slug, len(events), events,
                                         cards, round_submitted, page_name(record)))
-                _bus_append(bus_path, slug, {
+                landed = _bus_append(bus_path, slug, {
                     "event": "notice_emitted",
                     "session_id": session_id,
                     "slug": slug,
@@ -627,10 +633,8 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                     "offset_from": start,
                     "offset_to": size,
                 })
-                try:
-                    size = os.stat(bus_path).st_size
-                except OSError:
-                    pass
+                if landed and landed[0] == size:
+                    size = landed[1]  # skip our own line, never a reviewer line that came in meanwhile
 
             if cursors is None:
                 _write_offset(hook_offset_file, size)
