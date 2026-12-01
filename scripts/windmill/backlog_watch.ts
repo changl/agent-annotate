@@ -89,8 +89,8 @@ export function newFailures(lists: Record<string, { id: string; canceled?: boole
   }
   return { out, failed: next };
 }
-// shortcut: 20 newest failed roots per check (cancels count too); over 20 new ones in 10 min would drop the oldest.
-// Our schedules run at most daily; page the list if one ever runs often.
+// shortcut: 20 newest failed roots per schedule per check, canceled ones taking slots too; over 20 new ones between two
+// successful checks would drop the oldest. Our schedules run at most daily; page the list if one ever runs often.
 export const FAILED_WINDOW = 20;
 
 export function failureMail(lines: { schedule: string; line: string; url: string }[], backlog: { subject: string; body: string } | null) {
@@ -167,7 +167,7 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
   // shortcut: a save that applies but loses its reply, or a failed rollback below, drops that one mail; and two runs at
   // once could mail twice. Only the 10-min schedule runs it (manual runs are test_mail or dry_run, which save nothing);
   // add a pending-mail queue if alerts are ever found missing.
-  await save(next); // before the mail: if saving fails, no mail goes out, so a sent mail is never repeated
+  await save(next); // before the mail: if saving fails, no mail goes out (a failed send is retried, see below)
   let message_id: string | null = null;
   if (mail) {
     try {
