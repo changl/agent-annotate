@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.38.0
 
 - Send reads projects.toml once, not once per item (agent-annotate-0xod). Each reviewer-alias check parsed the file again, about 1,860 times per Send on FLD. The parse is now kept until the file changes. On a copy of FLD, `api/push-session` drops from 423 to 169 ms server CPU.
 - Settled feedback leaves comments.json in batches of 200 items at most (agent-annotate-0xod). The batch was a tenth of the cold part, so it grew with history: FLD kept 720 settled items (1.2 MB) in every read and write. The next publish moves them out (FLD copy: 1,871 → 1,143 items, 6.3 → 5.2 MB). On a copy of FLD with both changes, at load 14–20: Send 2.42 → 1.86 s, server CPU 1.90 → 1.37 s; reload 2.40 → 1.77 s.
