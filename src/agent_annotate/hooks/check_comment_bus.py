@@ -10,6 +10,7 @@ the installed release (version_guard; module invocation only).
 ANNOTATE_HOOK_DRY_RUN=1 writes nothing; ANNOTATE_HOOK_ALL=1 is diagnostic only.
 """
 
+import fcntl
 import json
 import os
 import select
@@ -54,7 +55,12 @@ LOG_FILE = os.path.join(STATE, "logs", "check-comment-bus.log")
 
 DRY_RUN = os.environ.get("ANNOTATE_HOOK_DRY_RUN") == "1"
 
-STALE_LOCK_SECONDS = 60
+# Card details (verdicts, undecided counts) must be ready this many seconds after
+# the hook starts, or the notice goes out without them: a loaded Mac (load 250)
+# took FLD's 22 MB store past the 5 s kill, and a killed hook says nothing.
+DETAIL_BUDGET = 2.0
+_STARTED = time.monotonic()
+_deadline = None  # set by main(): in-process callers of _scan get no budget
 # The notice is prepended to a prompt, so it is charged to every turn. A page
 # with twenty verdicts must not spend two kilobytes of context saying so; the
 # ids are there to be acted on, and `inbox --unread` has the rest.
@@ -83,7 +89,8 @@ BOOKKEEPING_EVENTS = {
     "round_discarded",
 }
 
-_lock_dir = None
+_lock_fd = None
+_child = None  # the card reader's pid while it runs
 
 
 def _quiet_exit(code=0):
@@ -91,14 +98,30 @@ def _quiet_exit(code=0):
 
 
 def _release_lock():
-    if _lock_dir:
+    global _lock_fd
+    if _lock_fd is not None:
         try:
-            os.rmdir(_lock_dir)
+            os.close(_lock_fd)  # the flock goes with it; the OS also drops it if we are killed
         except OSError:
             pass
+        _lock_fd = None
+
+
+def _stop_child():
+    """Kill the card reader and reap it if it is already gone; never wait: a read
+    stuck in the kernel (a stalled mount) outlives SIGKILL for a while."""
+    global _child
+    if _child is not None:
+        try:
+            os.kill(_child, signal.SIGKILL)
+            os.waitpid(_child, os.WNOHANG)
+        except OSError:
+            pass
+        _child = None
 
 
 def _on_signal(signum, frame):
+    _stop_child()
     _release_lock()
     os._exit(0)
 
@@ -246,6 +269,114 @@ def _load_registry() -> dict:
     return out
 
 
+# Bulk no card field is computed from: store_view deep-copies every item it is given.
+_UNREAD_KEYS = ("text", "carry_history", "replies", "response_text", "reopened")
+_REQUEST = {"slim": True}  # stands in for a decision_request: only "is a non-empty dict" is read
+
+
+_SETTLED = ("archived", "resolved_in_version")
+
+
+def _may_be_card(c) -> bool:
+    """False when comment_view's copy cannot be a live card: it never adds a
+    decision_request, and only undoes a settled status for an unsent draft
+    (pending decision, reopen) or an agent's fix over a snapshot."""
+    if not isinstance(c, dict):
+        return False
+    if "agent_snapshot" in c:
+        view = c["agent_snapshot"]
+        return (isinstance(view, dict) and isinstance(view.get("decision_request"), dict)
+                and not (view.get("status") in _SETTLED and c.get("status") in _SETTLED))
+    decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+    return (isinstance(c.get("decision_request"), dict)
+            and not (c.get("status") in _SETTLED and not c.get("round_pending")
+                     and not decision.get("round_pending") and not decision.get("discarded")))
+
+
+def _slim(c: dict) -> dict:
+    c = {k: v for k, v in c.items() if k not in _UNREAD_KEYS}
+    if isinstance(c.get("decision_request"), dict):
+        c["decision_request"] = _REQUEST
+    if isinstance(c.get("agent_snapshot"), dict):
+        c["agent_snapshot"] = _slim(c["agent_snapshot"])
+    return c
+
+
+def _cards_only(groups):
+    """An area's items (store_view's shapes: list, {anchor: list} or {anchor: item}), cards only, slimmed."""
+    if isinstance(groups, list):
+        return [_slim(c) for c in groups if _may_be_card(c)]
+    if not isinstance(groups, dict):
+        return groups
+    return {k: [_slim(c) for c in v if _may_be_card(c)] if isinstance(v, list) else _slim(v)
+            for k, v in groups.items() if isinstance(v, list) or _may_be_card(v)}
+
+
+def _cards_in_budget(slug_dir: str) -> dict:
+    """_load_cards, or {} once the deadline has passed: the notice then goes out plain.
+
+    In a forked child: no signal interrupts the C JSON decoder, and it never
+    releases the GIL, so only another process can be abandoned mid-parse."""
+    global _child
+    if _deadline is None:
+        return _load_cards(slug_dir)
+    from agent_annotate.store import Unreadable
+    if _deadline <= time.monotonic():
+        return {}
+    try:
+        read, write = os.pipe()
+    except OSError:
+        return {}  # details are optional; the notice is not
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read)
+        os.close(write)
+        return {}
+    if pid == 0:
+        try:
+            os.close(read)
+            if _lock_fd is not None:
+                os.close(_lock_fd)  # the parent's flock must end with the parent
+            # Off the hook's stdio: the caller waits for EOF there, and must get it when the hook ends.
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            try:
+                body = {"cards": _load_cards(slug_dir)}
+            except Unreadable as exc:
+                body = {"unreadable": str(exc)}
+            data = json.dumps(body).encode()
+            while data:
+                data = data[os.write(write, data):]
+        finally:
+            os._exit(0)
+    _child = pid
+    os.close(write)
+    chunks = []
+    try:
+        while True:
+            left = _deadline - time.monotonic()
+            if left <= 0 or not select.select([read], [], [], left)[0]:
+                return {}
+            chunk = os.read(read, 1 << 16)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        return {}  # e.g. an fd past select's limit
+    finally:
+        os.close(read)
+        _stop_child()
+    try:
+        body = json.loads(b"".join(chunks))
+    except ValueError:
+        return {}  # the child died before it finished
+    if "unreadable" in body:
+        raise Unreadable(body["unreadable"])
+    return body.get("cards") or {}
+
+
 def _load_cards(slug_dir: str) -> dict:
     """Decision cards from comments.json, keyed by comment id.
 
@@ -267,6 +398,9 @@ def _load_cards(slug_dir: str) -> dict:
     except (OSError, ValueError):
         return cards
     from agent_annotate.submitted import store_view
+    if isinstance(store, dict):
+        # store_view deep-copies every item; only decision cards can become cards here.
+        store = {**store, **{area: _cards_only(store[area]) for area in ("anchors", "archived") if area in store}}
     store = store_view(store)
     anchors = store.get("anchors", store) if isinstance(store, dict) else None
     if not isinstance(anchors, dict):
@@ -281,9 +415,8 @@ def _load_cards(slug_dir: str) -> dict:
             cards[c.get("id")] = {
                 "anchor_id": c.get("anchor_id"),
                 "verdict": (decision or {}).get("verdict"),
-                "text": (decision or {}).get("text") or "",
                 "pending": bool((decision or {}).get("round_pending")),
-                "fixed": c.get("fixed"),
+                "fixed": bool(c.get("fixed")),  # only its truth is read; the proof stays out of the pipe
                 "answer_later": is_set_aside(c),
             }
     return cards
@@ -312,16 +445,21 @@ def _is_reviewer_event(ev: dict) -> bool:
     return not author.startswith("agent:")
 
 
-def _bus_append(bus_path: str, slug: str, event: dict) -> None:
+def _bus_append(bus_path: str, slug: str, event: dict) -> tuple | None:
+    """Append one line; return (start, end) of where it landed, or None."""
     if DRY_RUN:
-        return
+        return None
     payload = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "slug": slug}
     payload.update(event)
+    data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     try:
-        with open(bus_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        with open(bus_path, "ab") as fh:
+            fh.write(data)
+            fh.flush()
+            end = fh.tell()  # after the O_APPEND write: where our line ends, whatever others appended
     except OSError:
-        pass
+        return None
+    return end - len(data), end
 
 
 def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
@@ -365,7 +503,9 @@ def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
     return line
 
 
-def _scan(session_id: str) -> list:
+def _scan(session_id: str, cursors: list | None = None) -> list:
+    """Notice lines. With `cursors`, the moved cursors are appended there for the
+    caller to write once the lines are out, so a killed hook re-announces."""
     lines = []
     try:
         projects = sorted(os.listdir(BUS_ROOT))
@@ -477,15 +617,15 @@ def _scan(session_id: str) -> list:
                     announced_ids.add(ev["comment_id"])
 
             if events:
-                from agent_annotate.cold import Unreadable
+                from agent_annotate.store import Unreadable  # cold's, or as the child passed it on
                 try:
-                    cards = _load_cards(record.get("slug_dir") or "")
+                    cards = _cards_in_budget(record.get("slug_dir") or "")
                 except Unreadable as exc:
                     cards = {}
                     lines.append(f"[annotate] {page_name(record)}: {exc}")
                 lines.append(_slug_line(project, slug, len(events), events,
                                         cards, round_submitted, page_name(record)))
-                _bus_append(bus_path, slug, {
+                landed = _bus_append(bus_path, slug, {
                     "event": "notice_emitted",
                     "session_id": session_id,
                     "slug": slug,
@@ -493,18 +633,20 @@ def _scan(session_id: str) -> list:
                     "offset_from": start,
                     "offset_to": size,
                 })
-                try:
-                    size = os.stat(bus_path).st_size
-                except OSError:
-                    pass
+                if landed and landed[0] == size:
+                    size = landed[1]  # skip our own line, never a reviewer line that came in meanwhile
 
-            _write_offset(hook_offset_file, size)
+            if cursors is None:
+                _write_offset(hook_offset_file, size)
+            else:
+                cursors.append((hook_offset_file, size))
 
     return lines
 
 
 def main():
-    global _lock_dir
+    global _lock_fd, _deadline
+    _deadline = _STARTED + DETAIL_BUDGET
 
     payload = _read_stdin_payload()
     session_id = _session_id(payload)
@@ -531,18 +673,14 @@ def main():
         _quiet_exit()
 
     # Single-flight, per session: two prompts in the same session must not scan
-    # at once, but one session's scan must never silence another's.
-    _lock_dir = os.path.join(LOCK_ROOT, _safe_component(session_id) + ".lock.d")
+    # at once, but one session's scan must never silence another's. An flock, not
+    # a lock directory: a killed hook's lock is gone at once, a live one is never taken.
     try:
-        age = time.time() - os.stat(_lock_dir).st_mtime
-        if age > STALE_LOCK_SECONDS:
-            os.rmdir(_lock_dir)
+        _lock_fd = os.open(os.path.join(LOCK_ROOT, _safe_component(session_id) + ".lock"),
+                           os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        pass
-    try:
-        os.mkdir(_lock_dir)
-    except OSError:
-        _lock_dir = None
+        _release_lock()
         _quiet_exit()
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -551,17 +689,23 @@ def main():
         except (ValueError, OSError):
             pass
 
+    cursors = []
     try:
-        lines = _scan(session_id)
-    except Exception:
-        # Never block a prompt on a bug in here.
-        lines = []
+        try:
+            lines = _scan(session_id, cursors)
+        except Exception:
+            # Never block a prompt on a bug in here; no cursor moves, so nothing is skipped.
+            lines, cursors = [], []
+        for line in lines:
+            sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        # Only now: a hook killed before this point leaves its cursors, and the next prompt re-announces.
+        for path, value in cursors:
+            _write_offset(path, value)
     finally:
         _release_lock()
 
     if lines:
-        for line in lines:
-            sys.stdout.write(line + "\n")
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if DRY_RUN:
             _quiet_exit()
