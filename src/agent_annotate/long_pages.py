@@ -199,13 +199,16 @@ def _open_anchors(page_dir: Path, cards: list[dict]) -> set[str] | None:
     return result
 
 
-def _last_round(page_dir: Path) -> set:
-    """Card numbers the previous generated version asked (cards.json, rewritten after arrange)."""
+def _last_round(page_dir: Path, version: str) -> set:
+    """Numbers and anchors of the cards the previous version asked; a draft's cards.json is not it."""
     try:
-        cards = json.loads((page_dir / "cards.json").read_text(encoding="utf-8"))
+        path = page_dir / "versions" / f"v{int(version[1:]) - 1}.cards.json"
+        cards = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
-    return {c.get("number") for c in cards if isinstance(c, dict)} - {None} if isinstance(cards, list) else set()
+    if not isinstance(cards, list):
+        return set()
+    return {v for c in cards if isinstance(c, dict) for v in (c.get("number"), c.get("anchor_id"))} - {None}
 
 
 # ── archive index ────────────────────────────────────────────────────────
@@ -393,17 +396,17 @@ def arrange(canvas: str, cards: list[dict], registry: dict, unchanged: list[str]
     full_registry = registry
     if removed:
         gone = set()
-        asked = _last_round(page_dir)
-        for _, _, body in removed:
-            inside = set(_ANCHOR.findall(body))
-            # An answered card goes with its topic; one the last version asked is named, never cut silently.
+        asked = _last_round(page_dir, version)
+        for aid, _, body in removed:
+            inside = set(_ANCHOR.findall(body)) | {aid}
+            # A card goes with its topic; one the previous version asked is named, never cut silently.
             report["warnings"] += [
-                f"card #{c['number']} left this version's round: its question already has an answer and its "
-                f"topic \"{_title(body)}\" is unchanged, so the topic moved to an archive page · fix: to keep "
-                "it on the page, change its topic this version (fresh numbers or a dated line)"
-                for c in cards if c.get("anchor_id") in inside and c.get("number") in asked]
+                f"card {'#' + str(c['number']) if c.get('number') else c.get('anchor_id')} left this version's "
+                f"round: its topic \"{_title(body)}\" is unchanged and nothing in it counts as open (the card has "
+                "an answer on record), so the topic moved to an archive page · fix: to keep it on the page, "
+                "change its topic this version (fresh numbers or a dated line)"
+                for c in cards if c.get("anchor_id") in inside and asked & {c.get("number"), c.get("anchor_id")}]
             gone |= inside
-        gone |= {aid for aid, _, _ in removed}
         cards = [c for c in cards if c.get("anchor_id") not in gone]
         registry = {k: v for k, v in registry.items() if k not in gone}
 

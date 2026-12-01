@@ -177,6 +177,7 @@ def test_an_answered_card_the_last_version_asked_never_leaves_the_round_silently
     store(slug, {"d:q1": [{"id": "q1", "number": 1, "author": "agent:claude", "status": "open", "version": "v1",
                            "decision_request": asked[0]["decision_request"],
                            "decision": {"verdict": "select", "inherited": True}}]})
+    (slug / "cards.json").write_text("[]")   # a cardless draft since; the baseline is v1's round
     result = generate(source(tmp_path, big_page(), asked, "v2"), slug)
     complete(slug)
     assert result["cards"] == 0
