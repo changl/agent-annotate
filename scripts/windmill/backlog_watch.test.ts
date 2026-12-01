@@ -1,6 +1,6 @@
 // bun test scripts/windmill
 import { expect, test } from "bun:test";
-import { decide, hostProblems, problems } from "./backlog_watch";
+import { decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
 
 const now = Date.parse("2026-11-26T07:30:00Z");
 const ago = (min: number) => new Date(now - min * 60000).toISOString();
@@ -79,4 +79,40 @@ test("passes on the host check's problems, and says when it goes quiet", () => {
   expect(Object.keys(hostProblems("not json", now))).toEqual(["host:quiet"]);
   expect(hostProblems({ at: "bad", problems: {} }, now))
     .toEqual({ "host:quiet": "The M1Max host check (page Sends, Orca mail) has not reported for an unknown number of min" });
+});
+
+test("mails each new failed root run of our schedules once, skipping cancels, others' jobs and old news", () => {
+  // lists as jobs/completed/list?success=false&has_null_parent=true returns them, newest first
+  const lists = {
+    "u/chang/mac_daily_update": [{ id: "r2" }, { id: "r1" }],
+    "f/ops/offmac_backup_daily": [{ id: "c3", canceled: true }],
+    "f/fld_ops/down_alert_schedule": [{ id: "x" }], // FLD's: not ours
+  };
+  const first = newFailures(lists, undefined);
+  expect(first.out).toEqual([]); // the first check only records
+  expect(first.failed["u/chang/mac_daily_update"]).toEqual(["r2", "r1"]);
+  expect(newFailures(lists, first.failed).out).toEqual([]); // already seen
+  // two failures between checks are both mailed, even with a success in between (the list holds failures only)
+  const later = newFailures({ ...lists, "u/chang/mac_daily_update": [{ id: "r4" }, { id: "r3" }, { id: "r2" }] }, first.failed);
+  expect(later.out).toEqual([{ schedule: "u/chang/mac_daily_update", id: "r4" }, { schedule: "u/chang/mac_daily_update", id: "r3" }]);
+  // a schedule never seen before (or the old one-id state) is seeded on its own, without mail
+  const weekly = { "u/chang/windmill_weekly_update": [{ id: "old-id" }, { id: "older" }] };
+  const legacy = newFailures({ ...weekly, "f/ops/offmac_backup_weekly": [{ id: "w1" }] },
+    { "f/ops/offmac_backup_weekly": undefined, "u/chang/windmill_weekly_update": "old-id" });
+  expect(legacy.out).toEqual([]);
+  expect(newFailures({ ...weekly, "f/ops/offmac_backup_weekly": [{ id: "w2" }, { id: "w1" }] }, legacy.failed).out)
+    .toEqual([{ schedule: "f/ops/offmac_backup_weekly", id: "w2" }]);
+  // a shorter list (one id gone) then the full list again: nothing is mailed twice
+  const shrunk = newFailures({ "u/chang/mac_daily_update": [{ id: "r4" }] }, later.failed);
+  expect(newFailures({ "u/chang/mac_daily_update": [{ id: "r4" }, { id: "r3" }, { id: "r2" }] }, shrunk.failed).out).toEqual([]);
+});
+
+test("a failure mail leads with the error's first line and carries any backlog mail", () => {
+  const notice = "Tailscale key of the M5 Max expires on 2026-12-14 (in 14 days). Renew: put a one-off auth key from the Tailscale admin console in Infisical";
+  const m = failureMail([{ schedule: "u/chang/mac_daily_update", line: notice, url: "http://w/run/r4?workspace=chang" }],
+    { subject: "Work is piling up: 1 problem", body: "- f/a" });
+  expect(m.subject).toBe(notice.slice(0, 119) + "…");
+  expect(m.body).toContain("u/chang/mac_daily_update failed: " + notice);
+  expect(m.body).toContain("http://w/run/r4?workspace=chang");
+  expect(m.body).toContain("Work is piling up: 1 problem\n- f/a");
 });
