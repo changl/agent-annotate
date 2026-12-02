@@ -223,7 +223,8 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --in-version IN_VERSION
-                        default: current version
+                        the version that resolves the items (default:
+                        current); it does not pick a copy
   --anchor ANCHOR       default: the item's own anchor
   --response RESPONSE
   --note NOTE           optional action note

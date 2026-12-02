@@ -209,6 +209,28 @@ def test_the_newer_copy_follows_the_resolution_of_the_answer_it_shows(round_serv
     assert fresh["status"] == "resolved_in_version" and fresh["resolved_in_version"] == "v2"
 
 
+def test_publishing_an_answered_number_over_many_versions_leaves_one_open_copy(round_server, tmp_path):
+    # agent-annotate-4jz7: one answered card left in FLD's source for 104 versions made 104 open copies.
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [_answered_prior()]}, "archived": {}}))
+    source = tmp_path / "round.md"
+    source.write_text("---\ntitle: Round\n---\n\n## Evidence\n\nReady.\n\n```cards\n" + json.dumps([_card()]) + "\n```\n")
+    for version in ("v2", "v3", "v4", "v5"):
+        pagegen.generate(source, directory, version)
+        draft = read_draft(directory, version)
+        draft.update(verified=True, fingerprint=fingerprint(directory, version))
+        sync_server._atomic_write_json(directory / f".review-drafts/{version}.json", draft)
+        assert _http(httpd, "POST", "/api/comments/batch", {
+            "items": [{**_card(), "version": version}], "idempotency": "anchor",
+            "publish_version": {"version": version, "preview": draft["preview"]}})[0] == 200
+    copies = json.loads((directory / "comments.json").read_text())["anchors"]["d:q1"]
+    assert [(c["version"], c["status"]) for c in copies] == [
+        ("v1", "addressed_by_agent"), ("v2", "addressed_by_agent"), ("v3", "addressed_by_agent"),
+        ("v4", "addressed_by_agent"), ("v5", "open")]
+    assert all(c["decision"]["option_id"] == "yes" for c in copies)  # every copy still shows the answer
+    assert copies[-1]["decision"].get("inherited") and not sync_server._comment_needs_push(copies[-1])
+
+
 @pytest.mark.parametrize("change", [
     {"options": [{"id": "yes", "label": "Yes", "consequence": "Ship"}, {"id": "yes", "label": "Yes", "consequence": "Ship"},
                  {"id": "no", "label": "No", "consequence": "Wait"}]},

@@ -4828,8 +4828,11 @@ def cmd_resolve(args) -> int:
             print(f"ERROR: item {handle} not found or number is ambiguous; use its comment id"
                   + ("; nothing was resolved" if len(handles) > 1 else ""), file=sys.stderr)
             return 2
-        if matches[0] not in targets:
-            targets.append(matches[0])
+        if handle.isdigit():  # a number closes its older open copies (N·2, N·3 ...) too
+            matches += [c for c in comments if c.get("status", "open") in ("open", "user_confirmed")
+                        and (c.get("doc"), c.get("anchor_id")) == (matches[0].get("doc"), matches[0].get("anchor_id"))
+                        and str(numbers.get(c.get("id"))).startswith(handle + "·")]
+        targets += [c for c in matches if c not in targets]
     in_version = getattr(args, "in_version", None) or _read_meta(Path(record["slug_dir"])).get("current")
     anchor = getattr(args, "anchor", None)
     note = getattr(args, "note", None) or getattr(args, "response", None)
@@ -5949,7 +5952,8 @@ def build_parser(*, all_commands=False):
     sp_resolve.add_argument("slug", help="<slug> or <project>/<slug>")
     sp_resolve.add_argument("comment_ids", nargs="+", metavar="ITEM",
                             help="item numbers or comment ids; all are checked before any is resolved")
-    sp_resolve.add_argument("--in-version", default=None, help="default: current version")
+    sp_resolve.add_argument("--in-version", default=None,
+                            help="the version that resolves the items (default: current); it does not pick a copy")
     sp_resolve.add_argument("--anchor", default=None, help="default: the item's own anchor")
     sp_resolve.add_argument("--response", default=None)
     sp_resolve.add_argument("--note", default=None, help="optional action note")
