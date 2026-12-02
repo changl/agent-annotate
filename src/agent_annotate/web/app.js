@@ -421,13 +421,17 @@
     return x ? ` <span class="aa-tab-ver${x.older ? ' is-older' : ''}">${esc(x.v)}${x.older ? ' · older' : ''}</span>` : '';
   }
   const versionWords = (id) => { const x = version(id); return x ? ' ' + x.v + (x.older ? ', an older version' : '') : ''; };
+  // r20: Review carries one small New while a milestone has an update he has not opened (the mock's Running mark).
+  const unread = (id) => (id === 'review' && AA.milestones ? AA.milestones.unread() : 0);
+  const newWords = (n) => (n === 1 ? '1 new update' : n + ' new updates') + ' in Milestones';
+  const newHtml = (id) => { const n = unread(id); return n ? ` <span class="aa-tab-new" title="${newWords(n)}" aria-hidden="true">New</span>` : ''; };
   function render(counts) {
     const cur = AA.view;
     const b = board();
     nav.innerHTML = '<div class="tabs tabs-border">' + AA.TABS.map(t => {
-      const k = counts[t.id], s = sentence(k);
+      const k = counts[t.id], s = sentence(k), n = unread(t.id);
       const badge = k.needs ? ` <span class="badge badge-error badge-xs" aria-hidden="true">${k.needs}</span>` : '';
-      return `<a class="tab${t.id === cur ? ' tab-active' : ''}" href="${href(t.id)}" data-view="${t.id}"${t.id === cur ? ' aria-current="page"' : ''} title="${esc(t.title)} · ${esc(s.text)}" aria-label="${esc(t.label + versionWords(t.id) + ', ' + s.text)}">${esc(t.label)}${versionHtml(t.id)}${badge}</a>`;
+      return `<a class="tab${t.id === cur ? ' tab-active' : ''}" href="${href(t.id)}" data-view="${t.id}"${t.id === cur ? ' aria-current="page"' : ''} title="${esc(t.title)} · ${esc(s.text)}${n ? ' · ' + newWords(n) : ''}" aria-label="${esc(t.label + versionWords(t.id) + ', ' + s.text + (n ? ', ' + newWords(n) : ''))}">${esc(t.label)}${versionHtml(t.id)}${badge}${newHtml(t.id)}</a>`;
     }).join('') + boardHtml(b, false) + '</div>';
 
     const curTab = AA.tab(cur);
@@ -439,7 +443,8 @@
     menu.innerHTML =`<summary aria-label="Tab: ${esc(curLabel)}${others ? ', ' + others + ' need you elsewhere' : ''}"><span class="aa-tabs-menu-label">${esc(curLabel)}${versionHtml(cur)}</span>${curNeeds ? ` <span class="badge badge-error badge-xs">${curNeeds}</span>` : ''}${ICON_DOWN}</summary>
       <div class="aa-tabs-list" role="list">${AA.TABS.map(t => {
         const s = sentence(counts[t.id]);
-        return `<a role="listitem" href="${href(t.id)}" data-view="${t.id}"${t.id === cur ? ' aria-current="page"' : ''}><span class="aa-tab-name">${esc(t.label)}</span><span class="aa-tab-state${s.needs ? ' is-needs' : ''}">${esc(s.text)}</span></a>`;
+        const n = unread(t.id);
+        return `<a role="listitem" href="${href(t.id)}" data-view="${t.id}"${t.id === cur ? ' aria-current="page"' : ''}><span class="aa-tab-name">${esc(t.label)}${newHtml(t.id)}</span><span class="aa-tab-state${s.needs ? ' is-needs' : ''}">${esc(s.text)}${n ? ' · ' + newWords(n) : ''}</span></a>`;
       }).join('')}${boardHtml(b, true)}</div>`;
     menu.open = open;
     fit();
@@ -1110,8 +1115,11 @@
   async function reload() {
     try { const b = await UI.api('./api/board'); set(b.milestones || null); } catch {}
   }
+  const unread = () => rows().filter(r => r.new).length;
   function set(next) {
+    const was = unread();
     data = next;
+    if (unread() !== was) AA.changed(); // the Review tab's New mark
     // Done shows once: this visit keeps it on screen; History has it from the next.
     (data ? data.done : []).forEach(r => { if (!kept.has(r.bead)) { kept.set(r.bead, r); UI.api('./api/milestones', { ops: [{ op: 'shown', bead: r.bead }] }).catch(() => {}); } });
     render();
@@ -1131,7 +1139,7 @@
     if (b.dataset.msOpen && r) {
       if (open.has(r.bead)) open.delete(r.bead); else open.add(r.bead);
       // New stays until he opens the row.
-      if (r.new) { r.new = false; UI.api('./api/milestones', { ops: [{ op: 'seen', bead: r.bead }] }).catch(() => {}); }
+      if (r.new) { r.new = false; AA.changed(); UI.api('./api/milestones', { ops: [{ op: 'seen', bead: r.bead }] }).catch(() => {}); }
       drawn = ''; render();
     } else if (b.dataset.msStop && r) {
       if (await write([{ op: 'stop', bead: r.bead }], [[stopLine(r), true]])) AA.send.note('Stopped tracking · goes with your next Send', 'is-queued', 5000);
@@ -1147,5 +1155,5 @@
       if (await write([op, ...was.ops], words)) AA.send.note('Swapped · goes with your next Send', 'is-queued', 5000);
     } else if (b.hasAttribute('data-ms-cancel')) { ask = null; render(); }
   });
-  AA.milestones = { set, mark, can: () => !!(D() && D().board()), marked: (id) => marks().some(m => m.card === id) };
+  AA.milestones = { set, mark, unread, can: () => !!(D() && D().board()), marked: (id) => marks().some(m => m.card === id) };
 })();

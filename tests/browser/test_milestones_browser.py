@@ -51,7 +51,8 @@ CONTRAST = r"""sel => {
   });
 }"""
 TEXTS = "#milestones .msh, #milestones .mtt, #milestones .newt, #milestones .bpill, #milestones .stale, #milestones .msc, " \
-        "#milestones .mdate, #milestones .mst, #milestones .mupd, #milestones .wln, #milestones .lk, #milestones figcaption, #milestones .mslt"
+        "#milestones .mdate, #milestones .mst, #milestones .mupd, #milestones .wln, #milestones .lk, #milestones figcaption, #milestones .mslt, " \
+        "#aa-tabs .aa-tab-new"
 
 
 def test_rows_show_progress_from_the_board_target_status_and_new(tmp_path, ms_page):
@@ -92,6 +93,24 @@ def test_rows_show_progress_from_the_board_target_status_and_new(tmp_path, ms_pa
         aot.locator(".mtt").click()
         assert aot.locator(".mschart").count() == 0 and aot.locator(".wln .d").count() == 3  # earlier updates
         assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_review_tab_is_new_until_each_new_row_is_opened(tmp_path, ms_page):
+    with browser_page(tmp_path, ms_page) as (page, _):
+        _loaded(page)
+        tab = page.locator('#aa-tabs a[data-view="review"]')
+        mark = tab.locator(".aa-tab-new")
+        _wait(lambda: mark.count() == 1, page)
+        assert mark.inner_text() == "New" and mark.get_attribute("title") == "2 new updates in Milestones"
+        assert tab.get_attribute("aria-label").endswith(", 2 new updates in Milestones")
+        _rows(page).nth(0).locator(".mtt").click()
+        _wait(lambda: mark.count() == 1 and mark.get_attribute("title") == "1 new update in Milestones", page)
+        _rows(page).nth(3).locator(".mtt").click()
+        _wait(lambda: mark.count() == 0, page)
+    with browser_page(tmp_path, ms_page) as (page, _):  # seen on the server: no mark on the next visit
+        _loaded(page)
+        page.wait_for_timeout(300)
+        assert page.locator("#aa-tabs .aa-tab-new").count() == 0
 
 
 @pytest.mark.parametrize("width", [390, 768, 1024, 1440])

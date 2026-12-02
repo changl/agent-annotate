@@ -110,7 +110,7 @@ def board_counts(board: dict) -> dict | None:
     executable, directory = _where(board)
     if not executable:
         return None
-    ready =_bd(executable, directory, "ready", "--brief", "-n", "0", "--exclude-type", "epic")
+    ready = _bd(executable, directory, "ready", "--brief", "-n", "0", "--exclude-type", "epic")
     if ready is None:
         return None
     out = {"ready": len(ready)}

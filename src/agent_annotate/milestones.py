@@ -54,10 +54,29 @@ def _read(page_dir: Path) -> dict:
 
 
 def _write(page_dir: Path, data: dict) -> None:
+    from .consolidate import refuse_if_moved
+    refuse_if_moved(page_dir)  # an archived or consolidated page is read-only, milestones too
     f = Path(page_dir) / FILE
     tmp = f.with_name(f.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, f)  # whole or not at all
+
+
+def merged(page_dirs: list[Path]) -> dict | None:
+    """Every page's milestones as one, for `annotate consolidate`; None when none has any.
+    A bead tracked on two of the pages is refused, as a Library item in two pages is."""
+    out = {"rows": [], "marks": [], "seen": {}, "shown": {}}
+    for page_dir in page_dirs:
+        data = _read(page_dir)
+        for row in data["rows"]:
+            if any(r.get("bead") == row.get("bead") for r in out["rows"]):
+                raise ValueError(f"milestone {row.get('bead')} is tracked on two pages; stop it on one first")
+            out["rows"].append(row)
+        cards = {m.get("card") for m in out["marks"]}
+        out["marks"] += [m for m in data["marks"] if m.get("card") not in cards]
+        out["seen"].update(data["seen"])
+        out["shown"].update(data["shown"])
+    return out if out["rows"] or out["marks"] else None
 
 
 def _locked(page_dir: Path):
