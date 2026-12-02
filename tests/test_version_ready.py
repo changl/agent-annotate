@@ -212,7 +212,9 @@ def test_the_newer_copy_follows_the_resolution_of_the_answer_it_shows(round_serv
 def test_publishing_an_answered_number_over_many_versions_leaves_one_open_copy(round_server, tmp_path):
     # agent-annotate-4jz7: one answered card left in FLD's source for 104 versions made 104 open copies.
     directory, httpd = round_server
-    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [_answered_prior()]}, "archived": {}}))
+    prior = _answered_prior()  # the choice's own message is not a follow-up
+    prior["replies"] = [{"author": "reviewer@example.com", "ts": prior["decision"]["ts"], "text": "☑ Selected: Yes"}]
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [prior]}, "archived": {}}))
     source = tmp_path / "round.md"
     source.write_text("---\ntitle: Round\n---\n\n## Evidence\n\nReady.\n\n```cards\n" + json.dumps([_card()]) + "\n```\n")
     for version in ("v2", "v3", "v4", "v5"):
@@ -231,11 +233,12 @@ def test_publishing_an_answered_number_over_many_versions_leaves_one_open_copy(r
     assert copies[-1]["decision"].get("inherited") and not sync_server._comment_needs_push(copies[-1])
 
 
-def test_a_follow_up_sent_after_the_answer_keeps_the_older_copy_waiting(round_server, tmp_path):
+@pytest.mark.parametrize("ts", ["2026-11-10T02:00:00Z", "2026-11-10T01:00:00Z"])  # later, or the same second
+def test_a_follow_up_sent_after_the_answer_keeps_the_older_copy_waiting(round_server, tmp_path, ts):
     prior = _answered_prior()
     prior.update(response_text="Shipped in v1.", replies=[
-        {"author": "reviewer@example.com", "ts": "2026-11-10T02:00:00Z", "text": "Check the logs too",
-         "sent_at": "2026-11-10T02:01:00Z"}])
+        {"author": "reviewer@example.com", "ts": prior["decision"]["ts"], "text": "☑ Selected: Yes"},
+        {"author": "reviewer@example.com", "ts": ts, "text": "Check the logs too", "sent_at": "2026-11-10T02:01:00Z"}])
     old, fresh = _publish_over(round_server, tmp_path, prior)
     assert old["status"] == "open" and old["response_text"] == "Shipped in v1."
     assert fresh["decision"]["option_id"] == "yes"

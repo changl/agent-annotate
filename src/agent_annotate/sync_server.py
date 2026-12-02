@@ -3257,9 +3257,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                     sent = _sent_decision(answered)
                                     for old in lineage:
                                         # A reviewer's follow-up after the answer is not carried: that thread stays waiting.
-                                        follow_up = any(isinstance(r, dict) and human(r.get("author"))
-                                                        and _iso_timestamp(r.get("ts")) > _iso_timestamp(sent.get("ts"))
-                                                        for r in old.get("replies") or [])
+                                        follow_up = any(max(_iso_timestamp(r.get("ts")), _iso_timestamp(r.get("edited_at")))
+                                                        >= _iso_timestamp(sent.get("ts")) for r in _reviewer_notes(old))
                                         if (old.get("status", "open") == "open" and not follow_up
                                                 and not (old.get("decision") or {}).get("round_pending")
                                                 and _decision_key(_sent_decision(old)) == _decision_key(sent)):

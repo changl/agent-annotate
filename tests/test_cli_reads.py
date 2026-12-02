@@ -497,15 +497,17 @@ def test_resolving_a_number_leaves_a_different_question_and_an_exact_numeric_id_
         return {"id": cid, "anchor_id": "d:q7", "number": 7, "version": version, "status": "open",
                 "author": "agent:test", "text": prompt, "decision_request": {"prompt": prompt}}
     path = served.slug_dir / "comments.json"
-    def run(cards):
+    def run(cards, handle="7"):
         path.write_text(json.dumps({"schema_version": 2, "archived": {}, "anchors": {"d:q7": cards}}))
-        assert cli.cmd_resolve(cli.build_parser().parse_args(["resolve", "proj/live", "7", "--anchor", "s:a"])) == 0
+        assert cli.cmd_resolve(cli.build_parser().parse_args(["resolve", "proj/live", handle, "--anchor", "s:a"])) == 0
         return {c["id"]: c["status"] for c in json.loads(path.read_text())["anchors"]["d:q7"]}
     # The same number asking a new question: the earlier question is not this one's copy.
     assert run([card("old", "v1"), card("new", "v2", "Ship the hotfix too?")]) == {
         "old": "open", "new": "resolved_in_version"}
     # A comment whose id is "7" and shows as #7: the id names that record only.
     assert run([card("a", "v1"), card("7", "v2")]) == {"a": "open", "7": "resolved_in_version"}
+    # "#7" is always the number.
+    assert run([card("a", "v1"), card("7", "v2")], "#7") == {"a": "resolved_in_version", "7": "resolved_in_version"}
 
 
 def test_short_resolve_disambiguates_legacy_numbers_and_refuses_missing_current_page(served, capsys):

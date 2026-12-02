@@ -4821,14 +4821,15 @@ def cmd_resolve(args) -> int:
     comments = [c for _, c in _iter_comments(store)]
     targets = []
     handles = getattr(args, "comment_ids", None) or [args.comment_id]
-    for handle in handles:
-        handle = str(handle).lstrip("#")
+    for raw in handles:
+        handle = str(raw).lstrip("#")
         matches = [c for c in comments if c.get("id") == handle or str(numbers.get(c.get("id"))) == handle]
         if len(matches) != 1:
             print(f"ERROR: item {handle} not found or number is ambiguous; use its comment id"
                   + ("; nothing was resolved" if len(handles) > 1 else ""), file=sys.stderr)
             return 2
-        if handle.isdigit() and matches[0].get("id") != handle:  # a number closes its older open copies (N·2 ...) too
+        # A number (bare, or "#N" even when an id is N) closes its older open copies (N·2 ...) too.
+        if handle.isdigit() and (str(raw).startswith("#") or matches[0].get("id") != handle):
             from .sync_server import _same_question
             matches += [c for c in comments if c.get("status", "open") in ("open", "user_confirmed")
                         and (c.get("doc"), c.get("anchor_id")) == (matches[0].get("doc"), matches[0].get("anchor_id"))
