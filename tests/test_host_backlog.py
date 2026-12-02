@@ -124,7 +124,53 @@ def test_workers_flag_only_those_asking_for_action():
     workers = [{"dispatchId": "ctx_a", "runId": "run_x", "projection": {"attention": {"requiresAction": True,
                                                                                       "categories": ["permission"]}}},
                {"dispatchId": "ctx_b", "runId": "run_x", "projection": {"attention": {"requiresAction": False}}}]
-    assert hb.orca_workers(workers, {"run_x": "FLD"}) == {"worker:ctx_a": 'An Orca worker in "FLD" is stuck: permission'}
+    flagged = {d: {"since": ago(61), "reminded": True} for d in ("ctx_a", "ctx_b")}
+    assert hb.orca_workers(workers, {"run_x": "FLD"}, NOW, flagged) == {
+        "worker:ctx_a": 'An Orca worker in "FLD" is stuck: permission for 61 min (its coordinator was reminded at 30 min)'}
+
+
+def flagged_worker(dispatch="ctx_a", why="input"):
+    return {"dispatchId": dispatch, "runId": "run_x", "taskId": "task_a",
+            "projection": {"attention": {"requiresAction": True, "categories": [why]}}}
+
+
+def test_an_orca_flag_reaches_its_coordinator_at_30_min_and_chang_only_at_60(tmp_path):
+    # FLD-yc3zl: Orca flagged ctx_7d36f3609586 `input` while it worked; it was mailed to Chang at first sight.
+    sent, path = [], tmp_path / "flagged.json"
+
+    def send(run, subject, body):
+        sent.append((run, subject, body))
+
+    def check(minutes):
+        at = NOW + datetime.timedelta(minutes=minutes)
+        got = hb.orca_workers([flagged_worker()], {}, at, hb.load_flagged(path))
+        hb.remind_flagged([flagged_worker()], at, send, path)
+        return got
+
+    assert check(0) == {} and sent == []  # first sight: the clock starts, nobody is mailed
+    assert check(20) == {} and sent == []
+    assert check(30) == {} and [s[0] for s in sent] == ["run_x"]  # the coordinator first
+    assert "worker-show --dispatch ctx_a" in sent[0][2]
+    assert check(50) == {} and len(sent) == 1  # once
+    assert list(check(60)) == ["worker:ctx_a"]  # still flagged at 60 min: Chang
+    hb.remind_flagged([], NOW + datetime.timedelta(minutes=70), send, path)  # the flag cleared
+    assert check(80) == {} and hb.load_flagged(path)["ctx_a"]["since"] == ago(-80)  # a new flag starts a new clock
+
+
+def test_a_failed_flag_reminder_is_tried_again_and_bad_state_restarts_the_clock(tmp_path):
+    calls, path = [], tmp_path / "flagged.json"
+
+    def flaky(run, subject, body):
+        calls.append(run)
+        if len(calls) == 1:
+            raise TimeoutError("orca busy")
+
+    path.write_text(json.dumps({"ctx_a": {"since": ago(35)}, "ctx_b": {"since": "yesterday"}, "ctx_c": []}))
+    for _ in range(3):
+        hb.remind_flagged([flagged_worker("ctx_a"), flagged_worker("ctx_b")], NOW, flaky, path)
+    assert calls == ["run_x", "run_x"]
+    assert hb.load_flagged(path) == {"ctx_a": {"since": ago(35), "reminded": True},
+                                     "ctx_b": {"since": ago(0), "reminded": False}}
 
 
 def sample(mac, idle, minutes_ago=0.0, memory=60, cores=10, all_cores=10, load=1.0):
@@ -344,6 +390,8 @@ def test_orca_reads_stop_at_the_deadline_and_keep_what_they_read(tmp_path, monke
     except TimeoutError:
         pass
     monkeypatch.setattr(hb, "DELIVERIES", tmp_path)
+    monkeypatch.setattr(hb, "FLAGGED", tmp_path / "flagged.json")
+    hb.FLAGGED.write_text(json.dumps({"ctx_a": {"since": ago(90), "reminded": True}}))
     stuck = {"dispatchId": "ctx_a", "runId": "run_x", "projection": {"attention": {"requiresAction": True}}}
     answers = {"run-list": {"runs": [{"id": "run_x", "objective": "FLD"}]}, "worker-list": {"workers": [stuck]}}
 
@@ -352,7 +400,8 @@ def test_orca_reads_stop_at_the_deadline_and_keep_what_they_read(tmp_path, monke
             raise TimeoutError("out of time")
         return answers[command]
     monkeypatch.setattr(hb, "_orca", orca)
-    expected = {"worker:ctx_a": 'An Orca worker in "FLD" is stuck: needs action',
+    expected = {"worker:ctx_a": 'An Orca worker in "FLD" is stuck: needs action for 90 min '
+                                 '(its coordinator was reminded at 30 min)',
                 "orca:unreadable": "The host check could not read Orca: TimeoutError"}
     assert hb.queues(NOW, 0) == expected  # the mail read ran out of time
     answers["worker-list"] = {"workers": [stuck], "page": {"nextCursor": "c2"}}

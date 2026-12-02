@@ -62,7 +62,7 @@ export function decide(state: State, current: Record<string, string>, now: numbe
     const subject = `Work is piling up: ${confirmed.length} problem${confirmed.length > 1 ? "s" : ""}`; // the lines name the Mac
     const body = [`Found ${new Date(now).toISOString()}:`, ...lines, "",
       `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
-      "Pages and Orca: a Send, a coordinator's mail or a worker's question untouched for 30 min, or a worker Orca marks stuck.",
+      "Pages and Orca: a Send or a coordinator's mail untouched for 30 min; a worker's question unanswered, or a worker Orca marks stuck, for 60 min (its coordinator is reminded at 30).",
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
       "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
