@@ -128,6 +128,24 @@ def test_no_sideways_scroll_and_enough_contrast(tmp_path, ms_page, width, theme)
         assert low == [], (theme, low)
 
 
+@pytest.mark.parametrize("width", [390, 1440])
+def test_an_opened_milestone_below_the_box_shows_there_is_more(tmp_path, ms_page, width):
+    # Mac hides scrollbars: a row cut by the box's bottom must fade, and stop fading once scrolled to the end.
+    state = "() => { const w = document.getElementById('milestones'); return [w.classList.contains('more'), " \
+            "getComputedStyle(w).maskImage, w.scrollHeight > w.clientHeight, w.getBoundingClientRect().height / innerHeight]; }"
+    with browser_page(tmp_path, ms_page, width=width, height=900) as (page, _):
+        _loaded(page)
+        if width == 1440:  # the closed five leave most of the screen for the cards
+            more, mask, over, share = page.evaluate(state)
+            assert share <= 0.5 and more == over and (mask != "none") == over
+        _rows(page).nth(3).locator(".mtt").click()
+        page.wait_for_timeout(100)
+        more, mask, over, _ = page.evaluate(state)
+        assert over and more and mask != "none"
+        page.evaluate("() => { const w = document.getElementById('milestones'); w.scrollTop = w.scrollHeight; }")
+        _wait(lambda: page.evaluate(state)[:2] == [False, "none"], page)
+
+
 def test_he_marks_a_card_and_a_sixth_asks_which_to_drop(tmp_path, ms_page):
     milestones.stop(ms_page, "FLD-7jl3z")  # four tracked: room for one mark
     with browser_page(tmp_path, ms_page) as (page, _):
