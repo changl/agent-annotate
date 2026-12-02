@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Old copies of an answered card no longer pile up (agent-annotate-4jz7). Each publish that kept an answered card made a new open copy and left the older ones open, so FLD's #39252 had 104. Publish now closes the older copies whose answer the new copy shows ("Asked again in vN."), and `annotate resolve SLUG N` closes every open copy of N on its card; a comment id still closes only that record. On a copy of FLD's page, resolving its 32 numbers closed 694 open copies (was 31), and one publish keeping #39252 left 1 open copy (was 105). `--in-version` help now says it names the resolving version.
+- Old copies of an answered card no longer pile up (agent-annotate-4jz7). Each publish that kept an answered card made a new open copy and left the older ones open, so FLD's #39252 had 104. Publish now closes the older copies whose answer the new copy shows ("Asked again in vN."; a thread the reviewer followed up after answering stays open), and `annotate resolve SLUG N` closes every open copy of the same question under N; a comment id still closes only that record. On a copy of FLD's page, resolving its 32 numbers closed 681 of 694 open copies (was 31; the 13 left ask an earlier wording of #39269), and one publish keeping #39252 left 1 open copy (was 105). `--in-version` help now says it names the resolving version.
 
 ## 2.38.3
 

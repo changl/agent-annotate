@@ -231,6 +231,16 @@ def test_publishing_an_answered_number_over_many_versions_leaves_one_open_copy(r
     assert copies[-1]["decision"].get("inherited") and not sync_server._comment_needs_push(copies[-1])
 
 
+def test_a_follow_up_sent_after_the_answer_keeps_the_older_copy_waiting(round_server, tmp_path):
+    prior = _answered_prior()
+    prior.update(response_text="Shipped in v1.", replies=[
+        {"author": "reviewer@example.com", "ts": "2026-11-10T02:00:00Z", "text": "Check the logs too",
+         "sent_at": "2026-11-10T02:01:00Z"}])
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert old["status"] == "open" and old["response_text"] == "Shipped in v1."
+    assert fresh["decision"]["option_id"] == "yes"
+
+
 @pytest.mark.parametrize("change", [
     {"options": [{"id": "yes", "label": "Yes", "consequence": "Ship"}, {"id": "yes", "label": "Yes", "consequence": "Ship"},
                  {"id": "no", "label": "No", "consequence": "Wait"}]},
