@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## Unreleased
+
+- Attach files to an answer or to General feedback (agent-annotate-cv88, Chang's card #181). A paperclip at the right end of every card's words box and of General feedback; drop or paste works too, and a phone's picker offers Files, Photos and the camera. Each file shows with × before Send, uploads at once and is kept on the server with the unsent answer, so another device sees it. Up to 25 MB a file and 10 an answer; pictures, PDF, Word, Excel, PowerPoint, CSV, text and phone video, each checked by its content; anything else is refused with the reason. Pictures and PDF open in the page, the rest downloads, nothing runs. The answer lists each file's path on the serving Mac and its tailnet URL, which an agent on another Mac fetches with `curl -fO`. A file taken off is deleted at once; a sent file stays while a card quotes it and at most 30 days. The annotate guide gains one line (13 words): "Answer files: open the path, or `curl -fO` its URL from another Mac."
+
 ## 2.38.4
 
 - Old copies of an answered card no longer pile up (agent-annotate-4jz7). Each publish that kept an answered card made a new open copy and left the older ones open, so FLD's #39252 had 104. Publish now closes the older copies whose answer the new copy shows ("Asked again in vN."; a thread the reviewer followed up after answering stays open), and `annotate resolve SLUG N` closes every open copy of the same question under N; a comment id still closes only that record. On a copy of FLD's page, resolving its 32 numbers closed 681 of 694 open copies (was 31; the 13 left ask an earlier wording of #39269), and one publish keeping #39252 left 1 open copy (was 105). `--in-version` help now says it names the resolving version.

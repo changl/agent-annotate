@@ -15,7 +15,7 @@ The reviewer looks and decides on the page. Chat points to it.
 
 3. **Keep questions live.** A new version withdraws unanswered questions it leaves out; to keep one in a rewritten section, lead it with its number (`#12 Use one-step payment?`). Drop one with `annotate withdraw SLUG N --why "Reason"`.
 
-4. **After Send**, run `annotate inbox SLUG --unread` once, unfiltered. Act on each numbered answer or note, show the result on the page, then close all in one call: `annotate resolve SLUG 1 2 3` (the inbox prints it). Reply in chat with one line and the URL. For a fixed finding, use `annotate finding SLUG --fixed N --proof shot.png`.
+4. **After Send**, run `annotate inbox SLUG --unread` once, unfiltered. Act on each numbered answer or note, show the result on the page, then close all in one call: `annotate resolve SLUG 1 2 3` (the inbox prints it). Reply in chat with one line and the URL. For a fixed finding, use `annotate finding SLUG --fixed N --proof shot.png`. Answer files: open the path, or `curl -fO` its URL from another Mac.
 
 5. **Hand-off.** Put the page URL first. The successor runs `annotate claim SLUG` and inherits the read position and feedback.
 
