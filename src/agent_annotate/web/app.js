@@ -993,3 +993,159 @@
   AA.onChange(render);
   AA.plansIndex = { show, get shown() { return shown; } };
 })();
+
+// ── Milestones (r20, Chang's #184) ──────────────────────────────────────
+// At most five tracked beads at the top of Review, above the document. A row:
+// title and bead pill, progress counted from the bead's children on the board
+// (one segment a task up to 12, one bar above), a target only when real, the
+// agent's status word, the update while it is New, "No change in N weeks".
+// Opened: done when, next, earlier updates, a burn-up (10+ tasks), the
+// unfinished beads, the board, Stop. Done shows one line this visit, then
+// History. A tracked bead whose parent epic is tracked sits in its group.
+// The data rides on ./api/board (milestones.py); his marks (a card's ⋯),
+// stops and opened rows go to ./api/milestones, and his marks and stops reach
+// the agent as lines in General feedback, which Send carries.
+(function () {
+  'use strict';
+  const AA = window.AA, UI = window.AAUI, esc = UI.esc;
+  const D = () => window.AnnotateDocs;
+  const el = document.getElementById('milestones');
+  const hist = document.getElementById('hist-milestones');
+  const ORDER = ['done', 'active', 'blocked', 'open', 'parked'];
+  const NAME = { done: 'done', active: 'in progress', blocked: 'blocked', open: 'not started', parked: 'parked' };
+  let data = null, ask = null, drawn = '';
+  const open = new Set(), kept = new Map(); // kept: Done rows shown this visit
+  const day = (s) => (/^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(s + 'T00:00') : new Date(s)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const url = (id) => D().issueUrl(id);
+  const pill = (id) => url(id) ? `<a class="bpill" href="${esc(url(id))}" target="_blank" rel="noopener noreferrer" title="Open ${esc(id)} on the board">${esc(id)}</a>` : `<span class="bpill">${esc(id)}</span>`;
+  const rows = () => (data ? data.rows : []), marks = () => (data ? data.marks : []);
+  const MAX = () => (data && data.max) || 5;
+  const markLine = (m) => `Track as a milestone: ${m.n ? '#' + m.n + ' ' : ''}${m.title}`;
+  const stopLine = (r) => `Stop tracking: ${r.title} (${r.bead})`;
+
+  function bar(p) {
+    if (!p) return '<span class="msp"></span>';
+    const c = p.counts, live = p.n - c.parked;
+    const label = `${p.n} task${p.n === 1 ? '' : 's'}: ` + ORDER.filter(k => c[k]).map(k => c[k] + ' ' + NAME[k]).join(', ');
+    const body = p.n <= 12
+      ? '<span class="msb sgs">' + ORDER.map(k => `<i class="${k}"></i>`.repeat(c[k])).join('') + '</span>'
+      : '<span class="msb">' + ORDER.filter(k => c[k]).map(k => `<i class="${k}" style="flex:${c[k]}"></i>`).join('') + '</span>';
+    return `<span class="msp" title="${esc(label)}"><span class="sr-only">${esc(label)}</span>${body}<span class="msc" aria-hidden="true">${p.n === 1 ? '1 task' : c.done + '/' + live}</span></span>`;
+  }
+  function target(t) {
+    if (!t) return '<span class="mdate"></span>';
+    const left = (new Date(t + 'T00:00') - new Date(new Date().toDateString())) / 864e5;
+    return `<span class="mdate${left < 0 ? ' late' : left <= 3 ? ' soon' : ''}" title="Target${left < 0 ? ', past' : ''}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1 9 5 5 9 1 5Z"/></svg>${esc(day(t))}</span>`;
+  }
+  function chart(b) {
+    const W = 260, H = 64, top = Math.max(1, ...b.points.map(p => p[1]));
+    const X = x => (4 + x * (W - 8)).toFixed(1), Y = y => (H - 4 - y / top * (H - 10)).toFixed(1);
+    const line = i => b.points.map((p, j) => (j ? 'L' : 'M') + X(p[0]) + ',' + Y(p[i])).join('');
+    return `<figure class="mschart"><svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Tasks and done since ${esc(day(b.from))}">`
+      + `<path d="${line(2)}L${X(1)},${H - 4}L${X(0)},${H - 4}Z" class="a"/><path d="${line(1)}" class="s"/><path d="${line(2)}" class="d"/></svg>`
+      + `<figcaption><span class="k s"></span>tasks <span class="k d"></span>done · ${esc(day(b.from))} to today</figcaption></figure>`;
+  }
+  function detail(r) {
+    const p = r.progress, board = url(r.bead);
+    const left = (r.done_when ? `<p class="wln"><b>Done when:</b> ${esc(r.done_when)}</p>` : '')
+      + (r.next ? `<p class="wln"><b>Next:</b> ${esc(r.next)}</p>` : '')
+      + (r.earlier || []).map(u => `<p class="wln"><span class="d">${esc(day(u.at))}</span>${esc(u.text)}</p>`).join('')
+      + `<p class="wln mxa">${board ? `<a class="lk" href="${esc(board)}" target="_blank" rel="noopener noreferrer">Open on the board ›</a>` : ''}<button type="button" class="lk" data-ms-stop="${esc(r.bead)}">Stop tracking</button></p>`;
+    let right = p && p.burn ? chart(p.burn) : '';
+    if (p && p.n > 1) right += '<ul class="msl">' + p.left.map(k => `<li><i class="${k.kind}" title="${NAME[k.kind]}"></i>${pill(k.id)}<span class="mslt">${esc(k.title)}</span></li>`).join('')
+      + (p.more ? `<li class="mut">${p.more} more not done</li>` : '')
+      + (p.counts.done ? `<li class="mut"><i class="done"></i>${board ? `<a class="lk" href="${esc(board)}" target="_blank" rel="noopener noreferrer">${p.counts.done} done ›</a>` : p.counts.done + ' done'}</li>` : '') + '</ul>';
+    return `<div class="mx"><div>${left}</div>${right ? `<div class="mxr">${right}</div>` : ''}</div>`;
+  }
+  function row(r, cls) {
+    const on = open.has(r.bead), isNew = r.new && !on;
+    return `<div class="mr${isNew ? ' new' : ''}${on ? ' open' : ''}${cls || ''}" data-ms="${esc(r.bead)}">`
+      + `<div class="mtl">${isNew ? '<span class="newt">New</span>' : ''}<button type="button" class="mtt" aria-expanded="${on}" data-ms-open="${esc(r.bead)}">${esc(r.title)}</button>${pill(r.bead)}`
+      + `${r.stale ? `<span class="stale">No change in ${r.stale} weeks</span>` : ''}</div>`
+      + bar(r.progress) + target(r.target) + `<span class="mst ${esc(r.tone)}"><i></i>${esc(r.status)}</span>`
+      + (r.update ? `<p class="mupd"><span class="d">${esc(day(r.update.at))}</span>${esc(r.update.text)}</p>` : '')
+      + detail(r) + '</div>';
+  }
+  function markRow(m) {
+    const sent = !D().gfHas(markLine(m));
+    return `<div class="mr new mark"><div class="mtl"><span class="newt">Marked</span><span class="mtt">${m.n ? '#' + esc(m.n) + ' ' : ''}${esc(m.title)}</span></div>`
+      + `<p class="mupd">${sent ? 'Sent. The agent adds its bead here.' : 'It goes to the agent with your next Send.'} <button type="button" class="lk" data-ms-unmark="${esc(m.card)}">Stop</button></p></div>`;
+  }
+  // A group is the board's own parent epic, when the agent tracks it too.
+  function list() {
+    const all = rows(), heads = new Set(all.map(r => r.parent).filter(Boolean));
+    return all.filter(r => !r.parent || !all.some(p => p.bead === r.parent)).map(r => heads.has(r.bead)
+      ? `<div class="mgr">${row(r, ' mgrh')}${all.filter(k => k.parent === r.bead).map(k => row(k)).join('')}</div>` : row(r)).join('');
+  }
+  const doneLine = (r) => `<div class="mdone"><span class="mst done"><i></i>Done</span> <span>${esc(r.title)}</span> ${pill(r.bead)} <span class="mut">${r.progress ? r.progress.n + '/' + r.progress.n + ' · ' : ''}${esc(day(r.done_at))}</span> <a class="lk" href="#view=review&tab=history">In History ›</a></div>`;
+  const tracked = () => rows().map(r => ({ key: 'b:' + r.bead, title: r.title })).concat(marks().map(m => ({ key: 'c:' + m.card, title: m.title })));
+  const askBox = () => !ask ? '' : `<div class="msask" role="group" aria-label="Which milestone to stop"><p><b>You track ${MAX()} already.</b> Which one should stop, to make room for “${esc(ask.title)}”?</p>`
+    + `<div class="msask-b">${tracked().map(t => `<button type="button" class="btn btn-sm" data-ms-drop="${esc(t.key)}">${esc(t.title)}</button>`).join('')}<button type="button" class="btn btn-ghost btn-sm" data-ms-cancel>Keep them all</button></div></div>`;
+
+  function render() {
+    const done = [...kept.values()].filter(r => !rows().some(x => x.bead === r.bead));
+    const html = (rows().length || marks().length || done.length || ask)
+      ? `<h2 class="msh">Milestones</h2>${askBox()}${rows().length || marks().length ? `<section class="ms" aria-label="Milestones">${list()}${marks().map(markRow).join('')}</section>` : ''}${done.map(doneLine).join('')}` : '';
+    if (html !== drawn) {
+      const focused = document.activeElement && el.contains(document.activeElement) && document.activeElement.dataset.msOpen;
+      el.innerHTML = drawn = html;
+      el.hidden = !html;
+      if (focused) { const b = el.querySelector(`[data-ms-open="${CSS.escape(focused)}"]`); if (b) b.focus(); }
+    }
+    const h = data ? data.history.concat([...kept.values()]) : [];
+    hist.hidden = !h.length;
+    hist.innerHTML = h.length ? '<h3 class="hist-lbl">Milestones done</h3>' + h.map(r => `<p class="ms-hist"><b>${esc(r.title)}</b> ${pill(r.bead)} <span class="mut">${esc(day(r.done_at))}</span>${r.update ? ' ' + esc(r.update.text) : ''}</p>`).join('') : '';
+  }
+  async function write(ops, words) {
+    try { await UI.api('./api/milestones', { ops }); }
+    catch (e) {
+      if (/at most/.test(e.message) && ops.some(o => o.op === 'mark')) { const m = ops.find(o => o.op === 'mark'); ask = { ops: [m], title: m.title }; render(); return false; }
+      AA.send.note('Milestones: ' + e.message, 'is-error', 6000);
+      return false;
+    }
+    (words || []).forEach(([line, on]) => D().gfLine(line, on));
+    await reload();
+    return true;
+  }
+  async function reload() {
+    try { const b = await UI.api('./api/board'); set(b.milestones || null); } catch {}
+  }
+  function set(next) {
+    data = next;
+    // Done shows once: this visit keeps it on screen; History has it from the next.
+    (data ? data.done : []).forEach(r => { if (!kept.has(r.bead)) { kept.set(r.bead, r); UI.api('./api/milestones', { ops: [{ op: 'shown', bead: r.bead }] }).catch(() => {}); } });
+    render();
+  }
+  // A card's ⋯ › Track as a milestone: {id, n, title}. A sixth asks which one to stop.
+  async function mark(card) {
+    const m = marks().find(x => x.card === card.id);
+    if (m) return write([{ op: 'unmark', card: m.card }], [[markLine(m), false]]);
+    const op = { op: 'mark', card: card.id, n: card.n ? Number(card.n) : null, title: card.title };
+    if (rows().length + marks().length >= MAX()) { ask = { ops: [op], title: card.title }; render(); el.scrollIntoView({ block: 'nearest' }); return; }
+    if (await write([op], [[markLine(op), true]])) AA.send.note('Marked as a milestone · goes with your next Send', 'is-queued', 5000);
+  }
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b || !el.contains(b)) return;
+    const r = rows().find(x => x.bead === (b.dataset.msOpen || b.dataset.msStop));
+    if (b.dataset.msOpen && r) {
+      if (open.has(r.bead)) open.delete(r.bead); else open.add(r.bead);
+      // New stays until he opens the row.
+      if (r.new) { r.new = false; UI.api('./api/milestones', { ops: [{ op: 'seen', bead: r.bead }] }).catch(() => {}); }
+      drawn = ''; render();
+    } else if (b.dataset.msStop && r) {
+      if (await write([{ op: 'stop', bead: r.bead }], [[stopLine(r), true]])) AA.send.note('Stopped tracking · goes with your next Send', 'is-queued', 5000);
+    } else if (b.dataset.msUnmark) {
+      const m = marks().find(x => x.card === b.dataset.msUnmark);
+      if (m) write([{ op: 'unmark', card: m.card }], [[markLine(m), false]]);
+    } else if (b.dataset.msDrop && ask) {
+      const key = b.dataset.msDrop, was = ask, words = was.ops.map(o => [markLine(o), true]);
+      const gone = key.startsWith('b:') ? rows().find(x => x.bead === key.slice(2)) : marks().find(x => x.card === key.slice(2));
+      ask = null;
+      const op = key.startsWith('b:') ? { op: 'stop', bead: gone.bead } : { op: 'unmark', card: gone.card };
+      words.unshift(key.startsWith('b:') ? [stopLine(gone), true] : [markLine(gone), false]);
+      if (await write([op, ...was.ops], words)) AA.send.note('Swapped · goes with your next Send', 'is-queued', 5000);
+    } else if (b.hasAttribute('data-ms-cancel')) { ask = null; render(); }
+  });
+  AA.milestones = { set, mark, can: () => !!(D() && D().board()), marked: (id) => marks().some(m => m.card === id) };
+})();
