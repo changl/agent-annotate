@@ -155,10 +155,11 @@ def track(tmp_path_factory):
         httpd.server_close()
 
 
-def test_the_list_sits_above_the_order_line_with_new_bars(track):
+def test_the_list_sits_at_the_top_of_running_with_new_bars(track):
     out = track[0]
     assert "error" not in out, out.get("error")
     first = out["first"]
+    assert not first["inNy"]  # r18 (his #182): Needs you holds only questions
     assert first["above"] and first["titles"] == ["Android open testing", "Store release requirements, iPhone and Android",
                                                  "Why UAT runs on merges that change nothing it checks"]
     assert first["status"] == ["Waiting on you", "Blocked", "No one on it"] and first["new"] == [True, False, True]

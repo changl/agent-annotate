@@ -47,6 +47,8 @@ Proto.tab({key: 'questions',                     // questions|reference|running|
 
 **Added in round 16 (track):** `watch` loads like an area but has no tab. `watch.js` draws Keeping an eye on through three hooks: `Proto.watchHTML(ctx)` (Needs you, above the order line), `Proto.watchItem(q)` (first item of each card's ⋯) and `Proto.watchHistory(el, ctx)` (History). Rows come from `proto_data/watch.py`: the agent's ```` ```watch ```` fences in `source/<current>.md` (syntax: `watch.GUIDE`) and his marks in `proto-watch.json`, written through `POST proto/watch`. His marks and stops go in the round's words through `Proto.queue`.
 
+**Changed in round 18:** Keeping an eye on moved to the top of Running (`running.js` calls `Proto.watchHTML`); Needs you holds only questions. `watch.js` gives the Running tab its one chip, New, while any row is new. `Proto.beadPills(ids, boardUrl)` (frame.js) draws one link per bead to `<board>?bead=<id>`, the main page's rule; the ids come from `proto_data/bead_links.py` as `beads` on each question and watch row, with `board` beside them. Needs you cards carry one grey left bar (`.nc`).
+
 **ctx**
 - `base`: the page's URL, ending in `/`. Use relative paths.
 - `data(area, fresh)`: promise of `GET proto/data/<area>.json`, cached until Reload or `fresh`.

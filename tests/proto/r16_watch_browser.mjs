@@ -40,7 +40,8 @@ async function page(width, theme) {
   const until = async (expr, ms = 30000) => { const t = Date.now();
     while (Date.now() - t < ms) { if (await ev(`return !!(${expr});`).catch(() => false)) return true; await wait(200); }
     throw Error('timed out: ' + expr); };
-  const nav = async (url, ready = `D.querySelector('.ny .nc') && D.querySelector('#wl .watch')`) => {
+  // r18: the list is at the top of Running; Needs you has the cards and their ⋯ › Keep an eye on this
+  const nav = async (url, ready = /#running$/.test(url) ? `D.querySelector('#wl .watch')` : `D.querySelector('.ny .nc')`) => {
     if (phone) {  // the 390 iframe wrapper, on a same-origin page so the check reads inside the frame
       await send('Page.navigate', {url: BASE + 'proto/data/none.json'});
       await wait(300);
@@ -61,32 +62,40 @@ async function page(width, theme) {
 
 const click = (p, sel) => p.ev(`D.querySelector(${JSON.stringify(sel)}).click(); return 1;`);
 const rows = `[...D.querySelectorAll('#wl .wr')]`;
-const titles = `${rows}.map(r => r.querySelector('.wt span:last-child').textContent)`;
+const titles = `${rows}.map(r => r.querySelector('.wtt').textContent)`;
 const out = {};
 try {
   if (MODE === 'check') {
     const p = await page(1440, 'light');
     await p.nav(BASE + '#questions');
-    out.first = await p.ev(`return {above: D.querySelector('#wl').getBoundingClientRect().bottom <= D.querySelector('.ny .order').getBoundingClientRect().top,
+    const menu = await p.ev(`return {menu: D.querySelectorAll('.nc .nmenu [data-watch]').length, inNy: !!D.querySelector('#wl')};`);
+    await p.nav(BASE + '#running');
+    // at the top: nothing before it in Running, and above Running's own top line
+    out.first = await p.ev(`const wl = D.querySelector('#wl'); return {above: !wl.previousElementSibling && wl.getBoundingClientRect().bottom <= D.querySelector('#p-runtop').getBoundingClientRect().top,
+      before: wl.previousElementSibling ? wl.previousElementSibling.outerHTML.slice(0, 120) : '', parent: wl.parentElement.className,
       titles: ${titles}, status: ${rows}.map(r => r.querySelector('.ws').textContent), new: ${rows}.map(r => r.classList.contains('new')),
-      stale: D.querySelector('#wl').textContent, menu: D.querySelectorAll('.nc .nmenu [data-watch]').length};`);
+      stale: D.querySelector('#wl').textContent, ...${JSON.stringify(menu)}};`);
     // the phone: title and status; the update only while it is new
     const ph = await page(390, 'light');
-    await ph.nav(BASE + '#questions');
+    await ph.nav(BASE + '#running');
     out.phone = await ph.ev(`const de = D.documentElement; return {scrollW: de.scrollWidth, clientW: de.clientWidth,
       updates: ${rows}.map(r => !!r.querySelector('.wu') && r.querySelector('.wu').getBoundingClientRect().height > 0)};`);
     await ph.close();
     await click(p, '#wl [data-wmore]');
     await p.until(`D.querySelector('#wl .wr.open')`);
-    out.opened = await p.ev(`const x = D.querySelector('#wl .wr.open .wx'); return {doneWhen: x.querySelector('.wn').textContent,
-      older: x.querySelectorAll('.wn .d').length, stop: !!x.querySelector('[data-wstop]')};`);
+    out.opened = await p.ev(`const x = D.querySelector('#wl .wr.open .wx'); return {doneWhen: x.querySelector('.wln').textContent,
+      older: x.querySelectorAll('.wln .d').length, stop: !!x.querySelector('[data-wstop]')};`);
     await wait(800);  // the seen write lands
-    await p.nav(BASE + '#questions');
+    await p.nav(BASE + '#running');
     out.reload = {new: await p.ev(`return ${rows}.map(r => r.classList.contains('new'));`)};
     // ⋯ › Keep an eye on this, then Send: the mark goes in the round's words
+    await p.nav(BASE + '#questions');
     await click(p, '.nc[data-q="c39299"] [data-watch]');
+    await p.until(`D.querySelector('.nc[data-q="c39299"] [data-watch]').textContent.includes('Stop')`);
+    const marked = await p.ev(`return D.querySelector('.nc[data-q="c39299"] [data-watch]').textContent.trim();`);
+    await p.nav(BASE + '#running');
     await p.until(`${rows}.length === 4`);
-    out.marked = await p.ev(`return {titles: ${titles}, menu: D.querySelector('.nc[data-q="c39299"] [data-watch]').textContent.trim()};`);
+    out.marked = await p.ev(`return {titles: ${titles}, menu: ${JSON.stringify(marked)}};`);
     await p.ev(`D.querySelector('#p-top [data-send]').click(); return 1;`);
     await p.until(`D.querySelector('.qsend [data-send]')`);
     out.sheet = await p.ev(`return D.querySelector('.qsend').textContent.replace(/\\s+/g, ' ');`);
@@ -98,9 +107,9 @@ try {
     // a fifth, then a sixth: it asks which one to drop
     await p.nav(BASE + '#questions');
     await click(p, '.nc[data-q="c39305"] [data-watch]');
-    await p.until(`${rows}.length === 5`);
+    await p.until(`D.querySelector('.nc[data-q="c39305"] [data-watch]').textContent.includes('Stop')`);
     await click(p, '.nc[data-q="c39019"] [data-watch]');
-    await p.until(`D.querySelector('#wl .wask')`);
+    await p.until(`D.querySelector('#wl .wask')`);  // r18: the sixth opens Running, where the list asks which to drop
     const buttons = await p.ev(`return D.querySelectorAll('#wl .wask [data-wdrop]').length;`);
     if (OUT) await p.shoot('track-sixth-1440-light.png');
     await click(p, '#wl .wask [data-wdrop="n:39305"]');
@@ -110,17 +119,16 @@ try {
   } else if (MODE === 'shots') {
     for (const [w, th, name] of [[1440, 'light', 'track-1440-light.png'], [1440, 'dark', 'track-1440-dark.png'], [390, 'light', 'track-390-light.png']]) {
       const p = await page(w, th);
-      await p.nav(BASE + '#questions');
+      await p.nav(BASE + '#running');
       await p.shoot(name);
       await p.close();
     }
-    // last, since opening a row clears its New for every device: a row opened, and a card's ⋯ with Keep an eye on this
+    // last, since opening a row clears its New for every device: a row opened (r18: in Running; the card's ⋯ is in Needs you)
     const p = await page(1440, 'light');
-    await p.nav(BASE + '#questions');
+    await p.nav(BASE + '#running');
     await click(p, '#wl .wr.new [data-wmore]');
     await p.until(`D.querySelector('#wl .wr.open')`);
-    await p.ev(`const d = D.querySelector('.nc .nmore'); d.open = true; return 1;`);
-    await p.shoot('track-open-menu-1440-light.png');
+    await p.shoot('track-open-1440-light.png');
     await p.close();
     out.shots = 'ok';
   }

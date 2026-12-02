@@ -5,7 +5,10 @@
 .ny .nyset{display:flex;gap:6px;align-items:center;color:var(--muted);cursor:pointer;white-space:nowrap}
 .ny .grp{margin:18px 0 6px;font-size:var(--fs-md);font-weight:600;color:var(--muted)}
 .ny .nyhead+.grp{margin-top:0}
-.nc{background:var(--color-base-100);border:1px solid var(--line);border-radius:10px;padding:14px 18px 16px;margin:0 0 14px;max-width:1040px;min-width:0}
+/* r18 (his #177): one quiet mark that tells each card from the next, a grey bar down its left edge, the same on every card:
+   the old Questions card had a 4px bar coloured by state; this keeps the bar and drops the colour (over 3:1 on the card, light and dark) */
+.nc{--nc-bar:color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100));background:var(--color-base-100);border:1px solid var(--line);border-left:4px solid var(--nc-bar);border-radius:10px;padding:14px 18px 16px 16px;margin:0 0 14px;max-width:1040px;min-width:0}
+.nc .bpills,.runlog .bpills{display:flex;margin-top:6px}
 .nc.hl{outline:2px solid var(--color-primary);outline-offset:1px}
 .nc-h{display:flex;align-items:flex-start;gap:10px}
 .nc-h .q{flex:1;min-width:0}

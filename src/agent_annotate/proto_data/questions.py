@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import store
-from . import scrub
+from . import bead_links, scrub
 
 BEAD = re.compile(r"\bFLD-[a-z0-9]+(?:\.\d+)*\b")
 # the seven kinds of ask Needs you draws (questions.js ASK); an ```ask fence sets one with a `kind:` line before its options,
@@ -313,6 +313,8 @@ def build(page_dir: Path) -> dict:
             past.setdefault(key, []).append(row)
     page = _page_text(page_dir, v)
     tbeads = _table_beads(page)
+    bd = bead_links.board(page_dir)
+    rx = bead_links.pattern(bd["prefix"]) if bd else None
     qs, notes, ids = [], [], set()
     for c in allc:
         if c.get("version") != v or c.get("parent_id"):
@@ -350,6 +352,7 @@ def build(page_dir: Path) -> dict:
                 seen.add((row["v"], row["q"]))
                 earlier.append(row)
         ev, (ak, actx) = dr.get("evidence") or [], ask_kind(dr)
+        line_ids, actx = bead_links.take_line(actx)  # an ask fence's beads: line, out of the words he reads
         bead = (named[0] if named else None) or tbeads.get(c.get("number"))
         if bead:
             ids.add(bead)
@@ -364,6 +367,9 @@ def build(page_dir: Path) -> dict:
             "evidence": ev, "later": f["later"], "decision": d, "replies": replies,
             "sent": sent, "read": sent and c.get("status") in ("addressed_by_agent", "resolved_in_version"),
             "bead": bead,
+            # r18 bead pills: the beads: line, the card's own words and options, its evidence and the page's tracking row
+            "beads": bead_links.linked(rx, " ".join(line_ids), text, *(_anchor_text(page, e.get("anchor")) or "" for e in ev if isinstance(e, dict)),
+                                       tbeads.get(c.get("number")) or ""),
             # r16 Needs you: the kind of ask, the work it belongs to, the card's own facts, and the Running line when it is
             # held (failed a check) or decided without him (his rules settle it); all optional, as the agent posts them
             **{k: dr[k] for k in ("work", "card", "held", "decided") if dr.get(k)}, **({"kind": ak} if ak else {}), "ts": c.get("created_at"),
@@ -388,7 +394,7 @@ def build(page_dir: Path) -> dict:
              "sends": _count_lines(page_dir / "rounds.ndjson")}
     # when this answer was read: a saved note newer than it is kept though this answer lacks it (r12 audit14 questions 1, running 1)
     at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"version": v, "at": at, "questions": qs, "notes": notes, "closed": closed, "beads": beads,
+    return {"version": v, "at": at, "questions": qs, "notes": notes, "closed": closed, "beads": beads, "board": bd.get("url", ""),
             "done": len(rows), "tiles": tiles, "since": _since(page_dir, meta, v), "carried": _carried(page_dir, notes_all, v, page),
             "pics": carried_pictures(page_dir)}
 

@@ -1,4 +1,5 @@
-"""Keeping an eye on (r16, his 2026-12-01c): a few things followed through to done, above the questions in Needs you.
+"""Keeping an eye on (r16, his 2026-12-01c): a few things followed through to done, at the top of Running (r18; above
+the questions in Needs you in r16). A row's bead ids (a beads: line, or ids in its words) come back as "beads", with "board".
 
 The agent adds and updates a row with one ```watch fence in the page source (source/<current>.md); only this reader reads
 it, the main package renders it as a plain code block. GUIDE is the whole agent-facing syntax. His own marks (⋯ › Keep an
@@ -19,16 +20,18 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-GUIDE = ("Keep an eye on: one ```watch fence per thing he marks or asks to follow: title first; status: Waiting on you, "
+from . import bead_links
+
+GUIDE = ("Keep an eye on: one ```watch fence per thing he follows: title first; status: Waiting on you, "
          "Blocked, No one on it, On track or Done; dated updates, newest first (Dec 1: …); next:; done when:; card: #N "
-         "if he marked one. Update only on real news; Done's newest update is its proof. At most five.")
+         "if he marked one; beads: ids if any. Update only on real news; Done's newest update is its proof. At most five.")
 MAX = 5
 FILE = "proto-watch.json"
 STATUS = {"waiting on you": "you", "blocked": "blocked", "no one on it": "none", "on track": "moving", "done": "done"}
 LABEL = {"you": "Waiting on you", "blocked": "Blocked", "none": "No one on it", "moving": "On track", "done": "Done"}
 _MON = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 _DATED = re.compile(r"(?:(\d{4})-(\d{2})-(\d{2})|([A-Za-z]{3})[a-z]*\.? (\d{1,2})(?:, (\d{4}))?):\s+(.+)")
-_KEYED = re.compile(r"(status|next|done when|card):\s*(.*)", re.I)
+_KEYED = re.compile(r"(status|next|done when|card|beads):\s*(.*)", re.I)
 _FENCE = re.compile(r"^```watch[ \t]*\n(.*?)\n```[ \t]*$", re.M | re.S)
 _lock = threading.Lock()
 
@@ -50,7 +53,7 @@ def _label(d: date) -> str:
 
 def parse(raw: str, today: date) -> dict | None:
     """One fence: the first line is the title; status/next/done when/card lines; dated lines are updates, newest first."""
-    row: dict = {"title": "", "tone": "none", "updates": [], "next": "", "done_when": "", "n": None}
+    row: dict = {"title": "", "tone": "none", "updates": [], "next": "", "done_when": "", "n": None, "beads_line": ""}
     for line in (x.strip() for x in raw.splitlines()):
         if not line:
             continue
@@ -63,6 +66,8 @@ def parse(raw: str, today: date) -> dict | None:
                 row["tone"] = STATUS.get(val.lower().rstrip("."), row["tone"])
             elif key == "card":
                 row["n"] = int(val.lstrip("#Q ").strip()) if val.lstrip("#Q ").strip().isdigit() else None
+            elif key == "beads":
+                row["beads_line"] = val
             else:
                 row["done_when" if key == "done when" else "next"] = val
         elif d and _day(d, today):
@@ -112,10 +117,14 @@ def build(page_dir: Path, now: datetime | None = None, st: dict | None = None) -
             rows.append({"key": key, "title": m.get("title") or "", "tone": "none", "n": m.get("n"), "mine": True, "done_when": "",
                          "updates": [{"d": _label(at), "iso": at.isoformat(), "t": "You marked it."}],
                          "next": "the agent's first update" if m.get("sent") else "it goes to the agent with your next Send"})
+    bd = bead_links.board(page_dir)
+    rx = bead_links.pattern(bd["prefix"]) if bd else None
     out, history = [], []
     for r in rows:
         if (st["marks"].get(r["key"]) or {}).get("stop"):
             continue
+        # r18 bead pills: the fence's beads: line first, then ids in the row's own words
+        r["beads"] = bead_links.linked(rx, r.get("beads_line", ""), r["title"], *(u["t"] for u in r["updates"]), r["next"], r["done_when"])
         latest = r["updates"][0] if r["updates"] else None
         r.update(status=LABEL[r["tone"]], latest=latest, older=r["updates"][1:], sig=_sig(latest), done=r["tone"] == "done")
         r["new"] = not r.get("mine") and st["seen"].get(r["key"]) != r["sig"]
@@ -124,7 +133,7 @@ def build(page_dir: Path, now: datetime | None = None, st: dict | None = None) -
         (history if r["done"] and st["shown"].get(r["key"]) == r["sig"] else out).append(r)  # Done shows once, then History
     queue = [{"key": k, "kind": "stop" if m.get("stop") else "mark", "title": m.get("title") or "", "n": m.get("n")}
              for k, m in st["marks"].items() if (m.get("stop") and not m.get("stopSent")) or (not m.get("stop") and not m.get("sent"))]
-    return {"rows": out[:MAX], "over": max(0, len(out) - MAX), "history": history, "queue": queue, "max": MAX,
+    return {"rows": out[:MAX], "over": max(0, len(out) - MAX), "history": history, "queue": queue, "max": MAX, "board": bd.get("url", ""),
             "active": sum(not r["done"] for r in out)}
 
 

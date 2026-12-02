@@ -940,6 +940,7 @@
     const what = [d.pick && `<b>${esc(cut(optLabel(q, d.pick), 60))}</b>`, w && (d.pick || fl ? 'your words' : 'Your words'), fl].filter(Boolean).join(' + ');
     return `${mark} · ${what} · goes with Send${d.pick || w ? ` <button class="lk small" data-undo="${q.id}">Undo</button>` : ''}`;
   }
+  const pills = q => P.beadPills ? P.beadPills(q.beads, D.board) : '';  // r18: the beads this card is clearly linked to
   function nyCard(q) {
     const k = kindOf(q), d = draft(q.id), c = q.card || {}, rp = d.replyOpen || (d.reply || '').trim();
     const lead = (q.context || '').split('\n').filter(s => s.trim()).map(p => `<p class="lead">${beadText(esc(p))}</p>`).join('');
@@ -950,7 +951,7 @@
     const more = `<details class="nmore"><summary class="btn ghost sm" title="More" aria-label="More: open in the document, copy a link, reply, not needed">${ic('more')}</summary><div class="nmenu">${P.watchItem ? P.watchItem(q) : ''}${q.evidence.length ? `<button class="lk" data-indoc="${q.id}">${ic('place')} Open in the document</button>` : ''}<button class="lk" data-link="${q.id}">${ic('link')} ${S.copied === q.id ? 'Link copied' : 'Copy a link'}</button><button class="lk" data-reply="${q.id}" aria-pressed="${!!rp}">${ic('reply')} Reply without answering</button><button class="lk" data-close="${q.id}">${ic('archive')} Not needed</button></div></details>`;
     const acts = `<div class="nc-acts">${pendR(q).length ? '' : `<button class="btn ghost sm" data-later="${q.id}" title="Set it aside: it waits under Held for you, in Running">${ic('later')}<span class="tl">Set aside</span></button>`}${more}</div>`;
     return `<article class="nc${k === 'fact' ? ' short' : ''}${S.hl === q.id ? ' hl' : ''}" id="q-${q.id}" data-q="${q.id}" data-kind="${k}">
-      <div class="nc-h"><div class="q">${k ? `<div class="tag">${ASK[k]}</div>` : ''}<h3>${esc(q.prompt)}</h3>${lead}</div>${acts}</div>
+      <div class="nc-h"><div class="q">${k ? `<div class="tag">${ASK[k]}</div>` : ''}<h3>${esc(q.prompt)}</h3>${lead}${pills(q)}</div>${acts}</div>
       ${q.card ? nyBody(q, k) : evPics(q)}
       <div class="ans">${opts}<div class="sayw" data-attbox="${q.id}"><textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea>${AT.ui(q.id)}</div></div>
       <p class="nsv" data-nsv="${q.id}" aria-live="polite">${saveLine(q)}</p>
@@ -960,7 +961,8 @@
   function nyView() {
     if (!DOC) loadDoc(D.version).then(h => { if (DOC) return; DOC = document.createElement('div'); DOC.innerHTML = h; if (S.view === 'ny') draw(true); });
     const list = D.questions.filter(asks).sort((a, b) => (a.n || 0) - (b.n || 0)), plain = nyPlain();
-    const head = `${P.watchHTML ? P.watchHTML(ctx) : ''}<div class="nyhead"><p class="order">${plain ? 'Oldest first.' : 'Oldest first; questions about the same work sit together.'}</p><label class="nyset small" title="Group the questions by the work they are about, or one list"><input type="checkbox" data-nyplain${plain ? ' checked' : ''}> Plain list</label></div>`;
+    // only questions here: Keeping an eye on sits at the top of Running (r18, his #182)
+    const head = `<div class="nyhead"><p class="order">${plain ? 'Oldest first.' : 'Oldest first; questions about the same work sit together.'}</p><label class="nyset small" title="Group the questions by the work they are about, or one list"><input type="checkbox" data-nyplain${plain ? ' checked' : ''}> Plain list</label></div>`;
     if (!list.length) return `<div class="ny">${head}<p class="mut">Nothing waits on you.</p></div>`;
     if (plain) return `<div class="ny">${head}${list.map(nyCard).join('')}</div>`;
     const groups = new Map();  // the list is oldest first, so each group sits where its oldest question does
@@ -975,7 +977,7 @@
     const step = (q, label) => { const said = (draft(q.id).reply || '').trim() === label;
       return said ? `<span class="saved">${ic('tick')} ${esc(label)} · goes with Send</span> <button class="lk small" data-nystep="${q.id}" data-said="1">Undo</button>`
         : `<button class="btn" data-nystep="${q.id}" data-label="${esc(label)}">${esc(label)}</button>`; };
-    const line = (q, h, o) => `<div class="ln"><span class="t">${esc(hm(q.ts))}</span><span>${o.quote ? `<blockquote>Not sent to you, because you said: “${esc(o.quote)}”</blockquote>` : ''}<b>${esc(o.title || q.prompt)}</b>${o.text ? ' ' + esc(o.text) : ''}<div class="go">${h}</div></span></div>`;
+    const line = (q, h, o) => `<div class="ln"><span class="t">${esc(hm(q.ts))}</span><span>${o.quote ? `<blockquote>Not sent to you, because you said: “${esc(o.quote)}”</blockquote>` : ''}<b>${esc(o.title || q.prompt)}</b>${o.text ? ' ' + esc(o.text) : ''}${pills(q)}<div class="go">${h}</div></span></div>`;
     const held = D.questions.filter(q => q.held && !q.closed), dec = D.questions.filter(q => q.decided && !q.closed), aside = D.questions.filter(q => q.later && !q.closed);
     const box = (h4, rows) => rows.length ? `<div class="runlog"><h4>${h4}</h4>${rows.join('')}</div>` : '';
     el.innerHTML = box('Would not reach you yet', held.map(q => line(q, step(q, q.held.step || 'Show it to me now'), q.held)))
