@@ -551,3 +551,25 @@ body.has-summary #send-btn{visibility:hidden}
 .add-note{display:flex;align-items:flex-end;gap:8px;margin-top:10px}
 .add-note .decision-say-ta{flex:1 1 auto;min-width:0}
 .decision-changing-note{display:flex;align-items:center;justify-content:space-between;gap:8px}
+/* Attach (round 18): at the right end of a words box, its files under it. adapter.js has the document's copy. */
+.attw{position:relative;flex:1 1 auto;min-width:0}
+.attw>textarea{display:block;width:100%;padding-right:34px}
+.attw.drop>textarea{outline:2px solid var(--color-primary);outline-offset:-1px}
+.addf{position:absolute;right:4px;bottom:4px;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:none;color:var(--muted);cursor:pointer}
+.addf:hover,.addf:focus-visible{background:var(--soft);color:var(--color-base-content)}
+.att{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.att:empty{display:none}
+.att .fc{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;padding:3px 4px;font-size:calc(11px * var(--aa-text, 1));background:var(--color-base-200);color:var(--color-base-content)}
+.att .ic{width:28px;height:28px;border-radius:5px;flex:none;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#fff;background:#475569}
+.att img.ic{object-fit:cover;border:1px solid var(--line);background:var(--color-base-100)}
+.att .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px;color:inherit;text-decoration:none}
+.att a.nm:hover{text-decoration:underline}
+.att .sz{color:var(--muted);white-space:nowrap}
+.att .fc.up .sz{color:var(--color-primary);font-weight:600}
+.att .x{border:0;background:none;color:var(--muted);cursor:pointer;padding:0 4px;font-size:15px;line-height:1;min-width:24px;min-height:24px}
+.att .x:hover{color:var(--color-base-content)}
+.att .b-pdf{background:#c2410c}.att .b-xls,.att .b-csv{background:#15803d}.att .b-doc{background:#1d4ed8}.att .b-ppt{background:#b45309}.att .b-vid{background:#7c3aed}
+.attno{margin:4px 0 0;font-size:calc(11px * var(--aa-text, 1));color:var(--err-text)}
+.attno:empty{display:none}
+.attno .lk{border:0;background:none;color:inherit;font:inherit;font-weight:600;text-decoration:underline;cursor:pointer;padding:0 4px}
+@media (max-width:700px){.att .nm{max-width:140px}}

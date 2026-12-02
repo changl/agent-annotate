@@ -1123,6 +1123,25 @@ function ensureStripStyle() {
     .annotate-send-state.is-pending { background: ${ORANGE} !important; border-color: ${ORANGE} !important; color: var(--color-error-content) !important; }
     .annotate-add-note { display: flex !important; align-items: flex-end !important; gap: 8px !important; margin-top: 10px !important; }
     .annotate-add-note .annotate-decision-ta { flex: 1 1 auto !important; margin-top: 0 !important; }
+    /* Attach (round 18; shell.css has the rail's copy): at the right end of a words box, its files under it. */
+    .attw { position: relative !important; flex: 1 1 auto !important; min-width: 0 !important; }
+    .attw > textarea { display: block !important; width: 100% !important; box-sizing: border-box !important; padding-right: 34px !important; }
+    .annotate-add-note .attw > textarea { margin-top: 0 !important; }
+    .attw.drop > textarea { outline: 2px solid var(--color-primary) !important; outline-offset: -1px !important; }
+    .addf { position: absolute !important; right: 4px !important; bottom: 4px !important; display: inline-flex !important; align-items: center !important; justify-content: center !important; width: 28px !important; height: 28px !important; min-height: 0 !important; padding: 0 !important; margin: 0 !important; border: 0 !important; border-radius: 6px !important; background: none !important; color: color-mix(in oklab,var(--color-base-content) 70%,transparent) !important; cursor: pointer !important; }
+    .addf:hover, .addf:focus-visible { background: var(--color-base-200) !important; color: var(--color-base-content) !important; }
+    .att { display: flex !important; flex-wrap: wrap !important; gap: 6px !important; margin-top: 6px !important; }
+    .att:empty, .attno:empty { display: none !important; }
+    .att .fc { display: inline-flex !important; align-items: center !important; gap: 6px !important; max-width: 100% !important; min-width: 0 !important; border: 1px solid var(--line) !important; border-radius: 8px !important; padding: 3px 4px !important; font-size: calc(11px * var(--aa-text, 1)) !important; line-height: 1.3 !important; background: var(--color-base-200) !important; color: var(--color-base-content) !important; }
+    .att .ic { width: 28px !important; height: 28px !important; margin: 0 !important; border-radius: 5px !important; flex: none !important; display: flex !important; align-items: center !important; justify-content: center !important; font-size: 9px !important; font-weight: 800 !important; color: #fff !important; background: #475569 !important; }
+    .att img.ic { object-fit: cover !important; border: 1px solid var(--line) !important; background: var(--color-base-100) !important; }
+    .att .nm { overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; max-width: 200px !important; color: inherit !important; text-decoration: none !important; }
+    .att .sz { color: color-mix(in oklab,var(--color-base-content) 70%,transparent) !important; white-space: nowrap !important; }
+    .att .fc.up .sz { color: var(--color-primary) !important; font-weight: 600 !important; }
+    .att .x { border: 0 !important; background: none !important; color: color-mix(in oklab,var(--color-base-content) 70%,transparent) !important; cursor: pointer !important; padding: 0 4px !important; margin: 0 !important; font-size: 15px !important; line-height: 1 !important; min-width: 24px !important; min-height: 24px !important; width: auto !important; }
+    .att .b-pdf { background: #c2410c !important; } .att .b-xls, .att .b-csv { background: #15803d !important; } .att .b-doc { background: #1d4ed8 !important; } .att .b-ppt { background: #b45309 !important; } .att .b-vid { background: #7c3aed !important; }
+    .attno { margin: 4px 0 0 !important; font-size: calc(11px * var(--aa-text, 1)) !important; color: var(--err-text) !important; }
+    .attno .lk { border: 0 !important; background: none !important; color: inherit !important; font: inherit !important; font-weight: 600 !important; text-decoration: underline !important; cursor: pointer !important; padding: 0 4px !important; width: auto !important; }
     .annotate-note-add { background: var(--color-base-300) !important; color: var(--color-base-content) !important; font-weight: 600 !important; padding: 6px 12px !important; border-radius: .25rem !important; min-height: 2.25rem !important; }
     /* Answered or Answer later: one line at its place; a tap opens it (2026-11-01). */
     .annotate-folded-row {
