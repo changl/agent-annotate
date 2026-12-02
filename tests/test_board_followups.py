@@ -435,6 +435,24 @@ def test_list_checks_once_and_settle_does_not_check(tmp_path, monkeypatch, capsy
     assert capsys.readouterr().out.endswith("settled sort-other:aa-0\n")
 
 
+def test_page_sharing_a_board_lists_only_its_own_followups(tmp_path, monkeypatch, capsys):
+    # agent-annotate-l54v: reviews/annotate-uiux listed ponytail/installation's items and settle hints.
+    selected = board(tmp_path)
+    selected["slug"] = "selected"
+    seed_items(Path(selected["record"]["slug_dir"]), 1)
+    (tmp_path / "other").mkdir()
+    other = {"slug_dir": str(tmp_path / "other"), "owner_session": "two"}
+    pages = {"p/s": ("p", "s", other), "p/selected": ("p", "selected", selected["record"])}
+    monkeypatch.setattr(cli, "_resolve_slug", lambda slug, project: pages[slug])
+    monkeypatch.setattr(checks_module, "check_page", lambda *a: (selected, None))
+    parser = cli.build_parser()
+    assert cli.run_command(parser.parse_args(["board", "p/s", "--json"])) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert cli.run_command(parser.parse_args(["board", "p/s", "--settle", "sort-other:aa-0", "wait"])) == 1
+    assert cli.run_command(parser.parse_args(["board", "p/selected", "--json"])) == 0
+    assert [item["key"] for item in json.loads(capsys.readouterr().out)] == ["sort-other:aa-0"]
+
+
 def test_board_presence_reads_only_local_metadata_and_pins(tmp_path, monkeypatch):
     from agent_annotate import paths
 
