@@ -4808,9 +4808,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _attach_sweep(self) -> list:
         from .attach import sweep
-        with _locked_store(self.artifact_dir, write=False):
-            quoted = json.dumps(self._v2_load(read_only=True, merged=True), ensure_ascii=False, default=str)
-        return sweep(self.artifact_dir, lambda rel: rel in quoted)
+        text: list[str] = []
+
+        def quoted(rel: str) -> bool:  # the store is read only when a sent file needs checking
+            if not text:
+                with _locked_store(self.artifact_dir, write=False):
+                    text.append(json.dumps(self._v2_load(read_only=True, merged=True), ensure_ascii=False, default=str))
+            return rel in text[0]
+        return sweep(self.artifact_dir, quoted)
 
     def _attach(self, route_path: str, query: str):
         from . import attach
