@@ -471,6 +471,45 @@ def test_short_resolve_uses_item_number_current_version_and_own_anchor(served, c
     assert cid in capsys.readouterr().out
 
 
+def test_resolving_a_number_closes_every_open_copy_and_an_id_only_its_own(served):
+    # agent-annotate-4jz7: FLD #39252 kept 104 open copies; resolve N closed only the newest.
+    def copy(cid, version, anchor="d:q7", status="open"):
+        return {"id": cid, "anchor_id": anchor, "number": 7, "version": version, "status": status,
+                "author": "agent:test", "text": "Ship?", "decision_request": {"prompt": "Ship?"}}
+    path = served.slug_dir / "comments.json"
+    path.write_text(json.dumps({"schema_version": 2, "archived": {}, "anchors": {
+        "d:q7": [copy("a", "v1"), copy("b", "v1", status="addressed_by_agent"), copy("c", "v2"), copy("d", "v2")],
+        "s:a": [copy("other", "v2", anchor="s:a")]}}))
+    def status():
+        return {c["id"]: c["status"] for cs in json.loads(path.read_text())["anchors"].values() for c in cs}
+    args = cli.build_parser().parse_args(["resolve", "proj/live", "a", "--anchor", "s:a"])
+    assert cli.cmd_resolve(args) == 0
+    assert status() == {"a": "resolved_in_version", "b": "addressed_by_agent", "c": "open", "d": "open", "other": "open"}
+    assert cli._item_numbers(json.loads(path.read_text()))["c"] == 7
+    assert cli.cmd_resolve(cli.build_parser().parse_args(["resolve", "proj/live", "7", "--anchor", "s:a"])) == 0
+    # Closed copies and another card that shares the number on another anchor are left alone.
+    assert status() == {"a": "resolved_in_version", "b": "addressed_by_agent", "c": "resolved_in_version",
+                        "d": "resolved_in_version", "other": "open"}
+
+
+def test_resolving_a_number_leaves_a_different_question_and_an_exact_numeric_id_alone(served):
+    def card(cid, version, prompt="Ship?"):
+        return {"id": cid, "anchor_id": "d:q7", "number": 7, "version": version, "status": "open",
+                "author": "agent:test", "text": prompt, "decision_request": {"prompt": prompt}}
+    path = served.slug_dir / "comments.json"
+    def run(cards, handle="7"):
+        path.write_text(json.dumps({"schema_version": 2, "archived": {}, "anchors": {"d:q7": cards}}))
+        assert cli.cmd_resolve(cli.build_parser().parse_args(["resolve", "proj/live", handle, "--anchor", "s:a"])) == 0
+        return {c["id"]: c["status"] for c in json.loads(path.read_text())["anchors"]["d:q7"]}
+    # The same number asking a new question: the earlier question is not this one's copy.
+    assert run([card("old", "v1"), card("new", "v2", "Ship the hotfix too?")]) == {
+        "old": "open", "new": "resolved_in_version"}
+    # A comment whose id is "7" and shows as #7: the id names that record only.
+    assert run([card("a", "v1"), card("7", "v2")]) == {"a": "open", "7": "resolved_in_version"}
+    # "#7" is always the number.
+    assert run([card("a", "v1"), card("7", "v2")], "#7") == {"a": "resolved_in_version", "7": "resolved_in_version"}
+
+
 def test_short_resolve_disambiguates_legacy_numbers_and_refuses_missing_current_page(served, capsys):
     first = _posted(served, anchor="s:a")
     second = _posted(served, anchor="s:b")

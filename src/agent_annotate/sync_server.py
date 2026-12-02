@@ -3252,8 +3252,20 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                     for prior in lineage:
                                         _carry_unsent_feedback(prior, fresh)
                                 answered = next((c for c in reversed(lineage) if _sent_decision(c)), None)
-                                if answered:
-                                    _share_answer(answered, fresh)
+                                if answered and _share_answer(answered, fresh) and publication:
+                                    # The new copy shows the answer now; older open copies of it would pile up (4jz7).
+                                    sent = _sent_decision(answered)
+                                    for old in lineage:
+                                        # A reviewer's follow-up after the answer is not carried: that thread stays waiting.
+                                        follow_up = any(max(_iso_timestamp(r.get("ts")), _iso_timestamp(r.get("edited_at")))
+                                                        >= _iso_timestamp(sent.get("ts")) for r in _reviewer_notes(old))
+                                        if (old.get("status", "open") == "open" and not follow_up
+                                                and not (old.get("decision") or {}).get("round_pending")
+                                                and _decision_key(_sent_decision(old)) == _decision_key(sent)):
+                                            old["status"] = "addressed_by_agent"
+                                            old["response_text"] = old.get("response_text") or f"Asked again in {version}."
+                                            if isinstance(old.get("agent_snapshot"), dict):
+                                                old["agent_snapshot"]["status"] = "addressed_by_agent"
                         _assign_item_number(store, fresh, fresh.get("number"))
                         store["anchors"].setdefault(aid, []).append(fresh)
                         created += 1
