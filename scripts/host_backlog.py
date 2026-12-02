@@ -112,7 +112,7 @@ def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
 
 
 def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
-    """Mail each open question's Run once, as an escalation (orca-quiet-wait wakes on it), once it is WAIT_MIN
+    """Mail each open question's Run once, as a high-priority status (orca-quiet-wait wakes on it), once it is WAIT_MIN
     old. send(run, subject, body) raises on failure; a failed one is tried again next run. path keeps the ids
     already reminded, pruned to mail still in the inbox read."""
     try:
@@ -413,8 +413,9 @@ def queues(now, end: float, save: bool = False) -> dict:
         problems |= orca_mail(mail, active, objectives, now)
         if save:
             # launchd has no Orca terminal, so the Run mails its own coordinator (Orca accepts --from run:<id>).
+            # A Run may not send an escalation (sender_not_assignee); a high-priority status wakes orca-quiet-wait.
             remind_coordinators(mail, active, now, lambda run, subject, body: _orca(
-                end, "send", "--from", f"run:{run}", "--to", f"run:{run}", "--type", "escalation",
+                end, "send", "--from", f"run:{run}", "--to", f"run:{run}", "--type", "status", "--priority", "high",
                 "--subject", subject, "--body", body), REMINDED)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError
         problems["orca:unreadable"] = f"The host check could not read Orca: {type(error).__name__}"
