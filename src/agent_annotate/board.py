@@ -50,6 +50,56 @@ def _bd(executable: str, directory: str, *args: str) -> list | None:
     return rows if isinstance(rows, list) else None
 
 
+def _where(board: dict) -> tuple[str | None, str | None]:
+    directory = board.get("dir") or _listed_dir(board["project"])
+    executable = os.environ.get("ANNOTATE_BD") or shutil.which("bd")
+    if not directory or not executable or not os.path.isdir(directory):
+        return None, None
+    return executable, directory
+
+
+_KEEP = ("id", "title", "status", "created_at", "closed_at")
+
+
+def read_beads(board: dict, beads: list[str]) -> dict | None:
+    """{bead: {status, title, kids: [{id, title, status, created_at, closed_at}]}} for each bead
+    on the board, its direct children read with bd (Milestones); None when bd cannot be read."""
+    executable, directory = _where(board)
+    if not executable:
+        return None
+    own = _bd(executable, directory, "list", "--id", ",".join(beads), "--all", "--flat", "--brief", "-n", "0")
+    if own is None:
+        return None
+    out = {}
+    for row in own:
+        if row.get("id") in beads:
+            kids = _bd(executable, directory, "list", "--parent", row["id"], "--all", "--flat", "--brief", "-n", "0")
+            out[row["id"]] = {"status": row.get("status"), "title": row.get("title"),
+                              "kids": [{k: kid.get(k) for k in _KEEP} for kid in kids or []]}
+    return out
+
+
+def _refresh_beads(key: tuple, board: dict, beads: list[str]) -> None:
+    try:
+        got = read_beads(board, beads)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        got = None
+    with _lock:
+        _cache[key] = {"beads": got, "at": time.monotonic()}
+        _refreshing.discard(key)
+
+
+def bead_progress(board: dict, beads: list[str]) -> dict | None:
+    """read_beads from the cache; a stale entry is read again in the background, so it never waits."""
+    key = ("beads", board["project"], board.get("dir") or "", *sorted(beads))
+    with _lock:
+        entry = _cache.get(key)
+        if (not entry or time.monotonic() - entry["at"] > CACHE_SECONDS) and key not in _refreshing:
+            _refreshing.add(key)
+            threading.Thread(target=_refresh_beads, args=(key, dict(board), list(beads)), daemon=True).start()
+    return entry["beads"] if entry else None
+
+
 def board_counts(board: dict) -> dict | None:
     """{ready, backlog, in_progress, blocked} without epics; None when bd cannot be read.
 
@@ -57,9 +107,8 @@ def board_counts(board: dict) -> dict | None:
     open item is In progress, Blocked (its stored status, or `bd blocked`), or
     else Backlog. The summary keys are left out when `bd list` fails.
     """
-    directory = board.get("dir") or _listed_dir(board["project"])
-    executable = os.environ.get("ANNOTATE_BD") or shutil.which("bd")
-    if not directory or not executable or not os.path.isdir(directory):
+    executable, directory = _where(board)
+    if not executable:
         return None
     ready = _bd(executable, directory, "ready", "--brief", "-n", "0", "--exclude-type", "epic")
     if ready is None:

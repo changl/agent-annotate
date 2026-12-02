@@ -28,6 +28,7 @@ Subcommands:
     inbox <slug> [--unread] [--json]      read this session's unseen bus events
     cards <slug>                          list decision cards and their verdicts
     ask <slug> --from cards.json          create/refresh decision cards in one call
+    milestone <slug> [ID --status S ...]  add/update/stop a tracked bead; no ID lists them
     eval [--since DATE]                   read-only baseline of the review loop
     cost [--since DATE] [--estimate M]    read-only token/speed cost from agent transcripts
     prune-bus [--days N] [--apply]        archive quiet buses and their cursors
@@ -3961,6 +3962,48 @@ def cmd_project(args) -> int:
         return 2
 
 
+def cmd_milestone(args) -> int:
+    from . import milestones
+    from .project_state import load_project
+    resolved = _resolve_slug(args.slug, getattr(args, "project", None))
+    if not resolved:
+        return 2
+    _project, _slug, record = resolved
+    directory = Path(record["slug_dir"])
+    if not args.bead:
+        print("\n".join(milestones.listing(directory)))
+        return 0
+    if _moved_page(record.get("slug_dir")):
+        return 2
+    try:
+        if args.stop:
+            gone = milestones.stop(directory, args.bead)
+            print(f"  milestone {args.bead}: {'stopped' if gone else 'was not tracked'}")
+            return 0
+        board = load_project(directory).get("board")
+        if not board:
+            raise ValueError("this page has no board; a milestone's progress is read from its board")
+        if not args.bead.startswith(board["prefix"] + "-"):
+            raise ValueError(f"{args.bead} is not on the {board['project']} board (ids start {board['prefix']}-)")
+        from .board import read_beads
+        try:
+            found = read_beads(board, [args.bead])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            found = None  # bd unreadable here: the page shows no progress until it is
+        if found is not None and args.bead not in found:
+            raise ValueError(f"{args.bead} is not on the {board['project']} board")
+        row = milestones.track(directory, args.bead, title=args.title, status=args.status, update=args.update,
+                               next_step=args.next, done_when=args.done_when, target=args.target, card=args.card)
+        print(f"  milestone {row['bead']}: {row['status']}")
+        for line in milestones.listing(directory):  # his marks still waiting for their bead
+            if line.startswith("marked"):
+                print("  " + line)
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: milestone: {exc}", file=sys.stderr)
+        return 2
+
+
 def fix_finding(record: dict, identifier, proofs: list[str], note: str, author: str) -> dict:
     """Shared CLI/MCP proof boundary, before trusted storage writes."""
     from .categories import (
@@ -5604,6 +5647,19 @@ def build_parser(*, all_commands=False):
     sp_project.add_argument("--from", dest="from_file", default=None)
     sp_project.add_argument("--json", action="store_true")
     sp_project.set_defaults(func=cmd_project)
+    sp_ms = sub.add_parser("milestone", help="add/update/stop a milestone (a tracked bead); no ID lists them")
+    sp_ms.add_argument("slug")
+    sp_ms.add_argument("bead", nargs="?", metavar="ID", help="the bead, e.g. FLD-0d1")
+    sp_ms.add_argument("--project", default=None)
+    sp_ms.add_argument("--title", default=None, help="short name, needed when adding")
+    sp_ms.add_argument("--status", default=None, help="Moving, Waiting on you|<someone>, At risk, Blocked, No one on it, Done")
+    sp_ms.add_argument("--update", default=None, help="what changed, at most 20 words (Done: the proof)")
+    sp_ms.add_argument("--next", default=None, help="the next step, at most 12 words")
+    sp_ms.add_argument("--done-when", default=None, help="once: what done means")
+    sp_ms.add_argument("--target", default=None, help="YYYY-MM-DD only when real; none clears it")
+    sp_ms.add_argument("--card", type=int, default=None, help="the card number the reviewer marked")
+    sp_ms.add_argument("--stop", action="store_true", help="stop tracking it")
+    sp_ms.set_defaults(func=cmd_milestone)
     sp_copy = sub.add_parser("copy", aliases=["library"], help="read/import formatted copy blocks and immutable revision history")
     # `library --help` names the verb that was typed.
     if len(sys.argv) > 1 and sys.argv[1] == "library":
