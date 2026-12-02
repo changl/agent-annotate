@@ -91,12 +91,12 @@ def cmd_board(args) -> int:
     if not found:
         return 1
     project, slug, record = found
-    error = None
+    error, owns = None, True
     if not args.settle:
         from .board_checks import check_page
         board, error = check_page(project, slug, record)
-        if board:
-            project, slug, record = board["project"], board["slug"], board["record"]
+        # Pages sharing a board leave its follow-ups on the one page it selects; the others own none.
+        owns = not board or (board["project"], board["slug"]) == (project, slug)
     dest = directory(record, project, slug)
     if dest is None:
         print("ERROR: page has no directory", file=sys.stderr)
@@ -117,7 +117,7 @@ def cmd_board(args) -> int:
             append_line(dest / "board-verdicts.ndjson", json.dumps(row, ensure_ascii=False) + "\n", fsync=True)
         print(json.dumps(row, ensure_ascii=False) if args.json else f"settled {key}")
     else:
-        items = open_items(record, project, slug)
+        items = open_items(record, project, slug) if owns else []
         result = {"items": items, "error": "board check failed: " + error} if error else items
         print(json.dumps(result, ensure_ascii=False) if args.json else
               "; ".join(f"{item['line']} ({item['settle']})" for item in items) or "board: no open follow-ups")
