@@ -330,18 +330,37 @@ def test_an_answer_sent_on_the_older_copy_answers_the_newer_one(round_server, tm
     assert fresh["flagged_at"] == old["flagged_at"] and fresh["delivery_id"] == old["delivery_id"]
 
 
-def test_a_send_that_last_saw_an_older_version_is_held_and_changes_nothing(round_server, tmp_path):
-    # agent-annotate-d41: v2 was published after the browser's last look (it saw v1 as current).
+def _rounds(directory):
+    return [json.loads(line) for line in (directory / "rounds.ndjson").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("version, filed", [("v1", "v1"), (None, "v2")], ids=["shown", "older-client"])
+def test_a_notes_only_send_is_filed_under_the_version_shown(round_server, tmp_path, version, filed):
+    # agent-annotate-d41: v2 was published while the reviewer, still on v1, sent a loose note.
     directory, httpd = round_server
-    _publish_over(round_server, tmp_path, _answered_prior(round_pending=True))
-    before = (directory / "comments.json").read_bytes()
-    status, body = _reviewer_post(httpd, "/api/rounds/submit", {"version": "v1", "current": "v1"})
-    assert (status, body) == (409, {"error": "review has a newer version", "current": "v2"})
-    assert (directory / "comments.json").read_bytes() == before
-    assert not (directory / "rounds.ndjson").exists()
-    # The same Send after Refresh goes out (a body without `current`, as older clients send, is unchanged).
-    status, body = _reviewer_post(httpd, "/api/rounds/submit", {"version": "v2", "current": "v2"})
-    assert status == 200 and body["comment_count"] == 1
+    _publish_over(round_server, tmp_path, _answered_prior())
+    note = {"anchor_id": "s:evidence", "anchor_label": "Evidence", "version": "v1", "text": "A note on v1"}
+    assert _reviewer_post(httpd, "/api/comments", note)[0] == 201
+    assert _reviewer_post(httpd, "/api/push-session", {"version": "v9"})[0] == 400
+    status, sent = _reviewer_post(httpd, "/api/push-session", {"version": version} if version else {})
+    assert status == 200 and sent["flagged_count"] == 1
+    assert [r["version"] for r in _rounds(directory)] == [filed]
+
+
+def test_one_shared_draft_sent_from_two_tabs_is_one_comment(round_server):
+    # agent-annotate-d41: two tabs of one browser commit the same General feedback draft.
+    directory, httpd = round_server
+    draft = {"anchor_id": "general:v1", "anchor_label": "General feedback", "version": "v1", "text": "One draft"}
+    def general():
+        return json.loads((directory / "comments.json").read_text())["anchors"]["general:v1"]
+
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 201
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 200
+    assert len(general()) == 1
+    # Once that copy is sent, the same words are new feedback again.
+    assert _reviewer_post(httpd, "/api/push-session", {"version": "v1"})[1]["flagged_count"] == 1
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 201
+    assert len(general()) == 2
 
 
 @pytest.mark.parametrize("with_id", [True, False])

@@ -990,11 +990,9 @@ async function apiRoundSubmit(note, send) {
     const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {})),
+      body: JSON.stringify(Object.assign({ note: note || undefined, version: shownVersion() }, send || {})),
     });
     if (r.ok) { historyDirty = true; return await r.json(); }
-    // d41: Review was published after this page last looked; the server sent nothing.
-    if (r.status === 409 && (await r.json().catch(() => ({}))).error === 'review has a newer version') return { refreshRequired: true };
   } catch {}
   return null;
 }
@@ -1022,7 +1020,9 @@ function hasDecisionRequest(c) {
 
 async function apiPushAll(send) {
   try {
-    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
+    const version = DOCS.includes('review') ? withDoc('review', shownVersion) : null;
+    const body = JSON.stringify(Object.assign(version ? { version } : {}, send || {}));
+    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     if (r.ok) return await r.json();
   } catch {}
   return null;
@@ -4680,15 +4680,7 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    // d41: the server holds the Send if Review was published after the check above.
-    const current = seenPublish ? { current: seenPublish } : {};
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), current)));
-    if (j?.refreshRequired) {
-      // Nothing went out: answers and saved notes stay pending, as when the check above stops the Send.
-      await pollStore();
-      if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
-      return { refreshRequired: true };
-    }
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
@@ -5137,6 +5129,10 @@ function renderAll() {
 const DOC_STATE = {};
 let docBusy = 0;
 let frameReady = { doc: null, version: null };
+// d41: the Review version the frame last rendered. A Send is filed under the document the
+// reviewer saw: during a version switch the older one stays on screen until the new one is ready.
+let shownReview = null;
+function shownVersion() { return (DOC === 'review' && shownReview) || CURRENT_VERSION; }
 let frameWaiters = [];
 function freshDocState(doc) {
   return {
@@ -5479,6 +5475,7 @@ async function init() {
     if (!frame || e.source !== frame.contentWindow || e.origin !== BRIDGE_ORIGIN) return;
     if (!e.data || e.data.type !== 'annotate:ready') return;
     frameReady = { doc: frame.dataset.doc, version: frame.dataset.version };
+    if (frameReady.doc === 'review') shownReview = frameReady.version;
     const w = frameWaiters; frameWaiters = [];
     setTimeout(() => w.forEach(f => f()), 0);
   });

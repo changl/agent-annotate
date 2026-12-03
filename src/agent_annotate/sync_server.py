@@ -75,8 +75,10 @@ USAGE (directory layout, version-pivot, comment lifecycle)
       POST /api/rounds/submit               → close a review round: clears
                                               decision.round_pending on every deferred
                                               verdict and emits ONE session_push{round:true};
-                                              {"current": vN} (the latest the page saw) is
-                                              refused with 409 when Review was published since
+                                              History files it under {"version"}, the Review
+                                              version the browser showed (else the current one)
+      POST /api/push-session                → the same for open comments when no round is
+                                              pending; {"version"} likewise
       POST /api/rounds/discard              → clear round_pending flags without pushing
       *                                     → serve public assets/attachments from <slug-dir>
 
@@ -2980,15 +2982,26 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 meta = self._read_meta()
                 store = self._v2_load()
                 comment = self._new_comment_from_payload(payload, identity, meta, store)
-                _assign_item_number(store, comment, comment.get("number"))
-                store["anchors"].setdefault(anchor_id, []).append(comment)
-                self._v2_save(store)
+                # agent-annotate-d41: tabs share drafts, so two tabs sending one draft post it twice.
+                # While the reviewer's first copy is unsent, the same text there is that copy.
+                same = None if comment.get("decision_request") or author.startswith("agent:") else next(
+                    (c for c in store["anchors"].get(anchor_id, [])
+                     if c.get("author") == author and c.get("text") == comment["text"]
+                     and c.get("version") == comment["version"] and c.get("target") == comment.get("target")
+                     and c.get("status") == "open" and not c.get("flagged_for_session")), None)
+                if same is None:
+                    _assign_item_number(store, comment, comment.get("number"))
+                    store["anchors"].setdefault(anchor_id, []).append(comment)
+                    self._v2_save(store)
         except DecisionRequestError as exc:
             self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             return
         except (OSError, ValueError) as exc:
             self._respond(500, json.dumps({"error": f"write error: {exc}"}).encode())
             return
+        if same is not None:
+            print(f"  POST /api/comments → {same['id']} already saved by {author} on {anchor_id}", flush=True)
+            return self._respond(200, json.dumps(same, ensure_ascii=False).encode(), "application/json")
 
         version = comment["version"]
         session = self._session_fields()
@@ -3913,7 +3926,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send = {}
+        send, version = {}, None
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -3922,11 +3935,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            version = payload.get("version")  # agent-annotate-d41: the Review version on screen
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
             if self._refuse_moved_write("/api/push-session"):
                 return
+            if version is not None and (not isinstance(version, str) or not _VERSION_ID.fullmatch(version)
+                                        or version not in {h.get("version") for h in self._read_meta().get("history", [])}):
+                return self._respond(400, b'{"error":"unknown review version"}')
             store = self._v2_load()
             flagged_count = 0
             flagged_ids = []
@@ -3945,7 +3962,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=send)
+                self._queue_feedback_delivery(delivery, feedback, author, send=send, version=version)
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -4013,8 +4030,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         }, ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
-    def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
-        """Explicit Send feedback uses the same durable owner outbox as Finish review."""
+    def _queue_feedback_delivery(self, delivery, comments, author, send=None, version=None, **extra):
+        """Explicit Send feedback uses the same durable owner outbox as Finish review.
+        History files it under `version`, the one the browser showed, else the current one."""
         from .consolidate import refuse_if_moved
         refuse_if_moved(self.artifact_dir)  # nothing reaches the bus from a frozen page
         owner = self._read_meta().get("owner") or {}
@@ -4037,7 +4055,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             })
         from .review_history import save_round
         save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": _now_iso(), "by": author,
-                                      "version": self._read_meta().get("current"), "note": None,
+                                      "version": version or self._read_meta().get("current"), "note": None,
                                       "answers": _push_answers(comments, self._reviewer_authors(author)), "edits": [], "snapshot": True,
                                       "delivery": delivery["delivery"], **(send or {})})
 
@@ -4304,12 +4322,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         with self._store_response() as defer:
             if self._refuse_moved_write("/api/rounds/submit", respond=defer):  # see push-session
                 return
-            # agent-annotate-d41: `current` is the Review version the reviewer last saw as the latest.
-            # A publication since then, even one that landed after the browser's own check, holds the
-            # whole Send under the lock that publishing takes; nothing is sent or cleared.
-            latest = self._read_meta().get("current")
-            if payload.get("current") is not None and payload["current"] != latest:
-                return defer(409, json.dumps({"error": "review has a newer version", "current": latest}).encode())
             store = self._v2_load()
             now = _now_iso()
             # A persisted round is the receipt if a process died between the
