@@ -36,12 +36,27 @@ def test_links(tmp_path, register):
     assert d["links"][2]["what"] == "Tailnet only." and len(d["links"]) == 5
     # a note on a Markdown file's line reloads with its selected words
     assert [(n["a"], n["target"]) for n in d["notes"]] == [("doc:planning/04-delivery-scope.md~3", {"quote": "car"})]
-    assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02"}]
+    assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02", "size": ""}]
     assert d["people"] == [{"name": "Pat", "email": "me@gmail.com", "role": "owner", "seen": "2026-11-03"}]
     assert d["links"][0]["url"] == "https://board/p/x" and [f["name"] for f in d["folders"]] == ["reviews/copy"]
     assert all(l["url"] for l in d["links"])  # no address-less rows named for one project
     assert d["pages"][0]["why"] and d["kept"] == [] and d["docs"]["files"] == []
     assert "Ask me@gmail.com" in json.dumps(d)  # P2: the page's own words, unmasked
+
+
+def test_long_page_archives_say_their_size_as_classic(tmp_path):
+    """P8a: classic's Documents notice (shell.js archivePagesHtml): this page "Now · …", each archive page "Finished · …"."""
+    page = tmp_path / "long"
+    (page / "plans" / "archive-2026-10-20" / "versions").mkdir(parents=True)
+    (page / "plans" / "archive-2026-10-20" / "meta.json").write_text(json.dumps({"title": "Archive Oct 2–20 · Gamma", "section": "archive",
+        "history": [{"version": "v1", "ts": "2026-10-20T00:00:00Z"}], "archive": {"sections": 3, "screenshots": 4}}))
+    (page / "plans" / "archive-2026-10-20" / "versions" / "v1.html").write_text("<p>old</p>")
+    (page / "current.meta.json").write_text(json.dumps({"current": "v2", "history": [{"version": "v1", "sections": 9},
+                                                                                      {"version": "v2", "sections": 1, "screenshots": 0}]}))
+    d = links.build(page)
+    assert d["size"] == "1 section" and d["archived"][0]["size"] == "3 sections · 4 screenshots"
+    js = (links.Path(links.__file__).resolve().parents[1] / "web" / "proto" / "links.js").read_text()
+    assert "` · Now · ${esc(D.size)}`" in js and "`Finished · ${esc(a.size)} · `" in js
 
 
 def test_kept_documents_drop_scripts(tmp_path, register):

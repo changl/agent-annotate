@@ -293,7 +293,10 @@ def head(handler) -> dict:
     except (OSError, ValueError, KeyError):
         from ..page_names import page_name
         name = page_name(handler.artifact_dir)
-    return {"name": name, "current": hit[1]} if hit[1] else {"name": name}
+    out = {"name": name, "current": hit[1]} if hit[1] else {"name": name}
+    if handler._moved() is not None:  # archived or consolidated: read-only, as /api/capabilities tells classic
+        out["read_only"] = True
+    return out
 
 
 _IMPORT = re.compile(rb"url\(([A-Za-z0-9][A-Za-z0-9_-]{0,60}\.css)\)")
