@@ -162,3 +162,34 @@ def test_people_is_gone(tmp_path):
     (page / "current.meta.json").write_text(json.dumps({"name": "P", "current": "v1", "history": [{"version": "v1"}]}))
     (page / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {}, "archived": {}}))
     assert "people" not in links.build(page)
+
+
+# each note composer in the new view: (file, the wrapper the archived rule hides, the textarea inside it)
+COMPOSERS = [("reference.js", 'class="rf-box"', 'id="rf-nt"'), ("links.js", 'class="l-nbox"', 'id="l-nt"'), ("history.js", 'class="h-nbox"', 'id="h-nt"'),
+             ("history.js", 'class="qnote h-cnote"', 'id="h-et"'), ("questions.js", 'class="qnote"', "data-notetext"),
+             ("questions.js", 'class="qnote new"', "data-notetext"), ("questions.js", 'class="nkedit"', "data-nedtext"),
+             ("questions.js", 'class="nkreply"', "data-nreplytext"), ("reference.js", "", "data-reopen=")]
+# textareas that are not a note on this page: answers and replies (P8a hides them on an archived page), General feedback (Send's,
+# which an archived page has none of), a task's comment (the board's, not this page's)
+NOT_NOTES = ("data-words", "data-replytext", "data-general", "data-tcm")
+
+
+def test_an_archived_page_shows_no_note_composer():
+    """P8a's 410: an archived page refuses a note write. One check (body.p-ro, set once by the frame from head.json read_only)
+    hides every tab's composer, so no words are typed into a box whose Save can only fail."""
+    css, frame = (WEB / "frame.css").read_text(), (WEB / "frame.js").read_text()
+    assert "document.body.classList.toggle('p-ro', P.readOnly)" in frame
+    rule = _find(r"body\.p-ro :is\([^)]*\)[^{]*\)\{display:none\}", css)
+    for f, box, area in COMPOSERS:
+        s = (WEB / f).read_text()
+        if box:
+            assert re.search(re.escape(box) + r".{0,300}?<textarea " + re.escape(area), s, re.S), (f, box, area)
+            cls = box[len('class="'):-1]
+            assert ("." + cls.split()[0] in rule and cls.split()[0] != "qnote") or ".qnote:has(> textarea)" in rule, (f, cls)
+        else:
+            assert "textarea[data-reopen]" in rule and "[data-freopen]" in rule
+    # every textarea in the new view is a composer above or one that is not a note: a new composer must join the rule
+    for f in WEB.glob("*.js"):
+        for m in re.finditer(r"<textarea ([^>]{0,80})", f.read_text()):
+            attrs = m[1]
+            assert any(a in attrs for cf, _, a in COMPOSERS if cf == f.name) or any(a in attrs for a in NOT_NOTES), (f.name, attrs)

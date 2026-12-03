@@ -314,3 +314,5 @@ a.mi{text-decoration:none}
 .bpill:focus-visible{outline:2px solid var(--color-primary);outline-offset:1px}
 /* P8a: an archived page (head.json read_only) takes no answers: a card in the document or Cards only shows no actions */
 body.p-ro .qcard .eacts{display:none}
+/* P8b: nor notes: every tab's note composer (new, edit, reply) and a finding's Reopen hide by this one check; the server refuses the write (410) */
+body.p-ro :is(.rf-box,.l-nbox,.h-nbox,.nkedit,.nkreply,.qnote:has(> textarea),[data-freopen],textarea[data-reopen]){display:none}
