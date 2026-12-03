@@ -31,8 +31,8 @@ def test_history_with_nothing_sent_is_dimmed_nothing_yet(tmp_path):
 const assert = require('assert');
 const chip = {chip};
 (async () => {{
-  assert.deepStrictEqual(await chip({{data: async () => ({{count: 0}})}}), {{empty: true}});
-  assert.strictEqual((await chip({{data: async () => ({{count: 1560}})}})).text, (1560).toLocaleString());
+  assert.deepStrictEqual(await chip({{data: async a => (a === 'frame' ? {{answers: 0}} : {{}})}}), {{empty: true}});
+  assert.strictEqual((await chip({{data: async a => (a === 'frame' ? {{answers: 1560}} : {{}})}})).text, (1560).toLocaleString());
 }})().catch(e => {{ console.error(e); process.exit(1); }});
 """)
 
