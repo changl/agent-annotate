@@ -16,6 +16,37 @@
   const marked = id => marks().some(m => m.card === id);
   const rowOf = bead => rows().find(r => r.bead === bead) || W.kept.get(bead);
   const pills = bead => P.beadPills ? P.beadPills([bead], W.board && W.board.url) : '';
+  const boardAt = bead => { const u = W.board && W.board.url; return u ? u + (u.includes('?') ? '&' : '?') + 'bead=' + encodeURIComponent(bead) : ''; };
+  // r19/#184 row parts, as classic draws them (app.js bar, target, chart): progress counted from the board, a target only when real
+  const KN = {done: 'done', active: 'in progress', blocked: 'blocked', open: 'not started', parked: 'parked'}, ORDER = Object.keys(KN);
+  function bar(p) {
+    if (!p) return '<span class="wbar"></span>';
+    const c = p.counts, label = `${p.n} task${p.n === 1 ? '' : 's'}: ` + ORDER.filter(k => c[k]).map(k => c[k] + ' ' + KN[k]).join(', ');
+    const body = p.n <= 12 ? '<span class="wsb sgs">' + ORDER.map(k => `<i class="${k}"></i>`.repeat(c[k])).join('') + '</span>'
+      : '<span class="wsb">' + ORDER.filter(k => c[k]).map(k => `<i class="${k}" style="flex:${c[k]}"></i>`).join('') + '</span>';
+    return `<span class="wbar" role="img" aria-label="${esc(label)}" title="${esc(label)}">${body}<span class="wbc">${p.n === 1 ? '1 task' : c.done + '/' + (p.n - c.parked)}</span></span>`;
+  }
+  function target(t) {
+    if (!t) return '<span class="wdate"></span>';
+    const left = (new Date(t + 'T00:00') - new Date(new Date().toDateString())) / 864e5;
+    return `<span class="wdate${left < 0 ? ' late' : left <= 3 ? ' soon' : ''}" title="Target${left < 0 ? ', past' : ''}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1 9 5 5 9 1 5Z"/></svg>${esc(day(t))}</span>`;
+  }
+  function chart(b) {
+    const w = 260, h = 64, top = Math.max(1, ...b.points.map(p => p[1]));
+    const X = x => (4 + x * (w - 8)).toFixed(1), Y = y => (h - 4 - y / top * (h - 10)).toFixed(1);
+    const line = i => b.points.map((p, j) => (j ? 'L' : 'M') + X(p[0]) + ',' + Y(p[i])).join('');
+    return `<figure class="wchart"><svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="Tasks and done since ${esc(day(b.from))}">`
+      + `<path d="${line(2)}L${X(1)},${h - 4}L${X(0)},${h - 4}Z" class="a"/><path d="${line(1)}" class="s"/><path d="${line(2)}" class="d"/></svg>`
+      + `<figcaption><span class="k s"></span>tasks <span class="k d"></span>done · ${esc(day(b.from))} to today</figcaption></figure>`;
+  }
+  // opened, right side: the burn-up (10+ tasks), the unfinished beads as pills, then the done count on the board
+  function kidsList(r) {
+    const p = r.progress, u = boardAt(r.bead), link = (t) => u ? `<a class="lk" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${t}</a>` : t;
+    if (!p) return '';
+    const list = p.n > 1 ? '<ul class="wkl">' + p.left.map(k => `<li><i class="${k.kind}" title="${KN[k.kind]}"></i>${pills(k.id)}<span class="wklt">${esc(k.title)}</span></li>`).join('')
+      + (p.more ? `<li class="mut">${p.more} more not done</li>` : '') + (p.counts.done ? `<li class="mut"><i class="done"></i>${link(p.counts.done + ' done ›')}</li>` : '') + '</ul>' : '';
+    return (p.burn ? chart(p.burn) : '') + list;
+  }
   const markLine = m => `Track as a milestone: ${m.n ? '#' + m.n + ' ' : ''}${m.title}`;
   const stopLine = r => `Stop tracking: ${r.title} (${r.bead})`;
   // the lines his next Send carries, [{say, card?}], kept like his other drafts (frame.js DRAFT)
@@ -46,21 +77,26 @@
     return true;
   }
 
-  function row(r) {
-    const open = W.open.has(r.bead), u = r.update, isNew = r.new && !open, p = r.progress;
+  function row(r, cls) {
+    const open = W.open.has(r.bead), u = r.update, isNew = r.new && !open, board = boardAt(r.bead), right = open ? kidsList(r) : '';
     const stale = r.stale ? `<span class="stale">No change in ${r.stale} weeks.</span> ` : '';
     const next = r.done_at ? '<span class="mut">Moves to History.</span> ' : r.next ? `<b>Next:</b> ${esc(r.next)} ` : '';
-    const prog = p && p.n > 1 ? ` · ${p.counts.done}/${p.n - p.counts.parked} done` : '';
     const more = `<button class="lk" data-wmore="${esc(r.bead)}" aria-expanded="${open}">${open ? 'Less ‹' : 'More ›'}</button>`;
     const older = (r.earlier || []).map(x => `<p class="wln"><span class="d">${esc(day(x.at))}</span>${esc(x.text)}</p>`).join('');
-    return `<div class="wr${isNew ? ' new' : ''}${open ? ' open' : ''}${r.done_at ? ' isdone' : ''}" data-wkey="${esc(r.bead)}">
+    return `<div class="wr${isNew ? ' new' : ''}${open ? ' open' : ''}${r.done_at ? ' isdone' : ''}${cls || ''}" data-wkey="${esc(r.bead)}">
       <div class="wtl">${isNew ? '<span class="newt">New</span>' : ''}<span class="wtt">${esc(r.title)}</span>${pills(r.bead)}</div>
-      <div class="ws ${esc(r.tone)}">${esc(r.status)}${prog}</div>
+      ${bar(r.progress)}${target(r.target)}<div class="ws ${esc(r.tone)}"><i></i>${esc(r.status)}</div>
       ${u ? `<p class="wu"><span class="d">${esc(day(u.at))}</span>${esc(u.text)}</p>` : ''}
       <p class="wln"><span class="wnx">${stale}${next}</span>${more}</p>
-      <div class="wx">${r.done_when ? `<p class="wln"><b>Done when:</b> ${esc(r.done_when)}</p>` : ''}${older}
-        <p class="wln"><button class="lk" data-wstop="${esc(r.bead)}">Stop tracking</button></p></div>
+      <div class="wx"><div>${r.done_when ? `<p class="wln"><b>Done when:</b> ${esc(r.done_when)}</p>` : ''}${older}
+        <p class="wln wxa">${board ? `<a class="lk" href="${esc(board)}" target="_blank" rel="noopener noreferrer">Open on the board ›</a>` : ''}<button class="lk" data-wstop="${esc(r.bead)}">Stop tracking</button></p></div>${right ? `<div class="wxr">${right}</div>` : ''}</div>
     </div>`;
+  }
+  // a group is the board's own parent epic, when he tracks it too (r19 card 3; classic app.js list)
+  function list(all) {
+    const heads = new Set(all.map(r => r.parent).filter(Boolean));
+    return all.filter(r => !r.parent || !all.some(p => p.bead === r.parent)).map(r => heads.has(r.bead)
+      ? `<div class="wgr">${row(r, ' wgrh')}${all.filter(k => k.parent === r.bead).map(k => row(k)).join('')}</div>` : row(r)).join('');
   }
   const markRow = m => `<div class="wr new mark"><div class="wtl"><span class="newt">Marked</span><span class="wtt">${m.n ? '#' + esc(m.n) + ' ' : ''}${esc(m.title)}</span></div>
     <p class="wln">${lines().some(x => x.say === markLine(m)) ? 'It goes to the agent with your next Send.' : 'Sent. The agent adds its bead here.'} <button class="lk" data-wunmark="${esc(m.card)}">Stop</button></p></div>`;
@@ -71,7 +107,7 @@
   function inner() {
     const all = rows().concat([...W.kept.values()].filter(r => !rows().some(x => x.bead === r.bead)));
     if (!all.length && !marks().length && !W.ask) return '';  // nothing tracked: no list at all
-    return `<h2 class="wh">Milestones</h2>${askBox()}<section class="watch" aria-label="Milestones">${all.map(row).join('')}${marks().map(markRow).join('')}</section>`;
+    return `<h2 class="wh">Milestones</h2>${askBox()}<section class="watch" aria-label="Milestones">${list(all)}${marks().map(markRow).join('')}</section>`;
   }
   function paint() {
     const el = document.getElementById('wl');  // Running draws the box at its top, empty when it drew before this script arrived

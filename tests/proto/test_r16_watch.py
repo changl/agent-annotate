@@ -43,6 +43,8 @@ def track(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("ANNOTATE_PROTO_ROOT", str(box))
         pg = make(box)
+        from milestone_beads import install
+        install(pg.parent)  # the mock's board, so rows draw progress (r19/#184 row parts)
         mp.setenv("ANNOTATE_BD", str(pg.parent / "bd"))
         still_running(mp.setattr)
         httpd = start(pg, _port(), box)
@@ -86,6 +88,13 @@ def test_a_sixth_asks_which_one_to_stop(track):
     assert out["ask"]["buttons"] == 5 and out["ask"]["after"] == 5
     assert not any("Build the sign-in slow-down as planned?" in t for t in out["ask"]["titles"])
     assert out["ask"]["titles"][-1].startswith("#39019 Let server requests reuse")
+
+
+def test_rows_draw_classics_parts_from_the_board(track):
+    # r19/#184, as classic draws them: a bar counted from the board, and an opened row's unfinished beads, done count and board link
+    parts = track[0]["parts"]
+    assert parts["bars"][:3] == ["1 task", "3/6", "1 task"] and parts["segs"] == 6, parts
+    assert parts["kids"] == ["FLD-hwkj.4", "FLD-hwkj.5", "FLD-hwkj.6"] and parts["done"] == "3 done ›" and parts["board"], parts
 
 
 def test_phone_shows_title_and_status_and_the_update_only_while_new(track):

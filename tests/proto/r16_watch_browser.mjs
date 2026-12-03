@@ -115,6 +115,15 @@ try {
     await click(p, '#wl .wask [data-wdrop="c:c39305"]');
     await p.until(`!D.querySelector('#wl .wask') && ${titles}.some(t => t.includes('Let server'))`);
     out.ask = {buttons, after: await p.ev(`return ${rows}.length;`), titles: await p.ev(`return ${titles};`)};
+    // r19/#184 row parts: progress is read from the board in the background, so a reload draws it; then open the 6-task row
+    await p.ev(`location.reload(); return 1;`);
+    await wait(500);
+    await p.until(`D.readyState === 'complete' && D.querySelector('#wl .wbc')`);
+    await click(p, '#wl [data-wmore="FLD-hwkj"]');
+    await p.until(`D.querySelector('#wl .wr.open .wkl')`);
+    out.parts = await p.ev(`return {bars: ${rows}.map(r => (r.querySelector('.wbc') || {}).textContent || ''), segs: D.querySelectorAll('[data-wkey="FLD-hwkj"] .wsb i').length,
+      kids: [...D.querySelectorAll('#wl .wr.open .wkl .bpill')].map(a => a.textContent), done: (D.querySelector('#wl .wr.open .wkl li:last-child') || {}).textContent,
+      board: !!D.querySelector('#wl .wr.open .wxa a[href*="bead=FLD-hwkj"]')};`);
     await p.close();
   } else if (MODE === 'shots') {
     for (const [w, th, name] of [[1440, 'light', 'track-1440-light.png'], [1440, 'dark', 'track-1440-dark.png'], [390, 'light', 'track-390-light.png']]) {
