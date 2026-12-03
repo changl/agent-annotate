@@ -90,11 +90,17 @@ def test_running_shares_orcas_lists_load_and_jobs(tmp_path, monkeypatch):
 
     def run(argv, **k):
         ran.append(argv)
-        return subprocess.CompletedProcess(argv, 0, '{"result": {"terminals": []}}', "")
+        down = "--environment" in argv
+        return subprocess.CompletedProcess(argv, 1 if down else 0, "" if down else '{"result": {"terminals": []}}', "no route")
     monkeypatch.setattr(running.subprocess, "run", run)
     for _ in range(3):  # three pages' workers reads
         assert running.run_json(["orca", "terminal", "list", "--json"]) == {"result": {"terminals": []}}
     assert len(ran) == 1
+    import pytest
+    for _ in range(3):  # another Mac unreachable: asked once, and every page hears why
+        with pytest.raises(RuntimeError, match="no route"):
+            running.run_json(["orca", "orchestration", "worker-list", "--environment", "M5Max", "--json"])
+    assert len(ran) == 2
     src = Path(running.__file__).read_text()
     assert 'mac_wide("jobs", lambda: safe(jobs, None))' in src and 'mac_wide("load", lambda: safe(machine_load, None))' in src
 

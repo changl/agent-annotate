@@ -56,10 +56,18 @@ def run_json(argv, timeout=30, shared=True):
         # the prototype server points ORCA_CLI_COMMAND at a refusing stand-in; only these two read-only lists bypass it
         if argv[1:3] not in _ORCA_READS:
             raise PermissionError("the prototype only reads Orca's worker and terminal lists")
-        if shared:  # Orca's lists are every page's: one read a half minute per Mac (P7)
+        if shared:  # Orca's lists are every page's: one read a half minute per Mac, a failed one too (P7)
             import hashlib
-            key = hashlib.blake2b(" ".join(argv).encode(), digest_size=5).hexdigest()
-            return mac_wide(f"orca-{key}", lambda: run_json(argv, timeout, shared=False))
+
+            def once():
+                try:
+                    return {"ok": run_json(argv, timeout, shared=False)}
+                except Exception as exc:
+                    return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+            got = mac_wide("orca-" + hashlib.blake2b(" ".join(argv).encode(), digest_size=5).hexdigest(), once)
+            if "error" in got:
+                raise RuntimeError(got["error"])
+            return got["ok"]
         env = {k: v for k, v in os.environ.items() if k != "ORCA_CLI_COMMAND"}
     out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
     if out.returncode:
