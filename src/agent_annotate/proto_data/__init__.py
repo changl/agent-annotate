@@ -186,6 +186,35 @@ def prepared(area: str, page_dir, viewer=_KEEP) -> bytes:
 POOLED = {"reference", "links", "history"}
 _pool = None
 _pool_lock = threading.Lock()
+# P7: a page's worker leaves IDLE seconds after its last build: 22 page servers kept 22 idle workers. A read after that
+# starts one again (about 1 CPU s: a spawn and cold caches) and gets the kept build meanwhile (prebuilt).
+IDLE = 300
+_used = 0.0  # when a build last asked the worker
+
+
+def _retire(pool) -> bool:
+    """True once this pool is gone: retired here when no build asked it for IDLE seconds. A build still running finishes
+    first. Its resource tracker, a third process per page, goes with it; the next pool starts one."""
+    global _pool
+    with _pool_lock:
+        if _pool is not pool:
+            return True
+        if time.time() - _used < IDLE:
+            return False
+        _pool = None
+    pool.shutdown(wait=True)  # drops the pool's semaphores, so the tracker has nothing left to clean up
+    import multiprocessing
+    from multiprocessing import resource_tracker
+    with _pool_lock:
+        # a live child holds the tracker's pipe too: stopping it then would wait forever, with this lock held
+        if _pool is None and not multiprocessing.active_children():
+            getattr(resource_tracker._resource_tracker, "_stop", lambda: None)()  # private (3.12+); without it the tracker stays
+    return True
+
+
+def _reaper(pool) -> None:
+    while not _retire(pool):
+        time.sleep(IDLE / 5)
 
 
 def _orphan_guard(parent: int) -> None:
@@ -197,18 +226,22 @@ def _orphan_guard(parent: int) -> None:
 
 
 def _pooled(area: str, page_dir, viewer=_KEEP) -> bytes:
-    global _pool
+    global _pool, _used
     from concurrent.futures import ProcessPoolExecutor
     from concurrent.futures.process import BrokenProcessPool
     with _pool_lock:
+        _used = time.time()
         if _pool is None:
             import multiprocessing
             _pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"),
                                         initializer=_orphan_guard, initargs=(os.getpid(),))
+            threading.Thread(target=_reaper, args=(_pool,), daemon=True).start()
         pool = _pool
     try:
         from .prebuilt import made  # prepared, kept on disk for the next restart (r13 speed)
-        return pool.submit(made, area, str(page_dir), viewer).result(timeout=60)
+        out = pool.submit(made, area, str(page_dir), viewer).result(timeout=60)
+        _used = time.time()
+        return out
     except BrokenProcessPool:  # the worker died: start another next time; this read is built here
         with _pool_lock:
             if _pool is pool:
@@ -218,14 +251,21 @@ def _pooled(area: str, page_dir, viewer=_KEEP) -> bytes:
 
 def warm(page_dir) -> None:
     """At a prototype server's start, behind it: what a first open reads on this page and its copies, so none waits on a build
-    (r13 speed): the projects scan the frame reads, Running's first result, and the pooled areas (prebuilt)."""
+    (r13 speed): the projects scan the frame reads, Running's first result, and the pooled areas (prebuilt).
+    P7: one page warms at a time on this Mac (a rollout restarts every page server at once)."""
     def run():
+        import fcntl
+
+        from ..paths import STATE_DIR
         from . import frame, prebuilt, running
-        pages = prebuilt.pages(page_dir)
-        frame.prime(page_dir)
-        for d in pages:
-            running.prime(d)
-        prebuilt.warm(pages, POOLED, _pooled)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STATE_DIR / "next-warm.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pages = prebuilt.pages(page_dir)
+            frame.prime(page_dir)
+            for d in pages:
+                running.prime(d)
+            prebuilt.warm(pages, POOLED, _pooled).join()
     threading.Thread(target=run, daemon=True).start()
 
 

@@ -9,7 +9,8 @@ Sources, each read at most once a minute (the whole result is cached; a stale co
 Each worker, past worker and session belongs to the registered page whose workspace holds its folder (project.owner); a scheduled
 job to the page whose projects.toml table lists its Windmill folder (project.job_owner).
 - machine load: the launchd recorder's file (~/.local/share/machine-load/load.tsv) on this Mac, and on the others through `ssh`, read only.
-Nothing here writes outside the page dir; the only write is the snapshot file proto-running.json in it.
+Workers, jobs and machine load are every page's: one read a half minute serves every page server on this Mac (mac_wide, P7).
+The only writes are the snapshot file proto-running.json in the page dir and those shared reads in the state dir.
 """
 
 from __future__ import annotations
@@ -49,12 +50,24 @@ _busy: set = set()
 _ORCA_READS = (["orchestration", "worker-list"], ["terminal", "list"])
 
 
-def run_json(argv, timeout=30):
+def run_json(argv, timeout=30, shared=True):
     env = None
     if argv[0] == "orca":
         # the prototype server points ORCA_CLI_COMMAND at a refusing stand-in; only these two read-only lists bypass it
         if argv[1:3] not in _ORCA_READS:
             raise PermissionError("the prototype only reads Orca's worker and terminal lists")
+        if shared:  # Orca's lists are every page's: one read a half minute per Mac, a failed one too (P7)
+            import hashlib
+
+            def once():
+                try:
+                    return {"ok": run_json(argv, timeout, shared=False)}
+                except Exception as exc:
+                    return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+            got = mac_wide("orca-" + hashlib.blake2b(" ".join(argv).encode(), digest_size=5).hexdigest(), once)
+            if "error" in got:
+                raise RuntimeError(got["error"])
+            return got["ok"]
         env = {k: v for k, v in os.environ.items() if k != "ORCA_CLI_COMMAND"}
     out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
     if out.returncode:
@@ -62,6 +75,35 @@ def run_json(argv, timeout=30):
     t = out.stdout.strip()
     i = min([k for k in (t.find("{"), t.find("[")) if k >= 0] or [0])
     return json.loads(t[i:])
+
+
+def mac_wide(name, fn):
+    """fn's answer, read at most once a half minute on this Mac and shared through one file by every page server: 22 servers
+    each ran orca, ssh, sysctl and wmill for the same answer every minute (P7). One server reads; the others wait and take it."""
+    import fcntl
+
+    from ..paths import STATE_DIR
+    d = STATE_DIR / "next-running"
+    f = d / f"{name}.json"
+
+    def fresh():
+        try:
+            if time.time() - f.stat().st_mtime < TTL / 2:
+                return json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        return None
+    if (got := fresh()) is not None:
+        return got
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (got := fresh()) is None:
+            got = fn()
+            tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(got, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, f)
+    return got
 
 
 def safe(fn, default):
@@ -525,8 +567,10 @@ def _compute(page_dir: Path) -> dict:
     rx = bead_links.pattern(bd["prefix"]) if bd else None
     with ThreadPoolExecutor(6) as ex:
         f = {k: ex.submit(safe, fn, None) for k, fn in
-             (("workers", lambda: workers(rx)), ("board", lambda: board(where, name, bool(bd))), ("jobs", jobs), ("prs", lambda: prs(page_dir)),
-              ("load", machine_load), ("hours", lambda: hours(code)), ("an", lambda: analytics(page_dir, code)))}
+             (("workers", lambda: workers(rx)), ("board", lambda: board(where, name, bool(bd))),
+              ("jobs", lambda: mac_wide("jobs", lambda: safe(jobs, None))), ("prs", lambda: prs(page_dir)),
+              ("load", lambda: mac_wide("load", lambda: safe(machine_load, None))), ("hours", lambda: hours(code)),
+              ("an", lambda: analytics(page_dir, code)))}
         out = {k: v.result() for k, v in f.items()}
     safe(lambda: group_work(out, code, where), {})
     out.update(v=SNAPV, proj=code, pname=name, built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
