@@ -47,6 +47,7 @@ def budgets(n: int) -> dict:
         "session_start": {"commands": 0, "tokens": 700},
         "ask_markup": {"commands": 0, "tokens": 10},
         "read_one_round": {"commands": 1, "tokens": 40 + 60 * n},
+        "empty_poll": {"commands": 1, "tokens": 0},  # inbox --unread with nothing new (round 21)
         "resolve_a_round": {"commands": 1, "tokens": 15 * n},
         "publish_small_update": {"commands": 1, "tokens": 25, "input_ratio": 1.2},
         "ask": {"commands": 1, "tokens": 25},
@@ -141,6 +142,7 @@ def run_budget(src: Path, answers: int = 3, port: int | None = None, python: str
                  {"verdict": "select", "option_id": "use-it", "text": "Use it. Keep the receipt visible."})
         post("/api/rounds/submit", {"note": "Please proceed with these layouts."})
         cli("read_one_round", "inbox", "fixture/review", "--unread")
+        cli("empty_poll", "inbox", "fixture/review", "--unread")
         part = root / "result.md"
         part.write_text("## Result\n\nThe layouts now keep the receipt visible.\n")
         cli("publish_small_update", "publish", "fixture/review", "--from", "result.md", "--section", "Evidence")
@@ -173,10 +175,11 @@ def run_budget(src: Path, answers: int = 3, port: int | None = None, python: str
     # The reference counts at start when the skill sends every author to it, as the 2.28.2 skill did.
     always_ref = "references/page.md) when authoring" in skill
     measured = {"session_start": {"commands": 0, "tokens": tokens(skill) + (tokens(ref) if always_ref else 0),
-                                  "skill_tokens": tokens(skill), "reference_tokens": tokens(ref),
+                                  "skill_tokens": tokens(skill), "skill_words": len(skill.split()),
+                                  "reference_tokens": tokens(ref),
                                   "reference_loaded_at_start": always_ref},
                 "ask_markup": {"commands": 0, "tokens": markup_tokens()}}
-    for action in ("read_one_round", "resolve_a_round", "publish_small_update", "ask", "claim"):
+    for action in ("read_one_round", "empty_poll", "resolve_a_round", "publish_small_update", "ask", "claim"):
         rows = [c for c in cmds if c["action"] == action]
         measured[action] = {"commands": len(rows), "tokens": sum(c["tokens"] for c in rows),
                             "retries": sum(1 for c in rows if c["exit"] != 0)}

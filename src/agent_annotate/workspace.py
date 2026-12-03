@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import configparser
 import json
+import os
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -311,7 +313,32 @@ def workspace_data(path: Path, project: str | None = None) -> dict:
     return {"workspace": page(selected) if selected else None, "pages": [page(item) for item in entries]}
 
 
+def dispatched_worker() -> bool:
+    """True inside an Orca terminal that holds an active dispatch.
+
+    No ORCA_* variable marks a worker: ORCA_TERMINAL_HANDLE is set in coordinator
+    terminals too, so the handle is looked up in Orca's own dispatch records.
+    """
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE")
+    if not handle:
+        return False
+    root = os.environ.get("ORCA_USER_DATA_PATH") or str(Path.home() / "Library/Application Support/orca")
+    db = Path(root) / "orchestration.db"
+    if not db.is_file():
+        return False
+    import sqlite3
+    try:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)) as con:
+            return con.execute("SELECT 1 FROM dispatch_contexts WHERE assignee_handle = ? "
+                               "AND status IN ('pending', 'dispatched') LIMIT 1", (handle,)).fetchone() is not None
+    except sqlite3.Error:
+        return False  # an unreadable or reshaped Orca store must not block a coordinator
+
+
 def cmd_workspace(args) -> int:
+    if dispatched_worker():
+        print("annotate workspace: skipped; dispatched Orca workers report through their brief.")
+        return 0
     from .cli import (
         _flock,
         _load_state_for_project,

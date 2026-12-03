@@ -33,6 +33,26 @@ def test_no_page_returns_empty_result_without_creating_state(tmp_path, monkeypat
     assert list(tmp_path.iterdir()) == []
 
 
+def test_dispatched_orca_worker_skips_workspace_in_one_line(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    with sqlite3.connect(tmp_path / "orchestration.db") as con:
+        con.execute("CREATE TABLE dispatch_contexts (assignee_handle TEXT, status TEXT)")
+        con.executemany("INSERT INTO dispatch_contexts VALUES (?, ?)",
+                        [("term_worker", "dispatched"), ("term_done", "completed")])
+    con.close()
+    monkeypatch.setenv("ORCA_USER_DATA_PATH", str(tmp_path))
+    monkeypatch.setattr(cli, "_registry_entries", lambda: [])
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_worker")
+    assert workspace.cmd_workspace(SimpleNamespace(select=None, project=None, json=True)) == 0
+    assert capsys.readouterr().out.strip().splitlines() == [
+        "annotate workspace: skipped; dispatched Orca workers report through their brief."]
+    # a coordinator's terminal, or a worker whose dispatch has settled, still gets the page
+    for handle in ("term_coordinator", "term_done"):
+        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", handle)
+        assert workspace.cmd_workspace(SimpleNamespace(select=None, project=None, json=True)) == 0
+        assert json.loads(capsys.readouterr().out) == {"workspace": None, "pages": []}
+
+
 def _repo(path, remote):
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(path), "config", "remote.origin.url", remote], check=True)

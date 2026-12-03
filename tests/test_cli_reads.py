@@ -122,7 +122,7 @@ def test_unread_cursor_is_per_session(registry, monkeypatch, capsys):
     assert cursor.exists()
 
     cli.cmd_inbox(_inbox(unread=True))
-    assert "(no new events)" in capsys.readouterr().out
+    assert capsys.readouterr().out == ""
     assert any('"inbox_read"' in line for line in registry.bus.read_text().splitlines())
 
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-two")
@@ -159,7 +159,7 @@ def test_owner_replays_the_backlog_and_a_bystander_starts_at_the_legacy_cursor(r
 
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-bystander")
     cli.cmd_inbox(_inbox(unread=True))
-    assert "(no new events)" in capsys.readouterr().out
+    assert capsys.readouterr().out == ""
 
 
 def test_cards_lists_verdicts_without_touching_a_cursor(registry, capsys):

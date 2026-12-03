@@ -472,6 +472,3 @@ def test_board_presence_reads_only_local_metadata_and_pins(tmp_path, monkeypatch
     assert not followups.has_board({"slug_dir": str(tmp_path / "unknown")}, "p", "unknown")
     (state / "board-pages.txt").write_text("/central/.beads reviews/coordinator\n")
     assert followups.has_board({"slug_dir": str(tmp_path / "separate")}, "reviews", "coordinator")
-    assert followups.check_clause({}, "reviews", "coordinator") == (
-        "; board: have a separate worker (not this session) run annotate board reviews/coordinator, "
-        "settle each listed item and report one line")

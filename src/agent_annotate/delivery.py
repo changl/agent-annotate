@@ -739,8 +739,6 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
                   "Act on every answer and note; show results on the page; "
                   "withdraw questions that no longer apply; "
                   "reply in chat with one line and the URL.")
-        from .board_followups import check_clause
-        prompt += check_clause(record, project, slug)
         # The prompt is kept so its Orca request ID can be replayed (never repeated) later.
         row.update(state="attempting", attempted_at=_now(), prompt=prompt)
         _atomic(journal, state)
