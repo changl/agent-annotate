@@ -1,7 +1,8 @@
 /* r16 attach (his #179; round16/attach-track cards 1-3): files on an answer or on Note, from any device.
    Attach sits at the right end of each words box; a drop or a paste on the box works too; a phone's picker offers Files,
-   Photos and the camera. Each file uploads at once and is kept on the server with the draft (proto_data/attach.py), so
-   another device sees it; Send lists each one's path with the answer (questions.js reads text()). */
+   Photos and the camera. Each file uploads at once and is kept on the server with the draft through main's api/attach
+   (attach.py), under classic's owner keys, so classic and another device see it; Send lists each one's path with the answer
+   (questions.js reads text()). */
 (() => {
   const base = location.pathname.replace(/[^/]*$/, '');
   const COPY = /\/proto\/p\//.test(base);  // a read-only copy takes no files
@@ -20,7 +21,10 @@
   const ext = name => (/\.([^.]+)$/.exec(name) || [])[1]?.toLowerCase() || '';
   const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-  const S = {dir: '', files: {}, up: {}, no: {}, seq: 0, loaded: false, ctx: null, changed: () => {}};
+  // classic's owner keys (shell.js): a card's box is 'say:<id>', General feedback on Review is 'gf:review'
+  const key = o => o === 'note' ? 'gf:review' : 'say:' + o;
+  const owner = k => k === 'gf:review' ? 'note' : k.startsWith('say:') ? k.slice(4) : null;
+  const S = {dir: '', url: '', files: {}, up: {}, no: {}, seq: 0, loaded: false, ctx: null, changed: () => {}};
   const done = o => S.files[o] || [], going = o => S.up[o] || [];
 
   function chip(o, f) {
@@ -79,7 +83,7 @@
     };
     x.onerror = () => { end(); S.no[o] = [S.no[o], `“${file.name}” was not attached: the connection dropped; try again.`].filter(Boolean).join(' '); paint(o); };
     x.onabort = () => { end(); paint(o); };
-    x.open('POST', `${base}proto/attach?for=${encodeURIComponent(o)}&name=${encodeURIComponent(file.name)}`);
+    x.open('POST', `${base}api/attach?for=${encodeURIComponent(key(o))}&name=${encodeURIComponent(file.name)}`);
     x.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     x.send(file);
   }
@@ -88,7 +92,7 @@
     if (u) return u.xhr.abort();
     const was = done(o);
     S.files[o] = was.filter(f => f.id !== id); paint(o);
-    const r = await fetch(`${base}proto/attach?for=${encodeURIComponent(o)}&id=${encodeURIComponent(id)}`, {method: 'DELETE'}).catch(() => null);
+    const r = await fetch(`${base}api/attach?for=${encodeURIComponent(key(o))}&id=${encodeURIComponent(id)}`, {method: 'DELETE'}).catch(() => null);
     if (!r || !r.ok) { S.files[o] = was; S.no[o] = 'Not removed on the server; try again.'; paint(o); }
   }
 
@@ -121,7 +125,11 @@
       S.ctx = ctx; if (changed) S.changed = changed;
       if (COPY) return false;
       // true when there are files to draw, so the caller redraws only then
-      try { const r = await ctx.data('attach', true); S.dir = r.dir || ''; S.files = r.files || {}; S.loaded = true; return Object.keys(S.files).length > 0; } catch { return false; }
+      try {
+        const r = await ctx.api('api/attach'), files = {};
+        for (const [k, fs] of Object.entries(r.files || {})) if (owner(k)) files[owner(k)] = fs;
+        S.dir = r.dir || ''; S.url = r.url || ''; S.files = files; S.loaded = true; return Object.keys(files).length > 0;
+      } catch { return false; }
     },
     n: o => done(o).length,
     busy: o => going(o).length > 0,
@@ -129,14 +137,16 @@
     // what the agent reads with the answer: each file's name, size and path on the Mac that serves the page
     text(o) {
       const fs = done(o); if (!fs.length) return '';
-      return `${pl(fs.length, 'file', 'files')} attached:\n` + fs.map(f => `- ${f.name} (${size(f.size)}): ${S.dir ? S.dir + '/' : ''}${f.path}`).join('\n');
+      return `${pl(fs.length, 'file', 'files')} attached:\n` + fs.map(f => `- ${f.name} (${size(f.size)}): ${S.dir ? S.dir + '/' : ''}${f.path}${S.url ? ' · ' + S.url + f.path : ''}`).join('\n');
     },
-    // delivered with a round: the bytes stay in attachments/ for the agent; the answers start empty
+    // delivered with a round: the bytes stay in attachments/ for the agent (main's 30-day rule); the answers start empty
     async sent(owners) {
       owners = owners.filter(o => done(o).length); if (!owners.length || !S.ctx) return;
-      const keep = {}; for (const o of owners) { keep[o] = S.files[o]; delete S.files[o]; }
-      try { await S.ctx.api('proto/attach/sent', {for: owners}, undefined, true); }
-      catch (e) { Object.assign(S.files, keep); console.warn('attach sent', e); }
+      await Promise.all(owners.map(async o => {
+        const keep = S.files[o]; delete S.files[o];
+        try { await S.ctx.api('api/attach/sent', {for: key(o), ids: keep.map(f => f.id)}, undefined, true); }
+        catch (e) { S.files[o] = keep; console.warn('attach sent', e); }
+      }));
       owners.forEach(paint);
     },
     state: () => S,

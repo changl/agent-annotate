@@ -117,7 +117,7 @@ try {
     // × removes one on the second device; the first sees two after a reload
     await p2.ev(`D.querySelector('${CARD} .att .fc [data-attx]').click(); return 1;`);
     await p2.until(`D.querySelectorAll('${CARD} .att .fc').length === 2`);
-    await p2.ev(`for (let i = 0; i < 50; i++) { const f = (await (await fetch('proto/data/attach.json', {cache: 'no-store'})).json()).files; if ((f.c39223 || []).length === 2) return 1; await new Promise(r => setTimeout(r, 200)); } throw Error('not removed on the server');`);
+    await p2.ev(`for (let i = 0; i < 50; i++) { const f = (await (await fetch('api/attach', {cache: 'no-store'})).json()).files; if ((f['say:c39223'] || []).length === 2) return 1; await new Promise(r => setTimeout(r, 200)); } throw Error('not removed on the server');`);
     await p2.close();
     await p.reload();
     await p.until(`D.querySelectorAll('${CARD} .att .fc').length === 2`, 10000);
@@ -131,7 +131,27 @@ try {
     await p.until(`/Sent \\d+ items?:|Send failed|Nothing new was sent/.test(D.body.textContent)`, 60000);
     out.receipt = await p.ev(`return (D.body.textContent.match(/(Sent \\d+ items?:|Send failed|Nothing new was sent)[^.]*/) || [""])[0];`);
     await wait(1500);
-    out.after = await p.ev(`return (await (await fetch('proto/data/attach.json', {cache: 'no-store'})).json()).files;`);
+    out.after = await p.ev(`return (await (await fetch('api/attach', {cache: 'no-store'})).json()).files;`);
+  } else if (MODE === 'classic') {
+    // P4 cross-view, step 1: classic's own picker on card #39223 (shell.js attWrap, owner say:c39223)
+    const p = await page(1440, 'light');
+    const BOX = '[data-attbox="say:c39223"]';
+    await p.nav(BASE, `D.querySelector('${BOX} input[data-attin]')`);
+    out.shell = await p.ev(`return D.querySelector('script[src*="proto/frame.js"]') ? 'next' : 'classic';`);
+    await p.pick(`${BOX} input[data-attin]`, [THREE[0]]);
+    await p.until(`D.querySelectorAll('[data-att="say:c39223"] .fc:not(.up)').length === 1`);
+    out.chips = await p.ev(`return [...D.querySelectorAll('[data-att="say:c39223"] .fc .nm')].map(n => n.textContent);`);
+  } else if (MODE === 'next') {
+    // step 2, the page flipped to ui: next: another browser, the same card, the file from the server
+    const p = await page(1440, 'light');
+    await p.nav(BASE + '#questions');
+    out.shell = await p.ev(`return D.querySelector('script[src*="proto/frame.js"]') ? 'next' : 'classic';`);
+    await p.until(`D.querySelectorAll('${CARD} .att .fc').length === 1`, 10000);
+    out.chips = (await chips(p, CARD)).map(c => c.name);
+    await p.ev(`D.querySelector('${CARD} .att .fc [data-attx]').click(); return 1;`);
+    await p.until(`D.querySelectorAll('${CARD} .att .fc').length === 0`);
+    await wait(800);
+    out.afterRemove = await p.ev(`return (await (await fetch('api/attach', {cache: 'no-store'})).json()).files;`);
   } else if (MODE === 'shots') {
     // the files go on once, from the first page; every shot after reads them from the server
     const s = await page(1440, 'light');

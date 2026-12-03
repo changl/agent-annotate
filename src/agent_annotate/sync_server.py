@@ -1966,12 +1966,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if route_path == "/proto/drafts" and self._is_proto():  # the prototype's unsent answers, kept as he types (r16)
             from .proto_data import drafts
             return drafts.post(self)
-        if route_path == "/proto/watch" and self._is_proto():  # his Keeping an eye on marks (r16 track)
-            from .proto_data import watch
-            return watch.post(self)
-        if route_path in ("/proto/attach", "/proto/attach/sent") and self._is_proto():  # files on his unsent answers (r16 attach)
-            from .proto_data import attach
-            return attach.handle(self, route_path, parsed.query)
         if route_path == "/api/comments/batch":
             return self._v2_post_comments_batch(parsed)
         if route_path == "/api/rounds/submit":
@@ -2037,9 +2031,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_reply_note(route_path, "DELETE")
         if route_path.startswith("/api/comments/"):
             return self._v2_delete_comment(route_path[len("/api/comments/"):])
-        if route_path == "/proto/attach" and self._is_proto():  # a file off his unsent answer (r16 attach)
-            from .proto_data import attach
-            return attach.handle(self, route_path, parsed.query)
         self._respond(404, b'{"error":"Not found"}')
 
     def _v2_reply_note(self, route_path: str, method: str):

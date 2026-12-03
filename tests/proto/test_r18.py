@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_annotate.proto_data import bead_links, questions, watch
+from agent_annotate.proto_data import bead_links, questions
 
 HERE = Path(__file__).parent
 WEB = HERE.parent.parent / "src/agent_annotate/web/proto"
@@ -63,15 +63,6 @@ def test_no_board_no_pills(fx):
     (fx / "project.json").unlink()
     got = questions.build(fx)
     assert got["board"] == "" and not any(q["beads"] for q in got["questions"])
-    assert not any(r["beads"] for r in watch.build(fx)["rows"])
-
-
-def test_watch_rows_get_pills_from_the_beads_line_and_their_words(fx):
-    from r18_fixture import ROWS
-    got = watch.build(fx)
-    assert got["board"] == BOARD
-    assert {r["title"]: r["beads"] for r in got["rows"]} == ROWS
-    assert len(watch.GUIDE.split()) <= 60 and "beads:" in watch.GUIDE
 
 
 def test_needs_you_holds_only_questions_and_running_draws_the_list():
@@ -104,6 +95,7 @@ def r18(tmp_path_factory):
         mp.setenv("ANNOTATE_PROTO_ROOT", str(box))
         mp.setattr(questions, "_beads", lambda ids, page_dir: {})
         pg = make(box)
+        mp.setenv("ANNOTATE_BD", str(pg.parent / "bd"))
         still_running(mp.setattr)
         httpd = start(pg, _port(), box)
         base = "http://127.0.0.1:%d/" % httpd.server_address[1]
@@ -140,7 +132,8 @@ def test_keeping_an_eye_on_is_first_in_running_with_its_pills(r18):
     run = r18["run"]
     assert run["first"] and [t for t, _ in run["rows"]] == ["Android open testing", "Store release requirements, iPhone and Android",
                                                           "Why UAT runs on merges that change nothing it checks"]
-    assert run["rows"][0][1] == [BOARD + "?bead=FLD-1aiv.7", BOARD + "?bead=FLD-1aiv.9"] and run["rows"][1][1] == []
+    from r18_fixture import ROWS
+    assert {t: [p.split("?bead=")[1] for p in ps] for t, ps in run["rows"]} == ROWS and all(p.startswith(BOARD + "?bead=") for _, ps in run["rows"] for p in ps)
 
 
 def test_the_running_tab_says_new_until_each_new_row_is_opened(r18):

@@ -74,7 +74,7 @@ try {
     out.first = await p.ev(`const wl = D.querySelector('#wl'); return {above: !wl.previousElementSibling && wl.getBoundingClientRect().bottom <= D.querySelector('#p-runtop').getBoundingClientRect().top,
       before: wl.previousElementSibling ? wl.previousElementSibling.outerHTML.slice(0, 120) : '', parent: wl.parentElement.className,
       titles: ${titles}, status: ${rows}.map(r => r.querySelector('.ws').textContent), new: ${rows}.map(r => r.classList.contains('new')),
-      stale: D.querySelector('#wl').textContent, ...${JSON.stringify(menu)}};`);
+      stale: D.querySelector('#wl').textContent, heading: (D.querySelector('#wl .wh') || {}).textContent, ...${JSON.stringify(menu)}};`);
     // the phone: title and status; the update only while it is new
     const ph = await page(390, 'light');
     await ph.nav(BASE + '#running');
@@ -88,7 +88,7 @@ try {
     await wait(800);  // the seen write lands
     await p.nav(BASE + '#running');
     out.reload = {new: await p.ev(`return ${rows}.map(r => r.classList.contains('new'));`)};
-    // ⋯ › Keep an eye on this, then Send: the mark goes in the round's words
+    // ⋯ › Track as a milestone, then Send: the mark goes in the round's words
     await p.nav(BASE + '#questions');
     await click(p, '.nc[data-q="c39299"] [data-watch]');
     await p.until(`D.querySelector('.nc[data-q="c39299"] [data-watch]').textContent.includes('Stop')`);
@@ -112,8 +112,8 @@ try {
     await p.until(`D.querySelector('#wl .wask')`);  // r18: the sixth opens Running, where the list asks which to drop
     const buttons = await p.ev(`return D.querySelectorAll('#wl .wask [data-wdrop]').length;`);
     if (OUT) await p.shoot('track-sixth-1440-light.png');
-    await click(p, '#wl .wask [data-wdrop="n:39305"]');
-    await p.until(`!D.querySelector('#wl .wask') && ${titles}.some(t => t.startsWith('Let server'))`);
+    await click(p, '#wl .wask [data-wdrop="c:c39305"]');
+    await p.until(`!D.querySelector('#wl .wask') && ${titles}.some(t => t.includes('Let server'))`);
     out.ask = {buttons, after: await p.ev(`return ${rows}.length;`), titles: await p.ev(`return ${titles};`)};
     await p.close();
   } else if (MODE === 'shots') {
