@@ -51,10 +51,12 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
-// The run breaker's last state: a trip line (what it did and how to undo it) per path, else the over-limit count.
+// The run breaker's last state: a trip line (what it did and how to undo it) per path, else the over-limit count;
+// and a line per block still on (OFF key or disabled schedule), however old, until someone undoes it.
 // A missing state says nothing: the breaker's own failures show as its schedule's failure streak.
 export function breakerProblems(raw: unknown): Record<string, string> {
-  let s: { over?: Record<string, { count: number; limit: number }>; tripped?: Record<string, { at: number; count: number; limit: number; action: string; undo: string }> } = {};
+  let s: { over?: Record<string, { count: number; limit: number }>; tripped?: Record<string, { at: number; count: number; limit: number; action: string; undo: string }>;
+    active?: Record<string, { at: number; path: string; action: string; undo: string }> } = {};
   try { s = (typeof raw === "string" ? JSON.parse(raw) : raw) ?? {}; } catch { /* unreadable reads as nothing */ }
   const out: Record<string, string> = {};
   for (const [path, o] of Object.entries(s.over ?? {}))
@@ -62,6 +64,10 @@ export function breakerProblems(raw: unknown): Record<string, string> {
   for (const [path, t] of Object.entries(s.tripped ?? {})) {
     delete out[`over:${path}`];
     out[`breaker:${path}`] = `Run breaker tripped ${path} at ${new Date(t.at).toISOString()} (${t.count} runs in an hour, limit ${t.limit}): ${t.action}; ${t.undo}`;
+  }
+  for (const [key, a] of Object.entries(s.active ?? {})) {
+    delete out[`over:${key}`];
+    out[`breaker:${key}`] = `Run breaker block still on since ${new Date(a.at).toISOString()} (${a.path}): ${a.action}; ${a.undo}`;
   }
   return out;
 }
@@ -79,7 +85,7 @@ export function decide(state: State, current: Record<string, string>, now: numbe
     const body = [`Found ${new Date(now).toISOString()}:`, ...lines, "",
       `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
       "Pages and Orca: a Send or a coordinator's mail untouched for 30 min; a worker's question unanswered, or a worker Orca marks stuck, for 60 min (its coordinator is reminded at 30).",
-      "Run breaker: a path over its runs-per-hour limit in the last hour, or a trip in the last 24 h (f/ops/run_breaker).",
+      "Run breaker: a path over its runs-per-hour limit in the last hour, a trip in the last 24 h, or a block not yet undone (f/ops/run_breaker).",
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
       "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");

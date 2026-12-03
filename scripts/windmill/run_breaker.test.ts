@@ -1,6 +1,6 @@
 // bun test scripts/windmill
 import { expect, test } from "bun:test";
-import { decide, limitFor, main, perHour } from "./run_breaker";
+import { decide, limitFor, main, perHour, scan } from "./run_breaker";
 import { breakerProblems } from "./backlog_watch";
 
 const now = Date.parse("2026-12-03T14:00:00Z");
@@ -44,7 +44,8 @@ test("the Dec 1 on_merge loop trips once, blocks via the variable, and is not co
 });
 
 test("a scheduled path loses its schedule; the watchers and dry run change nothing", () => {
-  const jobs = [...runs("f/sweep/board_checks", 7, 8), ...runs("f/ops/backlog_watch", 30, 2)];
+  const jobs = [...runs("f/sweep/board_checks", 7, 8).map((j) => ({ ...j, schedule_path: "f/sweep/board_checks" })),
+    ...runs("f/ops/backlog_watch", 30, 2)];
   const live = decide(jobs, [...schedules, { path: "f/ops/backlog_watch", script_path: "f/ops/backlog_watch",
     schedule: "0 */10 * * * *", enabled: true }], {}, now, true);
   const byPath = Object.fromEntries(live.trips.map((t) => [t.path, t]));
@@ -103,4 +104,70 @@ test("P1-C: a live block stays visible until it is undone", () => {
   const dayLater = decide([], [], first.next, late + 25 * 3600e3, true);
   // was: the trip expires after 24 h, so backlog_watch shows nothing while on_merge stays blocked
   expect(Object.keys(breakerProblems(JSON.stringify(dayLater.next)))).toContain("breaker:f/uat/on_merge");
+});
+
+// A stub of Windmill 1.894 jobs/list: ignores page; per_page queued + per_page completed rows, newest first.
+const listStub = (rows: { id: string; type: string; script_path: string; created_at: string }[]) => {
+  const reads: string[] = [];
+  const call = async (path: string) => {
+    reads.push(path);
+    const q = new URLSearchParams(path.split("?")[1]);
+    const lo = Date.parse(q.get("created_after")!), hi = Date.parse(q.get("created_before")!), n = Number(q.get("per_page"));
+    const hit = rows.filter((r) => Date.parse(r.created_at) > lo && Date.parse(r.created_at) <= hi)
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    return [...hit.filter((r) => r.type === "QueuedJob").slice(0, n), ...hit.filter((r) => r.type === "CompletedJob").slice(0, n)];
+  };
+  return { call, reads };
+};
+
+test("scan walks a created_before cursor, dedupes, and reports a capped scan as incomplete", async () => {
+  const rows = [...Array.from({ length: 250 }, (_, i) => ({ id: "c" + i, type: "CompletedJob", script_path: "f/a",
+    created_at: new Date(late - i * 10e3).toISOString() })),
+    ...Array.from({ length: 3 }, (_, i) => ({ id: "q" + i, type: "QueuedJob", script_path: "f/b", created_at: lateAt(50 + i) }))];
+  const since = lateAt(60), until = new Date(late).toISOString();
+  const { call, reads } = listStub(rows);
+  const full = await scan(call as any, since, until);
+  expect([full.complete, full.jobs.length, reads.length]).toEqual([true, 253, 3]);
+  expect(reads[0]).toContain("job_kinds=script,flow,singlestepflow");
+  const capped = await scan(listStub(rows).call as any, since, until, 2);
+  expect(capped.complete).toBe(false);
+});
+
+test("an incomplete scan mails only; a block is kept until its OFF key or schedule is undone", () => {
+  const loop = Array.from({ length: 12 }, (_, i) => ({ script_path: "f/uat/on_merge", created_at: lateAt(5 * i) }));
+  const capped = decide(loop, [], {}, late, true, { complete: false });
+  expect([capped.trips[0].block, capped.next.active]).toEqual([false, {}]);
+  expect(capped.mail?.body).toContain("mail only (the job scan hit its read cap");
+  const first = decide(loop, [], {}, late, true, { off: null });
+  const later = late + 30 * 3600e3;
+  expect(Object.keys(decide([], [], first.next, later, true, { off: { "f/uat/on_merge": {} } }).next.active!)).toEqual(["f/uat/on_merge"]);
+  expect(decide([], [], first.next, later, true, { off: {} }).next.active).toEqual({}); // key deleted: undone
+  const bc = { path: "f/sweep/board_checks", script_path: "f/sweep/board_checks", schedule: "0 5 * * * *", enabled: true };
+  const own = runs("f/sweep/board_checks", 7, 8).map((j) => ({ ...j, schedule_path: bc.path }));
+  const off = decide(own, [bc], {}, now, true).next;
+  expect(off.active?.[bc.path]?.undo).toBe("re-enable: Windmill > Schedules > f/sweep/board_checks > Enable");
+  expect(Object.keys(decide([], [{ ...bc, enabled: false }], off, now + 30 * 3600e3, true).next.active!)).toEqual([bc.path]);
+  expect(decide([], [bc], off, now + 30 * 3600e3, true).next.active).toEqual({}); // re-enabled: undone
+});
+
+test("main records each block as it is applied, so a failure part way still shows the earlier one", async () => {
+  const at = Date.now();
+  const sched = ["a", "b"].map((x) => ({ path: "f/x/" + x, script_path: "f/x/job", schedule: "0 0 * * * *", enabled: true }));
+  const rows = sched.flatMap((s) => Array.from({ length: 4 }, (_, i) => ({ id: s.path + i, type: "CompletedJob",
+    script_path: "f/x/job", schedule_path: s.path, created_at: new Date(at - (i + 1) * 60e3).toISOString() })));
+  const writes: any[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: any) => {
+    const u = String(url);
+    if (u.includes("jobs/list")) return new Response(JSON.stringify(rows));
+    if (u.includes("schedules/list")) return new Response(JSON.stringify(sched));
+    if (u.includes("get_value")) return new Response("not found", { status: 404 });
+    if (u.includes("setenabled/f/x/b")) return new Response("boom", { status: 503 });
+    if (u.includes("variables/")) writes.push(JSON.parse(JSON.parse(init.body).value));
+    return new Response("{}");
+  }) as any;
+  try {
+    await expect(main(true)).rejects.toThrow("HTTP 503");
+  } finally { globalThis.fetch = real; }
+  expect(Object.keys(writes.at(-1).active)).toEqual(["f/x/a"]); // b failed; a is on record for backlog_watch
 });
