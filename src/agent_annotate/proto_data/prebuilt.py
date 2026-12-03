@@ -97,11 +97,13 @@ def _load(key) -> dict | None:
 
 def _save(key, src: dict, body: bytes) -> None:
     from . import _walk, scrub
+    from .frame import _meta
     f = _file(key)
     if f is None:
         return
     text = body.decode("utf-8", "surrogateescape")
-    if scrub(text, escaped=True) != text:  # dumped as prepared dumps it, so questions.own still finds his notes
+    # a copy's build is kept masked, as it is sent (dumped as prepared dumps it, so questions.own still finds his notes)
+    if _meta(Path(key[1])).get("proto_copy_of") and scrub(text, escaped=True) != text:
         text = json.dumps(_walk(json.loads(text)), ensure_ascii=False)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")

@@ -1,4 +1,5 @@
-"""The prototype page returns no real address and no review key; an ordinary page is unchanged."""
+"""A sandbox's read-only copy of another project returns no real address and no review key; a page flagged for the new
+view, like an ordinary page, returns its own data unmasked (P2)."""
 
 import gzip
 import http.client
@@ -9,7 +10,7 @@ import threading
 import pytest
 
 from agent_annotate.paths import WEB_DIR
-from agent_annotate.proto_data import questions, scrub, scrub_json
+from agent_annotate.proto_data import scrub, scrub_json
 from agent_annotate.sync_server import ReviewHTTPServer, make_handler
 
 REAL = "pat.doe@realmail.test"
@@ -23,7 +24,7 @@ def test_scrub_masks_every_address_and_key():
     assert REAL not in out and COMPANY not in out and KEY not in out
     assert out.count("member@example.com") == 2 and "#review=redacted" in out and "icon@2x.png" in out
     assert scrub("member@example.com") == "member@example.com"
-    assert questions._mask(COMPANY) == "member@example.com"  # no company exemption
+    assert scrub(COMPANY) == "member@example.com"  # no company exemption
 
 
 ENC = "pat.doe%40realmail.test"
@@ -59,7 +60,8 @@ def serve(tmp_path):
             shutil.copytree(WEB_DIR, web)
         page = tmp_path / str(len(servers)) / "page"
         page.mkdir(parents=True)
-        card = {"id": "c1", "anchor_id": "a1", "author": REAL, "author_email": REAL, "text": TEXT + ENC_TEXT, "version": "v1"}
+        card = {"id": "c1", "anchor_id": "a1", "author": REAL, "author_email": REAL, "author_name": "Pat", "text": TEXT + ENC_TEXT,
+                "version": "v1"}
         (page / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"a1": [card]}, "archived": {}}))
         (page / "current.meta.json").write_text(json.dumps(meta))
         (page / "current.html").write_text("<html><body>Review</body></html>")
@@ -87,8 +89,8 @@ def serve(tmp_path):
 
 @pytest.mark.parametrize("path", ["/p/comments.json", "/p/api/comments", "/p/api/identity", "/p/api/history"])
 @pytest.mark.parametrize("gz", [False, True])
-def test_proto_replies_are_masked(serve, path, gz):
-    status, body = serve({"current": "v1", "history": [], "ui": "proto"})(path, gz)
+def test_a_copys_replies_are_masked(serve, path, gz):
+    status, body = serve({"current": "v1", "history": [], "ui": "proto", "proto_copy_of": "rebex"})(path, gz)
     assert status == 200
     assert REAL not in body and COMPANY not in body and KEY not in body and "realmail" not in body
     json.loads(body)
@@ -98,3 +100,17 @@ def test_ordinary_page_is_unchanged(serve):
     get = serve({"current": "v1", "history": []})
     assert REAL in get("/p/comments.json")[1]
     assert REAL in get("/p/api/identity")[1]
+
+
+@pytest.mark.parametrize("ui", ["next", "proto"])
+@pytest.mark.parametrize("path", ["/p/comments.json", "/p/api/comments", "/p/api/identity", "/p/proto/data/history.json",
+                                  "/p/proto/data/questions.json", "/p/proto/data/links.json"])
+def test_json_on_a_flagged_page_is_unmasked(serve, ui, path, monkeypatch):
+    """P2: masking is for a sandbox's copies only; a flagged page shows its own people and words as classic does."""
+    from agent_annotate import proto_data
+    monkeypatch.setattr(proto_data, "POOLED", set())  # built here, in this test's sandbox, not in a worker reading this Mac
+    status, body = serve({"current": "v1", "history": [{"version": "v1", "label": f"for {REAL}"}], "ui": ui})(path, True)
+    assert status == 200, body
+    json.loads(body)
+    seen = {k: body.count(k) for k in (REAL, "member@example.com", "review=redacted")}  # counted: a big body's diff takes minutes
+    assert seen[REAL] and not seen["member@example.com"] and not seen["review=redacted"], seen

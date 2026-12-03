@@ -1028,14 +1028,16 @@
       if (!document.querySelector(`link[data-qdoc]`)) document.head.appendChild(Object.assign(document.createElement('link'), {rel: 'stylesheet', href: l.getAttribute('href')})).dataset.qdoc = '1';
     const dgp = doc.querySelector('script[src*="diagram-plot.js"]');
     if (dgp) loadDoc.dgp = new URL(dgp.getAttribute('src'), r.url).href;
+    // the server's seal of each card as shown (approval_catalog.seal_review): an answer carries its card's, as classic's apiDecision does
+    const cm = [...doc.scripts].map(s => s.textContent.match(/^\s*window\.__ANNOTATE_CONTENT_META__=(.*);\s*$/s)).find(Boolean);
+    try { loadDoc.ev = {v, of: cm ? JSON.parse(cm[1]).evidence || {} : {}}; } catch (e) { loadDoc.ev = null; }
     diagrams(doc);  // before the scripts go: a diagram's spec is a script
     doc.querySelectorAll('script,style').forEach(n => n.remove());
     unmark(doc);
     numberPics(doc);
     for (const img of doc.querySelectorAll('td img')) img.closest('table').classList.add('qpics');  // a picture table: equal picture columns (r12 #01, #04)
     const aa = doc.querySelector('.aa') || doc.body;
-    // no address shows on the prototype, company mailboxes included (same rule as proto_data/questions.py); picture names like x@2x.png stay
-    loadDoc.v = v; loadDoc.html = aa.innerHTML.replace(/[\w.+-]+@[a-z][\w-]*(?:\.[\w-]+)*\.(?!png\b|jpe?g\b|gif\b|webp\b|svg\b)[a-z]{2,}\b/gi, 'member@example.com');
+    loadDoc.v = v; loadDoc.html = aa.innerHTML;  // a sandbox copy's document was masked when it was copied (copies.py)
     return loadDoc.html;
   }
   function wrapTasks(rootEl) {  // FLD-xxx in the document's text becomes a task line
@@ -1886,7 +1888,8 @@
         if (w && w.id && w.id in NK.loc()) L0[w.id] = JSON.stringify(NK.loc()[w.id]); }  // its kit record is this round's own write, never a change after the check
       for (const q of answers) {
         const d = snap.get(q.id), w = [(d.words || '').trim(), AT.text(q.id)].filter(Boolean).join('\n\n');  // his files, each by its path, with the answer (r16 attach)
-        const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, defer_push: true} : {verdict: 'comment', text: w, defer_push: true};
+        const evidence = loadDoc.ev && loadDoc.ev.v === D.version ? loadDoc.ev.of[q.id] : undefined;
+        const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, evidence, defer_push: true} : {verdict: 'comment', text: w, evidence, defer_push: true};
         await call(`api/comments/${encodeURIComponent(q.id)}/decision`, body, undefined, true); WROTEQ.add(q.id);
         if (same(q.id, ['pick', 'words'])) setDraft(q.id, {pick: null, words: null});
       }

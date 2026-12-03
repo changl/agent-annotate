@@ -38,7 +38,7 @@ def test_build(tmp_path, monkeypatch):
     q2, q3, q4 = d["questions"]
     assert not q2["sent"] and q2["decision"]["round_pending"]  # a pick not yet sent
     assert q3["earlier"] and q3["earlier"][0]["a"] == "Yes ship"  # same words, earlier version
-    assert q3["replies"][0]["text"] == "mail me at member@example.com" and not q3["replies"][0]["sent"]
+    assert q3["replies"][0]["text"] == "mail me at someone@gmail.com" and not q3["replies"][0]["sent"]
     assert q4["closed"]
     assert [n["id"] for n in d["notes"]] == ["n1"]
     assert d["beads"] == {}
@@ -167,7 +167,3 @@ def test_eighth_check_fixes_stay():
     assert "backPill(el, ds.evq)" in s and "if (ds.back)" in s
     # 5: a card inside its evidence section shows only the blocks above its own spot
     assert "spot = el && el.tagName === 'SECTION' && spotOf(el, q)" in s
-
-
-def test_mask_covers_company_and_keeps_images():
-    assert questions._mask("a@b.com support@fastlanedrive.com x@2x.png") == "member@example.com member@example.com x@2x.png"

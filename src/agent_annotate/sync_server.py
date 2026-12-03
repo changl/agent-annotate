@@ -214,6 +214,8 @@ _COMPRESSIBLE = frozenset({"text/javascript", "application/javascript", "text/cs
                            "application/json", "image/svg+xml"})
 # A page's meta "ui" values that serve the new view (web/proto, proto_data); "proto" is the sandbox's old name.
 UI_NEXT = ("next", "proto")
+# /proto/<content hash>/<file under web/proto>: the new view's code, as /assets/<stamp>/ is classic's
+_PROTO_ASSET_RE = re.compile(r"/proto/(\d+)/([A-Za-z0-9][A-Za-z0-9_-]{0,60}\.(?:js|css))")
 
 
 def _accepts_gzip(value: str) -> bool:
@@ -1495,7 +1497,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             bootstrap_assets = {"shell.js", "shell.css", "content.css", "daisyui.css", "quill.js", "quill.snow.css",
                                 "RobotoVariable.woff2", "RobotoVariable-Italic.woff2", "app.js", "app.css", "library.js", "findings.js"}
             bootstrap = (self.command == "GET" and ((route == "/") or route.lstrip("/") in bootstrap_assets
-                         or ((match := _ASSET_PATH_RE.fullmatch(route)) and match[2] in bootstrap_assets)))
+                         or ((match := _ASSET_PATH_RE.fullmatch(route)) and match[2] in bootstrap_assets)
+                         or (_PROTO_ASSET_RE.fullmatch(route) and self._is_proto())))  # the new view's own shell code
             session = self.command == "POST" and route == "/api/reviewer/session"
             if self._asset_session_authenticated() or (self._is_funnel_origin() and (bootstrap or session)):
                 return True
@@ -1621,11 +1624,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if not email and self.local_author and self._is_direct_loopback_request():
             email = self.local_author
             name = self.local_author_name or name
-        if self._is_proto():
-            # Prototype page: no real address is stored, logged or returned.
+        if proto := self._is_proto():
             from .proto_data import published, scrub
             self.proto_viewer = published.viewer(email)  # release notes' ownership is decided on the real address, before it is masked
-            email, name = (scrub(email) if email else email), (scrub(name) if name else name)
+            if proto == "copy":  # a sandbox's copy of another project: no real address is returned
+                email, name = (scrub(email) if email else email), (scrub(name) if name else name)
         return {
             "email": email or None,
             "name": name or None,
@@ -2849,9 +2852,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         # Both injected refs carry content hashes for immutable caching.
         base = self.public_base_path or ""
         evidence_tokens = {}
-        # the prototype never reads the evidence tokens (its Questions drops the document's scripts) and answers without one; sealing
-        # hashed every card's pictures, ~1 s of CPU per read under the GIL every other read waits on (r13 speed)
-        if plan_id is None and not self._moved() and not self._is_proto():
+        if plan_id is None and not self._moved():
             from .approval_catalog import seal_review
             with _locked_store(self.artifact_dir, write=False):
                 html, evidence_tokens = seal_review(self.artifact_dir, html, v, self._v2_load(read_only=True, merged=True), base)
@@ -4602,8 +4603,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _version_order(self) -> dict:
         return {h.get("version"): i for i, h in enumerate(self._read_meta().get("history") or []) if isinstance(h, dict)}
 
-    def _is_proto(self) -> bool:
-        """A new-view page (meta "ui": "next", or "proto"); re-read only when the meta file changes."""
+    def _is_proto(self):
+        """A new-view page (meta "ui": "next", or "proto"): "copy" for a sandbox's read-only copy of another project
+        (proto/p/<key>/, meta proto_copy_of), the only kind that is masked; else "page"; False for classic.
+        Re-read only when the meta file changes."""
         try:
             stamp = self._meta_path().stat().st_mtime_ns
         except OSError:
@@ -4612,7 +4615,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if not cached or cached[0] != stamp:
             try:
                 meta = json.loads(self._meta_path().read_text(encoding="utf-8"))
-                flag = isinstance(meta, dict) and meta.get("ui") in UI_NEXT  # any non-object: classic
+                # any non-object: classic
+                flag = isinstance(meta, dict) and meta.get("ui") in UI_NEXT and ("copy" if meta.get("proto_copy_of") else "page")
             except (OSError, ValueError):
                 flag = False
             cached = (stamp, flag)
@@ -5315,8 +5319,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             extra_headers = {**(extra_headers or {}), "Vary": ", ".join(filter(None, [
                 (extra_headers or {}).get("Vary"), "Cookie", *self._PROXY_MARKERS, "X-Annotate-Agent"]))}
         compressible = content_type.split(";", 1)[0] in _COMPRESSIBLE
-        if content_type.startswith("application/json") and self._is_proto():
-            # New view (sandbox, until P2): mask addresses and review keys in every JSON reply.
+        if content_type.startswith("application/json") and self._is_proto() == "copy":
+            # A sandbox's read-only copy of another project: mask addresses and review keys in every JSON reply.
             # Masked and gzipped once per body (proto_data.packed), not per request.
             from .proto_data import packed as _masked
             raw, raw_gz = representation if representation is not None else (body, False)

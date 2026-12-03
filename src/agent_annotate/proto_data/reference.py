@@ -16,19 +16,12 @@ from pathlib import Path
 
 from ..categories import is_archive_plan, list_plans
 from ..plan_topics import file_plans
-from . import bead_links, project, scrub
+from . import bead_links, project
 from .questions import _mine, note_thread, was_sent
-
-PHONE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)")
-
-
-def hide(s: str) -> str:
-    """No email address, review key or phone number leaves this module."""
-    return PHONE.sub("a phone number", scrub(s))
 
 
 def plain(s: str, n: int = 200) -> str:
-    t = hide(re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip())
+    t = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
     return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + "…"
 
 
@@ -62,7 +55,7 @@ def _board_read(where: Path) -> dict:
         try:
             out = subprocess.run(["bd", "-C", str(where), "--readonly", "list", "--all", "--limit", "0", "--brief", "--flat", "--json"],
                                  capture_output=True, text=True, timeout=20, check=True).stdout
-            c["beads"] = {b["id"]: [hide(b.get("title") or ""), (b.get("status") or "").replace("_", " ")] for b in json.loads(out)}
+            c["beads"] = {b["id"]: [(b.get("title") or ""), (b.get("status") or "").replace("_", " ")] for b in json.loads(out)}
         except (OSError, subprocess.SubprocessError, ValueError):
             pass  # an unreadable board: task lines show the id alone
         c["at"] = time.time()
@@ -122,7 +115,7 @@ def findings(meta: dict, page_dir: Path | None = None) -> list:
         items = []
         for r in j.get("references") or []:
             pic = root / (r.get("preview") or "")
-            items.append({"label": plain(r.get("label") or "", 120), "text": plain(r.get("finding") or "", 600), "file": hide(r.get("original") or ""),
+            items.append({"label": plain(r.get("label") or "", 120), "text": plain(r.get("finding") or "", 600), "file": (r.get("original") or ""),
                           "sha": (r.get("original_sha256") or "")[:12], "state": "Rebex mark seen" if r.get("rebex_etching_visible") else "No Rebex mark",
                           "src": "data:image/jpeg;base64," + base64.b64encode(pic.read_bytes()).decode() if pic.is_file() and pic.suffix.lower() in (".jpg", ".jpeg") else ""})
         when = (j.get("audited_at") or "")[:10]
@@ -214,7 +207,7 @@ def stage_store(copy_dir: Path) -> int:
     def read(rel: str) -> str:
         t = (site / rel).read_text(errors="ignore") if (site / rel).is_file() else ""
         t = re.sub(r"<link[^>]+fonts\.googleapis\.com[^>]*>", "", t)
-        return hide(re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/")))
+        return re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/"))
 
     logo = site / "img" / "logo-mono.png"
     css = read("css/site.css").replace("../img/logo-mono.png", "data:image/png;base64," + base64.b64encode(logo.read_bytes()).decode() if logo.is_file() else "")
@@ -315,7 +308,7 @@ def html_blocks(html: str, pic=None, ids: list | None = None, raw: dict | None =
     t.close()
     body = next(iter(_find(t.root, {"body"})), t.root)
     out, n, seen = [], 0, {}
-    cut = lambda s, k=0: hide(s)
+    cut = lambda s, k=0: s
 
     def tok(a):  # unique, with no ~ (the key's separator) and never bare digits (an old reader's line number)
         was, a = a, (a or "top").replace("~", "-")
@@ -377,7 +370,7 @@ def html_blocks(html: str, pic=None, ids: list | None = None, raw: dict | None =
                     if ids is not None:  # [the table's (its header row's), then each body row's own; a row with none, by its number]
                         ids[-1] = [ids[-1]] + [tok(y[1]["data-anchor-id"]) if y[1].get("data-anchor-id") else f"{ids[-1]}~r{i}" for i, y in enumerate(trs) if i]
             elif tg == "pre":
-                add(["pre", hide(_text(x).replace("\x01", "\n")).rstrip("\n")], a)
+                add(["pre", _text(x).replace("\x01", "\n").rstrip("\n")], a)
             elif tg in ("img", "figure"):  # a figure is its pictures, captioned by their description or its caption
                 cap = _clean("".join(_text(c) for c in _kids(x) if c[0] == "figcaption"))
                 for i in [x] if tg == "img" else _find(x, {"img"}):
@@ -431,7 +424,7 @@ class _Lines(HTMLParser):
     def _flush(self):
         t = re.sub(r"\s+", " ", "".join(self.buf)).strip()
         if self.kind and t:
-            self.out.append([self.kind, hide(t)[:900]])
+            self.out.append([self.kind, t[:900]])
         self.kind, self.buf = None, []
 
 
@@ -535,7 +528,7 @@ def sources(page_dir: Path) -> list:
     for tid, label, folder in project.linked(page_dir)[0]:
         f = folder / "current.html"
         if f.is_file():
-            out.append({"id": tid, "t": hide(label), "kind": "plan", "st": "ref", "from": f"{folder.name}/current.html",
+            out.append({"id": tid, "t": label, "kind": "plan", "st": "ref", "from": f"{folder.name}/current.html",
                         "d": datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
                         "blocks": html_blocks(f.read_text(errors="ignore"), _kept_src(tid, folder))})
     return out
@@ -557,7 +550,7 @@ def copied(page_dir: Path, meta: dict) -> list:
         for line in act.read_text(errors="ignore").splitlines():
             n += line.startswith("### ")  # one product each
             if m := re.match(r"!\[([^\]]*)\]\(((?:assets|attachments)/[^)\s]+)\)", line.strip()):
-                bl.append(["img", sized(m.group(2), page_dir / m.group(2)), hide(m.group(1))])  # served from the copy's own assets
+                bl.append(["img", sized(m.group(2), page_dir / m.group(2)), m.group(1)])  # served from the copy's own assets
             elif line.startswith("#"):
                 bl.append(["h", plain(line.lstrip("# "), 200)])
             elif line.strip() and not line.startswith(("```", "---", "title:", "see:", "- ", "#")) and not re.match(r"#\d+ ", line):
@@ -657,7 +650,7 @@ def finding_sets(page_dir: Path) -> list:
                   "why": plain(((c.get("decision_request") or {}).get("context") or ""), 600), "a": _finding_answer(c), "st": _finding_status(c),
                   "note": plain(c.get("response_text") or "", 400)} for i, c in enumerate(fs)]
         when = (s.get("created_at") or min((c.get("created_at") or "") for c in fs))[:16].replace("T", " ")
-        out.append({"id": "set:" + s["id"], "t": hide(s["label"]), "kind": "data", "st": "ref", "from": "Findings", "d": when,
+        out.append({"id": "set:" + s["id"], "t": s["label"], "kind": "data", "st": "ref", "from": "Findings", "d": when,
                     "m": f"{pl_(len(items), 'finding')} · " + " · ".join(f"{sum(1 for x in items if x['st'] == k)} {w}" for k, w in
                                                                     (("needs", "need you"), ("waiting", "waiting on the agent"), ("done", "done")) if any(x["st"] == k for x in items)),
                     "fset": {"intro": plain(s.get("intro") or "", 600), "items": items}})
@@ -721,7 +714,7 @@ def _build(page_dir: Path) -> dict:
         hist = [h for h in p.get("history") or [] if h.get("version")]
         if not hist:
             continue
-        title = hide(p.get("title") or p["id"])
+        title = p.get("title") or p["id"]
         for h in hist[-2:]:  # the bead ids the two newest revisions name
             f = page_dir / "plans" / p["id"] / "versions" / f"{h['version']}.html"
             if f.is_file() and rx:
@@ -748,9 +741,12 @@ NOTE_ANCHORS = ("ref:", "doc:", "chk:")
 
 def notes(page_dir: Path) -> list:
     """The notes written in Reference (anchors ref:, doc:, chk:), oldest first, so each shows at its line."""
-    from ..categories import _comments
+    from ..cold import merged
+    from .links import _json
     from .published import KEY, merge
-    out, store = [], merge(page_dir, _comments(page_dir))  # with the published pages' own notes, 2.32.8's included
+    # the whole store (closed notes may have gone cold; read only, so the worker's one cached parse of it, as History's),
+    # with the published pages' own notes, 2.32.8's included
+    out, store = [], merge(page_dir, merged(page_dir, _json(Path(page_dir) / "comments.json")))
     cur = (store.get(KEY) or {}).get("cur") or {}  # each release note's publication's current version
     pub = (store.get(KEY) or {}).get("pub") or {}  # read-only overlay (P1): commented on its own page, never here
     # Close (today's archive) moves a note into "archived": it stays at its line, closed, with Re-open (r12 fix17)
@@ -760,7 +756,7 @@ def notes(page_dir: Path) -> list:
         for c in items:
             if c.get("status") in ("deleted",):
                 continue
-            out.append({"id": c.get("id"), "a": anchor, "l": hide(c.get("anchor_label") or ""), "text": hide(c.get("text") or ""), "who": c.get("author_name") or "You",
+            out.append({"id": c.get("id"), "a": anchor, "l": (c.get("anchor_label") or ""), "text": (c.get("text") or ""), "who": c.get("author_name") or "You",
                         "at": (c.get("created_at") or "")[:16], "v": c.get("version"), "st": c.get("status"),
                         # Close, Re-open and View resolution, as on Questions' notes (r12 fix17)
                         "closed": c.get("status") == "archived", "rv": c.get("resolved_in_version"), "ra": c.get("resolution_anchor_id"),

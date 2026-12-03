@@ -1,4 +1,4 @@
-"""Pages & links data: this project's pages only, archived snapshots, folders, and People with masked emails."""
+"""Pages & links data: this project's pages only, archived snapshots, folders, and People, named as the page names them (P2)."""
 
 import json
 
@@ -37,14 +37,14 @@ def test_links(tmp_path, register):
     # a note on a Markdown file's line reloads with its selected words
     assert [(n["a"], n["target"]) for n in d["notes"]] == [("doc:planning/04-delivery-scope.md~3", {"quote": "car"})]
     assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02"}]
-    assert d["people"] == [{"name": "Pat", "email": "member@example.com", "role": "owner", "seen": "2026-11-03"}]
+    assert d["people"] == [{"name": "Pat", "email": "me@gmail.com", "role": "owner", "seen": "2026-11-03"}]
     assert d["links"][0]["url"] == "https://board/p/x" and [f["name"] for f in d["folders"]] == ["reviews/copy"]
     assert all(l["url"] for l in d["links"])  # no address-less rows named for one project
     assert d["pages"][0]["why"] and d["kept"] == [] and d["docs"]["files"] == []
-    assert "gmail" not in json.dumps(d)
+    assert "Ask me@gmail.com" in json.dumps(d)  # P2: the page's own words, unmasked
 
 
-def test_kept_documents_are_masked(tmp_path, register):
+def test_kept_documents_drop_scripts(tmp_path, register):
     ua = tmp_path / "usage-audit"
     (ua / "versions").mkdir(parents=True)
     (ua / "versions" / "v1.html").write_text("<h1>Usage audit</h1><script>x()</script><p>Ask pat@gmail.com about it</p><li>one</li>")
@@ -53,7 +53,7 @@ def test_kept_documents_are_masked(tmp_path, register):
     name_pages(tmp_path / "this", kept=[("Usage audit", "https://x/ua/"), ("Unregistered", "https://x/none/")])
     (doc,) = links.kept(tmp_path / "this")
     assert doc["id"] == "usage-audit" and doc["blocks"][0] == ["h", "Usage audit"] and ["li", "one"] in doc["blocks"]
-    assert "gmail" not in json.dumps(doc) and "x()" not in json.dumps(doc)
+    assert "Ask pat@gmail.com" in json.dumps(doc) and "x()" not in json.dumps(doc)  # P2: unmasked; scripts still dropped
 
 
 def test_each_page_says_why_it_is_its_own():

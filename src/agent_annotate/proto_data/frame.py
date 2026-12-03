@@ -173,10 +173,9 @@ def _scan(root: str) -> tuple:
     now = time.time()
     hit = _cache[root] = (now, _projects(now))
     if f := _keep.get(root):
-        from . import scrub_json
-        try:  # masked, as the frame read sends it
+        try:  # as the frame read sends it (P2: unmasked; its addresses carry no key, _urls cuts them; a copy's reply is masked in _respond)
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.with_suffix(".tmp").write_text(scrub_json(json.dumps(hit, ensure_ascii=False)), encoding="utf-8")
+            f.with_suffix(".tmp").write_text(json.dumps(hit, ensure_ascii=False), encoding="utf-8")
             f.with_suffix(".tmp").replace(f)
         except OSError:
             pass

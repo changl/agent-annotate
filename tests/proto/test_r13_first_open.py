@@ -57,7 +57,7 @@ def test_the_first_open_after_a_restart_does_not_run_the_build_on_the_request(tm
     _restart(monkeypatch)
     assert read()["n"] == 1  # the page's first build ever: nothing kept, so it is waited for
     kept = list((tmp_path / "built").rglob("slowarea-*.json"))
-    assert len(kept) == 1 and "real-mail" not in kept[0].read_text() and "member@example.com" in kept[0].read_text()
+    assert len(kept) == 1 and "real-mail" in kept[0].read_text()  # P2: a page's own build is kept as it is sent, unmasked
 
     _restart(monkeypatch)
     t0 = time.monotonic()
@@ -96,3 +96,17 @@ def test_servers_build_ahead_at_start_and_after_a_copy(tmp_path, monkeypatch):
     assert "from .proto_data import warm" in src and "warm(slug_dir)" in src
     copies = (Path(P.__file__).parent / "copies.py").read_text()
     assert "warm([Path(at)], POOLED, _pooled)" in copies and "shutil.copyfile(dest / SNAP, tmp / SNAP)" in copies
+
+
+def test_only_a_copys_kept_build_is_masked(tmp_path):
+    """P2: a sandbox's copy of another project keeps its builds masked, as they are sent; a page's own are kept as they are."""
+    page = _page(tmp_path)
+    copy = tmp_path / "reviews" / "proto-rebex"
+    copy.mkdir()
+    (copy / "current.meta.json").write_text(json.dumps({"ui": "proto", "proto_copy_of": "rebex"}))
+    body = json.dumps({"who": "someone@real-mail.com"}).encode()
+    for d in (page, copy):
+        prebuilt._save(("slowarea", str(d), None), {}, body)
+    text = lambda d: next((tmp_path / "built").glob(f"{d.name}-*/slowarea-*.json")).read_text()
+    assert "real-mail" in text(page)
+    assert "real-mail" not in text(copy) and "member@example.com" in text(copy)

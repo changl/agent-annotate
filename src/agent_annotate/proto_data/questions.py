@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import store
-from . import bead_links, project, scrub
+from . import bead_links, project
 
 # the seven kinds of ask Needs you draws (questions.js ASK); an ```ask fence sets one with a `kind:` line before its options,
 # which today's fence reader keeps as a line of the context: this reader takes it out (r16 fix)
@@ -40,11 +40,6 @@ SNAP = "proto-qbeads.json"  # the last board read, so a restarted server answers
 
 def _mine(author) -> bool:
     return bool(author) and not str(author).startswith("agent")
-
-
-def _mask(s):
-    """Every address, company mailboxes included, and every review key."""
-    return scrub(s) if isinstance(s, str) else s
 
 
 def author_key(author) -> str:
@@ -101,9 +96,9 @@ def note_thread(c: dict) -> dict:
     # server's round takes each by its own author, not the note's (_comment_needs_push) (r12 audit25 running 1)
     return {"edited": edited, "mine": _mine(c.get("author")), "by": author_key(c.get("author")), "ag": str(c.get("author") or "").startswith("agent:"),
             "ed": {"by": author_key(c.get("edited_by") or c.get("author"))},
-            "flagged": bool(c.get("flagged_for_session")), "rp": bool(c.get("round_pending")), "resp": _mask(c.get("response_text") or ""),
+            "flagged": bool(c.get("flagged_for_session")), "rp": bool(c.get("round_pending")), "resp": (c.get("response_text") or ""),
             "replies": [{"agent": not _mine(r.get("author")), "who": r.get("author_name") or ("Agent" if not _mine(r.get("author")) else "You"),
-                         "text": _mask(r.get("text") or ""), "ts": r.get("ts"), "unsent": unsent(r), "by": author_key(r.get("author"))}
+                         "text": (r.get("text") or ""), "ts": r.get("ts"), "unsent": unsent(r), "by": author_key(r.get("author"))}
                         for r in c.get("replies") or [] if isinstance(r, dict)]}
 
 
@@ -115,7 +110,7 @@ def _read(where: Path, ids: set[str]) -> dict | None:
         rows = json.loads(out.stdout or "[]")
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return {r["id"]: {"title": _mask(r.get("title", "")), "status": r.get("status", ""),
+    return {r["id"]: {"title": r.get("title", ""), "status": r.get("status", ""),
                       "state": STATE.get(r.get("status"), "none")}
             for r in rows if isinstance(rows, list) and isinstance(r, dict) and r.get("id")}
 
@@ -312,7 +307,7 @@ def build(page_dir: Path) -> dict:
         dr, d = c.get("decision_request"), _decision(c.get("decision"))
         if not dr or not d or c.get("version") == v or d.get("round_pending"):
             continue
-        row = {"v": c.get("version"), "t": (d.get("ts") or "")[:10], "q": _mask(dr.get("prompt", "")), "a": _mask((d.get("text") or "").split("\n\n")[0])}
+        row = {"v": c.get("version"), "t": (d.get("ts") or "")[:10], "q": dr.get("prompt", ""), "a": (d.get("text") or "").split("\n\n")[0]}
         rows.append((row, _words(dr.get("prompt"))))
         for key in {"p:" + dr.get("prompt", ""), "o:" + str(c.get("origin_item_id") or "")} - {"o:"}:
             past.setdefault(key, []).append(row)
@@ -343,7 +338,7 @@ def build(page_dir: Path) -> dict:
         # route's form; a reply he typed is never told by its opening characters (r12 audit37 frame 2)
         from ..sync_server import _GENERATED_REPLY
         made = {(h.get("ts"), h.get("by")) for h in [c.get("decision"), *(c.get("decision_history") or [])] if isinstance(h, dict)}
-        replies = [{"you": _mine(r.get("author")), "text": _mask(r.get("text", "")), "ts": r.get("ts"),
+        replies = [{"you": _mine(r.get("author")), "text": r.get("text", ""), "ts": r.get("ts"),
                     "dec": (r.get("ts"), r.get("author")) in made and bool(_GENERATED_REPLY.match(str(r.get("text", "")))),
                     "sent": not _reply_unsent(c, r)} for r in c.get("replies") or [] if isinstance(r, dict)]
         sent = f["sent"]
@@ -366,8 +361,8 @@ def build(page_dir: Path) -> dict:
         qs.append({
             "id": c["id"], "n": c.get("number"), "anchor": c.get("anchor_id"), "status": c.get("status"),
             "closed": f["closed"],
-            "prompt": _mask(dr.get("prompt") or c.get("text")), "context": _mask(actx),
-            "options": [{"id": o.get("id"), "label": _mask(o.get("label")), "c": _mask(o.get("consequence") or "")} for o in dr.get("options") or []],
+            "prompt": (dr.get("prompt") or c.get("text")), "context": actx,
+            "options": [{"id": o.get("id"), "label": o.get("label"), "c": (o.get("consequence") or "")} for o in dr.get("options") or []],
             "rec": dr.get("recommendation"), "impact": dr.get("impact"), "blocking": blocking,
             "evidence": ev, "later": f["later"], "decision": d, "replies": replies,
             "sent": sent, "read": sent and c.get("status") in ("addressed_by_agent", "resolved_in_version"),
@@ -379,8 +374,8 @@ def build(page_dir: Path) -> dict:
             # held (failed a check) or decided without him (his rules settle it); all optional, as the agent posts them
             **{k: dr[k] for k in ("work", "card", "held", "decided") if dr.get(k)}, **({"kind": ak} if ak else {}), "ts": c.get("created_at"),
             # his own earlier picks on this card, a sent answer he changed (decision_history), first
-            "earlier": [{"v": c.get("version"), "t": str(h.get("ts") or "")[:10], "q": _mask(dr.get("prompt", "")),
-                         "a": _mask((h.get("text") or "").split("\n\n")[0]), "own": True}
+            "earlier": [{"v": c.get("version"), "t": str(h.get("ts") or "")[:10], "q": dr.get("prompt", ""),
+                         "a": (h.get("text") or "").split("\n\n")[0], "own": True}
                         for h in reversed(c.get("decision_history") or []) if isinstance(h, dict) and not h.get("discarded") and h.get("text")][:4]
                        + sorted(earlier, key=lambda r: r["t"], reverse=True)[:8],
             # the agent's last word on it: new activity until he opens the card
@@ -428,7 +423,7 @@ def _carried(page_dir: Path, notes_all: list, v, page: str) -> list:
         if now is None:
             continue
         was = _anchor_text(_page_text(page_dir, c.get("version")), c.get("anchor_id"))
-        out.append({"id": c["id"], "anchor": anchor, "v": c.get("version"), "text": _mask(c.get("text") or ""),
+        out.append({"id": c["id"], "anchor": anchor, "v": c.get("version"), "text": (c.get("text") or ""),
                     "changed": was is not None and was != now})
     return out[-20:]
 

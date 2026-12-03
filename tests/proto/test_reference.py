@@ -42,7 +42,7 @@ def test_build(page):
     assert [n["id"] for n in d["notes"]] == ["c1"]  # deleted and non-Reference notes left out
     assert d["notes"][0]["target"]["offset"] == {"dx": 0.25, "dy": 0.5}  # a spot note keeps its spot
     assert d["extras"] == []
-    assert "555" not in json.dumps(d) and "a@b.com" not in json.dumps(d)
+    assert "call 555-123-4567 or a@b.com" in json.dumps(d)  # P2: unmasked (a sandbox copy is masked when copied and as sent)
 
 
 def test_copy_gets_its_findings_register_not_fld_files(page, tmp_path, monkeypatch):
@@ -67,7 +67,7 @@ def test_copy_gets_its_findings_register_not_fld_files(page, tmp_path, monkeypat
     assert f["screened"] == [[259, "photoshoot originals"], [21, "owner originals"], [109, "manufacturer pictures"]] and f["untouched"]
     assert [i["state"] for i in f["items"]] == ["No Rebex mark", "Rebex mark seen"]
     assert f["items"][0]["src"].startswith("data:image/jpeg;base64,") and f["items"][1]["src"] == ""  # a missing proof picture is left out
-    assert f["items"][0]["sha"] == "1ca5579343e0" and "a@b.com" not in json.dumps(d)
+    assert f["items"][0]["sha"] == "1ca5579343e0" and "ask a@b.com" in json.dumps(d)  # P2: unmasked
     (page / "current.meta.json").write_text("{}")  # a page with no audits in its own folder: no register, no other project's files
     assert reference.build(page)["extras"] == []
 
@@ -83,8 +83,7 @@ def test_notes_carry_a_sent_flag(tmp_path):
     assert {n["id"]: n["sent"] for n in reference.notes(tmp_path)} == {"open": False, "flagged": True, "pushed": True, "agent": True}
 
 
-def test_hide_and_state():
-    assert reference.hide("mail x.y@z.co or (555) 123-4567") == "mail member@example.com or a phone number"
+def test_state():
     assert reference.state_of({"section": "approved", "title": "Draft"}) == "ok"
     assert reference.state_of({"title": "Old notes"}) == "ref"
 
@@ -121,7 +120,7 @@ def test_copy_library_lists_every_line_needs_you_first(tmp_path):
         {"id": "b", "title": "Hero", "status": "needs_you", "current": "r2", "revisions": [_rev("r1", "Old hero"), _rev("r2", "New hero for a@b.com")]},
         {"id": "c", "title": "Terms", "status": "held", "current": "r1", "revisions": [_rev("r1", "Terms text"), _rev("r2", "Terms proposed")]}]}))
     x = reference.copy_library(tmp_path)
-    assert [c[:4] for c in x["copy"]] == [["Hero", "New hero for member@example.com", "Needs you", "Old hero"],
+    assert [c[:4] for c in x["copy"]] == [["Hero", "New hero for a@b.com", "Needs you", "Old hero"],
                                          ["Terms", "Terms text", "Held back", ""], ["Footer", "Ship fast", "Done", ""]]
     assert x["copy"][0][4] == ["Old hero"] and x["copy"][1][4] == ["Terms proposed"] and x["m"] == "3 pieces of text · 1 needs you · 1 held back · 1 done"
     assert reference.copy_library(tmp_path / "none") is None

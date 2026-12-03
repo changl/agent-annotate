@@ -100,7 +100,7 @@ def test_kept_meeting_revision_carries_its_pictures(tmp_path, register):
     name_pages(tmp_path / "this", kept=[("Admin team meeting", "https://h.test/annotate/reviews/page/")])
     (d,) = links.kept(tmp_path / "this")
     assert d["id"] == "page" and d["t"] == "Admin team meeting" and d["url"].startswith("https://h.test/annotate/reviews/page/")
-    assert "review=k" not in d["url"]  # its review key is masked, as every address the prototype sends
+    assert d["url"] == "https://h.test/annotate/reviews/page/"  # P2: its own address, never its review key
     assert [x[0] for x in d["blocks"] if x[0] in ("img", "tbl", "pre")] == ["img", "tbl", "pre"]
     assert links._kept_dir("page", tmp_path / "this") == page and links._kept_dir("page", tmp_path / "other") is None
     # a removed picture or table is named by its words in the revision marks, not its address

@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..cold import merged
 from . import bead_links, project
 
 HOME = Path.home()
@@ -37,7 +38,6 @@ SNAP = "proto-running.json"
 SNAPV = 4  # a saved snapshot of an older shape (projects keyed by word tags, not registered pages) is not served
 MACS = [("M1 Max", None), ("M5 Max", "M5Max"), ("M1 Max 16", "M1Max16")]
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]*\w")
 _lock = threading.Lock()
 _cold = threading.Lock()
 _mem: dict = {}  # page dir -> (built epoch, result)
@@ -45,17 +45,6 @@ _busy: set = set()
 
 
 # ---------------------------------------------------------------- helpers
-
-def mask(x):
-    """Every string with an email address in it reads member@example.com instead, all the way down."""
-    if isinstance(x, str):
-        return _EMAIL.sub("member@example.com", x)
-    if isinstance(x, list):
-        return [mask(y) for y in x]
-    if isinstance(x, dict):
-        return {k: mask(v) for k, v in x.items()}
-    return x
-
 
 _ORCA_READS = (["orchestration", "worker-list"], ["terminal", "list"])
 
@@ -385,7 +374,7 @@ def page_record(d: Path):
     """One review page's Send record: picks, recommended picks, minutes to answer, sends, word answers, per-week picks, comebacks."""
     rec, asked = {}, {}
     try:
-        store = json.loads((d / "comments.json").read_text())
+        store = merged(d, json.loads((d / "comments.json").read_text()))  # the cold generations too: a split page's settled cards count
     except (OSError, ValueError):
         store = {}
     per_version = Counter()
@@ -541,7 +530,7 @@ def _compute(page_dir: Path) -> dict:
         out = {k: v.result() for k, v in f.items()}
     safe(lambda: group_work(out, code, where), {})
     out.update(v=SNAPV, proj=code, pname=name, built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    return mask(out)
+    return out
 
 
 def _refresh(page_dir: Path):

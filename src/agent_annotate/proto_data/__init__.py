@@ -1,8 +1,11 @@
-"""Prototype UI routes, reached only for a page whose meta has "ui": "proto".
+"""The new view's routes, reached only for a page whose meta has "ui": "next" (or "proto").
 
-    /                         web/proto/shell.html
+    /                         web/proto/shell.html, its files named by hash, and the sign-in gate
     /proto/data/<area>.json   proto_data.<area>.build(page_dir), or {} when no module exists yet
-    /proto/<file>             a file under web/proto/
+    /proto/<hash>/<file>      a file under web/proto/, cached for good
+    /proto/<file>             the same file, unhashed
+
+Masking (scrub, packed) is for a sandbox's read-only copies of other projects only (proto/p/<key>/, sync_server._is_proto).
 """
 
 from __future__ import annotations
@@ -253,18 +256,56 @@ def head(handler) -> dict:
     return {"name": name, "current": hit[1]} if hit[1] else {"name": name}
 
 
+_IMPORT = re.compile(rb"url\(([A-Za-z0-9][A-Za-z0-9_-]{0,60}\.css)\)")
+
+
+def _asset(path: Path) -> bytes:
+    """A file as served under its hash: a stylesheet's @import of a sibling names the sibling's hash, so a change to it changes
+    this one's URL too (sync_server._asset_bytes does the same for fonts)."""
+    data = path.read_bytes()
+    if path.suffix == ".css":
+        data = _IMPORT.sub(lambda m: b"url(../%s/%s)" % (_stamp(path.with_name(m[1].decode())).encode(), m[1]), data)
+    return data
+
+
+def _stamp(path: Path) -> str:
+    from ..sync_server import _asset_stamp
+    try:
+        return _asset_stamp(_asset(path))
+    except OSError:
+        return "0"
+
+
 def serve(handler, route_path: str):
     from .. import sync_server
 
     web = (handler.skill_dir or sync_server.WEB_DIR) / "proto"
     if route_path in ("", "/"):
         try:
-            html = (web / "shell.html").read_bytes()
+            page = (web / "shell.html").read_text(encoding="utf-8")
         except OSError:
             return handler._respond(500, b'{"error":"proto shell.html missing"}')
+        # each file by its content hash, as classic's /assets/<stamp>/: a release never leaves old code behind a cache
+        stamps = {f.name: _stamp(f) for f in sorted(web.iterdir()) if f.suffix in (".js", ".css")}
+        for name, s in stamps.items():
+            page = page.replace(f'"proto/{name}"', f'"proto/{s}/{name}"')
+        extra = f"<script>window.ProtoAssets={json.dumps(stamps)}</script>"
+        if gate := handler._signin_gate():  # Google sign-in, as classic's shell has it (shell.js startReviewerSession)
+            extra += f'\n<meta name="annotate-signin" content="{gate}">'
+        page = page.replace("</head>", extra + "\n</head>", 1)
         gz = sync_server._accepts_gzip(handler.headers.get("Accept-Encoding", ""))
         return handler._respond(200, b"", "text/html; charset=utf-8", cache_control=sync_server._NO_STORE,
-                                representation=packed(html, False, gz, scrubbed=False))
+                                representation=packed(page.encode(), False, gz, scrubbed=False))
+    if m := sync_server._PROTO_ASSET_RE.fullmatch(route_path):
+        try:
+            data = _asset(web / m[2])
+        except OSError:
+            return handler._respond(404, b"Not found")
+        if m[1] != sync_server._asset_stamp(data):  # a stale or invented hash is never cached as these bytes
+            return handler._respond(404, b"Asset hash mismatch", cache_control="no-store")
+        mime = sync_server._mime((web / m[2]).suffix)
+        gz = sync_server._accepts_gzip(handler.headers.get("Accept-Encoding", ""))
+        return handler._respond(200, b"", mime, cache_control=sync_server._IMMUTABLE, representation=packed(data, False, gz, scrubbed=False))
     if route_path.startswith("/proto/p/"):  # a read-only copy of another project's page (frame.serve_other)
         from .frame import serve_other
         if m := _COPY_META.fullmatch(route_path):  # a copy follows its real page: a newer version starts copying behind this read

@@ -33,7 +33,7 @@ let ROUND = null, stale = false; const settled = () => allRead() && !WRITING.siz
 const WRITING = new Set(), S = {{pending: {{}}}}, D = {{notes: [], version: 'v'}}, NK = {{reo: () => ({{}}), gone: () => {{}}, L: {{}}}};
 const allRead = () => true, sendItems = () => rows, draw = async () => {{}}, relist = () => {{}}, refresh = async () => {{}};
 const gen = () => '', typingNote = () => null, abPicks = () => ({{}}), pl = (n, a, b) => n + ' ' + (n === 1 ? a : b), updateBar = () => {{}};
-const draft = () => ({{reply: 'r'}}), setDraft = () => {{}}, optLabel = () => '';
+const draft = () => ({{reply: 'r'}}), setDraft = () => {{}}, optLabel = () => '', loadDoc = {{}};  // no document read: no evidence token
 const document ={{querySelectorAll: () => []}};
 const ctx = {{takeNow: async () => {{}}, prefs: {{get: () => null, set: () => {{}}}}, toast: t => {{ toast = t; }}}};
 const call = async p => {{ if (p === 'api/rounds/submit') {{ posted++; return round; }} return {{}}; }};

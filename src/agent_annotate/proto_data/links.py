@@ -19,15 +19,12 @@ from .history import _comments, _plain, _stamp
 from .reference import (
     _kept_src,
     copy_library,
-    hide,
     html_blocks,
     kept_picture,  # noqa: F401  re-exported: proto_data.serve and the tests read it here
     notes,
     old_lines,
     sized,  # noqa: F401  re-exported, as kept_picture
 )
-
-MASK = "member@example.com"
 
 
 def meeting(folder: Path, doc: str = "", title: str = "") -> dict | None:
@@ -64,8 +61,9 @@ def _kept_dir(doc: str, page_dir: Path) -> Path | None:
 def _url_of(folder: Path) -> str:
     """A page folder's own address from the page registry (read only), where its notes are written; '' when it has none."""
     from ..cli import _registry_entries
-    return hide(next((str(r.get("public_url") or r.get("url") or "") for _, _, r in _registry_entries()
-                      if Path(str(r.get("slug_dir") or "")) == folder), ""))
+    url = next((str(r.get("public_url") or r.get("url") or "") for _, _, r in _registry_entries()
+                if Path(str(r.get("slug_dir") or "")) == folder), "")
+    return url.split("#")[0].split("?")[0]  # never another page's review key: its readers sign in there (as frame._urls)
 
 
 def kept(page_dir: Path) -> list[dict]:
@@ -125,7 +123,7 @@ def _earlier(root: Path | None, modules: list | None) -> list[dict]:
             hit = re.search(r"/reviews/([\w.-]+)/", str((it or {}).get("url") or "")) if isinstance(it, dict) else None
             if hit and str(it["url"]).startswith("https://"):
                 tab = str(it.get("label") or "").partition("→")[2].strip()
-                p = _page(root / "reviews" / hit.group(1), hit.group(1).replace("-", " ").capitalize(), hide(it["url"]),
+                p = _page(root / "reviews" / hit.group(1), hit.group(1).replace("-", " ").capitalize(), it["url"],
                           f"read-only: its work moved into this page's {tab or 'tabs'}")
                 out.append({"id": hit.group(1), "t": p["name"], "url": p["url"], "why": p["why"], "when": p["last"]})
     return out
@@ -193,7 +191,7 @@ def _build(page_dir: Path) -> dict:
         if author.startswith("agent") or not c.get("author_name"):
             continue
         name = _plain(c["author_name"], 60)
-        p = people.setdefault(name, {"name": name, "email": MASK, "role": "owner", "seen": ""})
+        p = people.setdefault(name, {"name": name, "email": author, "role": "owner", "seen": ""})
         p["seen"] = max(p["seen"], str(c.get("created_at") or "")[:10])
 
     proj = _json(page_dir / "project.json")
@@ -217,7 +215,7 @@ def _build(page_dir: Path) -> dict:
             url = str((it or {}).get("url") or "") if isinstance(it, dict) else ""
             if url.startswith("https://") and url not in seen:
                 seen.add(url)
-                links.append({"name": _plain(it.get("label") or url, 90), "what": _plain(it.get("description") or "", 400), "url": hide(url), "ic": "ext"})
+                links.append({"name": _plain(it.get("label") or url, 90), "what": _plain(it.get("description") or "", 400), "url": url, "ic": "ext"})
     hist = meta.get("history") or []
     kd = kept(page_dir)
     was = {d["id"]: d.pop("was") for d in kd if "was" in d}

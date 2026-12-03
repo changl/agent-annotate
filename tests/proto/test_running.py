@@ -16,11 +16,6 @@ def test_waits_on_him_reads_the_board_notes():
     assert R.waits_on_him("") is None
 
 
-def test_mask_hides_email_addresses_everywhere():
-    out = R.mask({"a": ["run by someone.real@gmail.com today"], "b": {"c": "x@y.io"}, "n": 3})
-    assert out == {"a": ["run by member@example.com today"], "b": {"c": "member@example.com"}, "n": 3}
-
-
 def test_only_orcas_read_only_lists_may_run():
     import pytest
     for argv in (["orca", "orchestration", "send", "--type", "worker_done"], ["orca", "terminal", "send"], ["orca", "worktree", "list"]):
