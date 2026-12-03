@@ -4,7 +4,7 @@
 .wl .watch .wr{display:grid;grid-template-columns:minmax(0,1fr) 168px 72px 150px;align-items:center;gap:2px 16px;padding:10px 18px;border-top:1px solid var(--line);position:relative}
 .wl .watch .wr:first-child,.wl .watch .wgr>.wr:first-child{border-top:0}
 /* r19/#184, as classic: progress counted from the board (one segment a task up to 12, one bar above), a target, a status dot */
-.wl .wbar{display:flex;align-items:center;gap:8px;min-width:0}
+.wl .wprog{display:flex;align-items:center;gap:8px;min-width:0}
 .wl .wsb{display:flex;gap:2px;flex:none;width:112px;height:8px;border-radius:4px;overflow:hidden;background:color-mix(in oklab,var(--line) 70%,transparent)}
 .wl .wsb:not(.sgs){gap:0}
 .wl .wsb i{display:block;flex:1;min-width:2px}
@@ -66,7 +66,7 @@
   /* phone: title and status; the update only while it is new; Next and the rest under More */
   .wl .watch .wr{padding:10px 12px;grid-template-columns:minmax(0,1fr) auto;row-gap:6px}
   .wl .watch .wtl{grid-column:1}.wl .watch .ws{grid-column:2;grid-row:1;align-self:start}
-  .wl .wbar{grid-column:1}.wl .wdate{grid-column:2;justify-self:end}
+  .wl .wprog{grid-column:1}.wl .wdate{grid-column:2;justify-self:end}
   .wl .wsb{width:96px}
   .wl .watch .wr.open .wx{grid-template-columns:minmax(0,1fr)}
   .wl .wxr{min-width:0}.wl .wklt{max-width:none}

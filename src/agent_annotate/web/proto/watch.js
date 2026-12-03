@@ -20,11 +20,11 @@
   // r19/#184 row parts, as classic draws them (app.js bar, target, chart): progress counted from the board, a target only when real
   const KN = {done: 'done', active: 'in progress', blocked: 'blocked', open: 'not started', parked: 'parked'}, ORDER = Object.keys(KN);
   function bar(p) {
-    if (!p) return '<span class="wbar"></span>';
+    if (!p) return '<span class="wprog"></span>';
     const c = p.counts, label = `${p.n} task${p.n === 1 ? '' : 's'}: ` + ORDER.filter(k => c[k]).map(k => c[k] + ' ' + KN[k]).join(', ');
     const body = p.n <= 12 ? '<span class="wsb sgs">' + ORDER.map(k => `<i class="${k}"></i>`.repeat(c[k])).join('') + '</span>'
       : '<span class="wsb">' + ORDER.filter(k => c[k]).map(k => `<i class="${k}" style="flex:${c[k]}"></i>`).join('') + '</span>';
-    return `<span class="wbar" role="img" aria-label="${esc(label)}" title="${esc(label)}">${body}<span class="wbc">${p.n === 1 ? '1 task' : c.done + '/' + (p.n - c.parked)}</span></span>`;
+    return `<span class="wprog" role="img" aria-label="${esc(label)}" title="${esc(label)}">${body}<span class="wbc">${p.n === 1 ? '1 task' : c.done + '/' + (p.n - c.parked)}</span></span>`;
   }
   function target(t) {
     if (!t) return '<span class="wdate"></span>';
