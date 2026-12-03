@@ -13,6 +13,8 @@ _SPEC.loader.exec_module(gate)
 
 def test_budget_gate_passes_baseline_and_fails_added_cost(tmp_path, capsys):
     base = json.loads((_ROOT / "bench" / "budget-2.40.1.json").read_text())
+    for r in base:  # G1 is 2.40.2's guide (625 tokens, 397 words); 2.40.1's read 699
+        r["measured"]["session_start"].update(tokens=625, skill_words=397)
     new = tmp_path / "new.json"
     new.write_text(json.dumps(base))
     assert gate.main(["--budget", str(new)]) == 0

@@ -5574,7 +5574,7 @@ def cmd_mcp(args) -> int:
 # Argparse
 # ────────────────────────────────────────────────────────────────────────────
 AGENT_COMMANDS = ("workspace", "publish", "new", "project", "copy", "finding", "plan",
-                  "inbox", "resolve", "withdraw", "claim")
+                  "inbox", "resolve", "withdraw", "claim", "milestone")
 
 
 def build_parser(*, all_commands=False):
@@ -5653,7 +5653,9 @@ def build_parser(*, all_commands=False):
     sp_project.add_argument("--from", dest="from_file", default=None)
     sp_project.add_argument("--json", action="store_true")
     sp_project.set_defaults(func=cmd_project)
-    sp_ms = sub.add_parser("milestone", help="add/update/stop a milestone (a tracked bead); no ID lists them")
+    sp_ms = sub.add_parser("milestone", help="add/update/stop a milestone (a tracked bead); no ID lists them",
+                           description="Track what the reviewer wants followed through. Progress comes from the "
+                                       "board; never count tasks.")
     sp_ms.add_argument("slug")
     sp_ms.add_argument("bead", nargs="?", metavar="ID", help="the bead, e.g. FLD-0d1")
     sp_ms.add_argument("--project", default=None)

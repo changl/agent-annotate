@@ -268,3 +268,34 @@ options:
   --json
   --verbose          receipt with the page link
 ```
+
+## milestone
+
+```text
+usage: annotate milestone [-h] [--project PROJECT] [--title TITLE]
+                          [--status STATUS] [--update UPDATE] [--next NEXT]
+                          [--done-when DONE_WHEN] [--target TARGET]
+                          [--card CARD] [--stop]
+                          slug [ID]
+
+Track what the reviewer wants followed through. Progress comes from the board;
+never count tasks.
+
+positional arguments:
+  slug
+  ID                    the bead, e.g. FLD-0d1
+
+options:
+  -h, --help            show this help message and exit
+  --project PROJECT
+  --title TITLE         short name, needed when adding
+  --status STATUS       Moving, Waiting on you|<someone>, At risk, Blocked, No
+                        one on it, Done
+  --update UPDATE       what changed, at most 20 words (Done: the proof)
+  --next NEXT           the next step, at most 12 words
+  --done-when DONE_WHEN
+                        once: what done means
+  --target TARGET       YYYY-MM-DD only when real; none clears it
+  --card CARD           the card number the reviewer marked
+  --stop                stop tracking it
+```
