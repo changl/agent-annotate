@@ -144,11 +144,13 @@ def test_a_notes_only_send_is_filed_under_the_version_shown(tmp_path, monkeypatc
         assert [(r["version"], [a["text"] for a in r["answers"]]) for r in rounds(directory)] == [("v1", ["Loose note on v1"])]
 
 
-def test_a_send_while_refresh_loads_the_new_document_is_filed_under_the_one_on_screen(tmp_path, monkeypatch):
-    # PR 234 review, blocker 2: Refresh to v2 while the v2 document's request is held; v1 stays on screen.
+def test_send_waits_for_the_refreshed_document_and_files_under_it(tmp_path, monkeypatch):
+    # PR 234 review 2, blocker 1: Refresh to v2 while the v2 document is held. The rail already shows v2's
+    # new question; d7d21c3 let it be answered and sent under v1, and put the receipt under v2.
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
         base = page.url.split("#")[0]
-        pick(page)
+        source = tmp_path / "review.md"
+        source.write_text(source.read_text().replace("When should we release?", "What is the v2-only release time?"))
         publish(tmp_path, directory, base, 2)
         held = []
         page.route("**/content?v=v2", lambda route: held.append(route))
@@ -157,15 +159,27 @@ def test_a_send_while_refresh_loads_the_new_document_is_filed_under_the_one_on_s
         page.locator("#aa-fresh").click()
         expect(page.locator("#content-frame")).to_have_attribute("data-version", "v2")
         assert held and "Body marker v2" not in body_text(page)
+        feedback(page)
+        cid = next(c["id"] for c in cards(directory) if c["version"] == "v2" and c.get("decision_request"))
+        question = page.locator(f'#comment-list [data-comment-id="{cid}"]')
+        expect(question).to_contain_text("What is the v2-only release time?")
+        question.locator(".decision-btn").first.click()
+        page.wait_for_function("(id) => AnnotateDocs.comments().find(c => c.id === id)?.decision?.round_pending", arg=cid)
         show_send(page)
-        page.locator("#round-submit-btn").click()
-        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
-        wait_sends(sends, 1)
-        assert "Body marker v2" not in body_text(page)
-        # 72f0b3b filed this under v2 while the reviewer was still looking at v1.
-        assert [r["version"] for r in rounds(directory)] == ["v1"]
+        expect(page.locator("#round-submit-btn")).to_be_disabled()
         held[0].continue_()
         expect(page.frame_locator("#content-frame").locator("body")).to_contain_text("Body marker v2")
+        expect(page.locator("#round-submit-btn")).to_be_enabled()
+        page.route("**/api/history*", lambda route: route.abort())  # keep the receipt made at Send
+        with page.expect_response(lambda r: r.request.method == "POST" and "api/rounds/submit" in r.url) as reply:
+            page.locator("#round-submit-btn").click()
+        assert reply.value.status == 200 and reply.value.request.post_data_json["version"] == "v2"
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        wait_sends(sends, 1)
+        [sent] = rounds(directory)
+        assert sent["version"] == "v2" and cid in [a["comment_id"] for a in sent["answers"]]
+        # The receipt History shows at once is filed under the same version as the request.
+        assert page.evaluate("() => AA.send.receipts().filter(r => r.fresh).map(r => r.version)") == ["v2"]
 
 
 def test_two_tabs_sending_one_shared_draft_send_it_once(tmp_path, monkeypatch):
@@ -276,10 +290,13 @@ def child_server(directory, bus, port, marker=None):
         process.stderr.close()
 
 
-def test_a_retry_after_a_crash_and_a_publish_is_one_delivery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refresh_first", [False, True])
+def test_a_retry_after_a_crash_and_a_publish_is_one_delivery(tmp_path, monkeypatch, refresh_first):
     # PR 234 review, blocker 3: the server dies after the Send reached the outbox and before History;
     # the retry meets a publication of v2. On 72f0b3b the retry was refused (409), and after Refresh
     # the same answer went out again under a second delivery ID.
+    # Review 2, blocker 2 (refresh_first): the reviewer follows Refresh to v2 before retrying; on d7d21c3
+    # the version made the same answer a new delivery, filed under v2, and the owner got it twice.
     from agent_annotate import cli, delivery
     directory = _page(tmp_path)
     marker, bus = tmp_path / "outbox-on-disk", tmp_path / "bus" / "sandbox"
@@ -311,14 +328,24 @@ def test_a_retry_after_a_crash_and_a_publish_is_one_delivery(tmp_path, monkeypat
             expect(page.locator("#round-confirm-sub")).to_contain_text("Failed to submit")
             assert rounds(directory) == [] and pending_answer(directory)
             with child_server(directory, bus, port):
-                page.route("**/api/rounds/submit*", lambda route: (publish(tmp_path, directory, base, 2), route.continue_()),
-                           times=1)
+                if refresh_first:
+                    publish(tmp_path, directory, base, 2)
+                    page.locator("#round-cancel-btn").click()
+                    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                    expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v2")
+                    page.locator("#aa-fresh").click()
+                    expect(page.frame_locator("#content-frame").locator("body")).to_contain_text("Body marker v2")
+                    show_send(page)
+                else:
+                    page.route("**/api/rounds/submit*",
+                               lambda route: (publish(tmp_path, directory, base, 2), route.continue_()), times=1)
                 with page.expect_response(lambda r: r.request.method == "POST" and "api/rounds/submit" in r.url) as reply:
                     page.locator("#round-submit-btn").click()
                 assert reply.value.status == 200
                 page.locator("#round-confirm-backdrop").wait_for(state="hidden")
             pushes = [e for e in events() if e["event"] == "session_push"]
             assert len({e["delivery_id"] for e in pushes}) == 1, pushes
+            assert {e["version"] for e in events() if e["event"] == "round_submitted"} == {"v1"}
             assert [r["version"] for r in rounds(directory)] == ["v1"] and not pending_answer(directory)
             calls = []
             monkeypatch.setattr(delivery, "_target_ready", lambda _: (True, ""))
@@ -329,6 +356,8 @@ def test_a_retry_after_a_crash_and_a_publish_is_one_delivery(tmp_path, monkeypat
                 return {"send": {"accepted": True, "prompt": {"stages": ["input_accepted"]}}}
 
             monkeypatch.setattr(delivery, "_orca", fake_orca)
+            for module in (cli, delivery):  # this run's own delivery journal: each case uses project "sandbox"
+                monkeypatch.setattr(module, "STATE_DIR", tmp_path / "state")
             record = {"slug_dir": str(directory), "bus_file": str(bus / "review.ndjson"), "owner_session": "sandbox-owner",
                       "owner_target": target, "url": base}
             cli.STATE_DIR.mkdir(exist_ok=True, parents=True)
@@ -337,3 +366,128 @@ def test_a_retry_after_a_crash_and_a_publish_is_one_delivery(tmp_path, monkeypat
             assert len(calls) == 1
         finally:
             browser.close()
+
+
+def add_note(page, text, **extra):
+    response = page.request.post(page.url.split("#")[0] + "api/comments", headers={"Sec-Fetch-Site": "same-origin"},
+                                 data={"anchor_id": "s:checks", "anchor_label": "Checks", "version": "v1", "text": text, **extra})
+    assert response.ok, response.text()
+    return response.json()
+
+
+def two_tabs(page):
+    context = page.context.browser.new_context(viewport={"width": 1440, "height": 1000})
+    tabs = context.new_page(), context.new_page()
+    for tab in tabs:
+        tab.set_default_timeout(5000)
+        tab.goto(page.url.split("#")[0], wait_until="networkidle")
+        ready(tab)
+    return tabs
+
+
+def wait_held(page, routes, count):
+    until = time.monotonic() + 7
+    while len(routes) < count and time.monotonic() < until:
+        page.wait_for_timeout(20)
+    assert len(routes) == count
+
+
+def test_independent_comments_with_the_same_text_stay_distinct(tmp_path, monkeypatch):
+    # Review 2, blocker 3: d7d21c3 returned the first comment for a second, independent create of the
+    # same text at the same anchor, and for the same text on another Plan that shares the section ID.
+    from agent_annotate.categories import publish_plan_revision
+    directory = _page(tmp_path)
+    for plan in ("launch", "second"):
+        publish_plan_revision(directory, plan, '<section data-anchor-id="s:checks">Checks</section>', title=plan)
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, _, _, sends):
+        first, again = add_note(page, "Check the totals."), add_note(page, "Check the totals.")
+        a = add_note(page, "Check the totals.", category="plans", doc="plan:launch")
+        b = add_note(page, "Check the totals.", category="plans", doc="plan:second")
+        assert len({first["id"], again["id"], a["id"], b["id"]}) == 4 and b["doc"] == "plan:second"
+        # One draft posted twice is one comment.
+        draft = add_note(page, "From one draft", draft_id="draft-0001-abcdef")
+        assert add_note(page, "From one draft", draft_id="draft-0001-abcdef")["id"] == draft["id"]
+        reply = page.request.post(page.url.split("#")[0] + "api/push-session", data={"version": "v1"})
+        assert reply.json()["flagged_count"] == 5
+        wait_sends(sends, 1)
+        texts = [x["text"] for x in rounds(directory)[0]["answers"]]
+        assert texts.count("Check the totals.") == 4 and texts.count("From one draft") == 1
+
+
+def test_a_shared_draft_whose_second_create_arrives_late_is_sent_once(tmp_path, monkeypatch):
+    # Review 2, blocker 3: two tabs hold one General feedback draft; the second tab's create is held until
+    # the first tab's Send was delivered. d7d21c3 stored it twice and the owner got it twice.
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        a, b = two_tabs(page)
+        a.bring_to_front()
+        pick(a)
+        show_send(a)
+        note = "One browser draft, two tabs"
+        a.locator("#sum-gf-ta").fill(note)
+        a.locator("#sum-gf-ta").press("Control+Enter")
+        b.bring_to_front()
+        b.reload(wait_until="networkidle")
+        ready(b)
+        show_send(b)
+        expect(b.locator("#sum-gf-ta")).to_have_value(note)
+        creates = []
+        for tab in (a, b):
+            tab.route(re.compile(r"/api/comments(?:\?|$)"), lambda route: creates.append(route), times=1)
+        a.locator("#round-submit-btn").click()
+        wait_held(a, creates, 1)
+        b.locator("#round-submit-btn").click()
+        wait_held(b, creates, 2)
+        creates[0].continue_()
+        expect(a.locator("#round-confirm-backdrop")).to_be_hidden()
+        wait_sends(sends, 1)
+        creates[1].continue_()
+        expect(b.locator("#round-confirm-backdrop")).to_be_hidden()
+        b.wait_for_timeout(500)
+        assert len([c for c in cards(directory) if c["text"] == note]) == 1
+        assert sum(x["text"] == note for r in rounds(directory) for x in r["answers"]) == 1
+        assert len(rounds(directory)) == 1 and len(sends) == 1
+
+
+def test_a_shared_reply_draft_is_sent_once(tmp_path, monkeypatch):
+    # Review 2, blocker 4: a reply typed in one tab is restored in a second; both Send. d7d21c3 saved the
+    # reply twice and delivered both copies.
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        request = Request(page.url.split("#")[0] + "api/comments", data=json.dumps({
+            "anchor_id": "s:checks", "anchor_label": "Checks", "version": "v1", "text": "Agent feedback prompt"}).encode(),
+            headers={"X-Annotate-Agent": "agent:review-test", "Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            cid = json.load(response)["id"]
+        a, b = two_tabs(page)
+        note = "One browser reply shared by both tabs."
+        box = f'#comment-list [data-reply-for="{cid}"]'
+        a.bring_to_front()
+        feedback(a)
+        a.locator(box).fill(note)
+        a.wait_for_function("(text) => Object.values(localStorage).some(v => v.includes(text))", arg=note)
+        b.bring_to_front()
+        b.reload(wait_until="networkidle")
+        ready(b)
+        feedback(b)
+        expect(b.locator(box)).to_have_value(note)
+        show_send(a)
+        show_send(b)
+        replies, pushes = [], []
+        for tab in (a, b):
+            tab.route(f"**/api/comments/{cid}/reply*", lambda route: replies.append(route), times=1)
+            tab.route("**/api/push-session", lambda route: pushes.append(route), times=1)
+        a.locator("#round-submit-btn").click()
+        b.locator("#round-submit-btn").click()
+        wait_held(b, replies, 2)
+        for route in replies:
+            route.continue_()
+        wait_held(b, pushes, 2)
+        for route in pushes:
+            route.continue_()
+        for tab in (a, b):
+            expect(tab.locator("#round-confirm-backdrop")).to_be_hidden()
+        wait_sends(sends, 1)
+        b.wait_for_timeout(500)
+        [card] = [c for c in cards(directory) if c["id"] == cid]
+        assert [r["text"] for r in card["replies"]].count(note) == 1
+        [sent] = rounds(directory)
+        assert sent["answers"][0]["text"].count(note) == 1 and len(sends) == 1

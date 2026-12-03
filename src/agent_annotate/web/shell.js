@@ -199,16 +199,23 @@ function readDrafts(doc) {
 }
 // Two tabs on one page share the key: a write changes only its own entry in
 // what is stored, so one tab never erases what the other typed.
+// d41: a draft Send posts (general feedback, a reply, a card's comment box) keeps one identity,
+// 'id:<key>', stored with it, so tabs that restored it save it once. A cleared draft drops it.
+function draftIdKey(key) { return !/^(pop$|sending:|note:|edit:|id:)/.test(key) && 'id:' + key; }
 function setDraft(key, value, drafts = DRAFTS) {
   if ((drafts[key] || '') === (value || '')) return;
-  if (value) drafts[key] = value;
-  else delete drafts[key];
-  try {
-    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
-    const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else delete stored[key];
-    localStorage.setItem(k, JSON.stringify(stored));
-  } catch {}
+  const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch {}
+  const idKey = draftIdKey(key);
+  // The stored identity, not this tab's: a draft another tab has sent and cleared starts a new one.
+  const id = idKey && value ? (stored || drafts)[idKey] || newSendId() : null;
+  for (const o of [drafts, stored]) {
+    if (!o) continue;
+    if (value) o[key] = value; else delete o[key];
+    if (id) o[idKey] = id; else if (idKey) delete o[idKey];
+  }
+  try { if (stored) localStorage.setItem(k, JSON.stringify(stored)); } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
 function typeDraft(key, value) {
@@ -585,7 +592,7 @@ function omitted() {
 }
 function draftCardIds() {
   const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
-    : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
+    : k === 'gf' || k === 'pop' || k.startsWith('sending:') || k.startsWith('id:') ? '' : k;
   return Object.keys(DRAFTS).filter(k => String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
@@ -857,12 +864,13 @@ function findCommentById(id) {
 
 // `extra` carries a Library/Findings comment's category; a Plans comment
 // names its plan document.
-async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
+async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId || undefined,
         anchor_id: anchorId,
         anchor_label: anchorLabel,
         text,
@@ -896,13 +904,14 @@ async function apiPutComment(id, patch) {
   return null;
 }
 
-async function apiReply(id, text) {
+async function apiReply(id, text, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
+        draft_id: draftId || undefined,
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
@@ -985,12 +994,12 @@ function pageReadOnly() { return !!(CAPS && CAPS.read_only); }
 function canonicalOptionId(id) {
   return (id === 'comment' || id === 'changes') ? 'changes' : id;
 }
-async function apiRoundSubmit(note, send) {
+async function apiRoundSubmit(note, send, version) {
   try {
     const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ note: note || undefined, version: shownVersion() }, send || {})),
+      body: JSON.stringify(Object.assign({ note: note || undefined, version: version || undefined }, send || {})),
     });
     if (r.ok) { historyDirty = true; return await r.json(); }
   } catch {}
@@ -1018,9 +1027,8 @@ function hasDecisionRequest(c) {
     c.status !== 'archived' && c.status !== 'resolved_in_version');
 }
 
-async function apiPushAll(send) {
+async function apiPushAll(send, version) {
   try {
-    const version = DOCS.includes('review') ? withDoc('review', shownVersion) : null;
     const body = JSON.stringify(Object.assign(version ? { version } : {}, send || {}));
     const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     if (r.ok) return await r.json();
@@ -4588,12 +4596,12 @@ async function prepareDocCore() {
     wrote++;
     const target = feedbackTarget(c);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
+      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c), DRAFTS['id:say:' + c.id]);
     if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
+    if (await apiReply(feedbackTarget(c).id, replyDraft(c), DRAFTS['id:' + c.id])) {
       setDraft(c.id, '');
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
     } else { ok = false; failed.push(c.id); }
@@ -4601,7 +4609,7 @@ async function prepareDocCore() {
   const gf = gfDraft();
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
-    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
+    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION, null, null, DRAFTS['id:gf']) : null;
     if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
@@ -4632,6 +4640,8 @@ function pageRoundPending() {
 // verdicts and comments are untouched).
 async function submitPage(alsoPending, receipt) {
   let sentCount = 0, delivered = false, last = null;
+  // d41: the Review version on screen at the confirming click files the round, the push and the receipt.
+  const version = DOCS.includes('review') ? withDoc('review', shownVersion) : undefined;
   const lines = Array.isArray(receipt) ? receipt : [];
   // Sending from a known historical version is intentional. Only pause for an unseen publication.
   const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
@@ -4680,13 +4690,13 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId), version));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId));
+    const j = await apiPushAll(receiptPayload(pushLines, sendId), version);
     if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);
@@ -4712,7 +4722,7 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, version, readBack: back };
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5133,6 +5143,11 @@ let frameReady = { doc: null, version: null };
 // reviewer saw: during a version switch the older one stays on screen until the new one is ready.
 let shownReview = null;
 function shownVersion() { return (DOC === 'review' && shownReview) || CURRENT_VERSION; }
+// d41: Refresh switches the rail at once and the document when it arrives; Send waits for the document.
+function reviewLoading() {
+  const frame = document.getElementById('content-frame');
+  return !!(shownReview && frame && frame.dataset.doc === 'review' && frame.dataset.version !== shownReview);
+}
 let frameWaiters = [];
 function freshDocState(doc) {
   return {
@@ -5476,6 +5491,7 @@ async function init() {
     if (!e.data || e.data.type !== 'annotate:ready') return;
     frameReady = { doc: frame.dataset.doc, version: frame.dataset.version };
     if (frameReady.doc === 'review') shownReview = frameReady.version;
+    if (window.AA && window.AA.send.isOpen()) window.AA.send.syncCounts(); // Send waited for this document
     const w = frameWaiters; frameWaiters = [];
     setTimeout(() => w.forEach(f => f()), 0);
   });
@@ -5592,6 +5608,7 @@ window.AnnotateDocs = {
   park: parkDoc,
   whenFrameReady,
   version: (doc) => withDoc(doc, () => CURRENT_VERSION),
+  reviewLoading,
   counts: (doc) => withDoc(doc, docCounts),
   olderShown: (doc) => withDoc(doc, () => !!CURRENT_VERSION && !!latestVersion() && CURRENT_VERSION !== latestVersion()),
   roundStats: (doc) => withDoc(doc, roundStats),
