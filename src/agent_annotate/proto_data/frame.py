@@ -118,16 +118,7 @@ def _page_read(d: Path) -> tuple:
     # the meta's history, since a copied page's files all carry the copy's time
     vts = [t for h in _meta(d).get("history") or [] if isinstance(h, dict) and (t := _ts(h.get("ts")))]
     vts = vts or [v.stat().st_mtime for v in (d / "versions").glob("*.html")]
-    ats = []
-    rounds = d / "rounds.ndjson"
-    if rounds.is_file():
-        for line in rounds.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                ts = _ts(json.loads(line)["ts"])
-            except (ValueError, KeyError, TypeError):
-                continue
-            if ts:
-                ats.append(ts)
+    ats = _rounds(d)[0]
     try:
         waiting = waiting_count(d)
     except Exception:  # a page another agent is mid-write on must not break Home
@@ -253,7 +244,8 @@ def build(page_dir: Path) -> dict:
     for p in projects:
         p["lastAgoH"] = _ago(p.pop("last"), now)
     return {"days": DAYS, "asOf": time.strftime("%-d %b %H:%M", time.localtime(hit[0])), "copyOf": meta.get("proto_copy_of"),
-            "waiting": this["waiting"], "projects": projects, "lastSend": _last_send(page_dir)}
+            "waiting": this["waiting"], "projects": projects, "lastSend": _last_send(page_dir),
+            "answers": _rounds(page_dir)[2]}  # History's chip, without its whole read on every reload (P7b: 985 KB on the biggest page)
 
 
 _OTHER = re.compile(r"/proto/p/([a-z0-9][a-z0-9-]{0,40})(/.*)?")
@@ -292,17 +284,36 @@ def serve_other(handler, route_path: str):
         handler.__class__, handler.path = base, path
 
 
-def _last_send(d: Path) -> dict | None:
-    """The newest Send on this page, for the header: when, and how far it got."""
+_sends: dict = {}  # rounds.ndjson -> (its stamp, (each Send's time, the newest Send, answers sent)): 3 MB on the biggest page, read once per Send (P7b)
+
+
+def _rounds(d: Path) -> tuple:
+    f = d / "rounds.ndjson"
     try:
-        lines = (d / "rounds.ndjson").read_text(encoding="utf-8", errors="replace").splitlines()
+        st = f.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        if (hit := _sends.get(str(f))) and hit[0] == key:
+            return hit[1]
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return None
-    for line in reversed(lines):
+        return [], None, 0
+    ats, last, n = [], None, 0
+    for line in lines:
         try:
             r = json.loads(line)
         except ValueError:
             continue
-        if isinstance(r, dict) and r.get("ts"):
-            return {"ts": r["ts"], "delivery": r.get("delivery") or "", "n": len(r.get("answers") or [])}
-    return None
+        if not isinstance(r, dict):
+            continue
+        n += sum(isinstance(a, dict) for a in r.get("answers") or [])  # History's count: every answer every Send took
+        if r.get("ts"):
+            if ts := _ts(r["ts"]):
+                ats.append(ts)
+            last = {"ts": r["ts"], "delivery": r.get("delivery") or "", "n": len(r.get("answers") or [])}
+    _sends[str(f)] = (key, (ats, last, n))
+    return ats, last, n
+
+
+def _last_send(d: Path) -> dict | None:
+    """The newest Send on this page, for the header: when, and how far it got."""
+    return _rounds(d)[1]

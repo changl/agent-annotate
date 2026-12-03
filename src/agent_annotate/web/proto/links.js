@@ -264,11 +264,15 @@
   }
   // a Markdown file opened under its row, as in the mock (docMd): every block takes a note, selected words too, and the whole file one
   const docKey = f => 'doc:' + [f.g, f.sub, f.n].filter(Boolean).join('/');  // the same key Reference uses, so notes show in both
+  // the Markdown files' text: links.json lists them with md 1, and it is read once, when a file opens or a note's line needs it (P7b)
+  let MD = null, mdP = null;
+  const loadMd = c => mdP || (mdP = c.data('docs').then(d => { MD = (d && d.md) || {}; redo(); c.refreshTop(); }, () => { mdP = null; }));
+  const mdOf = (c, f) => MD ? MD[docKey(f).slice(4)] || '' : (loadMd(c), null);
   function mdView(ctx, D, f, dic, groups) {
-    const {esc, icon} = ctx, k = docKey(f);
+    const {esc, icon} = ctx, k = docKey(f), md = mdOf(ctx, f);
     docK = k;
     return `<div class="l-doc" data-doc="${esc(k)}" data-docname="${esc(f.n)}"><div class="l-dbar">${dic('md')}<b>${esc(f.n)}</b><span class="small mut">${esc(groups[f.g] || '')}${f.sub ? ' / ' + esc(f.sub) : ''} · ${kb(f.kb)} · changed ${esc(dm(f.d))} · select words to write a note on them</span><span class="spacer"></span><button class="btn sm" data-dopen="${f.i}">${icon('x')} Close</button></div>
-      ${blocksHtml(mdBlocks(f.md), esc, i => noteBox(ctx, D, `${k}~${i}`))}${noteBox(ctx, D, `${k}~all`)}
+      ${md == null ? '<p class="mut">Loading the file…</p>' : blocksHtml(mdBlocks(md), esc, i => noteBox(ctx, D, `${k}~${i}`))}${noteBox(ctx, D, `${k}~all`)}
       <div class="l-nacts"><button class="btn sm" data-bnote="${esc(k)}~all">${icon('note')} Write a note</button><span class="small mut">Click any line to write a note on it</span></div></div>`;
   }
 
@@ -521,8 +525,8 @@
     let m = /^doc:kept-([^~]+)~p~(.+)$/.exec(n.a);  // a kept document's line, by its anchor (~<n> alone is a chart bar, named in its label)
     if (m) { const d = (LD.kept || []).find(x => x.id === m[1]), p = d && atLine(d, m[2]); return p ? blockText((d.blocks || [])[p[0]], p[1]) : ''; }
     m = /^(doc:.+?)~(\d+)(?:~r(\d+))?$/.exec(n.a);  // a line of a Markdown file in the project's folder
-    const f = m && ((LD.docs || {}).files || []).find(f => f.md && docKey(f) === m[1]);
-    return f ? blockText(mdBlocks(f.md)[+m[2]], +m[3]) : '';
+    const f = m && ((LD.docs || {}).files || []).find(f => f.md && docKey(f) === m[1]), md = f && mdOf(P.ctx, f);
+    return md ? blockText(mdBlocks(md)[+m[2]], +m[3]) : '';
   }
   // a saved note taken back, by Send's Remove or its own: hidden now, its DELETE goes when Undo is gone, so Undo keeps the very stored note (r12 fix15)
   function takeNote(c, n) {

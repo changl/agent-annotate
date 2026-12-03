@@ -5429,6 +5429,8 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
     differ per reader (the reviewer reads as their tailnet or Funnel login, not as
     this loopback read), so they are rebuilt for each recent reader too."""
     import urllib.request
+
+    from .store import read_json
     # Not at start: a page read then would re-register the marks open tabs took before a restart,
     # and they must expire so those tabs adopt the full store.
     warmed = tuple(_file_key(path) for path in watched)
@@ -5436,7 +5438,10 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
         stamp = tuple(_file_key(path) for path in watched)
         if stamp != warmed:
             warmed = stamp
-            reads = [(route, {}) for route in _WARM_ROUTES] + [
+            # a page on the new view ("ui": "next") reads none of these: warming them only raced his reload (P7b)
+            meta = next((p for p in watched if p.name == "current.meta.json"), None)
+            flagged = meta and isinstance(m := read_json(meta), dict) and m.get("ui") in UI_NEXT
+            reads = [] if flagged else [(route, {}) for route in _WARM_ROUTES] + [
                 ("/api/categories", {"X-Annotate-Warm": _WARM_TOKEN, "X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
                 request = urllib.request.Request(f"http://127.0.0.1:{port}{base}{route}", headers={

@@ -700,18 +700,22 @@
       c && readCounts(true).then(putCounts),
     ]).finally(() => { retrying = null; drawStall(); drawTop(); drawFab(); if (S.menu === 'nav') drawLayer(); });
   }
-  let topTimer;
+  let topTimer, topRead = 0;
   function refreshTop() {
     if (started) paintSend();  // a draft added or removed on any tab: Send follows its sheet in the same paint
     clearTimeout(topTimer);
     topTimer = setTimeout(async () => {
       await firstShown;  // its reads (the board, Send's record) never race the first screen: a tab's early draft change waited too (r13 speed)
       if (S.settling) return;  // a newer version is loading: its counts paint with it
+      // a feed landing or a redraw just after the last refresh repaints the counts; the frame and the last Send it read under 5 s
+      // ago stand (P7b: each tab's first read set off a second pair of reads, half a second after the first)
+      const top = Date.now() - topRead > 5000;
+      if (top) topRead = Date.now();
       await Promise.all([
         readCounts().then(c => { if (S.settling) return; putCounts(c); if (c) { paintChip('questions'); drawTop(); drawFab(); } }),
         readRun(),
-        data('frame', true).then(d => { S.fd = d; }).catch(() => {}),
-        api.delivery().then(d => { S.deliv = d && d.latest; }).catch(() => {}),
+        top && data('frame', true).then(d => { S.fd = d; }).catch(() => {}),
+        top && api.delivery().then(d => { S.deliv = d && d.latest; }).catch(() => {}),
       ]);
       if (S.settling) return;
       drawTop(); drawFab(); if (S.menu === 'nav') drawLayer();
@@ -1087,11 +1091,15 @@
     for (const [id, path] of Object.entries(prefs.get('taken', {}))) TAKEN.set(id, path);
     // one round on a busy host, not three: Questions' read and the tab scripts start with the frame's reads (r12 fix12 perf)
     (pre.questions = api('proto/data/questions.json')).catch(() => {});
+    const k0 = location.hash.replace(/^#/, '').split('/')[0];
+    // the tab chips and Send read these whole: after a note each waits for its build in the pooled worker (its own process),
+    // so they start now, beside Questions', not after the first screen (P7b: they were the reload's last reads)
+    if (k0 !== 'project') for (const a of ['links', 'reference']) (pre[a] = api(`proto/data/${a}.json`)).catch(() => {});
     const scripts = Promise.all(AREAS.flatMap(a => [load('link', {rel: 'stylesheet', href: asset(`${a}.css`)}), load('script', {src: asset(`${a}.js`)})]));
     scripts.then(scriptsDone, scriptsDone);  // on their own: the frame's read below waits for them on a copy, so start() must not hold them (fix26 deadlock)
     let why = '';
     // Questions' document starts with the version, beside its data, not after it (r13 speed): questions.js loadDoc takes it over
-    const k0 = location.hash.replace(/^#/, '').split('/')[0], nav0 = performance.getEntriesByType('navigation')[0];
+    const nav0 = performance.getEntriesByType('navigation')[0];
     const qFirst = !k0 || k0 === 'questions' || (byKey[k0] && nav0 && nav0.type === 'reload' && !remember('tab'));
     // the name and version alone: the whole metadata grows with every version, and is read once the tab has drawn (r13 speed)
     const metaP = api('proto/data/head.json');
@@ -1102,6 +1110,9 @@
     }, () => {});
     const [meta, who, fd, proj, board] = await Promise.all([metaP.catch(e => { why = e.message; return null; }), ...[api.identity(), data('frame'), api.project(), api.board()].map(p => p.catch(() => null))]);
     S.who = who; S.fd = fd; S.board = board;
+    // the frame was just read; the last Send's delivery is read once the first screen is up, not behind each feed's redraw (P7b)
+    topRead = Date.now();
+    firstShown.then(() => api.delivery()).then(d => { S.deliv = d && d.latest; if (started) drawTop(); }, () => {});
     S.boardUrl = (proj && proj.board && proj.board.url) || (board && board.board && board.board.url) || '';
     document.title = ((meta && meta.name) || 'This project') + ' · Agent Annotate';
     await scripts;

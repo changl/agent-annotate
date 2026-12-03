@@ -10,7 +10,7 @@ from agent_annotate import cli, project_state
 from agent_annotate.cli import (
     _load_projects_toml as REAL_LOAD,  # conftest stubs it; this test reads a real file
 )
-from agent_annotate.proto_data import links, project, reference
+from agent_annotate.proto_data import docs, links, project, reference
 from agent_annotate.proto_data import running as R
 
 
@@ -108,8 +108,10 @@ def test_document_index_and_load_test_come_from_project_json(tmp_path, register)
     assert sorted((f["g"], f["n"], f["sub"]) for f in d["docs"]["files"]) == [
         ("", "Overview.docx", ""), ("design", "screens.pdf", ""), ("planning", "plan.md", ""), ("planning", "report.md", "ops/k6")]
     assert d["docs"]["groups"] == {"": "Project folder", "design": "Design", "planning": "Planning"}
-    md = next(f["md"] for f in d["docs"]["files"] if f["n"] == "plan.md")
-    assert "](proto/doc/planning/pic.png" in md
+    assert [f["md"] for f in d["docs"]["files"] if "md" in f] == [1, 1]  # P7b: the text is read when a file opens
+    md = docs.build(page)["md"]
+    assert sorted(md) == ["planning/ops/k6/report.md", "planning/plan.md"]
+    assert "](proto/doc/planning/pic.png" in md["planning/plan.md"]
     assert reference.doc_picture(page, "planning/pic.png") == root / "planning" / "pic.png"
     assert reference.doc_picture(page, "secrets/keys.md") is None and reference.doc_picture(page, "planning/../secrets/keys.md") is None
     (lt,) = [k for k in d["kept"] if k["id"].startswith("load-test")]  # the unreadable summary is left out

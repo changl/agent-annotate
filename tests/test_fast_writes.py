@@ -247,6 +247,36 @@ def test_the_warm_up_rebuilds_categories_for_each_recent_reader(server, monkeypa
         warm.join(timeout=2)
 
 
+def test_the_warm_up_leaves_a_page_on_the_new_view_alone(tmp_path, monkeypatch):
+    """P7b: the new view reads none of classic's routes, so warming them after a change only raced his reload."""
+    import urllib.request
+    reads = []
+
+    def urlopen(request, timeout=None):
+        reads.append(request.full_url)
+        raise OSError("not served here")
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    meta, comments = tmp_path / "current.meta.json", tmp_path / "comments.json"
+    meta.write_text('{"ui": "next"}')
+    comments.write_text("{}")
+    stop = threading.Event()
+    warm = threading.Thread(target=sync_server._warm_after_change, args=(18799, "", [comments, meta], .02, stop), daemon=True)
+    warm.start()
+    try:
+        time.sleep(.1)
+        comments.write_text('{"changed": 1}')
+        time.sleep(.3)
+        assert reads == []
+        meta.write_text("{}")  # back on classic: warmed again
+        deadline = time.monotonic() + 5
+        while not reads and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert any("/api/categories" in r for r in reads)
+    finally:
+        stop.set()
+        warm.join(timeout=2)
+
+
 def test_a_stamp_sees_a_change_past_the_hashed_prefix(tmp_path, monkeypatch):
     from agent_annotate import categories
     monkeypatch.setattr(categories, "MAX_PLAN_BYTES", 16)  # read-state.json has no cap; FLD's can pass 4 MB
