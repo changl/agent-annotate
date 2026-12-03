@@ -218,161 +218,6 @@ function typedDrafts(key) {
   return ((key === 'gf' || key === 'pop' || key === 'sending:pop') ? VIEW_DRAFTS : CARD_DRAFTS) || DRAFTS;
 }
 
-// ── Attach (round 18; prototype r16, cards 1-3) ──────────────────────
-// Files on a card's words box or General feedback: Attach at its right end
-// (a phone offers Files, Photos and the camera), a drop or a paste. Each
-// uploads at once and is kept on the server with the unsent answer
-// (attach.py), so another device sees it. The answer's text lists each
-// file's path on this Mac and its tailnet URL, so every reader of the
-// answer (inbox, round, History) has it. Owner: 'say:<card id>' or gfOwner().
-const ATT = { dir: '', url: '', files: {}, up: {}, no: {}, seq: 0 };
-const ATT_MAX = 25 * 1024 * 1024, ATT_PER = 10;
-// card 2's list; the server checks the same list against the content too
-const ATT_OK = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'txt', 'md', 'mp4', 'mov'];
-const ATT_BADGE = { png: 'PNG', jpg: 'JPG', jpeg: 'JPG', gif: 'GIF', webp: 'WEBP', heic: 'HEIC', heif: 'HEIC', pdf: 'PDF', doc: 'DOC', docx: 'DOC',
-  xls: 'XLS', xlsx: 'XLS', ppt: 'PPT', pptx: 'PPT', csv: 'CSV', txt: 'TXT', md: 'TXT', mp4: 'VID', mov: 'VID' };
-const ATT_PIC = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
-// no capture attribute: the phone offers the camera beside Photos and Files
-const ATT_ACCEPT = 'image/*,video/mp4,video/quicktime,application/pdf,' + ATT_OK.map(x => '.' + x).join(',');
-const ATT_ALLOWED = 'pictures, PDF, Word, Excel, PowerPoint, CSV, text and phone video';
-const ATT_CLIP = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true" focusable="false"><path d="M13 7.5l-5.2 5.2a3.2 3.2 0 0 1-4.5-4.5L8.8 2.7a2.1 2.1 0 0 1 3 3L6.4 11.1a1 1 0 0 1-1.5-1.5L9.8 4.7"/></svg>';
-const attSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
-const attExt = name => ((/\.([^.]+)$/.exec(name) || [])[1] || '').toLowerCase();
-const attDone = o => ATT.files[o] || [], attGoing = o => ATT.up[o] || [];
-function gfOwner() { return 'gf:' + (DOC === 'plans' ? 'plan:' + PLAN_ID : DOC); }
-// What the agent reads under the answer's words.
-function attText(o) {
-  const fs = attDone(o);
-  if (!fs.length) return '';
-  return (fs.length === 1 ? '1 file:' : fs.length + ' files:') + fs.map(f =>
-    `\n- ${f.name} (${attSize(f.size)}): ${ATT.dir ? ATT.dir + '/' : ''}${f.path}${ATT.url ? ' · ' + ATT.url + f.path : ''}`).join('');
-}
-function withFiles(o, words) { return [words, attText(o)].filter(Boolean).join('\n\n'); }
-async function attachLoad() {
-  try {
-    const r = await fetch(apiUrl('./api/attach'), { cache: 'no-store' });
-    if (!r.ok) return;
-    const j = await r.json();
-    ATT.dir = j.dir || ''; ATT.url = j.url || ''; ATT.files = j.files || {};
-  } catch {}
-}
-function attPost(path, body) {
-  return fetch(apiUrl(path), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
-}
-// An answer that lists these files reached the server: they leave the draft.
-function attPosted(o, text) {
-  const ids = attDone(o).filter(f => String(text || '').includes(f.path)).map(f => f.id);
-  if (!ids.length) return;
-  ATT.files[o] = attDone(o).filter(f => !ids.includes(f.id));
-  attPaint(o);
-  attPost('./api/attach/sent', { for: o, ids });
-}
-// An answer was deleted or discarded: the server frees files no card quotes.
-function attSweep() { attPost('./api/attach/sweep', {}); }
-function attChip(o, f) {
-  const up = f.pct != null, e = attExt(f.name), badge = f.badge || ATT_BADGE[e] || 'FILE';
-  const ic = (f.pic || (up && f.url)) ? `<img class="ic" src="${escAttr(up ? f.url : f.path)}" alt="" loading="lazy">`
-    : `<span class="ic b-${escAttr(badge.toLowerCase())}">${esc(badge)}</span>`;
-  const nm = up ? `<span class="nm" title="${escAttr(f.name)}">${esc(f.name)}</span>`
-    : `<a class="nm" href="${escAttr(f.path)}" target="_blank" rel="noopener" title="${escAttr(f.name)}">${esc(f.name)}</a>`;
-  const what = up ? 'Stop uploading' : 'Remove';
-  return `<span class="fc${up ? ' up' : ''}">${ic}${nm}<span class="sz">${up ? `Uploading ${f.pct}%` : attSize(f.size)}</span>`
-    + `<button type="button" class="x" data-attx="${escAttr(f.id)}" aria-label="${what} ${escAttr(f.name)}" title="${what}">×</button></span>`;
-}
-const attChips = o => [...attDone(o), ...attGoing(o)].map(f => attChip(o, f)).join('');
-const attNo = o => ATT.no[o] ? `${esc(ATT.no[o])} <button type="button" class="lk" data-attok>OK</button>` : '';
-// A words box with Attach at its right end, and the files under it.
-function attWrap(o, inner) {
-  if (pageReadOnly()) return inner;
-  return `<div class="attw" data-attbox="${escAttr(o)}">${inner}<button type="button" class="addf" data-addf title="Attach files: pick, drop or paste. Up to 25 MB each, ${ATT_PER} an answer." aria-label="Attach files">${ATT_CLIP}</button>`
-    + `<input type="file" multiple hidden accept="${ATT_ACCEPT}" data-attin tabindex="-1" aria-hidden="true"></div>`;
-}
-function attList(o) {
-  if (pageReadOnly()) return '';
-  return `<div class="att" data-att="${escAttr(o)}">${attChips(o)}</div><p class="attno" role="alert" data-attno="${escAttr(o)}">${attNo(o)}</p>`;
-}
-function attPaint(o) {
-  for (const doc of [document, frameDoc()]) {
-    if (!doc) continue;
-    doc.querySelectorAll('[data-att="' + cssEsc(o) + '"]').forEach(el => { el.innerHTML = attChips(o); });
-    doc.querySelectorAll('[data-attno="' + cssEsc(o) + '"]').forEach(el => { el.innerHTML = attNo(o); });
-  }
-  if (o === gfOwner()) renderGeneralFeedback();
-  updateSendState();
-}
-function attAdd(o, list) {
-  const no = [];
-  for (let f of list) {
-    const e = attExt(f.name);
-    if (!ATT_OK.includes(e)) { no.push(`“${f.name}” isn't a file the agent can take: only ${ATT_ALLOWED}.`); continue; }
-    if (f.size > ATT_MAX) { no.push(`“${f.name}” is ${attSize(f.size)}; the limit is 25 MB a file.`); continue; }
-    if (attDone(o).length + attGoing(o).length >= ATT_PER) { no.push(`“${f.name}” is one too many: an answer takes up to ${ATT_PER} files.`); continue; }
-    // a pasted screenshot is "image.png": named by the time, so two pastes are two files
-    if (/^image\.(png|jpe?g)$/i.test(f.name)) f = new File([f], `Pasted picture ${new Date().toTimeString().slice(0, 8).replace(/:/g, '.')}.${e}`, { type: f.type });
-    attUpload(o, f);
-  }
-  ATT.no[o] = no.join(' ');
-  attPaint(o);
-}
-function attUpload(o, file) {
-  const u = { id: 'u' + (++ATT.seq), name: file.name, size: file.size, pct: 0, url: ATT_PIC.has(attExt(file.name)) ? URL.createObjectURL(file) : '' };
-  const x = u.xhr = new XMLHttpRequest();
-  (ATT.up[o] = ATT.up[o] || []).push(u);
-  const end = () => { ATT.up[o] = attGoing(o).filter(y => y !== u); if (u.url) URL.revokeObjectURL(u.url); };
-  const fail = msg => { ATT.no[o] = [ATT.no[o], msg].filter(Boolean).join(' '); };
-  x.upload.onprogress = e => { if (e.lengthComputable) { u.pct = Math.min(99, Math.round(e.loaded / e.total * 100)); attPaint(o); } };
-  x.onload = () => {
-    end();
-    let r = {}; try { r = JSON.parse(x.responseText); } catch { /* a proxy's page: the status says it */ }
-    if (x.status === 200 && r.file) ATT.files[o] = [...attDone(o).filter(f => f.id !== r.file.id), r.file];
-    else fail(r.error || `“${file.name}” was not attached (HTTP ${x.status}); try again.`);
-    attPaint(o);
-  };
-  x.onerror = () => { end(); fail(`“${file.name}” was not attached: the connection dropped; try again.`); attPaint(o); };
-  x.onabort = () => { end(); attPaint(o); };
-  x.open('POST', apiUrl(`./api/attach?for=${encodeURIComponent(o)}&name=${encodeURIComponent(file.name)}`));
-  x.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-  x.send(file);
-}
-async function attDrop(o, id) {
-  const u = attGoing(o).find(f => f.id === id);
-  if (u) return u.xhr.abort();
-  const was = attDone(o);
-  ATT.files[o] = was.filter(f => f.id !== id); attPaint(o);
-  const r = await fetch(apiUrl(`./api/attach?for=${encodeURIComponent(o)}&id=${encodeURIComponent(id)}`), { method: 'DELETE' }).catch(() => null);
-  if (!r || !r.ok) { ATT.files[o] = was; ATT.no[o] = 'Not removed on the server; try again.'; attPaint(o); }
-}
-// Each box wires itself once; the owner is read at event time (General feedback's follows the document).
-function wireAttach(root) {
-  root.querySelectorAll('[data-attbox]').forEach(box => {
-    if (box.dataset.attWired) return;
-    box.dataset.attWired = '1';
-    const input = box.querySelector('[data-attin]');
-    const has = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-    box.querySelector('[data-addf]').addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); input.click(); });
-    input.addEventListener('change', () => { attAdd(box.dataset.attbox, [...input.files]); input.value = ''; });
-    box.addEventListener('dragover', e => { if (has(e)) { e.preventDefault(); box.classList.add('drop'); } });
-    box.addEventListener('dragleave', e => { if (!box.contains(e.relatedTarget)) box.classList.remove('drop'); });
-    box.addEventListener('drop', e => { if (!has(e)) return; e.preventDefault(); box.classList.remove('drop'); attAdd(box.dataset.attbox, [...e.dataTransfer.files]); });
-    box.addEventListener('paste', e => {
-      const fs = e.clipboardData ? [...e.clipboardData.files] : [];
-      if (fs.length) { e.preventDefault(); attAdd(box.dataset.attbox, fs); }
-    });
-  });
-  root.querySelectorAll('[data-att], [data-attno]').forEach(el => {
-    if (el.dataset.attWired) return;
-    el.dataset.attWired = '1';
-    el.addEventListener('click', e => {
-      e.stopPropagation(); // a card's own click (select, fold) is not this
-      const b = e.target.closest('[data-attx], [data-attok]');
-      if (!b) return;
-      e.preventDefault();
-      const o = el.dataset.att || el.dataset.attno;
-      if (b.dataset.attx != null) attDrop(o, b.dataset.attx); else { ATT.no[o] = ''; attPaint(o); }
-    });
-  });
-}
-
 // ── Compact layout detection ─────────────────────────────────────────
 // Matches shell.css exactly. The rail sits inline beside the document from
 // 1024px (Atlassian's aside; below that a 440px rail would leave the
@@ -2084,7 +1929,7 @@ function userNeedsSend(c) {
 // A1: text typed in an unanswered card's comment box, with no option
 // picked, is that card's answer once Send is pressed.
 function sayDraft(c) {
-  return withFiles('say:' + c.id, (DRAFTS['say:' + c.id] || '').trim());
+  return (DRAFTS['say:' + c.id] || '').trim();
 }
 function replyDraft(c) {
   return (DRAFTS[c.id] || '').trim();
@@ -2123,8 +1968,7 @@ function strandedSay(c) {
 function strandedSayHtml(c) {
   return `<div class="decision-stranded">
     <div class="decision-feedback">This card changed while you were typing. Your text is kept and goes as a reply when you send.</div>
-    ${attWrap('say:' + c.id, `<textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${escAttr(c.id)}" rows="2" aria-label="Your reply on #${NUM_MAP[c.id] || ''}"></textarea>`)}
-    ${attList('say:' + c.id)}
+    <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${escAttr(c.id)}" rows="2" aria-label="Your reply on #${NUM_MAP[c.id] || ''}"></textarea>
   </div>`;
 }
 function isChangingAnswer(c) {
@@ -2161,7 +2005,7 @@ function sendables() {
     total: p.round.length + p.answers.length + p.push.length + (gf ? 1 : 0) };
 }
 function gfDraft() {
-  return CURRENT_VERSION ? withFiles(gfOwner(), (DRAFTS.gf || '').trim()) : '';
+  return CURRENT_VERSION ? (DRAFTS.gf || '').trim() : '';
 }
 
 // final/: one count model for the whole page. docCounts() is what the
@@ -2769,17 +2613,14 @@ function renderDecisionBlock(c) {
   const hint = decisionHint[c.id];
   // A1: one optional box under the options; it goes with whichever option is
   // picked, and with none picked it is the answer at Send.
-  const own = 'say:' + c.id;
   const cmtHtml = S.doc
-    ? `${attWrap(own, `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Comment (optional)')}" rows="1" aria-label="Comment (optional)"></textarea>`)}
-    ${attList(own)}
+    ? `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Comment (optional)')}" rows="1" aria-label="Comment (optional)"></textarea>
     <div class="annotate-decision-cmt-hint" data-say-hint="${id}"></div>`
     : `<div class="decision-cmt">
       <div class="add-note">
-        ${attWrap(own, `<textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Add a note (optional)')}" rows="1" aria-label="Note on #${NUM_MAP[c.id] || ''} (optional)"></textarea>`)}
+        <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Add a note (optional)')}" rows="1" aria-label="Note on #${NUM_MAP[c.id] || ''} (optional)"></textarea>
         <button type="button" class="btn btn-sm" data-note-action="add" data-id="${id}" title="Answer in words with this note">Add note</button>
       </div>
-      ${attList(own)}
       ${kbd ? '<kbd class="kbd kbd-xs">C</kbd>' : ''}
       <div class="decision-cmt-hint" data-say-hint="${id}"></div>
     </div>`;
@@ -2811,7 +2652,7 @@ function renderDecisionBlock(c) {
 // with unsent typed text never folds.
 function foldsInDoc(c) {
   return S.doc && !S.open[c.id] && !S.changing[c.id] && !(decisionHint[c.id] && decisionHint[c.id].error)
-    && !String(DRAFTS['say:' + c.id] || '').trim() && !attDone('say:' + c.id).length && (!!decisionAnswer(c) || isSetAside(c));
+    && !String(DRAFTS['say:' + c.id] || '').trim() && (!!decisionAnswer(c) || isSetAside(c));
 }
 function foldedHtml(c) {
   const d = decisionAnswer(c), n = NUM_MAP[c.id], id = escAttr(c.id);
@@ -3059,9 +2900,9 @@ function noteHtml(c, n) {
 function addNoteHtml(c) {
   const id = escAttr(c.id);
   return `<div class="${k('add-note', 'annotate-add-note')}">
-      ${attWrap('say:' + c.id, `<textarea class="${k('textarea textarea-sm decision-say-ta', 'annotate-decision-ta annotate-decision-cmt')}" data-decision-say-ta="${id}"${S.doc ? ` data-strip-say="${id}"` : ''} rows="1" placeholder="Add a note…" aria-label="${S.doc ? 'Add a note' : 'Add a note to #' + (NUM_MAP[c.id] || '')}"></textarea>`)}
+      <textarea class="${k('textarea textarea-sm decision-say-ta', 'annotate-decision-ta annotate-decision-cmt')}" data-decision-say-ta="${id}"${S.doc ? ` data-strip-say="${id}"` : ''} rows="1" placeholder="Add a note…" aria-label="${S.doc ? 'Add a note' : 'Add a note to #' + (NUM_MAP[c.id] || '')}"></textarea>
       <button type="button" class="${k('btn btn-sm', 'annotate-decision-btn annotate-note-add')}" data-note-action="add" data-id="${id}">Add note</button>
-    </div>${attList('say:' + c.id)}`;
+    </div>`;
 }
 // An answered card: your choice (Change keeps your notes), then your notes,
 // each with Pending/Sent, Edit and (while unsent) Delete, then "Add a note".
@@ -3107,7 +2948,6 @@ async function addNote(root, id) {
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text);
   if (await apiReply(id, text)) {
     clearSayDraft(id);
-    attPosted('say:' + id, text);
     await refreshStore(id);
     markReadAfterAction(id);
   } else setDecisionFeedback(root, id, 'Could not add the note. Your text is still in the box; try again.', true);
@@ -3129,7 +2969,7 @@ async function saveNote(root, id, key, text) {
 async function deleteNote(id, key) {
   const n = cardNotes(findCommentById(id) || {}).find(n => n.key === key);
   if (!n || !n.deletable || !confirm('Delete this note? It has not been sent.')) return;
-  if (await apiReplyNote(id, n.idx, n.ts, null)) { attSweep(); await refreshStore(id); }
+  if (await apiReplyNote(id, n.idx, n.ts, null)) await refreshStore(id);
   else { alert('Could not delete the note; it may have just been sent. Edit it instead.'); await refreshStore(id); }
 }
 // `scope` is where the card's boxes live: the rail list, or the document.
@@ -3594,7 +3434,7 @@ function setDecisionButtonsDisabled(root, id, disabled) {
 // option is clicked (2.20's optional note); null when empty.
 function decisionCommentText(root, id) {
   const ta = root.querySelector('[data-decision-say-ta="' + cssEsc(id) + '"]');
-  const t = withFiles('say:' + id, ((ta ? ta.value : DRAFTS['say:' + id]) || '').trim());
+  const t = ((ta ? ta.value : DRAFTS['say:' + id]) || '').trim();
   return t || null;
 }
 
@@ -3646,7 +3486,6 @@ async function submitDecision(root, id, verdict, text, optionId) {
   delete cardExpanded[id];
   delete decisionHint[id];
   clearSayDraft(id);
-  attPosted('say:' + id, text);
   await refreshStore(id);
   markReadAfterAction(id);
   updateSendState();
@@ -3773,7 +3612,6 @@ function wireDecisionActions(root, scope = root) {
     if (surfaceOf(btn).doc) scrollToAnchorInFrame(btn.dataset.anchor, null, { commentId: id, n: NUM_MAP[id] || 0, from: 'strip' });
     else goToEvidence(btn.dataset.anchor, id);
   }));
-  wireAttach(root);
   root.querySelectorAll('[data-decision-say-ta]').forEach(ta => ta.addEventListener('input', () => {
     typeDraft('say:' + ta.dataset.decisionSayTa, ta.value || '');
     syncSayHint(ta);
@@ -4264,13 +4102,6 @@ function renderGeneralFeedback() {
     row.setAttribute('aria-label', gfOpen ? 'Collapse general feedback' : 'Add general feedback');
   }
   box.hidden = !gfOpen;
-  // Its files follow the document on screen, like its words.
-  const o = gfOwner(), list = box.querySelector('[data-att]');
-  if (list && list.dataset.att !== o) {
-    box.querySelector('[data-attbox]').dataset.attbox = list.dataset.att = box.querySelector('[data-attno]').dataset.attno = o;
-    list.innerHTML = attChips(o);
-    box.querySelector('[data-attno]').innerHTML = attNo(o);
-  }
 }
 function setGeneralFeedbackOpen(open) {
   gfOpen = !!open;
@@ -4280,15 +4111,7 @@ function setGeneralFeedbackOpen(open) {
 function wireGeneralFeedback() {
   document.getElementById('general-feedback-toggle').addEventListener('click', () => setGeneralFeedbackOpen(!gfOpen));
   document.getElementById('gf-done').addEventListener('click', () => setGeneralFeedbackOpen(false));
-  // Attach at the box's right end, its files under it (wrapped here so the markup is attWrap's).
-  const gta = document.getElementById('gf-ta'), t = document.createElement('template');
-  t.innerHTML = attWrap('gf:', '') + attList('gf:');
-  const parts = [...t.content.childNodes];
-  gta.before(...parts);
-  if (parts[0].dataset && parts[0].dataset.attbox) parts[0].prepend(gta);
-  wireAttach(document.getElementById('gf'));
   document.getElementById('gf-cancel').addEventListener('click', () => {
-    attDone(gfOwner()).forEach(f => attDrop(gfOwner(), f.id));
     document.getElementById('gf-ta').value = '';
     typeDraft('gf', '');
     setGeneralFeedbackOpen(false);
@@ -4655,9 +4478,8 @@ function renderSummaryInto(list, editable) {
   const gf = gfDraft();
   const gfHost = editable ? document.getElementById('sum-gf-host') : null;
   if (gfHost) {
-    gfHost.innerHTML = `<div class="rl-gf"><label class="rl-gf-lbl" for="sum-gf-ta">General feedback</label>
-      ${attWrap(gfOwner(), '<textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea>')}${attList(gfOwner())}</div>`;
-    wireAttach(gfHost);
+    gfHost.innerHTML = `<label class="rl-gf"><span class="rl-gf-lbl">General feedback</span>
+      <textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea></label>`;
   } else if (gf) {
     html += group('General feedback', 1);
     html += `<div class="sum-row" data-sum-id="gf-${doc}">
@@ -4761,10 +4583,9 @@ async function prepareDocCore() {
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
     const target = feedbackTarget(c);
-    const text = sayDraft(c);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', text) : await apiReply(target.id, text);
-    if (r) { clearSayDraft(c.id); attPosted('say:' + c.id, text); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
+    if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
@@ -4777,7 +4598,7 @@ async function prepareDocCore() {
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
     const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
-    if (created) { setDraft('gf', ''); attPosted(gfOwner(), gf); } else { ok = false; failed.push('gf:' + DOC); }
+    if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
@@ -4910,7 +4731,6 @@ function receiptPayload(receipt, id) {
 async function discardPage() {
   const j = await apiRoundDiscard();
   if (!j) return null;
-  attSweep();
   // uzd.10: the one read-back of this Discard; the caller shows it with reload(result.readBack).
   const back = readBack();
   await Promise.all(Object.values(back));
@@ -5667,7 +5487,7 @@ async function init() {
 
   // The page's store and every document are loaded up front, so the page's
   // counts and the one Send cover all of them before any tab is opened.
-  await Promise.all([loadStore(), loadReadState(), loadCategories(), loadProject(), attachLoad()]);
+  await Promise.all([loadStore(), loadReadState(), loadCategories(), loadProject()]);
   if (PLAN_ID) prefetch('./api/plans/' + encodeURIComponent(PLAN_ID));
   loadBoard();
   DRAFTS = loadDrafts(DOC);

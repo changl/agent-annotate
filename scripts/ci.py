@@ -46,7 +46,6 @@ TESTS = (
     "tests/test_board_followups.py",
     "tests/test_sweep.py",
     "tests/test_explicit_send.py",
-    "tests/test_attach.py",
     "tests/test_ci_runner.py",
     "tests/test_ci_route.py",
     "tests/test_windmill_profiles.py",

@@ -1,12 +1,12 @@
 # agent-annotate — changelog
 
+## Unreleased
+
+- Attach (2.39.0) and Milestones (2.40.0, 2.40.1) are taken back out (agent-annotate-q0x0, Chang's card #186); they were meant for the prototype only. Pages keep any milestone or attachment files already saved, and nothing reads them.
+
 ## 2.40.0
 
 - `annotate board SLUG` lists only the follow-ups its own page holds (agent-annotate-l54v, PR #210). When several pages shared one board, it showed the page board discovery picked, so one page listed another's items with settle hints pointing there. It now keeps the page you asked for; the board check still saves to the picked page.
-
-## 2.39.0
-
-- Attach files to an answer or to General feedback (agent-annotate-cv88, Chang's card #181). A paperclip at the right end of every card's words box and of General feedback; drop or paste works too, and a phone's picker offers Files, Photos and the camera. Each file shows with × before Send, uploads at once and is kept on the server with the unsent answer, so another device sees it. Up to 25 MB a file and 10 an answer; pictures, PDF, Word, Excel, PowerPoint, CSV, text and phone video, each checked by its content; anything else is refused with the reason. Pictures and PDF open in the page, the rest downloads, nothing runs. The answer lists each file's path on the serving Mac and its tailnet URL, which an agent on another Mac fetches with `curl -fO`. A file taken off is deleted at once; a sent file stays while a card quotes it and at most 30 days. The annotate guide gains one line (13 words): "Answer files: open the path, or `curl -fO` its URL from another Mac."
 
 ## 2.38.4
 

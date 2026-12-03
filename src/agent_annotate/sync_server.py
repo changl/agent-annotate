@@ -76,7 +76,6 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               decision.round_pending on every deferred
                                               verdict and emits ONE session_push{round:true}
       POST /api/rounds/discard              → clear round_pending flags without pushing
-      GET|POST|DELETE /api/attach[/sent|/sweep] → the reviewer's files on unsent answers (attach.py)
       *                                     → serve public assets/attachments from <slug-dir>
 
     Optional request header X-Annotate-Session: <id> — when present, every bus
@@ -1871,8 +1870,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_get_identity(parsed)
         if route_path == "/api/share-link":
             return self._v2_get_share_link()
-        if route_path == "/api/attach":
-            return self._attach(route_path, parsed.query)
         if route_path == "/api/copy":
             from .copy_state import load_copy
             try:
@@ -1921,8 +1918,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         if route_path == "/api/reviewer/session":
             return self._reviewer_session()
-        if route_path in ("/api/attach", "/api/attach/sent", "/api/attach/sweep"):
-            return self._attach(route_path, parsed.query)
         if route_path.startswith("/api/copy/"):
             match = re.fullmatch(r"/api/copy/([^/]+)/(proposal|revisions|restore|approve)", route_path)
             if match:
@@ -1994,8 +1989,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if self._refuse_moved_write(route_path):
             return
         self._promote_ids = self._route_ids(route_path, self.command)
-        if route_path == "/api/attach":
-            return self._attach(route_path, parsed.query)
         if route_path.startswith("/api/comments/") and "/replies/" in route_path:
             return self._v2_reply_note(route_path, "DELETE")
         if route_path.startswith("/api/comments/"):
@@ -4791,82 +4784,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         except (ValueError, UnicodeError) as exc:
             self._respond(400, json.dumps({"error": str(exc)}).encode())
             return None
-
-    # ── Reviewer files on an unsent answer (attach.py) ────────────────
-    def _attach_url(self) -> str | None:
-        """The page's tailnet address, so an agent on another Mac can curl a file with its tailnet login."""
-        try:
-            record = json.loads((STATE_DIR / f"{_monitor_project(self.bus_dir)}.json").read_text())["slugs"][self.slug]
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        for field in ("public_url", "url"):
-            url = record.get(field) if isinstance(record, dict) else None
-            if (isinstance(url, str) and url.startswith("https://")
-                    and (urllib.parse.urlsplit(url).hostname or "").endswith(".ts.net")):
-                return url if url.endswith("/") else url + "/"
-        return None
-
-    def _attach_sweep(self) -> list:
-        from .attach import sweep
-        text: list[str] = []
-
-        def quoted(rel: str) -> bool:  # the store is read only when a sent file needs checking
-            if not text:
-                with _locked_store(self.artifact_dir, write=False):
-                    text.append(json.dumps(self._v2_load(read_only=True, merged=True), ensure_ascii=False, default=str))
-            return rel in text[0]
-        return sweep(self.artifact_dir, quoted)
-
-    def _attach(self, route_path: str, query: str):
-        from . import attach
-        def ok(obj):
-            return self._respond(200, json.dumps(obj, ensure_ascii=False).encode(), cache_control="no-store")
-
-        def say(code, msg):
-            return self._respond(code, json.dumps({"error": msg}, ensure_ascii=False).encode(), cache_control="no-store")
-
-        if self._agent_reader() or not self._identity()["email"]:
-            self.close_connection = True  # an unread upload body never reaches the next request
-            return say(403, "reviewer files only")
-        q = {k: v[-1] for k, v in urllib.parse.parse_qs(query).items()}
-        try:
-            if self.command == "GET":
-                return ok({"dir": str(self.artifact_dir.resolve()), "url": self._attach_url(),
-                           "files": attach.files(self.artifact_dir)})
-            if self.command == "DELETE":
-                attach.remove(self.artifact_dir, q.get("for", ""), q.get("id", ""))
-                self._attach_sweep()
-                return ok({"ok": True})
-            if route_path in ("/api/attach/sent", "/api/attach/sweep"):
-                payload = self._bounded_json_body()
-                if payload is None:
-                    return None
-                if route_path == "/api/attach/sent":
-                    attach.sent(self.artifact_dir, payload.get("for"), payload.get("ids"))
-                return ok({"gone": self._attach_sweep()})
-            try:
-                length = int(self.headers.get("Content-Length", ""))
-            except ValueError:
-                self.close_connection = True
-                return say(411, "the file's size was not sent")
-            name = q.get("name", "")
-            try:
-                attach.check(name, length)  # before reading: a 2 GB body is refused without taking it in
-            except attach.Refused as exc:
-                self.close_connection = True
-                return say(exc.code, str(exc))
-            body = self.rfile.read(length)
-            if len(body) != length:
-                return say(400, "the upload stopped part way; try again")
-            f = attach.add(self.artifact_dir, q.get("for", ""), name, body)
-            self._attach_sweep()
-            return ok({"file": f})
-        except attach.Refused as exc:
-            return say(exc.code, str(exc))
-        except ValueError as exc:
-            return say(400, str(exc))
-        except OSError:
-            return say(500, "not saved on the server; try again")
 
     def _post_finding_reopen(self, comment_id):
         from .categories import reopen_finding
