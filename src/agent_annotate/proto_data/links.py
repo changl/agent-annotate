@@ -1,4 +1,4 @@
-"""Pages & links tab data: this project's pages, archived snapshots, repos and folders, and the People list.
+"""Pages & links tab data: this project's pages, archived snapshots, repos and folders.
 
 Read-only. Each page shows only its own project's material: its project folder (<project>/reviews/<page>; a copy's is
 its source page's, meta proto_source), the pages and links its own project.json names, and its project's other pages
@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import project
-from .history import _comments, _plain, _stamp
+from .history import _plain, _stamp
 from .reference import (
     _kept_src,
     copy_library,
@@ -225,15 +225,6 @@ def _build(page_dir: Path) -> dict:
             archived.append({"id": m.parent.name, "v": hist[-1]["version"], "t": _plain(pm.get("title") or m.parent.name, 90),
                              "when": str(hist[-1].get("ts") or "")[:10], "size": size_of(pm.get("archive"))})
 
-    people = {}
-    for c in _comments(page_dir):
-        author = str(c.get("author") or "")
-        if author.startswith("agent") or not c.get("author_name"):
-            continue
-        name = _plain(c["author_name"], 60)
-        p = people.setdefault(name, {"name": name, "email": author, "role": "owner", "seen": ""})
-        p["seen"] = max(p["seen"], str(c.get("created_at") or "")[:10])
-
     proj = _json(page_dir / "project.json")
     root, source = _scope(meta, page_dir)
     archived += _earlier(root, proj.get("modules"))
@@ -262,7 +253,7 @@ def _build(page_dir: Path) -> dict:
     return {"name": _plain(meta.get("name") or "This page", 80), "current": meta.get("current") or "",
             "current_t": str((hist[-1] if hist else {}).get("ts") or "")[:16].replace("T", " "),
             "versions": len(hist), "size": size_of(next((h for h in hist if h.get("version") == meta.get("current")), None)), "pages": _pages(root, source, page_dir, {f for _, _, f in project.linked(page_dir)[1]}),
-            "archived": archived, "folders": folders, "links": links, "people": list(people.values()),
+            "archived": archived, "folders": folders, "links": links,
             # kept documents: the pages project.json links to and its load tests; the folder index: its documents folder
             "kept": kd, "docs": documents(page_dir, text=False), "notes": _kept_notes(page_dir, was)}
 

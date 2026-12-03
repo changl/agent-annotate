@@ -131,7 +131,7 @@ a.btn{color:inherit;font-weight:400}
 @media (max-width:900px){#p-stall{padding:0 12px}}
 .p-qlist{list-style:none;margin:0;padding:0}.p-qlist li{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
 
-/* sheets: keyboard shortcuts, People */
+/* sheets: keyboard shortcuts */
 .sheet{position:fixed;inset:0;z-index:30;background:color-mix(in oklab,#000 40%,transparent);display:flex;justify-content:center;align-items:flex-start;padding:60px 16px}
 .sheet .box{background:var(--color-base-100);border-radius:var(--radius-box);width:min(640px,100%);max-height:calc(100vh - 90px);overflow:auto;padding:16px 20px}
 .ph{display:flex;align-items:center;gap:8px;font-size:var(--fs-xl);margin:0 0 8px}
@@ -314,3 +314,5 @@ a.mi{text-decoration:none}
 .bpill:focus-visible{outline:2px solid var(--color-primary);outline-offset:1px}
 /* P8a: an archived page (head.json read_only) takes no answers: a card in the document or Cards only shows no actions */
 body.p-ro .qcard .eacts{display:none}
+/* P8b: nor notes: every tab's note composer (new, edit, reply) and a finding's Reopen hide by this one check; the server refuses the write (410) */
+body.p-ro :is(.rf-box,.l-nbox,.h-nbox,.nkedit,.nkreply,.qnote:has(> textarea),[data-freopen],textarea[data-reopen]){display:none}

@@ -216,7 +216,7 @@ def test_fourth_check_frame_fixes_stay():
     assert "text: `${n} waiting`, tone: n ? 'red' : 'green'" in q and " later`, title" not in q
     # frame 6: the People sheet's Owner row
     assert "roleseg" not in js + css and ".prow" not in css  # P6: gone with the People sheet, which reached nothing
-    # running 3: a role button inside the Add form never submits it
-    assert '<button type="button" ${attr}=' in links
+    # running 3: the People page's role buttons went with it (P8b: classic has no route to change who can open a page)
+    assert 'data-newrole' not in links and 'function people(' not in links
     # questions 04: a task link opens Running's full panel beside Questions, not an inline preview
     assert "P.taskPanel(host, ctx, id" in q and "qpeek" not in q and "P.taskPanel = async" in run and "tabNow === 'side' ? panel()" in run

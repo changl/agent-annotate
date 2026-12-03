@@ -113,4 +113,5 @@ def test_json_on_a_flagged_page_is_unmasked(serve, ui, path, monkeypatch):
     assert status == 200, body
     json.loads(body)
     seen = {k: body.count(k) for k in (REAL, "member@example.com", "review=redacted")}  # counted: a big body's diff takes minutes
-    assert seen[REAL] and not seen["member@example.com"] and not seen["review=redacted"], seen
+    # links.json names no person since P8b (no People page); it must still mask nothing
+    assert (seen[REAL] or path.endswith("links.json")) and not seen["member@example.com"] and not seen["review=redacted"], seen
