@@ -978,10 +978,12 @@ NOTE_ANCHORS = ("ref:", "doc:", "chk:")
 
 def notes(page_dir: Path) -> list:
     """The notes written in Reference (anchors ref:, doc:, chk:), oldest first, so each shows at its line."""
-    from ..store import read_comments
+    from ..cold import merged
+    from .links import _json
     from .published import KEY, merge
-    # the whole store (closed notes may have gone cold), with the published pages' own notes, 2.32.8's included
-    out, store = [], merge(page_dir, read_comments(page_dir))
+    # the whole store (closed notes may have gone cold; read only, so the worker's one cached parse of it, as History's),
+    # with the published pages' own notes, 2.32.8's included
+    out, store = [], merge(page_dir, merged(page_dir, _json(Path(page_dir) / "comments.json")))
     cur = (store.get(KEY) or {}).get("cur") or {}  # each release note's publication's current version
     pub = (store.get(KEY) or {}).get("pub") or {}  # read-only overlay (P1): commented on its own page, never here
     # Close (today's archive) moves a note into "archived": it stays at its line, closed, with Re-open (r12 fix17)
