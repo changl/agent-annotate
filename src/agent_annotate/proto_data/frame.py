@@ -1,8 +1,8 @@
 """The prototype frame's data: this page's waiting count and every project's read-only home counts.
 
-Projects are the review folders under ANNOTATE_PROTO_PROJECTS_ROOT (default ~/projects/*/reviews/*), read only.
-Prototype pages beside this one (the FastLane Drive copy, and read-only copies of other projects' pages made by
-copy_other.py as reviews/proto-<project>) stand in for their project's row, and serve_other() serves them.
+Projects are the registered pages in use (project.pages: main's page registry), read only, named from their own records.
+Prototype pages beside this one (read-only copies of other projects' pages made by copy_other.py as reviews/proto-<project>)
+stand in for the page they were copied from, and serve_other() serves them.
 """
 from __future__ import annotations
 
@@ -17,52 +17,21 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
+from . import project
 from .questions import waiting as waiting_count  # one count everywhere: the Questions tab's waiting
-from .running import proj_of  # one project tag everywhere: the one Running's workers carry
 
 DAYS = 14
 TTL = 60  # seconds; Home reads ~40 pages, so one read a minute at most
-NAMES = {"fastlane-drive": "FastLane Drive", "agent-annotate": "Agent Annotate", "claude-config": "Claude config",
-         "multimac-orch": "Multi-Mac orchestration", "windmill": "Windmill plans", "rebex": "Rebex", "leadory": "Leadory",
-         "artifacts": "Artifacts"}
+ALL = "registry"  # the cache key of every registered page's row
 _cache: dict = {}
 
 
-def _root() -> Path:
-    return Path(os.environ.get("ANNOTATE_PROTO_PROJECTS_ROOT") or Path.home() / "projects")
-
-
-def _registry() -> Path:
-    return Path(os.environ.get("ANNOTATE_PROTO_REGISTRY") or Path.home() / ".claude/annotate-state/state")
-
-
-_url_cache: dict = {}  # registry dir -> (when read, the addresses)
-
-
 def _urls() -> dict[str, str]:
-    """Each live page's address by its folder, read only from the live registry; never a key (fragment and query cut).
-    Read at most once a minute: a page's address hardly ever moves (r12 fix12 perf)."""
-    key, hit = str(_registry()), _url_cache.get(str(_registry()))
-    if not hit or time.time() - hit[0] >= TTL:
-        hit = _url_cache[key] = (time.time(), _urls_read())
-    return hit[1]
+    """Each registered page's address by its folder; never a key (fragment and query cut)."""
+    return {str(p["dir"]): p["url"] for p in project.pages() if p["url"].startswith("https://")}
 
 
-def _urls_read() -> dict[str, str]:
-    out = {}
-    for f in _registry().glob("*.json"):
-        try:
-            slugs = json.loads(f.read_text(encoding="utf-8")).get("slugs") or {}
-        except (OSError, ValueError, AttributeError):
-            continue
-        for r in slugs.values() if isinstance(slugs, dict) else ():
-            url = isinstance(r, dict) and (r.get("public_url") or r.get("url"))
-            if isinstance(url, str) and url.startswith("https://") and r.get("slug_dir"):
-                out[str(r["slug_dir"])] = url.split("#")[0].split("?")[0]
-    return out
-
-
-_metas: dict = {}  # meta file -> (its stamp, the fields read here): FastLane Drive's meta is 3.5 MB, read on every frame read
+_metas: dict = {}  # meta file -> (its stamp, the fields read here): the biggest page's meta is 3.5 MB, read on every frame read
 KEEP = ("ui", "proto_copy_of", "proto_source", "name", "current", "owner")
 
 
@@ -86,7 +55,7 @@ def _meta(d: Path) -> dict:
 
 
 def _copies(page_dir: Path) -> list[dict]:
-    """The prototype pages beside this one: the writable FastLane Drive copy (href "") and read-only copies (proto/p/<key>/)."""
+    """The prototype pages beside this one: a writable copy (href "") and read-only copies (proto/p/<key>/)."""
     out = []
     for d in sorted(page_dir.parent.iterdir()):
         m = _meta(d)
@@ -95,12 +64,8 @@ def _copies(page_dir: Path) -> list[dict]:
         of = m.get("proto_copy_of")
         if of and d.name != f"proto-{of}":
             continue  # serve_other finds a copy by this name only
-        try:
-            board = json.loads((d / "project.json").read_text(encoding="utf-8")).get("board") or {}
-        except (OSError, ValueError, AttributeError):
-            board = {}
-        out.append({"dir": d, "of": of, "name": m.get("name") or d.name, "this": d.resolve() == page_dir.resolve(), "src": m.get("proto_source"),
-                    "code": proj_of(of or board.get("project") or m.get("name") or ""), "href": f"proto/p/{of}/" if of else ""})
+        out.append({"dir": d, "of": of, "name": project.name(d), "this": d.resolve() == page_dir.resolve(), "src": m.get("proto_source"),
+                    "code": project.code(d), "href": f"proto/p/{of}/" if of else ""})
     return out
 
 
@@ -192,29 +157,11 @@ def _owner(d: Path) -> dict | None:
     return {"agent": o.get("owner_agent") or t.get("agent") or "", "at": o.get("claimed_at") or "", "alive": _alive(t.get("pid"))}
 
 
-def _newest(a: dict | None, b: dict | None) -> dict | None:
-    return b if a is None or (b is not None and (b.get("at") or "") > (a.get("at") or "")) else a
-
-
 def _projects(now: float) -> list[dict]:
-    out: dict[str, dict] = {}
-    urls, newest = _urls(), {}
-    for d in sorted(_root().glob("*/reviews/*")):
-        if not (d / "current.meta.json").is_file():
-            continue
-        key = d.parent.parent.name
-        p = out.setdefault(key, {"key": key, "name": NAMES.get(key, key.replace("-", " ").capitalize()), "code": proj_of(key),
-                                 "pages": 0, "waiting": 0, "vday": [0] * DAYS, "aday": [0] * DAYS, "last": 0.0, "owner": None, "url": None})
-        one = _page(d, now)
-        if str(d) in urls and one["last"] >= newest.get(key, -1.0):  # its newest page with an address: where its tabs link
-            p["url"], newest[key] = urls[str(d)], one["last"]
-        p["owner"] = _newest(p["owner"], one["owner"])
-        p["pages"] += 1
-        p["waiting"] += one["waiting"]
-        p["vday"] = [a + b for a, b in zip(p["vday"], one["vday"])]
-        p["aday"] = [a + b for a, b in zip(p["aday"], one["aday"])]
-        p["last"] = max(p["last"], one["last"])
-    return list(out.values())
+    """One row per registered page in use (F3: every registered project page, with its waiting count)."""
+    return [{**_page(p["dir"], now), "key": p["key"], "code": p["key"], "name": project.name(p["dir"], p["slug"]), "pages": 1,
+             "url": p["url"] if p["url"].startswith("https://") else None}
+            for p in project.pages() if (p["dir"] / "current.meta.json").is_file()]
 
 
 _busy: set = set()
@@ -240,7 +187,7 @@ def prime(page_dir: Path) -> None:
     """At the server's start: the last read of every project's pages, kept on disk, answers the first frame read at once, and a
     new read starts behind it. The scan of ~40 live pages took 12 s on a loaded host, and every tab's first open waited on it (r13 speed)."""
     from .published import guard
-    root = str(_root())
+    root = ALL
     try:
         f = _keep[root] = guard(Path(page_dir).parent.parent / "built" / f"frame-{hashlib.blake2b(root.encode(), digest_size=5).hexdigest()}.json")
     except PermissionError:
@@ -278,28 +225,23 @@ def build(page_dir: Path) -> dict:
     now = time.time()
     page_dir = Path(page_dir)
     meta = _meta(page_dir)
-    try:
-        board = json.loads((page_dir / "project.json").read_text(encoding="utf-8")).get("board") or {}
-    except (OSError, ValueError):
-        board = {}
     this = _page(page_dir, now)
-    # code: the project tag Running's workers carry (running.proj_of), so Home and the top bar can match them
-    this.update(key="this", name=meta.get("name") or page_dir.name, pages=1, this=True,
-                code=proj_of(meta.get("proto_copy_of") or board.get("project") or meta.get("name") or ""), href="",
+    # code: the registered page's key Running's workers carry (project.owner), so Home and the top bar can match them
+    this.update(key="this", name=project.name(page_dir), pages=1, this=True, code=project.code(page_dir), href="",
                 src=meta.get("proto_source"))
-    hit = _cache.get(str(_root()))
+    hit = _cache.get(ALL)
     if not hit:
-        hit = _scan(str(_root()))
+        hit = _scan(ALL)
     elif now - hit[0] > TTL:  # the ~40 other pages are read again behind this answer: it took seconds on a busy host (r12 fix12 perf)
-        _behind(str(_root()))
+        _behind(ALL)
     real = [dict(p) for p in hit[1]]
-    # one row a project: a prototype page stands in for its project's own row (#2, #11)
+    # one row a page: a prototype copy stands in for the page it was copied from (#2, #11)
     rows = [this]
     for c in _copies(page_dir):
         if c["this"]:
             continue
         row = _page(c["dir"], now)
-        row.update(key=c["of"] or "fld-proto", name=c["name"], pages=1, code=c["code"], href=c["href"], src=c["src"])
+        row.update(key=c["of"] or c["dir"].name, name=c["name"], pages=1, code=c["code"], href=c["href"], src=c["src"])
         rows.append(row)
     urls = _urls()
     for row in rows:

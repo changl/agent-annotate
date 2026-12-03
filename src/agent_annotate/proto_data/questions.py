@@ -1,6 +1,6 @@
 """Questions tab data: this version's questions, your notes on it, earlier answers and the tasks they name.
 
-Reads the page dir only, plus the FastLane Drive bead board read-only. Saving goes through today's API.
+Reads the page dir only, plus its own bead board (project.board) read-only. Saving goes through today's API.
 """
 
 from __future__ import annotations
@@ -16,9 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import store
-from . import bead_links, scrub
+from . import bead_links, project, scrub
 
-BEAD = re.compile(r"\bFLD-[a-z0-9]+(?:\.\d+)*\b")
 # the seven kinds of ask Needs you draws (questions.js ASK); an ```ask fence sets one with a `kind:` line before its options,
 # which today's fence reader keeps as a line of the context: this reader takes it out (r16 fix)
 KINDS = ("look", "action", "agent_rule", "product", "fact", "pick_look", "plan")
@@ -32,11 +31,9 @@ def ask_kind(dr: dict) -> tuple[str | None, str]:
         return dr["kind"], ctx
     m = _KIND.search(ctx)
     return (m.group(1).lower(), " ".join((ctx[:m.start()] + ctx[m.end():]).split())) if m else (None, ctx)
-# shortcut: the board path is fixed to FastLane Drive's checkout; take it from the project record when other pages use this UI
-BOARD = os.environ.get("ANNOTATE_PROTO_BOARD", "/Users/changlee/projects/FastLane Drive/fld-main")
 STATE = {"closed": "done", "in_progress": "progress", "blocked": "blocked", "deferred": "none", "open": "waiting"}
-_board: dict = {"at": 0.0, "asked": set(), "beads": {}, "busy": False}
-_board_lock = threading.Lock()  # guards _board
+_boards: dict = {}  # board folder -> {"at", "asked", "beads", "busy", "n"}: the page's own board (project.board), never another's
+_board_lock = threading.Lock()  # guards _boards
 _read_lock = threading.Lock()  # one board read at a time
 SNAP = "proto-qbeads.json"  # the last board read, so a restarted server answers at once too
 
@@ -110,10 +107,10 @@ def note_thread(c: dict) -> dict:
                         for r in c.get("replies") or [] if isinstance(r, dict)]}
 
 
-def _read(ids: set[str]) -> dict | None:
+def _read(where: Path, ids: set[str]) -> dict | None:
     """One `bd show` of the named tasks, read only. It takes 2-10 s, so no request waits on it after the first (r12 fix10 slowread)."""
     try:
-        out = subprocess.run(["bd", "-C", BOARD, "--readonly", "show", *sorted(ids), "--json"],
+        out = subprocess.run(["bd", "-C", str(where), "--readonly", "show", *sorted(ids), "--json"],
                              capture_output=True, text=True, timeout=20)
         rows = json.loads(out.stdout or "[]")
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -123,15 +120,15 @@ def _read(ids: set[str]) -> dict | None:
             for r in rows if isinstance(rows, list) and isinstance(r, dict) and r.get("id")}
 
 
-def _store(page_dir: Path, ids: set[str], got: dict | None) -> None:
+def _store(page_dir: Path, b: dict, ids: set[str], got: dict | None) -> None:
     with _board_lock:
         if got is not None:
-            if any(_board["beads"].get(k) != v for k, v in got.items()):
-                _board["n"] = _board.get("n", 0) + 1  # the tasks changed: stamp() reads this
-            _board["beads"] = {**_board["beads"], **got}
-        _board["asked"] = _board["asked"] | ids
-        _board["at"] = time.time()
-        snap = json.dumps({"asked": sorted(_board["asked"]), "beads": _board["beads"]}, ensure_ascii=False)
+            if any(b["beads"].get(k) != v for k, v in got.items()):
+                b["n"] = b.get("n", 0) + 1  # the tasks changed: stamp() reads this
+            b["beads"] = {**b["beads"], **got}
+        b["asked"] = b["asked"] | ids
+        b["at"] = time.time()
+        snap = json.dumps({"asked": sorted(b["asked"]), "beads": b["beads"]}, ensure_ascii=False)
     try:
         tmp = page_dir / (SNAP + ".tmp")
         tmp.write_text(snap)
@@ -140,41 +137,49 @@ def _store(page_dir: Path, ids: set[str], got: dict | None) -> None:
         pass
 
 
-def _refresh(page_dir: Path, ids: set[str]) -> None:
+def _refresh(page_dir: Path, where: Path, b: dict, ids: set[str]) -> None:
     try:
         with _read_lock:
-            _store(page_dir, ids, _read(ids))
+            _store(page_dir, b, ids, _read(where, ids))
     finally:
         with _board_lock:
-            _board["busy"] = False
+            b["busy"] = False
+
+
+def _state(page_dir: Path) -> tuple:
+    """(the page's board folder, its read state); (None, {}) when the page has no board."""
+    where = project.board(page_dir)
+    with _board_lock:
+        return where, _boards.setdefault(str(where), {"at": 0.0, "asked": set(), "beads": {}, "busy": False}) if where else {}
 
 
 def _beads(ids: set[str], page_dir: Path) -> dict:
     """The named tasks, read only. The last read answers at once; past a minute a new one runs in the background and
     the next read shows it (as Running does). Only tasks no read has asked about yet wait for the board."""
-    if not ids or not Path(BOARD).is_dir():
+    where, b = _state(page_dir)
+    if not ids or not where or not where.is_dir():
         return {}
-    if not _board["asked"]:  # a restarted server starts from the last read it saved
+    if not b["asked"]:  # a restarted server starts from the last read it saved
         try:
             snap, at = json.loads((page_dir / SNAP).read_text()), (page_dir / SNAP).stat().st_mtime
             with _board_lock:
-                if not _board["asked"]:
-                    _board.update(asked=set(snap["asked"]), beads=dict(snap["beads"]), at=at)
+                if not b["asked"]:
+                    b.update(asked=set(snap["asked"]), beads=dict(snap["beads"]), at=at)
         except (OSError, ValueError, KeyError, TypeError):
             pass
     with _board_lock:
-        missing = ids - _board["asked"]
-        start = not missing and not _board["busy"] and time.time() - _board["at"] > 60
+        missing = ids - b["asked"]
+        start = not missing and not b["busy"] and time.time() - b["at"] > 60
         if start:
-            _board["busy"] = True
+            b["busy"] = True
     if missing:  # the first read, or a version naming new tasks
         with _read_lock:
-            if ids - _board["asked"]:
-                _store(page_dir, missing, _read(missing))
+            if ids - b["asked"]:
+                _store(page_dir, b, missing, _read(where, missing))
     elif start:
-        threading.Thread(target=_refresh, args=(page_dir, ids), daemon=True).start()
+        threading.Thread(target=_refresh, args=(page_dir, where, b, ids), daemon=True).start()
     with _board_lock:
-        return {i: _board["beads"][i] for i in ids if i in _board["beads"]}
+        return {i: b["beads"][i] for i in ids if i in b["beads"]}
 
 
 def _decision(d):
@@ -184,7 +189,7 @@ def _decision(d):
     return {**{k: d.get(k) for k in ("verdict", "text", "option_id", "ts", "round_pending", "via")}, "mine": _mine(d.get("by"))}
 
 
-_all_cache: dict = {}  # page dir -> (comments.json's stamp, its cards): FastLane Drive's is 17 MB, 0.6 s to parse each read
+_all_cache: dict = {}  # page dir -> (comments.json's stamp, its cards): the biggest page's is 17 MB, 0.6 s to parse each read
 
 
 def _all(page_dir: Path) -> list:
@@ -267,11 +272,11 @@ def _since(page_dir: Path, meta: dict, v) -> dict:
     return out
 
 
-def _table_beads(html: str) -> dict:
-    """The page's tracking tables: a row linking question N and naming FLD ids gives N its task."""
+def _table_beads(html: str, rx) -> dict:
+    """The page's tracking tables: a row linking question N and naming its board's ids gives N its task."""
     out: dict = {}
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
-        ns, ids = re.findall(r'href="#d:q(\d+)"', row), BEAD.findall(row)
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S) if rx else []:
+        ns, ids = re.findall(r'href="#d:q(\d+)"', row), rx.findall(row)
         for n in ns if ids else []:
             out.setdefault(int(n), ids[0])
     return out
@@ -293,7 +298,7 @@ def stamp(page_dir: Path) -> tuple:
             out.append((st.st_mtime_ns, st.st_size))
         except OSError:
             out.append(None)
-    return (*out, _board.get("n", 0))
+    return (*out, _state(page_dir)[1].get("n", 0))
 
 
 def build(page_dir: Path) -> dict:
@@ -312,9 +317,9 @@ def build(page_dir: Path) -> dict:
         for key in {"p:" + dr.get("prompt", ""), "o:" + str(c.get("origin_item_id") or "")} - {"o:"}:
             past.setdefault(key, []).append(row)
     page = _page_text(page_dir, v)
-    tbeads = _table_beads(page)
     bd = bead_links.board(page_dir)
-    rx = bead_links.pattern(bd["prefix"]) if bd else None
+    rx = bead_links.pattern(bd["prefix"]) if bd else None  # no board: no ids, no pills, no board read
+    tbeads = _table_beads(page, rx)
     qs, notes, ids = [], [], set()
     for c in allc:
         if c.get("version") != v or c.get("parent_id"):
@@ -332,7 +337,7 @@ def build(page_dir: Path) -> dict:
             continue  # withdrawn by the agent
         d, f = _decision(c.get("decision")), _flags(c)
         text = json.dumps(dr, ensure_ascii=False)
-        named = BEAD.findall(text)
+        named = rx.findall(text) if rx else []
         ids.update(named)
         # dec: the decision route's own thread line, written at one of the card's decisions (same ts and author) in that
         # route's form; a reply he typed is never told by its opening characters (r12 audit37 frame 2)
@@ -383,7 +388,7 @@ def build(page_dir: Path) -> dict:
         })
     qs.sort(key=lambda q: q["n"] or 0)
     closed = sum(1 for c in allc if c.get("decision_request") and c.get("status") == "archived")
-    _named[str(page_dir)] = ids = ids | set(BEAD.findall(page))
+    _named[str(page_dir)] = ids = ids | set(rx.findall(page) if rx else ())
     beads = _beads(ids, page_dir)
     for q in qs:  # a task the board says is blocked waits on this answer too
         q["blocking"] = q["blocking"] or (beads.get(q["bead"]) or {}).get("state") == "blocked"
@@ -438,10 +443,8 @@ def _page_text(page_dir: Path, v) -> str:
 # Pictures the agent named in a table cell: today's page leaves `![](../x.png)` as text and never copies the file.
 LOOSE = re.compile(r"!\[[^\]]*\]\(((?:\.\./)+[^)\s]+\.(?:png|jpe?g|gif|webp))\)", re.I)
 CARRIED = "assets/carried"
-# shortcut: FastLane Drive's run folders only; take the agent's source folder from the page when other projects use this UI
-PICTURE_ROOTS = [r for r in os.environ.get("ANNOTATE_PROTO_PICTURE_ROOTS", os.pathsep.join([
-    "/Users/changlee/projects/FastLane Drive/planning/operations/orchestration",
-    "/Volumes/fattie/projects/FastLane Drive/planning/operations/orchestration"])).split(os.pathsep) if r]
+# the folders whose run subfolders hold those pictures: copy.sh names them (ANNOTATE_PROTO_PICTURE_ROOTS); none by default
+PICTURE_ROOTS = [r for r in os.environ.get("ANNOTATE_PROTO_PICTURE_ROOTS", "").split(os.pathsep) if r]
 
 
 def carried_pictures(page_dir: Path) -> list:

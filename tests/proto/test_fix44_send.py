@@ -19,7 +19,6 @@ def _r(text, ts=T1, sent=None, author="member"):
 
 
 def _page(tmp_path, monkeypatch):
-    monkeypatch.setattr(qd, "BOARD", str(tmp_path / "no-board"))
     page = tmp_path / "page"
     (page / "versions").mkdir(parents=True)
     (page / "versions" / "v2.html").write_text("<div>Doc</div>")

@@ -2,26 +2,20 @@
 
 import json
 
+from p3_fixture import name_pages
+
 from agent_annotate.proto_data import links
 
 
-def test_links(tmp_path, monkeypatch):
-    project, other, registry = tmp_path / "proj", tmp_path / "other", tmp_path / "state"
-    for p in (project / "reviews" / "a", other / "b", registry):
+def test_links(tmp_path, register):
+    project, other = tmp_path / "proj", tmp_path / "other"
+    for p in (project / "reviews" / "a", other / "b"):
         p.mkdir(parents=True)
     (project / "reviews" / "a" / "current.meta.json").write_text(json.dumps({"name": "Page A", "history": [{"version": "v1", "ts": "2026-11-01T00:00:00Z"}]}))
-    (registry / "a.json").write_text(json.dumps({"slugs": {"a": {"slug_dir": str(project / "reviews" / "a"), "url": "https://x/a/"}}}))
-    (registry / "b.json").write_text(json.dumps({"slugs": {"b": {"slug_dir": str(other / "b"), "url": "https://x/b/"}}}))
-    monkeypatch.setattr(links, "PROJECT", project)
-    monkeypatch.setattr(links, "REGISTRY", registry)
-    monkeypatch.setattr(links, "documents", lambda: {"files": [], "groups": {}})
-    monkeypatch.setattr(links, "USAGE_AUDIT", tmp_path / "missing.html")
-    monkeypatch.setattr(links, "LOAD_TEST", tmp_path / "missing")
-    monkeypatch.setattr(links, "MEETING", tmp_path / "missing-meeting")
-    monkeypatch.setattr(links, "ROADMAP", tmp_path / "05-roadmap.md")
-    (tmp_path / "05-roadmap.md").write_text("# Roadmap\n")
+    register(project / "reviews" / "a", url="https://x/a/")
+    register(other / "b", url="https://x/b/")
 
-    page = tmp_path / "copy"
+    page = project / "reviews" / "copy"
     (page / "plans" / "archive-2026-11-02" / "versions").mkdir(parents=True)
     (page / "plans" / "archive-2026-11-02" / "meta.json").write_text(json.dumps({"title": "Snap", "history": [{"version": "v1", "ts": "2026-11-02T00:00:00Z"}]}))
     (page / "plans" / "archive-2026-11-02" / "versions" / "v1.html").write_text("<p>snap</p>")
@@ -36,60 +30,47 @@ def test_links(tmp_path, monkeypatch):
         "doc:planning/04-delivery-scope.md~3": [{"id": "3", "author_name": "Pat", "text": "why", "created_at": "2026-11-02T00:00:00Z", "target": {"quote": "car"}}]}}))
 
     d = links.build(page)
-    assert [p["name"] for p in d["pages"]] == ["Page A", "Delivery roadmap"]  # another project's page never shows
-    assert d["pages"][1]["ref"] == "delivery-roadmap" and "long" in d["pages"][1]["why"]  # opens Reference's roadmap item
-    # the live page's Admin and Linear links come along with their descriptions; its other links do not
+    assert [p["name"] for p in d["pages"]] == ["Page A"]  # another project's page never shows
+    # P3: every https link its project.json names comes along, with its description
     assert [(l["name"], l.get("ic")) for l in d["links"][1:3]] == [("Linear: tasks", "ext"), ("Admin (port 1): the shared server", "ext")]
-    assert d["links"][2]["what"] == "Tailnet only." and len(d["links"]) == 4
+    assert d["links"][2]["what"] == "Tailnet only." and len(d["links"]) == 5
     # a note on a Markdown file's line reloads with its selected words
     assert [(n["a"], n["target"]) for n in d["notes"]] == [("doc:planning/04-delivery-scope.md~3", {"quote": "car"})]
     assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02"}]
     assert d["people"] == [{"name": "Pat", "email": "member@example.com", "role": "owner", "seen": "2026-11-03"}]
-    assert d["links"][0]["url"] == "https://board/p/x" and len(d["folders"]) == 3
-    assert d["links"][-1]["name"] == "Tester server" and not d["links"][-1]["url"]  # no address recorded: a row, no link
+    assert d["links"][0]["url"] == "https://board/p/x" and [f["name"] for f in d["folders"]] == ["reviews/copy"]
+    assert all(l["url"] for l in d["links"])  # no address-less rows named for one project
     assert d["pages"][0]["why"] and d["kept"] == [] and d["docs"]["files"] == []
     assert "gmail" not in json.dumps(d)
 
 
-def test_kept_documents_mask_and_chart(tmp_path, monkeypatch):
-    ua, lt = tmp_path / "ua.html", tmp_path / "lt"
-    lt.mkdir()
-    ua.write_text("<h1>Usage audit</h1><script>x()</script><p>Ask pat@gmail.com about it</p><li>one</li>")
-    m = {f"http_req_duration{{kind:{k}}}": {"med": 900.4, "p(90)": 1500, "p(95)": 2000} for k in ("api", "web")}
-    (lt / "tiny-summary.json").write_text(json.dumps({"metrics": m}))
-    (lt / "report.md").write_text("intro\n- **API p95** 2000 ms, over the gate\n")
-    monkeypatch.setattr(links, "USAGE_AUDIT", ua)
-    monkeypatch.setattr(links, "LOAD_TEST", lt)
-    monkeypatch.setattr(links, "MEETING", tmp_path / "missing-meeting")
-    ua_doc, lt_doc = links.kept()
-    assert ua_doc["blocks"][0] == ["h", "Usage audit"] and ["li", "one"] in ua_doc["blocks"]
-    assert "gmail" not in json.dumps(ua_doc) and "x()" not in json.dumps(ua_doc)
-    assert lt_doc["chart"]["pts"][0] == ["API median", 900] and lt_doc["chart"]["gate"] == 1000
-    assert lt_doc["blocks"] == [["p", "API p95 2000 ms, over the gate"]]
+def test_kept_documents_are_masked(tmp_path, register):
+    ua = tmp_path / "usage-audit"
+    (ua / "versions").mkdir(parents=True)
+    (ua / "versions" / "v1.html").write_text("<h1>Usage audit</h1><script>x()</script><p>Ask pat@gmail.com about it</p><li>one</li>")
+    (ua / "current.meta.json").write_text(json.dumps({"history": [{"version": "v1"}]}))
+    register(ua, url="https://x/ua/")
+    name_pages(tmp_path / "this", kept=[("Usage audit", "https://x/ua/"), ("Unregistered", "https://x/none/")])
+    (doc,) = links.kept(tmp_path / "this")
+    assert doc["id"] == "usage-audit" and doc["blocks"][0] == ["h", "Usage audit"] and ["li", "one"] in doc["blocks"]
+    assert "gmail" not in json.dumps(doc) and "x()" not in json.dumps(doc)
 
 
 def test_each_page_says_why_it_is_its_own():
     from pathlib import Path
-    assert "meeting" in links._why("FLD admin team meeting, Nov 11", Path("/x/admin-meeting"))
-    assert "taken from" in links._why("FLD-B02", links.FLD_SOURCE)
+    assert "meeting" in links._why("Admin team meeting, Nov 11", Path("/x/admin-meeting"), None)
     assert "taken from" in links._why("Rebex", Path("/x/rebex"), Path("/x/rebex"))
-    assert "long" in links._why("Delivery roadmap", Path("/x/roadmap"))
+    assert "long" in links._why("Delivery roadmap", Path("/x/roadmap"), None)
 
 
-def test_a_copy_shows_only_its_own_project(tmp_path, monkeypatch):
+def test_a_copy_shows_only_its_own_project(tmp_path, register):
     """Audit 3 finding 1: Rebex's and Agent Annotate's copies listed FastLane Drive's pages, folders and documents."""
-    fld, rbx, registry = tmp_path / "fld", tmp_path / "rebex", tmp_path / "state"
-    for p in (fld / "reviews" / "live", rbx / "reviews" / "rebex", rbx / "reviews" / "old", rbx / "repo" / ".git", rbx / "assets", registry):
+    fld, rbx = tmp_path / "fld", tmp_path / "rebex"
+    for p in (fld / "reviews" / "live", rbx / "reviews" / "rebex", rbx / "reviews" / "old", rbx / "repo" / ".git", rbx / "assets"):
         p.mkdir(parents=True)
     (rbx / "reviews" / "rebex" / "current.meta.json").write_text(json.dumps({"name": "Rebex decisions", "history": [{"version": "v1"}]}))
-    (registry / "r.json").write_text(json.dumps({"slugs": {
-        "live": {"slug_dir": str(fld / "reviews" / "live"), "url": "https://x/live/"},
-        "rebex": {"slug_dir": str(rbx / "reviews" / "rebex"), "url": "https://x/rebex/"}}}))
-    monkeypatch.setattr(links, "PROJECT", fld)
-    monkeypatch.setattr(links, "REGISTRY", registry)
-    boom = lambda *a: (_ for _ in ()).throw(AssertionError("FastLane Drive's files read for a copy"))
-    monkeypatch.setattr(links, "kept", boom)
-    monkeypatch.setattr(links, "documents", boom)
+    register(fld / "reviews" / "live", url="https://x/live/")
+    register(rbx / "reviews" / "rebex", url="https://x/rebex/")
     page = tmp_path / "proto-rebex"
     page.mkdir()
     (page / "current.meta.json").write_text(json.dumps({"name": "Rebex", "proto_copy_of": "rebex", "proto_source": str(rbx / "reviews" / "rebex")}))
@@ -112,12 +93,11 @@ def test_a_copy_shows_only_its_own_project(tmp_path, monkeypatch):
     assert d["pages"] == [] and d["folders"] == [] and d["links"] == []
 
 
-def test_a_copy_lists_its_copy_library(tmp_path, monkeypatch):
+def test_a_copy_lists_its_copy_library(tmp_path):
     """Audit4 finding 6: Rebex's Copy library is one of its pages, with a link; the row opens App text in Reference."""
-    rbx, registry, page = tmp_path / "rebex", tmp_path / "state", tmp_path / "proto-rebex"
-    for p in (rbx / "reviews" / "rebex", registry, page):
+    rbx, page = tmp_path / "rebex", tmp_path / "proto-rebex"
+    for p in (rbx / "reviews" / "rebex", page):
         p.mkdir(parents=True)
-    monkeypatch.setattr(links, "REGISTRY", registry)
     (page / "current.meta.json").write_text(json.dumps({"name": "Rebex", "proto_copy_of": "rebex", "proto_source": str(rbx / "reviews" / "rebex")}))
     (page / "copy.json").write_text(json.dumps({"blocks": [{"id": "a", "title": "Hero", "status": "needs_you", "current": "r1",
                                                             "revisions": [{"id": "r1", "delta": {"ops": [{"insert": "Hi"}]}}]}]}))

@@ -444,18 +444,15 @@
   const WORDER = ['failed', 'stuck', 'working', 'later', 'done', 'stopped'];
   const MODEL = {'claude-opus-5-5': 'Opus 5.5', 'claude-opus-5': 'Opus 5', 'claude-fable-5-2': 'Fable 5.2', 'gpt-6.1-sol': 'GPT-6.1 Sol', 'gpt-6.2-sol': 'GPT-6.2 Sol'};
   const dur = m => m < 60 ? `${Math.round(m)} min` : m < 48 * 60 ? `${Math.round(m / 6) / 10} h` : `${Math.round(m / 1440)} days`;
-  const thisCode = () => ((projs().find(x => x.this) || {}).code) || 'fld';
+  const thisCode = () => (projs().find(x => x.this) || {}).code;
   // running.json keeps workers by Mac, every project's; null until it is read
   function workersOf(code) {
     const w = S.run && S.run.workers;
     const all = Array.isArray(w) ? w : w && typeof w === 'object' ? Object.entries(w).flatMap(([mac, v]) => ((v && v.workers) || []).map(x => ({...x, mac}))) : null;
     return all && all.filter(x => x.proj === code).map(x => ({...x, s: x.s || x.state || 'working'}));
   }
-  // Running reads every enabled schedule in the Windmill workspace; each belongs to a project by its folder (#9).
-  // shortcut: folders by path, until a schedule carries its project; no folder is Rebex's
-  const JOBP = [[/^f\/(fld_ops|sweep|uat|usage|ops)\//, 'fld'], [/^f\/test\//, 'annotate'], [/^u\/[^/]+\/mac_daily_update$/, 'multimac'], [/^u\/[^/]+\/windmill_/, 'windmill']];
-  const jobProj = p => (JOBP.find(([re]) => re.test(p || '')) || [])[1] || 'other';
-  const jobsOf = code => S.run && Array.isArray(S.run.jobs) && code && code !== 'other' ? S.run.jobs.filter(j => jobProj(j.path) === code) : null;
+  // Running reads every enabled schedule in the Windmill workspace; each carries the page it belongs to (proj, from projects.toml) (#9)
+  const jobsOf = code => S.run && Array.isArray(S.run.jobs) && code && code !== 'other' ? S.run.jobs.filter(j => j.proj === code) : null;
   const countBy = ws => ws.reduce((c, w) => (c[w.s] = (c[w.s] || 0) + 1, c), {});
   const curCode = () => S.other ? S.other.code : thisCode();
   const runHash = anchor => S.other ? `project/${S.other.key}/running` : 'running' + (anchor ? '/' + anchor : '');
@@ -497,7 +494,7 @@
   const waitTasks = () => { const b = board(); return b && Array.isArray(b.waiting) ? [...b.waiting].sort((a, c) => (c[2] ? 1 : 0) - (a[2] ? 1 : 0)) : []; };
   function beadsCtl(phone) {
     const b = board(), ready = readyHere(), wy = waitTasks(), wyN = wy.length;
-    if (S.other || (!b && !S.boardUrl && !prefs.get('hadBoard', false))) return '';
+    if (S.other || (b && b.none) || (!b && !S.boardUrl && !prefs.get('hadBoard', false))) return '';  // no board (P3): no Beads
     // an unread board has no counts: never "Nothing ready" or "0 tasks", as Tasks (r12 fix14 frame)
     // before its first read the board is unknown, not empty: Questions' read may hold it back (r12 audit13 frame 2)
     const unread = !!(S.runErr || (b && b.error)), unknown = !b && !unread;

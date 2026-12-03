@@ -3,9 +3,11 @@
 Sources, each read at most once a minute (the whole result is cached; a stale copy is served while a fresh one is built):
 - workers: this Mac's Orca record (orchestration.db, read only) and `orca orchestration worker-list --environment` for the other Macs;
 - scheduled jobs and runs: `wmill schedule list` and `wmill job list` with the stored login (no token is read or passed here);
-- tasks: this page's own project's board (found by `bd where` from its checkout) through `bd --readonly`; none when it has no board;
-- pull requests: `gh search prs`, read only;
-- daily usage: the page's own project's usage reports (only FastLane Drive keeps any); Analytics: the page's own record and the other review pages' records;
+- tasks: this page's own board (project.json's, found as main finds it) through `bd --readonly`; none when it has no board;
+- pull requests: `gh search prs` on the repositories its registered workspace lists, read only;
+- daily usage: the folder its projects.toml table names (usage_reports), if any; Analytics: the page's own record and the other registered pages' records;
+Each worker, past worker and session belongs to the registered page whose workspace holds its folder (project.owner); a scheduled
+job to the page whose projects.toml table lists its Windmill folder (project.job_owner).
 - machine load: the launchd recorder's file (~/.local/share/machine-load/load.tsv) on this Mac, and on the others through `ssh`, read only.
 Nothing here writes outside the page dir; the only write is the snapshot file proto-running.json in it.
 """
@@ -25,26 +27,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import bead_links, project
+
 HOME = Path.home()
-FLD_BOARD = HOME / "projects/FastLane Drive/fld-main"
-# each project's daily usage reports, by project tag; a project not listed keeps none (only FastLane Drive does on this Mac)
-USAGE = {"fld": HOME / "projects/FastLane Drive/planning/operations/usage-reports"}
 ORCA_DB = HOME / "Library/Application Support/Orca/orchestration.db"
 LOAD_TSV = HOME / ".local/share/machine-load/load.tsv"
-PROJECTS = HOME / "projects"
-GH_OWNER = "Fast-Lane-Drive"
-# each project's pull requests, as `gh search prs` arguments: FastLane Drive's apps span its organisation's repositories
-REPOS = {"fld": ["--owner", GH_OWNER], "rebex": ["--repo", "changl/shopify-rebex"], "annotate": ["--repo", "changl/agent-annotate"]}
-# a scheduled job's project by its Windmill folder, as frame.js's JOBP reads it; any other job falls back to its path's words (proj_of)
-JOBP = [(r"^f/(fld_ops|sweep|uat|usage|ops)/", "fld"), (r"^f/test/", "annotate"), (r"^u/[^/]+/mac_daily_update$", "multimac"), (r"^u/[^/]+/windmill_", "windmill")]
 TTL = 60  # seconds a read stays fresh: the page never asks a source more than once a minute
 SNAP = "proto-running.json"
-SNAPV = 3  # a saved snapshot of an older shape (jobs without proj, pull requests or usage not per project) is not served
+SNAPV = 4  # a saved snapshot of an older shape (projects keyed by word tags, not registered pages) is not served
 MACS = [("M1 Max", None), ("M5 Max", "M5Max"), ("M1 Max 16", "M1Max16")]
-# each project's checkout, by project tag; `bd where` run there finds its own board. A project not listed has none.
-CHECKOUTS = {"fld": FLD_BOARD, "rebex": PROJECTS / "rebex/repo", "annotate": PROJECTS / "agent-annotate/codex"}
-NAMES = {"fld": "FastLane Drive", "rebex": "Rebex", "annotate": "Agent Annotate", "leadory": "Leadory", "windmill": "Windmill",
-         "cheer": "Cheer ticketing", "multimac": "Three Macs", "other": "Other"}
 
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]*\w")
 _lock = threading.Lock()
@@ -91,25 +82,9 @@ def safe(fn, default):
         return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"} if default is None else default
 
 
-def proj_of(s):
-    s = (s or "").lower()
-    for k, ws in (("fld", ("fld", "fastlane", "fast-lane")), ("rebex", ("rebex",)), ("annotate", ("annotate", "ui/ux", "uiux")),
-                  ("leadory", ("leadory", "lea-")), ("windmill", ("windmill",)), ("cheer", ("cheer",)), ("multimac", ("multimac", "mmo-"))):
-        if any(w in s for w in ws):
-            return k
-    return "other"
-
-
-def project(page_dir: Path) -> str:
-    """The page's project tag, read as the frame reads it: a copy's source project, else its board's, else its name."""
-    def read(name):
-        try:
-            x = json.loads((Path(page_dir) / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return x if isinstance(x, dict) else {}
-    meta, b = read("current.meta.json"), read("project.json").get("board") or {}
-    return proj_of(meta.get("proto_copy_of") or (b.get("project") if isinstance(b, dict) else "") or meta.get("name") or "")
+def worktree(wid) -> str | None:
+    """The folder of an Orca worktree id ("<repo id>::<path>"), which project.owner maps to its page."""
+    return str(wid).split("::", 1)[1] if wid and "::" in str(wid) else None
 
 
 BD_TRIES = (0, 2, 5)  # seconds before each try of one bd read
@@ -125,21 +100,6 @@ def bd_json(argv, timeout=30):
         except Exception:
             if i == len(BD_TRIES) - 1:
                 raise
-
-
-_where: dict = {}  # project tag -> the board location `bd where` last gave: it never moves while the page runs
-
-
-def board_dir(code: str) -> Path | None:
-    """Where the project's own board lives, from `bd where` in its checkout; None when it has no reachable board."""
-    co = CHECKOUTS.get(code)
-    if not co or not Path(co).is_dir():
-        return None
-    try:
-        _where[code] = Path(bd_json(["bd", "-C", str(co), "where", "--json"], timeout=20)["path"]).parent
-    except Exception:
-        pass
-    return _where.get(code)
 
 
 def mins_since(s, now=None):
@@ -180,19 +140,16 @@ def _record(db, task_id):
     return clean(re.sub(r"\s*\(.*", "", (r[0] if r else "") or ""), 60), ("" if rep in ("Question", "Status") else rep[:140])
 
 
-_BEAD = re.compile(r"\b(?:FLD|RBX|agent-annotate)-[a-z0-9]+(?:\.\d+)*\b")
-
-
-def _bead(db, task_id):
-    """The first task on the board a worker's brief names, or None."""
-    r = db.execute("select coalesce(task_title, '') || ' ' || coalesce(spec, '') from tasks where id = ?", (task_id,)).fetchone()
-    m = _BEAD.search(r[0]) if r else None
+def _bead(db, task_id, rx):
+    """The first task on this page's board (its id pattern rx) a worker's brief names, or None."""
+    r = db.execute("select coalesce(task_title, '') || ' ' || coalesce(spec, '') from tasks where id = ?", (task_id,)).fetchone() if rx else None
+    m = rx.search(r[0]) if r else None
     return m.group(0) if m else None
 
 
-def group_work(out, code="fld", where=None):
+def group_work(out, code, where=None):
     """Workers grouped by the real work: the board epic (else the task) their brief names, read from this page's own board
-    (where) for this project's workers only. Every FLD worker shares one run, so the run's objective said the same thing on every Mac."""
+    (where) for this project's workers only. A project's workers often share one run, so the run's objective said the same thing on every Mac."""
     ws = [w for m in (out.get("workers") or {}).values() if isinstance(m, dict) for w in m.get("workers") or []]
     beads = (out.get("board") or {}).get("beads") or {}
     roots = {w["bead"].split(".")[0] for w in ws if w.get("bead") and w.get("proj") == code}
@@ -208,8 +165,9 @@ def group_work(out, code="fld", where=None):
     return out
 
 
-def workers():
-    """{machine: {ok, why?, workers: [...]}}. The M1 Max record coordinates every Mac's work, so run and report come from it."""
+def workers(rx=None):
+    """{machine: {ok, why?, workers: [...]}}. The M1 Max record coordinates every Mac's work, so run and report come from it.
+    A worker's project is the registered page whose workspace holds its worktree (project.owner)."""
     db = _orca_db()
     res, remote_ids = {}, set()
     for name, env in MACS[1:]:
@@ -235,17 +193,17 @@ def workers():
             if w.get("workerState") == "starting":
                 state = "working"
             out.append({"name": clean(t[0] if t else "") or "a worker", "s": state, "agent": prov.get("id") or "", "model": prov.get("model") or "",
-                        "work": work, "proj": proj_of(ws + " " + (t[0] if t else "") + " " + work), "heard": heard,
-                        "mins": mins_since(t[1]) if t else None, "report": rep, "bead": _bead(db, w.get("taskId"))})
+                        "work": work, "proj": project.owner(worktree(ws)), "heard": heard,
+                        "mins": mins_since(t[1]) if t else None, "report": rep, "bead": _bead(db, w.get("taskId"), rx)})
         res[name] = {"ok": True, "workers": out}
     # this Mac: dispatched workers whose terminal is still open (Orca's terminal list), plus those that failed in the last two hours;
     # the terminal's last output is the last sign of life
     terms = run_json(["orca", "terminal", "list", "--limit", "500", "--json"], timeout=25)["result"]
     terms = {t.get("handle"): t for t in (terms.get("terminals") if isinstance(terms, dict) else terms) or []}
     m1 = []
-    for did, tid, st, hb, at, done, dn, tt, so, th in db.execute(
+    for did, tid, st, hb, at, done, dn, tt, so, th, wt in db.execute(
             """select d.id, d.task_id, d.status, d.last_heartbeat_at, d.dispatched_at, d.completed_at, t.display_name, t.task_title, w.start_options,
-                      coalesce(w.agent_terminal_handle, d.assignee_handle)
+                      coalesce(w.agent_terminal_handle, d.assignee_handle), w.worktree_id
                from dispatch_contexts d join tasks t on t.id = d.task_id left join worker_dispatches w on w.dispatch_id = d.id
                where (d.status = 'dispatched' and d.dispatched_at > datetime('now', '-7 day'))
                   or (d.status in ('failed', 'circuit_broken') and d.completed_at > datetime('now', '-2 hours'))"""):
@@ -258,9 +216,9 @@ def workers():
         state = "failed" if st != "dispatched" else "working" if heard is not None and heard < 30 else "stuck"
         work, rep = _record(db, tid)
         m1.append({"name": clean(dn), "s": state, "agent": la.get("agent") or so.get("agent") or "", "model": la.get("model") or "",
-                   "effort": la.get("effort") or "", "work": work, "proj": proj_of(work + " " + (dn or "")), "heard": heard,
-                   "mins": mins_since(at) if st == "dispatched" else (mins_since(at) or 0) - (mins_since(done) or 0), "report": rep,
-                   "bead": _bead(db, tid)})
+                   "effort": la.get("effort") or "", "work": work, "proj": project.owner(worktree(wt or so.get("resolvedWorktreeId"))),
+                   "heard": heard, "mins": mins_since(at) if st == "dispatched" else (mins_since(at) or 0) - (mins_since(done) or 0),
+                   "report": rep, "bead": _bead(db, tid, rx)})
     res["M1 Max"] = {"ok": True, "workers": m1}
     db.close()
     return res
@@ -333,14 +291,15 @@ def _cut(s, n=2500):
 GROUPS = [("ready", "Ready to start"), ("in_progress", "In progress"), ("waiting", "Waiting on another task"), ("blocked", "Blocked"), ("deferred", "Deferred")]
 
 
-def board(code="fld", where=None):
-    """This project's own board, read only; when it has none, empty sections and a plain line why. Never another project's board."""
-    if where is None and CHECKOUTS.get(code) and Path(CHECKOUTS[code]).is_dir():
-        # its checkout is here but `bd where` did not answer (a busy host): an unread board, never zero tasks (audit11 running 2)
+def board(where=None, name="This project", named=False):
+    """This project's own board (project.board), read only; when it has none, empty sections and a plain line why.
+    Never another project's board. named: its project.json names a board."""
+    if where is None and named:
+        # a board is named but its folder did not answer (a busy host): an unread board, never zero tasks (audit11 running 2)
         raise RuntimeError("the board's location could not be read")
     if where is None:
         return {"tasks": [], "beads": {}, "waiting": [], "closed": None, "groups": [], "ready": 0,
-                "none": f"{NAMES.get(code, 'This project')} has no task board this page can read, so no tasks are listed."}
+                "none": f"{name} has no task board this page can read, so no tasks are listed."}
     bd = ["bd", "-C", str(where), "--readonly"]
     rows = bd_json([*bd, "list", "--status", "open,in_progress,blocked,deferred", "--flat", "--limit", "0", "--json"], timeout=60)
     ready = {b["id"] for b in bd_json([*bd, "ready", "--limit", "0", "--json"], timeout=60)}
@@ -378,11 +337,6 @@ def board(code="fld", where=None):
 
 # ---------------------------------------------------------------- jobs and pull requests
 
-def job_proj(path):
-    """The project a scheduled job belongs to, by its Windmill path, else by the words in its path and name."""
-    return next((c for r, c in JOBP if re.match(r, path or "")), None) or proj_of((path or "").replace("_", " "))
-
-
 def jobs():
     """Every enabled Windmill schedule with its newest 12 runs, failing ones first, each tagged with its project (proj).
     Home counts every project's jobs from this list, so Running shows only the page's own (running.js filters on proj)."""
@@ -399,18 +353,19 @@ def jobs():
     for s, r in zip(sch, rs):
         name = s["path"].rsplit("/", 1)[-1].replace("_schedule", "").replace("_", " ")
         done = [x for x in r if x["ok"] is not None]
-        out.append({"name": name[:1].upper() + name[1:], "path": s["path"], "proj": job_proj(s["path"]), "cron": s.get("schedule"), "tz": s.get("timezone"),
+        out.append({"name": name[:1].upper() + name[1:], "path": s["path"], "proj": project.job_owner(s["path"]), "cron": s.get("schedule"), "tz": s.get("timezone"),
                     "runs": r, "failing": bool(done and done[0]["ok"] is False),
                     "since": next((x["t"] for x in done if x["ok"] is not False), None) if done and done[0]["ok"] is False else None})
     out.sort(key=lambda j: (not j["failing"], j["name"]))
     return out
 
 
-def prs(code="fld"):
-    """This project's own pull requests, read only; none (never another project's) when it has no repository listed."""
-    if code not in REPOS:
+def prs(page_dir: Path):
+    """This project's own pull requests, read only: its registered workspace's GitHub repositories; none when it lists none."""
+    repos = [a for r in project.repos(page_dir) for a in ("--repo", r)]
+    if not repos:
         return []
-    rows = run_json(["gh", "search", "prs", *REPOS[code], "--sort", "updated", "--limit", "15",
+    rows = run_json(["gh", "search", "prs", *repos, "--sort", "updated", "--limit", "15",
                      "--json", "number,title,repository,state,updatedAt,url,isDraft"], timeout=30)
     rows.sort(key=lambda p: (p["state"] != "open", ""))  # open first, then the newest closed and merged
     return [{"id": f"{p['repository']['name']} #{p['number']}", "title": p["title"][:160], "state": p["state"], "upd": p["updatedAt"][:10],
@@ -488,10 +443,11 @@ def page_record(d: Path):
     return q, sorted([w, *v] for w, v in weeks.items())[-12:], comeback, qpv
 
 
-def usage(code="fld"):
-    """This project's own daily usage reports, newest 30; none when it keeps none."""
-    use = []
-    for f in sorted(USAGE[code].glob("2026-*.md")) if code in USAGE else []:
+def usage(page_dir: Path):
+    """This project's own daily usage reports (the folder its projects.toml table names as usage_reports), newest 30;
+    none when it names none."""
+    use, folder = [], project.config(page_dir).get("usage_reports")
+    for f in sorted(Path(folder).expanduser().glob("2026-*.md")) if isinstance(folder, str) else []:
         t = f.read_text(errors="ignore")
         g = lambda r, d=None: (lambda m: m.groups() if m else d)(re.search(r, t))
         tot = g(r"Total \$([\d,.]+) across ([\d,]+) requests")
@@ -506,12 +462,12 @@ def usage(code="fld"):
 
 
 def orca_history():
+    """Each project's workers to date, by the page whose workspace held each worker's worktree."""
     db = _orca_db()
-    runs = {i: proj_of(o) for i, o in db.execute("select id, objective from runs")}
     orc = defaultdict(lambda: {"workers": 0, "ok": 0, "failed": 0, "stopped": 0, "codex": 0, "claude": 0, "weeks": Counter()})
-    for run, st, at, wst, so in db.execute("select d.run_id, d.status, d.dispatched_at, w.state, w.start_options from dispatch_contexts d "
-                                          "left join worker_dispatches w on w.dispatch_id = d.id"):
-        o = orc[runs.get(run, "other")]
+    for wt, st, at, wst, so in db.execute("select w.worktree_id, d.status, d.dispatched_at, w.state, w.start_options from dispatch_contexts d "
+                                         "left join worker_dispatches w on w.dispatch_id = d.id"):
+        o = orc[project.owner(worktree(wt))]
         o["workers"] += 1
         o["ok"] += st == "completed"
         o["failed"] += st in ("failed", "circuit_broken")
@@ -526,12 +482,12 @@ def orca_history():
     return {p: {**o, "weeks": sorted(o["weeks"].items())[-10:]} for p, o in orc.items()}, since
 
 
-def hours(now=None, code="fld"):
+def hours(code, now=None):
     """This project's workers at once, hour by hour over the last 24 hours, oldest first, from the same Orca record."""
     db = _orca_db()
-    fld = {i for i, o in db.execute("select id, objective from runs") if proj_of(o) == code}
-    rows = [(r, a, c) for r, a, c in db.execute("select run_id, dispatched_at, completed_at from dispatch_contexts "
-                                                "where dispatched_at > datetime('now', '-7 day')") if r in fld]
+    rows = [(w, a, c) for w, a, c in db.execute("select w.worktree_id, d.dispatched_at, d.completed_at from dispatch_contexts d "
+                                                "left join worker_dispatches w on w.dispatch_id = d.id "
+                                                "where d.dispatched_at > datetime('now', '-7 day')") if project.owner(worktree(w)) == code]
     db.close()
     end = int((now or time.time()) // 3600 + 1) * 3600
     ts = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp() if s else None
@@ -539,50 +495,52 @@ def hours(now=None, code="fld"):
     return [sum(1 for a, c in spans if a and a < end - (23 - h) * 3600 and (c is None or c >= end - (24 - h) * 3600)) for h in range(24)]
 
 
+def _cwd(f: Path) -> str | None:
+    """The folder a Claude session ran in, from the first lines of its transcript that name it."""
+    with f.open(errors="ignore") as fh:
+        for line in fh.readlines(64 << 10):
+            if '"cwd"' in line and isinstance(c := (_ok(line) or {}).get("cwd"), str):
+                return c
+    return None
+
+
 def sessions():
+    """Claude sessions per project: each transcript folder counts for the page whose workspace holds its sessions' folder."""
     ses = Counter()
     for d in (HOME / ".claude/projects").glob("*"):
-        ses[proj_of(d.name.replace("-", " "))] += sum(1 for _ in d.glob("*.jsonl"))
+        fs = sorted(d.glob("*.jsonl"))
+        ses[project.owner(_cwd(fs[-1])) if fs else "other"] += len(fs)
     return dict(ses)
 
 
-def analytics(page_dir: Path, code="fld"):
-    pages = {}
-    for f in sorted(PROJECTS.glob("*/reviews/*/rounds.ndjson")):
-        p = proj_of(f.parts[len(PROJECTS.parts)])
-        if p != code:  # this project's numbers come from the page's own record below
-            pages.setdefault(p, []).append(f.parent)
+def analytics(page_dir: Path, code: str):
+    """This page's answer record, and each other registered page's beside it."""
     qa = {}
     own, weeks, comeback, qpv = page_record(page_dir)
     qa[code] = own
-    for p, ds in pages.items():
-        agg = {"sel": 0, "rec": 0, "sends": 0, "words": 0, "meds": []}
-        for d in ds:
-            q = page_record(d)[0]
-            for k in ("sel", "rec", "sends", "words"):
-                agg[k] += q[k]
-            if q["ttvMed"] is not None:
-                agg["meds"] += [q["ttvMed"]] * q["ttvN"]
-        m = agg.pop("meds")
-        agg["ttvMed"] = round(statistics.median(m)) if m else None
-        qa[p] = agg
+    for p in project.pages():
+        if p["key"] != code:
+            q = page_record(p["dir"])[0]
+            qa[p["key"]] = {k: q[k] for k in ("sel", "rec", "sends", "words", "ttvMed")}
     orca, since = safe(orca_history, ({}, ""))
-    return {"names": NAMES, "qa": qa, "qaWeeks": weeks, "comeback": comeback, "qpv": qpv, "usage": safe(lambda: usage(code), []),
+    return {"names": {p["key"]: project.name(p["dir"], p["slug"]) for p in project.pages()}, "qa": qa, "qaWeeks": weeks,
+            "comeback": comeback, "qpv": qpv, "usage": safe(lambda: usage(page_dir), []),
             "orca": orca, "orcaSince": since, "sessions": safe(sessions, {})}
 
 
 # ---------------------------------------------------------------- build, cached
 
 def _compute(page_dir: Path) -> dict:
-    code = project(page_dir)
-    where = board_dir(code)
+    code, where, name = project.code(page_dir), project.board(page_dir), project.name(page_dir)
+    bd = bead_links.board(page_dir)
+    rx = bead_links.pattern(bd["prefix"]) if bd else None
     with ThreadPoolExecutor(6) as ex:
         f = {k: ex.submit(safe, fn, None) for k, fn in
-             (("workers", workers), ("board", lambda: board(code, where)), ("jobs", jobs), ("prs", lambda: prs(code)), ("load", machine_load),
-              ("hours", lambda: hours(code=code)), ("an", lambda: analytics(page_dir, code)))}
+             (("workers", lambda: workers(rx)), ("board", lambda: board(where, name, bool(bd))), ("jobs", jobs), ("prs", lambda: prs(page_dir)),
+              ("load", machine_load), ("hours", lambda: hours(code)), ("an", lambda: analytics(page_dir, code)))}
         out = {k: v.result() for k, v in f.items()}
     safe(lambda: group_work(out, code, where), {})
-    out.update(v=SNAPV, proj=code, pname=NAMES.get(code, code), built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    out.update(v=SNAPV, proj=code, pname=name, built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     return mask(out)
 
 
@@ -616,7 +574,7 @@ def build(page_dir: Path) -> dict:
     if got is None and (page_dir / SNAP).exists():
         try:
             got = ((page_dir / SNAP).stat().st_mtime, json.loads((page_dir / SNAP).read_text()))
-            if got[1].get("proj") != project(page_dir) or got[1].get("v") != SNAPV:
+            if got[1].get("proj") != project.code(page_dir) or got[1].get("v") != SNAPV:
                 raise ValueError("a snapshot from before jobs and pull requests were per project, or of another project")
             with _lock:
                 _mem[key] = got
@@ -654,7 +612,7 @@ def _behind(page_dir: Path, got) -> None:
 
 def stamp(page_dir: Path):
     """When the result in memory was built: the same one is sent as the same bytes, not dumped and checked again (1 MB on
-    FastLane Drive; r12 fix12 perf). Its "age" then stays as first sent; the page reads "built". None: build() reads it first."""
+    the biggest page; r12 fix12 perf). Its "age" then stays as first sent; the page reads "built". None: build() reads it first."""
     page_dir = Path(page_dir)
     with _lock:
         got = _mem.get(str(page_dir))

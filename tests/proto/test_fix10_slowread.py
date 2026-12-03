@@ -6,6 +6,8 @@ import json
 import threading
 import time
 
+from p3_fixture import give_board
+
 from agent_annotate.proto_data import frame, questions, reference
 
 
@@ -23,8 +25,8 @@ class _Slow:
 
 
 def _fresh_board(monkeypatch, tmp_path, run):
-    monkeypatch.setattr(questions, "BOARD", str(tmp_path))
-    monkeypatch.setattr(questions, "_board", {"at": 0.0, "asked": set(), "beads": {}, "busy": False})
+    give_board(monkeypatch, tmp_path, tmp_path)
+    monkeypatch.setattr(questions, "_boards", {})
     monkeypatch.setattr(questions.subprocess, "run", run)
 
 
@@ -41,16 +43,16 @@ def test_a_stale_board_answers_at_once_and_reads_again_behind(tmp_path, monkeypa
     run = _Slow()
     _fresh_board(monkeypatch, tmp_path, run)
     questions._beads({"FLD-a"}, tmp_path)
-    questions._board["at"] -= 120  # over a minute old
+    questions._boards[str(tmp_path)]["at"] -= 120  # over a minute old
     run.wait = 1.0
     t = time.monotonic()
     got = questions._beads({"FLD-a"}, tmp_path)
     assert time.monotonic() - t < 0.5 and got["FLD-a"]["title"] == "T FLD-a"  # the last read, at once
     for _ in range(40):
-        if not questions._board["busy"]:
+        if not questions._boards[str(tmp_path)]["busy"]:
             break
         time.sleep(0.05)
-    assert len(run.calls) == 2 and time.time() - questions._board["at"] < 5  # read again in the background
+    assert len(run.calls) == 2 and time.time() - questions._boards[str(tmp_path)]["at"] < 5  # read again in the background
 
 
 def test_a_restarted_server_starts_from_the_saved_read(tmp_path, monkeypatch):
@@ -71,18 +73,17 @@ def test_reference_board_reads_once_then_never_waits(monkeypatch):
             gate.wait(5)
         return type("R", (), {"stdout": json.dumps([{"id": "RBX-1", "title": f"T{len(lists)}", "status": "open"}])})()
     monkeypatch.setattr(reference, "_boards", {})
-    monkeypatch.setattr(reference.running, "board_dir", lambda code: "/boards/" + code)
     monkeypatch.setattr(reference.subprocess, "run", run)
-    assert reference.board("rebex") == {"RBX-1": ["T1", "open"]}
-    reference._boards["rebex"]["at"] -= 120
+    assert reference.board("/boards/rebex") == {"RBX-1": ["T1", "open"]}
+    reference._boards["/boards/rebex"]["at"] -= 120
     t = time.monotonic()
-    assert reference.board("rebex") == {"RBX-1": ["T1", "open"]} and time.monotonic() - t < 0.5  # the background read is held
+    assert reference.board("/boards/rebex") == {"RBX-1": ["T1", "open"]} and time.monotonic() - t < 0.5  # the background read is held
     gate.set()
     for _ in range(40):
-        if reference.board("rebex") == {"RBX-1": ["T2", "open"]}:
+        if reference.board("/boards/rebex") == {"RBX-1": ["T2", "open"]}:
             break
         time.sleep(0.05)
-    assert reference.board("rebex") == {"RBX-1": ["T2", "open"]} and len(lists) == 2
+    assert reference.board("/boards/rebex") == {"RBX-1": ["T2", "open"]} and len(lists) == 2
 
 
 def test_compared_options_skip_other_tables_and_read_each_file_once(tmp_path, monkeypatch):

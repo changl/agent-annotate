@@ -60,7 +60,7 @@ const prefs = {{get: (k, d) => d}}, P = {{}}, projs = () => S.fd.projects;
 const S = {{other: null, boardUrl: 'https://board.example', fd: {{projects: [{{this: true, code: 'fld'}}]}}, ready: 6,
   run: {{board: {{ready: 6, tasks: [{{id: 'b-1', g: 'ready', title: 'Fix sign-in'}}], waiting: [['b-2', 'needs you', 1], ['b-3', 'needs you', 0]], beads: {{}}}},
     workers: {{'M1 Max': {{workers: [{{name: 'w1', proj: 'fld', s: 'working'}}, {{name: 'w2', proj: 'fld', s: 'stuck'}}, {{name: 'x', proj: 'rebex', s: 'working'}}]}}}},
-    jobs: [{{name: 'Sweep', path: 'f/sweep/a', failing: true}}]}}}};
+    jobs: [{{name: 'Sweep', path: 'f/sweep/a', proj: 'fld', failing: true}}]}}}};
 const readyHere = () => S.ready;
 {helpers}
 {strip}

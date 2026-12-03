@@ -10,7 +10,7 @@
   const BK = 'draft:lback';  // the notes kit's drafts kept at their own spots (P.notes.backs)
   const DK = {md: ['MD', 'Markdown'], pdf: ['PDF', 'PDF'], word: ['DOC', 'Word'], sheet: ['XLS', 'Sheet'], video: ['VID', 'Video']};
   const kb = n => n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${n} KB`;
-  const fpath = f => ['~/projects/FastLane Drive', f.g, f.sub, f.n].filter(Boolean).join('/');
+  const fpath = f => [f.g, f.sub, f.n].filter(Boolean).join('/');
   const dm = d => { const t = new Date(String(d).slice(0, 10) + 'T12:00'); return isNaN(t) ? String(d || '') : t.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'}); };
   const mdBlocks = t => P.media.blocks(t);  // the one Markdown reader, shared with Reference (Proto.media)
   const rowsOf = b => Array.isArray(b[1]) ? b[1] : b[2];  // a kept document's table is [tbl, rows]; a Markdown one [tbl, text, rows]
@@ -257,11 +257,10 @@
         ${op ? l.slice(0, all ? l.length : 8).map(row).join('') + (l.length > 8 ? `<button class="lk small l-more" data-fold="dga:${esc(g)}">${all ? 'Show the first 8' : `Show all ${l.length}`}</button>` : '') : ''}</div>`; }).join('') || '<p class="mut">No document matches.</p>';
     return `<section class="l-docs" id="docs"><h2 class="l-ph">${icon('doc')} Documents</h2>
       <div class="l-kept"><div class="l-kh"><b>Kept on this page</b> <span class="badge grey">${kept.length}</span></div>${keptRows || '<p class="small mut">None yet</p>'}</div>
-      <h3 class="l-ph3">Files in this project's folder</h3>
-      ${F.length ? `<div class="l-dbar2"><input type="search" id="l-dq" placeholder="Find a document by name or folder" aria-label="Find a document" value="${esc(S.dq)}">
+      ${F.length ? `<h3 class="l-ph3">Files in this project's folder</h3><div class="l-dbar2"><input type="search" id="l-dq" placeholder="Find a document by name or folder" aria-label="Find a document" value="${esc(S.dq)}">
         <span class="l-chips" role="group" aria-label="Kind"><button class="chipb" data-dk="" aria-pressed="${!S.dk}">All <span class="n">${F.filter(hit).length}</span></button>${kinds.map(k => `<button class="chipb" data-dk="${k}" aria-pressed="${S.dk === k}" title="Only ${DK[k][1]} files">${dic(k)}${DK[k][1]} <span class="n">${F.filter(f => hit(f) && f.k === k).length}</span></button>`).join('')}</span></div>
       <p class="small mut">${pl(F.length, 'file', 'files')} in this project's folder · Markdown opens here, other kinds in a new tab</p>${list}`
-        : '<p class="small mut">None recorded for this project yet.</p>'}</section>`;
+        : ''}</section>`;  // P3: no record names a project's files, so no empty heading
   }
   // a Markdown file opened under its row, as in the mock (docMd): every block takes a note, selected words too, and the whole file one
   const docKey = f => 'doc:' + [f.g, f.sub, f.n].filter(Boolean).join('/');  // the same key Reference uses, so notes show in both
