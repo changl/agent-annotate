@@ -28,7 +28,35 @@
     if (Object.keys(d).length) all[id] = {...d, p: q ? q.prompt : w.p, n: q ? q.n : w.n, ...(d.pick ? {pl: q ? optLabel(q, d.pick) : w.pl} : {})}; else delete all[id];
     ctx.prefs.set('q:drafts', all);
     if (typeof syncSoon === "function") { syncSoon(); marks(); }  // typeof: the older tests run setDraft on its own
+    if (typeof meterAt === "function" && ('pick' in patch || 'words' in patch)) meterAt(id, all[id]);
   }
+  /* ---------- round 21 meters: per card, when it first came into view and when he answered it, and his clicks and keys
+     in between. Kept in this browser until Send, which carries them in the card's own decision write (decision.meter).
+     Nothing is drawn, and the agent's routes never see them. ---------- */
+  // shortcut: opened is this page view's first sight of the card, so a reload between opening and answering restarts it; keep MT in prefs if that skews the medians
+  const MT = {};  // card id -> {o: first in view (ms), c: clicks, k: keys}
+  const meterOf = id => ctx.prefs.get('q:meter', {})[id];
+  function meterAt(id, d) {  // his answer changed: what it took up to now, held until Send
+    const all = ctx.prefs.get('q:meter', {}), t = MT[id];
+    // a card never seen in this page view (an Undo from Send's sheet on another tab) has no meter, never a 0 s one
+    if (t && d && (d.pick || (d.words || '').trim())) all[id] = {opened_at: new Date(t.o).toISOString(), answered_at: new Date(Date.now()).toISOString(), clicks: t.c, keys: t.k};
+    else delete all[id];
+    ctx.prefs.set('q:meter', all);
+  }
+  const IO = typeof IntersectionObserver === 'function' ? new IntersectionObserver(es => {
+    for (const e of es) if (e.isIntersecting && !MT[e.target.dataset.q]) MT[e.target.dataset.q] = {o: Date.now(), c: 0, k: 0}; }) : null;
+  const CARD = '.qcard[data-q],.nc[data-q]';  // the document's and Cards only's cards, and Needs you's
+  function meterWatch(fresh) { if (!IO || !root) return; if (fresh) IO.disconnect(); root.querySelectorAll(CARD).forEach(c => IO.observe(c)); }
+  const MODS = new Set(['Shift', 'Meta', 'Control', 'Alt', 'CapsLock']);
+  // his own input only (isTrusted): a click on a card, a key typed in it, or a key on the page while a card is the one keys act on (S.hl)
+  function meterTick(e, f) {
+    if (!e.isTrusted || !root || !root.isConnected || (f === 'k' && (MODS.has(e.key) || e.repeat))) return;
+    const t = e.target && e.target.closest ? e.target : null, c = t && t.closest(CARD);
+    const id = c ? c.dataset.q : f === 'k' && S.hl && !(t && t.closest('input,textarea,[contenteditable="true"]')) ? S.hl : null;
+    if (id && MT[id]) MT[id][f]++;
+  }
+  addEventListener('click', e => meterTick(e, 'c'), true);
+  addEventListener('keydown', e => meterTick(e, 'k'), true);
   /* ---------- r16: his unsent answers on the server too (proto_data/drafts.py) ----------
      Every keystroke is in this browser at once (prefs) and on the server 0.4 s after he stops, so a reload, a closed tab,
      another device or a cleared browser finds it again. Send is still the one thing that delivers. */
@@ -1071,7 +1099,7 @@
   }
   function inflate(d) {  // "Earlier updates" carry their sections in a <template> until opened, as on today's page
     const tpl = d.querySelector(':scope > template');
-    if (tpl) { tpl.replaceWith(tpl.content.cloneNode(true)); placeCards(d); placeNotes(d); abBars(d); wrapTasks(d); indexRows(d); zoomBars(d); }
+    if (tpl) { tpl.replaceWith(tpl.content.cloneNode(true)); placeCards(d); placeNotes(d); abBars(d); wrapTasks(d); indexRows(d); zoomBars(d); meterWatch(); }
   }
   function placeNotes(docEl) {
     D.notes.forEach((n, i) => {
@@ -1629,7 +1657,7 @@
         if (after) after.insertAdjacentHTML(el.tagName === 'SECTION' ? 'beforeend' : 'afterend', newNoteBox());
       }
     }
-    zoomBars(root);
+    zoomBars(root); meterWatch(true);
     if (S.zoom) root.insertAdjacentHTML('beforeend', zoomView());
     document.body.classList.toggle('qsheet-open', !!(S.armed || S.zoom));
     S.keep = null; if (keep) keep();
@@ -1896,7 +1924,8 @@
       for (const q of answers) {
         const d = snap.get(q.id), w = [(d.words || '').trim(), AT.text(q.id)].filter(Boolean).join('\n\n');  // his files, each by its path, with the answer (r16 attach)
         const evidence = loadDoc.ev && loadDoc.ev.v === D.version ? loadDoc.ev.of[q.id] : undefined;
-        const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, evidence, defer_push: true} : {verdict: 'comment', text: w, evidence, defer_push: true};
+        const meter = typeof meterOf === 'function' ? meterOf(q.id) : undefined;  // round 21: on the decision only (pages_metrics.py); typeof: older tests run post on its own
+        const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, evidence, defer_push: true, meter} : {verdict: 'comment', text: w, evidence, defer_push: true, meter};
         await call(`api/comments/${encodeURIComponent(q.id)}/decision`, body, undefined, true); WROTEQ.add(q.id);
         if (same(q.id, ['pick', 'words'])) setDraft(q.id, {pick: null, words: null});
       }
@@ -1971,7 +2000,7 @@
       if (typeof qFailed === 'function') qFailed();
       if (ctx.queueFailed) ctx.queueFailed();  // nothing was delivered: each base stays, and a draft back at it is no change (r12 audit35 running 7)
       await refresh();
-      ctx.toast('Send failed: ' + e.message + '. Your drafts are kept.');
+      ctx.toast((e.notice ? e.message : 'Send failed: ' + e.message) + '. Your drafts are kept.');  // notice: the writer says what happened and what to do
     } finally { ROUND = null; CARRY = null; open(); }
   }
   // Discard all: every draft, the general feedback and the unsent notes go, with one Undo (#10)

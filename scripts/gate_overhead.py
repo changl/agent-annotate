@@ -7,7 +7,9 @@
 
 --budget    output of `scripts/bench_budget.py --json` on the step's branch
 --baseline  the same file for 2.40.1 (default: bench/budget-2.40.1.json)
---pages     a folder of page stores (comments.json, .cold/, rounds.ndjson); the reviewer's side
+--pages     a folder of page stores (comments.json, .cold/, rounds.ndjson); the reviewer's side, and the new view's
+            meters (INFO lines: median seconds from a card's first sight to his answer, clicks and keys per decision,
+            for the window and for each page that has any)
 --orch      `scripts/orch_cost.py SESSION --json` receipts from a soak or a sandbox run
 
 Limits are 2.40.1's numbers (18 Nov - 2 Dec 2026). Exit 1 when any gate fails.
@@ -58,12 +60,16 @@ def page_gates(root, since):
     m = pages_metrics.measure(root, since)
     w, c = round(m["words_mean"], 1), round(m["one_click"], 2)
     r, s = round(m["records_per_answer"], 1), round(m["sendback"], 2)
+    # the new view's meters (decision.meter): reported, not gated, until classic has a number to compare (it records none)
+    meter = lambda where, x: (f"{where}: {x['metered']} metered answers; median s open to answer, clicks and keys per decision",  # noqa: E731
+                              None, f"{x['open_to_answer_s']} s, {x['clicks']} clicks, {x['keys']} keys")
     return [  # compared at the precision the limits are stated in
         (f"his words per decision < today ({TODAY['words_per_decision_mean']})", w < TODAY["words_per_decision_mean"], w),
         (f"one-click share >= today ({TODAY['one_click_share_min']})", c >= TODAY["one_click_share_min"], c),
         (f"card records per answer <= today ({TODAY['card_records_per_answer']})", r <= TODAY["card_records_per_answer"], r),
         (f"send-back share <= today ({TODAY['sendback_share']})", s <= TODAY["sendback_share"], s),
-    ]
+        meter(f"window since {since}", m["meters"]),
+    ] + [meter(page, x) for page, x in sorted(m["meters_by_page"].items())]
 
 
 def orch_gates(paths):
@@ -94,8 +100,8 @@ def main(argv=None):
     if a.orch:
         gates += orch_gates(a.orch)
     for name, ok, val in gates:
-        print(f"{'PASS' if ok else 'FAIL'}  {name}: {val}")
-    return 0 if all(ok for _, ok, _ in gates) else 1
+        print(f"{'INFO' if ok is None else 'PASS' if ok else 'FAIL'}  {name}: {val}")
+    return 0 if all(ok is not False for _, ok, _ in gates) else 1
 
 
 if __name__ == "__main__":

@@ -422,6 +422,11 @@
   // Send's write: an edit refused for a newer revision (classic's 409) opens again with his words and the notice; Save then replaces it
   const cpSend = (s, ck) => cpWrite(s).catch(async e => {
     if (s.st === 'edit' && /newer revision/.test(e.message)) { S.cp.delete(ck); keepDrafts(); S.cpEd = ck; ctx.prefs.set('draft:rcped', {ck, r: s.r, html: s.html}); await cpFetch(ck); draw(); }
+    // an approve or restore refused the same way: the choice was made on wording that is no longer the latest, so it goes,
+    // the line reads the newer wording, and Send says so (classic's approve hint: "A newer version arrived. Read it, then approve.")
+    else if (/newer revision/.test(e.message)) { S.cp.delete(ck); keepDrafts();
+      try { D = await ctx.data('reference', true); unsort(); } catch { /* the next open reads it */ } draw();
+      throw Object.assign(new Error(`A newer version of this text arrived, so your ${s.st === 'ok' ? 'approval' : 'choice of the earlier wording'} was not sent. Read it in Reference, then choose again. Nothing was sent`), {notice: true}); }
     throw e; });
   // classic's newer-revision notice (library.js STALE_NOTE) and its check: the latest revision, read from api/copy as classic's loadCopy
   // does at Save and every 8 s while the editor is open, against the one the editor opened on
