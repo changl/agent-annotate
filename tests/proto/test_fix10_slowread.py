@@ -129,8 +129,12 @@ def test_links_read_once_until_the_page_changes(tmp_path, monkeypatch):
         if links.build(d) == {"n": 2}:
             break
         time.sleep(0.05)
-    (d / "comments.json").write_text("{}")
-    assert links.build(d) == {"n": 3}  # a note on this page: built again before the answer
+    agent = {"id": "a1", "author": "agent:x", "text": "Done."}
+    (d / "comments.json").write_text(json.dumps({"anchors": {"s:1": [agent]}}))
+    assert links.build(d) == {"n": 2}  # P7c: an agent's note on a section: nothing this tab reads, so not built again
+    mine = {"id": "r1", "author": "r@example.test", "author_name": "R", "text": "Hi"}
+    (d / "comments.json").write_text(json.dumps({"anchors": {"s:1": [agent, mine]}}))
+    assert links.build(d) == {"n": 3}  # his note on this page: built again before the answer
 
 
 def test_frame_row_follows_its_files(tmp_path):

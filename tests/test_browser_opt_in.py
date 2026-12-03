@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("tests/proto/test_r18.py", "tests/proto/test_fix16_media.py", "tests/proto/test_r16_fix.py",
+FILES = ("tests/proto/test_r18.py", "tests/proto/test_fix16_media.py", "tests/proto/test_r16_fix.py", "tests/proto/test_fix19_media.py",
          "tests/proto/test_chrome_flags.py", "tests/test_signin_browser.py", "tests/test_backend_review_fixes.py")
 
 
@@ -32,6 +32,7 @@ def test_the_check_marks_tests_that_launch_and_leaves_the_rest():
     assert {"tests/proto/test_r18.py::test_phone_has_no_sideways_scroll",  # its module fixture runs a .mjs
             "tests/proto/test_r16_fix.py::test_phone_390_keeps_note_and_no_bar",  # a fixture imported from another module
             "tests/proto/test_fix16_media.py::test_code_block_gets_copy_and_diagram_becomes_a_numbered_figure",  # a helper
+            "tests/proto/test_fix19_media.py::test_questions_keys_each_picture_by_its_place",  # a helper imported in the test
             "tests/test_signin_browser.py::test_copy_link_gives_a_link_that_opens_without_google[tls]",
             "tests/test_backend_review_fixes.py::test_be1_proof_images_still_render_in_img"} <= marked
     assert {"tests/proto/test_r18.py::test_board_ids_match_the_main_page_rule",

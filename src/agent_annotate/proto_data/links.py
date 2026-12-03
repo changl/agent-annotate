@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import project
-from .history import _plain, _stamp
+from .history import _plain, _stamp, notes_stamp
 from .reference import (
     _kept_src,
     copy_library,
@@ -180,11 +180,17 @@ _built: dict = {}  # (page dir, reader) -> [its own files' stamps, when built, t
 _again = threading.Lock()
 
 
+def matters(anchor: str, c: dict) -> bool:
+    """A note this tab may show: one on a kept document (_kept_notes), a removal, or a reviewer's anywhere (published.merge
+    joins his own copy of a document's note to it)."""
+    return not str(c.get("author") or "").startswith("agent") or anchor.startswith("doc:") or c.get("status") == "deleted"
+
+
 def _stamps(page_dir: Path) -> tuple:
     from .published import (
         signature,  # the kept documents' own stores, so a note 2.32.8 saves there shows at once
     )
-    return tuple(_stamp(page_dir / n) for n in ("current.meta.json", "comments.json", "project.json")) + tuple(
+    return tuple(_stamp(page_dir / n) for n in ("current.meta.json", "project.json")) + (notes_stamp(page_dir, "links", matters),) + tuple(
         _stamp(m) + (m.parent.name,) for m in sorted((page_dir / "plans").glob("archive-*/meta.json")) if _stamp(m)) + signature(page_dir)
 
 

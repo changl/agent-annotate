@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -106,7 +107,11 @@ def _launches_browser(item):
         if path.name == "conftest.py" or _TESTS not in path.parents:
             continue
         source = _source(func)
-        if _LAUNCH.search(source) or _calls(source, _module_launchers(inspect.getmodule(func))):
+        names = set(_module_launchers(inspect.getmodule(func)))
+        for module, imported in re.findall(r"from (\w+) import ([\w, ]+)", source):  # a helper imported inside the test
+            if module in sys.modules:
+                names |= _module_launchers(sys.modules[module]) & {n.strip() for n in imported.split(",")}
+        if _LAUNCH.search(source) or _calls(source, names):
             return True
     return False
 
