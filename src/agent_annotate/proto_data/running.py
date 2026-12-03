@@ -2,7 +2,8 @@
 
 Sources, each read at most once a minute (the whole result is cached; a stale copy is served while a fresh one is built):
 - workers: this Mac's Orca record (orchestration.db, read only) and `orca orchestration worker-list --environment` for the other Macs;
-- scheduled jobs and runs: `wmill schedule list` and `wmill job list` with the stored login (no token is read or passed here);
+- scheduled jobs and runs: `wmill schedule list` and `wmill job list` with the stored login (no token is kept or passed here), and
+  each job's link to its runs in Windmill, from the address and workspace the wmill CLI is set to (wm_link);
 - tasks: this page's own board (project.json's, found as main finds it) through `bd --readonly`; none when it has no board;
 - pull requests: `gh search prs` on the repositories its registered workspace lists, read only;
 - daily usage: the folder its projects.toml table names (usage_reports), if any; Analytics: the page's own record and the other registered pages' records;
@@ -28,6 +29,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from ..cold import merged
 from . import bead_links, project
@@ -385,10 +387,27 @@ def board(where=None, name="This project", named=False):
 
 # ---------------------------------------------------------------- jobs and pull requests
 
+def wm_link() -> str:
+    """The Windmill the wmill CLI is set to, as the start of a link: "<address>/runs/{}?workspace=<id>"; "" when none is set.
+    Read from the CLI's own files (macOS, then Linux); only the address and workspace id are kept, never the token."""
+    for d in (HOME / "Library/Preferences/windmill", HOME / ".config/windmill"):
+        try:
+            name = (d / "activeWorkspace").read_text().strip()
+            for line in (d / "remotes.ndjson").read_text().splitlines():
+                r = json.loads(line) if line.strip() else {}
+                if r.get("name") == name and str(r.get("remote", "")).startswith(("https://", "http://")):
+                    return r["remote"].rstrip("/") + "/runs/{}?workspace=" + quote(str(r.get("workspaceId") or name))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return ""
+
+
 def jobs():
     """Every enabled Windmill schedule with its newest 12 runs, failing ones first, each tagged with its project (proj).
-    Home counts every project's jobs from this list, so Running shows only the page's own (running.js filters on proj)."""
+    Home counts every project's jobs from this list, so Running shows only the page's own (running.js filters on proj).
+    url: its runs in Windmill, where he runs it again (P6: this page never starts a run)."""
     sch = [s for s in run_json(["wmill", "schedule", "list", "--json"]) if s.get("enabled")]
+    wm = wm_link()
 
     def runs(s):
         js = run_json(["wmill", "job", "list", "--script-path", s["script_path"], "--limit", "12", "--json"])
@@ -402,7 +421,7 @@ def jobs():
         name = s["path"].rsplit("/", 1)[-1].replace("_schedule", "").replace("_", " ")
         done = [x for x in r if x["ok"] is not None]
         out.append({"name": name[:1].upper() + name[1:], "path": s["path"], "proj": project.job_owner(s["path"]), "cron": s.get("schedule"), "tz": s.get("timezone"),
-                    "runs": r, "failing": bool(done and done[0]["ok"] is False),
+                    "runs": r, "failing": bool(done and done[0]["ok"] is False), "url": wm.format(quote(s["script_path"])) if wm else "",
                     "since": next((x["t"] for x in done if x["ok"] is not False), None) if done and done[0]["ok"] is False else None})
     out.sort(key=lambda j: (not j["failing"], j["name"]))
     return out

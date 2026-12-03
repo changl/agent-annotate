@@ -35,7 +35,7 @@ def test_every_tabs_row_has_a_full_words_signature():
     send = grab(Q, "  function send() {", "\n  }")
     assert "sig = fullSig()" in send and "sig: fullSig()" not in Q
     # Reference 3: a reopened finding's round words carry its whole reason, not the listing's cut
-    assert "{say: `Finding “${nm}” → reopened: “${why.trim()}”`}" in TABS["reference.js"]
+    assert "{say: `Finding “${nm}” → reopened: “${why.trim()}”`, ...send}" in TABS["reference.js"]
 
 
 def test_a_late_new_note_becomes_an_open_edit_on_every_editor(tmp_path):
@@ -64,15 +64,15 @@ assert.strictEqual(rows.length, 1); assert.strictEqual(rows[0].key, 'ty:edit:n1'
 
 def test_the_receipt_is_never_replaced_by_an_undo_toast(tmp_path):
     """Running 3, questions 6: a toast with its own Undo waits until the four-second receipt has shown."""
-    fn = grab(FRAME, "  let toastTimer, wroteAt = 0, heldTo = 0;", "\n  }")
+    fn = grab(FRAME, "  let toastTimer, heldTo = 0;", "\n  }")
     node(tmp_path, """
 const assert = require('assert');
 const el = {innerHTML: '', querySelector: () => null}, document = {getElementById: () => el};
-const S = {}, COPY = false, esc = s => s, P = {inertMark: () => ''}, clearUnder = () => {};
+const S = {}, esc = s => s, P = {}, clearUnder = () => {};
 let later = [], now = 1000; Date.now = () => now;
 const setTimeout = (f, ms) => { later.push([f, ms]); return later.length; }, clearTimeout = () => {};
 """ + fn + """
-toast('Sent 1 item', {inert: true, hold: 4000});
+toast('Sent 1 item', {hold: 4000});
 toast('Note saved · goes with Send', {undo: () => {}});
 assert.ok(/Sent 1 item/.test(el.innerHTML), el.innerHTML);
 const w = later.find(([, ms]) => ms > 3000 && ms <= 4000); assert.ok(w, JSON.stringify(later.map(x => x[1])));

@@ -101,6 +101,6 @@ def test_a_receipt_stays_readable():
     """Running 6: a plain toast after the receipt waits until it has shown."""
     t = grab(FRAME, "  function toast(msg, opts = {}) {", "\n  }")
     assert "if (!opts.hold && wait > 0) { setTimeout(() => toast(msg, opts), wait); return; }" in t
-    assert "{inert: true, hold: 4000}" in Q
+    assert "'saved as a round'}` : 'Nothing new was sent: these items had already gone in an earlier Send', {hold: 4000});" in Q
     # frame 2: an open Edit goes only when the sheet listed its row
     assert "listed.keys.has('n:' + ed.edit)" in Q

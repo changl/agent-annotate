@@ -4,7 +4,10 @@
 (function () {
   const P = window.Proto;
   const S = {q: '', sec: 'all', kind: '', sel: '', fx: new Set(), rv: {}, marks: true, clf: new Set(), open: new Set(),
-    trn: '', tmerge: '', note: '', scroll: false, reopen: new Map(), rsent: new Map(), appr: new Set(), hl: '', cp: new Map(), cpEd: '', cq: ''};  // reopen, rsent (sent reopens: [time, why]), appr (approved items) and cp (copy-library choices): kept in this browser, the prototype sends nothing
+    trn: '', tmerge: '', note: '', scroll: false, reopen: new Map(), rdone: new Set(), rsent: new Map(), appr: new Set(), hl: '', cp: new Map(), cpEd: '', cq: ''};
+  // reopen (finding -> why), rsent (sent reopens: [time, why]), appr (approved items) and cp (Copy library choices) are drafts in this
+  // browser until Send: Send writes a reopen to main's findings route and a choice to api/copy, as classic does at its click, then the
+  // round carries them (P6). rdone: reopens Send already wrote, so a round that failed after them never writes them twice
   let ctx, D, el, mine = [];  // mine: notes written in this visit, so Undo can take them back
   // reopen, rsent, cp and appr go with the next Send: kept in prefs (draft:ref) like every draft, so a reload keeps them while
   // "Unsent answers and notes" is on (r12 fix8); notes come back from the server, or on a copy from its simulation (P.copyData)
@@ -13,7 +16,7 @@
     if (kept || !ctx) return;
     kept = true;
     const s = ctx.prefs.get('draft:ref', null);
-    if (s) { S.reopen = new Map(s.reopen || []); S.rsent = new Map(s.rsent || []); S.cp = new Map(s.cp || []); S.appr = new Set(s.appr || []); LBL = s.lbl || {}; SNOTES = s.notes || []; }
+    if (s) { S.reopen = new Map(s.reopen || []); S.rdone = new Set(s.rdone || []); S.rsent = new Map(s.rsent || []); S.cp = new Map(s.cp || []); S.appr = new Set(s.appr || []); LBL = s.lbl || {}; SNOTES = s.notes || []; }
     // the note and the Copy library wording left open before a reload open again with their words (r12 audit31 reference 1)
     const r = rnote(), ce = ctx.prefs.get('draft:rcped', null);
     // on an earlier plan revision too: render reaches its revision, so the editor opens there again (r12 audit32 running 6)
@@ -24,7 +27,7 @@
   // what Send names each draft and the unsent notes, saved with the drafts: after a reload Send lists them at once,
   // while reference.json is still on its way or if it fails (r12 fix10 frame 1, reference 2); the feed replaces them once in
   let LBL = {}, SNOTES = [];
-  const keepDrafts = () => { if (kept) ctx.prefs.set('draft:ref', {reopen: [...S.reopen], rsent: [...S.rsent], cp: [...S.cp], appr: [...S.appr], lbl: LBL, notes: SNOTES}); };
+  const keepDrafts = () => { if (kept) ctx.prefs.set('draft:ref', {reopen: [...S.reopen], rdone: [...S.rdone], rsent: [...S.rsent], cp: [...S.cp], appr: [...S.appr], lbl: LBL, notes: SNOTES}); };
   // a task opened from a checklist pill: closing its panel in Running comes back here with the checklist open, as in the mock
   let taskBack = '';
   // the store's own links are refused from inside its sandbox, so it asks this page to open the next of its pages
@@ -52,8 +55,8 @@
   const markSeen = ids => { const s = seen(), now = new Date().toISOString().slice(0, 16); ids.forEach(i => s[i] = now); ctx.prefs.set('ref-seen', s); ctx.refreshChips(); };
 
   /* ---------- rows ---------- */
-  // shortcut: filing (Proposed, Approved, For reference) is kept in this browser; no reviewer endpoint moves a plan between sections yet
-  const filed = () => ctx.prefs.get('ref-file', {}), stOf = p => filed()[p.id] || p.st;
+  // where an item is filed is the agent's: no reviewer endpoint moves a plan between sections; he files a plan under a topic (api/plan-topics)
+  const stOf = p => p.st;
   const lastTs = p => p.revs[p.revs.length - 1][1], xOf = id => ((D && D.extras) || []).find(x => x.id === id);
   const nSteps = ss => ss.reduce((n, s) => n + 1 + nSteps(s.sub || []) + (s.br || []).reduce((m, b) => m + nSteps(b[1]), 0), 0);
   function rows() {
@@ -371,34 +374,60 @@
     return `<div class="rf-acts rf-vh">${ico(p.kind)}<b class="rf-vt">${esc(p.t)}</b>${stPill(st)}<span class="spacer"></span>
         <button class="ib" data-link="${esc(p.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>
       ${isCheck ? checklistHtml() + `<details class="rf-det"${S.det ? ' open' : ''}><summary>The checklist plan as written, with its ${pl(n, 'revision', 'revisions')}</summary>${revbar}${text}</details>` : revbar + text}
-      ${foot(k, st, p.kind === 'plan' ? `<label class="small mut rf-topic">Topic <select data-move="${esc(p.id)}" aria-label="Topic"><option${p.topic === 'Unsorted' ? ' selected' : ''}>Unsorted</option>${topics.map(t => `<option${t === p.topic ? ' selected' : ''}>${esc(t)}</option>`).join('')}<option value="__new">New topic…</option></select></label>` : '',
+      ${foot(k, p.kind === 'plan' ? `<label class="small mut rf-topic">Topic <select data-move="${esc(p.id)}" aria-label="Topic"><option${p.topic === 'Unsorted' ? ' selected' : ''}>Unsorted</option>${topics.map(t => `<option${t === p.topic ? ' selected' : ''}>${esc(t)}</option>`).join('')}<option value="__new">New topic…</option></select></label>` : '',
         `Click any line, table, picture${isCheck ? ', row or the chart' : ''} or select words to write a note on them. To ask for another version, say so in a note.`)}`;
   }
-  // the plan footer, as in the mock: a note, where it is filed, its topic
-  const foot = (k, st, topic, hint) => `${noteList(k + '~all')}<div class="rf-acts"><button class="btn sm" data-note="${esc(k)}~all">${ico('note')}Write a note</button>
+  // the plan footer, as in the mock: a note, Approve, its topic (where it is filed shows in its pill)
+  const foot = (k, topic, hint) => `${noteList(k + '~all')}<div class="rf-acts"><button class="btn sm" data-note="${esc(k)}~all">${ico('note')}Write a note</button>
       <button class="btn sm${S.appr.has(k) ? ' rec' : ''}" data-appr="${esc(k)}" title="Approve it as a whole; goes with your next Send">${S.appr.has(k) ? '✓ Approved · Undo' : 'Approve'}</button>
-      <span class="small mut">Filed as</span><span class="seg" role="group" aria-label="Filed as">${['prop', 'ok', 'ref'].map(s => `<button data-plansec="${s}" aria-pressed="${st === s}" title="${esc(SN[s][1])}">${SN[s][0]}</button>`).join('')}</span>
       ${topic}<span class="spacer"></span><span class="small mut">${hint}</span></div>`;
   // a project file the mock files under Reference: Markdown as text, sheets as tables, each line and row open to a note
-  // an audit as a findings register, as the mock shows Rebex's etching audit: what was screened, the conclusion, each finding with its proof, Reopen
+  // an audit as a findings register, as the mock shows Rebex's etching audit: what was screened, the conclusion, each finding with its proof.
+  // A project file, not the page's findings: no Reopen (main's findings route takes the page's own); a note on a finding reaches the agent
   function findView(x) {
     const b = x.find, k = 'ref:' + x.id, seen = b.items.filter(f => f.state === 'Rebex mark seen').length;
-    const items = b.items.map((f, i) => { const fk = `${x.id}~${i}`, op = (i === 0) !== S.open.has('fd:' + fk), r = S.reopen.get(fk), rs = S.rsent.get(fk);
-      return `<div class="grp"><div class="rf-fh"><button class="fold" data-fold="fd:${esc(fk)}" aria-expanded="${op}">${esc(f.label)}</button><span class="tag${f.state === 'No Rebex mark' ? ' high' : ''}">${esc(f.state)}</span>${rs && r === undefined ? `<span class="saved">Reopened · sent ${esc(rs[0])}</span>` : r !== undefined ? `<span class="saved">Reopened</span>${P.inertMark()}<button class="lk small" data-unreopen="${esc(fk)}">Undo</button>` : `<button class="lk small" data-freopen="${esc(fk)}" title="Say it is not settled, with why; the audit's record stays">Reopen</button>`}</div>
-        ${r !== undefined ? `<textarea id="rf-ro-${i}" data-reopen="${esc(fk)}" rows="2" placeholder="Why reopen it?" aria-label="Why reopen ${esc(f.label)}">${esc(r)}</textarea>` : ''}
+    const items = b.items.map((f, i) => { const fk = `${x.id}~${i}`, op = (i === 0) !== S.open.has('fd:' + fk);
+      return `<div class="grp"><div class="rf-fh"><button class="fold" data-fold="fd:${esc(fk)}" aria-expanded="${op}">${esc(f.label)}</button><span class="tag${f.state === 'No Rebex mark' ? ' high' : ''}">${esc(f.state)}</span></div>
         ${op ? `${block(['p', f.text], `${k}~f~${i}`)}${f.src ? `<div class="figs">${block(['img', f.src, 'Proof: ' + f.label], `${k}~f${i}`)}</div>` : ''}
         <div class="rf-acts small"><span class="grow mut">Proof file: ${esc(f.file)} · fingerprint ${esc(f.sha)} · the original is kept unchanged; this is a copy</span><button class="lk small" data-copy="${esc(f.file)}" data-what="Path">Copy path</button></div>` : ''}</div>`; }).join('');
     return `<div class="rf-acts rf-vh">${ico(x.kind)}<b class="rf-vt">${esc(x.t)}</b>${stPill(stOf(x))}<span class="small mut">${esc(x.from)} · audited ${esc(dm(b.when))} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(x.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>
       <div class="tiles">${b.screened.map(([n, w]) => `<div><b>${n.toLocaleString()}</b><span>${esc(w)} screened</span></div>`).join('')}<div><b>${b.items.length}</b><span>findings, ${seen} with the Rebex mark</span></div></div>
       <p ${at(k + '~c', 'Conclusion')}>${pin(k + '~c')}<b>Conclusion:</b> ${esc(b.conclusion)}</p>${noteList(k + '~c')}
-      <p class="small"><b>Timeline:</b> audited ${esc(b.when)} · ${b.untouched ? 'no original photo or catalog choice changed' : 'originals changed'}${b.items.map((f, i) => [f, S.rsent.get(`${x.id}~${i}`)]).filter(([, rs]) => rs).map(([f, [t, why]]) => ` · you reopened “${esc(f.label)}” at ${esc(t)}: “${esc(cutq(why))}”`).join('')}</p>
+      <p class="small"><b>Timeline:</b> audited ${esc(b.when)} · ${b.untouched ? 'no original photo or catalog choice changed' : 'originals changed'}</p>
       ${items}<details class="ddet"><summary>${pl(b.limits.length, 'limit', 'limits')} of this audit</summary><ul>${b.limits.map(l => `<li>${esc(l)}</li>`).join('')}</ul></details>
-      ${foot(k, stOf(x), '', 'Click a finding, its proof or the conclusion to write a note on it')}`;
+      ${foot(k, '', 'Click a finding, its proof or the conclusion to write a note on it')}`;
   }
   const head = x => `<div class="rf-acts rf-vh">${ico(x.kind)}<b class="rf-vt">${esc(x.t)}</b>${stPill(stOf(x))}<span class="small mut">${esc(x.m || x.from)} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(x.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>`;
-  // the app's text library, as the mock's pairs view: Needs you first, 20 a group; every action is kept in memory and sends nothing
+  // the app's text library, as the mock's pairs view: Needs you first, 20 a group; a choice is a draft until Send writes it to api/copy.
+  // No Hold back: holding a line back is the agent's (held_note); he says why in a note on it
   const RTE = [['bold', '<b>B</b>'], ['italic', '<i>I</i>'], ['strikeThrough', '<s>S</s>'], ['formatBlock:h3', 'Heading'], ['formatBlock:blockquote', 'Quote'], ['insertUnorderedList', '• List'], ['createLink', 'Link'], ['undo', '↶ Undo'], ['redo', '↷ Redo']];
-  const CST = {ok: '✓ Approved', held: 'Held back', old: 'Earlier wording chosen', edit: 'Edited'};
+  const CST = {ok: '✓ Approved', old: 'Earlier wording chosen', edit: 'Edited'};
+  // a choice keeps what api/copy needs from the line it was made on (reference.py: block, latest revision, the earlier one) and its own
+  // request id, so a Send that wrote it and then failed writes the same revision again, never a second one (copy_state request_id)
+  const cpChoice = (ck, st, html) => { const m = /^ref:(.+)~c~(\d+)$/.exec(ck), l = ((xOf(m[1]) || {}).copy || [])[+m[2]] || [];
+    return {st, ...(html != null ? {html} : {}), b: l[5], r: l[6], e: l[7], rq: crypto.randomUUID()}; };
+  // what classic's Library posts for the same click (library.js approve, restore, save): the same route and body, written by Send
+  const cpWrite = s => ctx.api(`api/copy/${encodeURIComponent(s.b)}/${{ok: 'approve', old: 'restore', edit: 'revisions'}[s.st]}`,
+    s.st === 'ok' ? {revision_id: s.r, request_id: s.rq} : s.st === 'old' ? {revision_id: s.e, base_revision: s.r, request_id: s.rq}
+      : {delta: delta(s.html), base_revision: s.r, request_id: s.rq}, undefined, true);
+  // the editor's words as the Quill document classic's editor makes (getContents): line formats on each line's newline, runs merged
+  function delta(h) {
+    const t = document.createElement('template'), ops = [], IN = {B: 'bold', STRONG: 'bold', I: 'italic', EM: 'italic', S: 'strike', STRIKE: 'strike', DEL: 'strike', U: 'underline'};
+    t.innerHTML = rich(h || '');
+    const put = (s, a) => { const l = ops[ops.length - 1], at = Object.keys(a).length ? a : undefined;
+      if (l && JSON.stringify(l.attributes) === JSON.stringify(at)) l.insert += s; else ops.push(at ? {insert: s, attributes: at} : {insert: s}); };
+    (function walk(n, a) { for (const e of n.childNodes) {
+      if (e.nodeType === 3) { if (e.data) put(e.data.replace(/\n/g, ' '), a); continue; }
+      if (e.nodeType !== 1) continue;
+      const tg = e.tagName, line = {H3: {header: 3}, BLOCKQUOTE: {blockquote: true}, LI: {list: e.parentNode.nodeName === 'OL' ? 'ordered' : 'bullet'}}[tg] || (/^(P|DIV)$/.test(tg) ? {} : null);
+      const l = ops[ops.length - 1];
+      if ((line || /^(UL|OL)$/.test(tg)) && l && !l.insert.endsWith('\n')) put('\n', {});  // loose words before a block are their own line
+      if (tg === 'BR') { if (e.nextSibling || !/^(P|DIV|LI|H3|BLOCKQUOTE)$/.test(n.tagName || '')) put('\n', {}); continue; }  // a block's last <br> is no extra line
+      walk(e, IN[tg] ? {...a, [IN[tg]]: true} : tg === 'A' && e.getAttribute('href') ? {...a, link: e.getAttribute('href')} : a);
+      if (line) put('\n', line); } })(t.content, {});
+    if (!ops.length || !ops[ops.length - 1].insert.endsWith('\n')) put('\n', {});
+    return {ops};
+  }
   // the editor's formatting, kept on Save: only the tags its buttons make, links only to web or mail addresses
   const RICH = /^(B|STRONG|I|EM|S|STRIKE|DEL|U|H3|BLOCKQUOTE|UL|OL|LI|A|BR|P|DIV)$/;
   function rich(h) {
@@ -414,20 +443,20 @@
   function copyView(x) {
     const k = 'ref:' + x.id, q = (S.cq || '').toLowerCase(), rank = cpRank, ckOf = i => `${k}~c~${i}`;
     const L = x.copy.map((c, i) => [c, i]).filter(([c]) => !q || (c[0] + ' ' + c[1]).toLowerCase().includes(q));
-    const held = x.copy.filter((c, i) => { const s = S.cp.get(ckOf(i)); return s ? s.st === 'held' : c[2] === 'Held back'; }).length;
+    const held = x.copy.filter(c => c[2] === 'Held back').length;
     const grp = r => { const rs = L.filter(([c]) => rank(c[2]) === r), fk = `cpall:${x.id}:${r}`, all = S.open.has(fk) || !!q, n = rs.length;
       if (!n) return '';
       return `<tr><td colspan="3" class="small"><b>${['Needs you', 'Held back', 'Done'][r]}</b> <span class="mut">· ${pl(n, 'line', 'lines')}</span></td></tr>${(all ? rs : rs.slice(0, 20)).map(([[key, y, nd, old, alts], i]) => {
         const ck = ckOf(i), s = S.cp.get(ck), ed = S.cpEd === ck, txt = s && s.st === 'old' ? esc(old) : s && s.st === 'edit' ? s.html : old && old !== y ? wdiff(old, y) : esc(y);
-        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(ck, key)}>${ed ? '' : pin(ck)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>${P.inertMark()}` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l]) => `<button class="btn sm" data-rte="${c}">${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) != null ? cpTyped(ck) : esc(y)}</div>
+        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(ck, key)}>${ed ? '' : pin(ck)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l]) => `<button class="btn sm" data-rte="${c}">${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) != null ? cpTyped(ck) : esc(y)}</div>
           ${alts.length ? `<div class="small mut">Other wordings: ${alts.map(a => `<button class="lk small" data-cpalt="${esc(a)}" title="Put this wording in the editor">${esc(cutq(a))}</button>`).join(' · ')}</div>` : ''}<div class="rf-acts"><button class="btn sm pri" data-cpsave="${esc(ck)}">Save</button><button class="btn sm" data-cpcancel>Cancel</button></div>` : ''}${noteList(ck)}</td>
-          <td class="rf-cact">${s ? `<button class="lk small" data-cpundo="${esc(ck)}">Undo</button>` : ed ? '' : `<button class="lk small" data-cpst="${esc(ck)}|ok">Approve</button> · <button class="lk small" data-cpst="${esc(ck)}|held">Hold back</button> · <button class="lk small" data-cped="${esc(ck)}">Edit</button>${old && old !== y ? ` · <button class="lk small" data-cpst="${esc(ck)}|old">Use earlier</button>` : ''}`}</td></tr>`; }).join('')}${n > 20 && !q ? `<tr><td colspan="3" class="small mut">${all ? `All ${n} shown` : `20 of ${n} shown`} · <button class="lk small" data-fold="${esc(fk)}" aria-expanded="${all}">${all ? 'Show the first 20' : `Show all ${n}`}</button></td></tr>` : ''}`; };
-    return `${head(x)}<p class="small mut">Lines that need you come first. Click a piece of text to write a note on it, or select words; approve, hold back, edit, or go back to the earlier wording.</p>
+          <td class="rf-cact">${s ? `<button class="lk small" data-cpundo="${esc(ck)}">Undo</button>` : ed ? '' : `<button class="lk small" data-cpst="${esc(ck)}|ok">Approve</button> · <button class="lk small" data-cped="${esc(ck)}">Edit</button>${old && old !== y ? ` · <button class="lk small" data-cpst="${esc(ck)}|old">Use earlier</button>` : ''}`}</td></tr>`; }).join('')}${n > 20 && !q ? `<tr><td colspan="3" class="small mut">${all ? `All ${n} shown` : `20 of ${n} shown`} · <button class="lk small" data-fold="${esc(fk)}" aria-expanded="${all}">${all ? 'Show the first 20' : `Show all ${n}`}</button></td></tr>` : ''}`; };
+    return `${head(x)}<p class="small mut">Lines that need you come first. Click a piece of text to write a note on it, or select words; approve, edit, or go back to the earlier wording.</p>
       <div class="r8bar"><input type="search" id="rf-cq" placeholder="Find a piece of text or its key" aria-label="Find in the copy library" value="${esc(S.cq || '')}">${q ? `<span class="small mut">${pl(L.length, 'line matches', 'lines match')}</span>` : ''}</div>
       <div class="tblw rf-copy"><table><tbody>${[0, 1, 2].map(grp).join('') || '<tr><td class="mut">Nothing matches.</td></tr>'}</tbody></table></div>
       ${held > 1 ? `${noteList(k + '~held')}${S.note === k + '~held' ? '' : `<button class="btn sm" data-note="${esc(k)}~held">${ico('note')}Ask one question about the ${held} held-back lines</button>`}` : ''}
       <p class="small mut">Earlier wording: the text before its latest change; newest: as it reads now. Removed words are struck, new words marked.</p>
-      ${foot(k, stOf(x), '', 'Click a piece of text, or select words, to write a note on it')}`;
+      ${foot(k, '', 'Click a piece of text, or select words, to write a note on it')}`;
   }
   // a findings set from the page's own register, as Rebex shows it: each finding, his answer and where it stands
   const FST = {needs: 'Needs you', ready: 'Ready', waiting: 'Waiting on the agent', done: 'Done'};
@@ -436,7 +465,16 @@
     return `${head(x)}${x.fset.intro ? `<p ${at(k + '~i', 'Intro')}>${pin(k + '~i')}${esc(x.fset.intro)}</p>${noteList(k + '~i')}` : ''}
       <div class="tiles">${[['needs', 'need you'], ['waiting', 'waiting on the agent: agreed, not done yet'], ['done', 'done']].map(([s, w]) => `<div><b>${n(s)}</b><span>${w}</span></div>`).join('')}</div>
       <div class="doc">${block(['tbl', '', [['#', 'Finding', 'Your answer', 'Status'], ...F.map(f => [String(f.n), f.t + (f.why ? ' — ' + f.why : ''), f.a || '—', FST[f.st] + (f.note ? ' · ' + f.note : '')])], true], k + '~t')}</div>
-      ${foot(k, stOf(x), '', 'Click a finding to write a note on it')}`;
+      ${F.map(f => reopenRow(x.id, f)).join('')}${foot(k, '', 'Click a finding to write a note on it')}`;
+  }
+  // Reopen on a fixed finding, as classic's Findings: why, then Send writes it to main's findings route (api/comments/<id>/reopen)
+  function reopenRow(xid, f) {
+    const fk = `${xid}~${f.id}`, r = S.reopen.get(fk), rs = S.rsent.get(fk), done = S.rdone.has(fk);
+    if (!f.fix && r === undefined && !rs) return '';
+    return `<div class="rf-fh"><span class="grow small">#${esc(f.n)} ${esc(cutq(f.t))}</span>${rs && r === undefined ? `<span class="saved">Reopened · sent ${esc(rs[0])}</span>`
+      : r !== undefined ? `<span class="saved">Reopened · goes with Send</span>${done ? '' : `<button class="lk small" data-unreopen="${esc(fk)}">Undo</button>`}`
+      : `<button class="lk small" data-freopen="${esc(fk)}" title="Not fixed? Say what is still wrong; it goes back to the agent with Send">Reopen</button>`}</div>
+      ${r !== undefined && !done ? `<textarea data-reopen="${esc(fk)}" rows="2" placeholder="What is still wrong?" aria-label="Why reopen #${esc(f.n)}">${esc(r)}</textarea>` : ''}`;
   }
   function extraView(x) {
     if (x.find) return findView(x);
@@ -450,11 +488,11 @@
       : x.html ? `<iframe class="rf-embed${x.wide ? ' wide' : ''}" sandbox="" srcdoc="${esc(x.html)}" title="${esc(x.t)}"></iframe>` : B.map((b, i) => block(b, `${k}~x~${i}`)).join('') || `<p class="mut">${x.note ? esc(x.note) : 'This file has no text.'}</p>`;
     return `<div class="rf-acts rf-vh">${ico(x.kind)}<b class="rf-vt">${esc(x.t)}</b>${stPill(stOf(x))}<span class="small mut">${esc(x.from)} · changed ${esc(dm(x.d))} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(x.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>
       ${x.note && (x.src || x.html || B.length) && !x.img ? `<p class="small mut">${esc(x.note)}</p>` : ''}<div class="doc">${body}</div>
-      ${foot(k, stOf(x), '', 'Click any line or row, or select words, to write a note on them')}`;
+      ${foot(k, '', 'Click any line or row, or select words, to write a note on them')}`;
   }
   function flowView(f) {
     const k = 'ref:' + f.id;
-    return `<div class="rf-acts rf-vh">${ico('flow')}<b class="rf-vt">${esc(f.t)}</b><span class="small mut">Windmill workflow · runs ${esc(f.when)} · last edited ${esc(dm(f.edited))} · read-only here</span><span class="spacer"></span><button class="btn sm" data-wmopen="${esc(f.t)}" title="Open this workflow in Windmill, in a new tab">Open in Windmill ${ico('ext')}</button><button class="ib" data-link="${esc(f.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>
+    return `<div class="rf-acts rf-vh">${ico('flow')}<b class="rf-vt">${esc(f.t)}</b><span class="small mut">Windmill workflow · runs ${esc(f.when)} · last edited ${esc(dm(f.edited))} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(f.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>
       <p class="rf-what" ${at(k + '~what', f.what)}>${pin(k + '~what')}${esc(f.what)}</p>${noteList(k + '~what')}
       <p class="small"><b>${lastRun(f)}</b></p>${ftree(f.steps, k, !!f.last)}${failTree(f, k)}
       <p class="small mut">As deployed in Windmill today. Change it there or ask the agent in a note; this view only shows it.</p>
@@ -526,26 +564,20 @@
     if (d.ref !== undefined) return open(d.ref);
     if (d.task) { ctx.prefs.set('task', d.task); ctx.go('running', d.task); taskBack = S.sel; return; }  // Running opens the task kept in prefs
     if (d.retry) return retry(S.sel, d.retry);
-    if (d.plansec) {
-      const p = D.plans.find(x => x.id === S.sel) || xOf(S.sel), f = filed(), was = f[p.id];
-      ctx.prefs.set('ref-file', {...f, [p.id]: d.plansec}); draw();
-      return ctx.inert(`Filed “${cutq(p.t)}” as ${SN[d.plansec][0]}`, () => { const g = filed(); if (was) g[p.id] = was; else delete g[p.id]; ctx.prefs.set('ref-file', g); draw(); }, false);
-    }
     if (d.freopen) {
       const fk = d.freopen;
       S.reopen.set(fk, ''); draw();
       const t = el.querySelector(`[data-reopen="${CSS.escape(fk)}"]`); if (t) t.focus();
-      return ctx.inert('Finding reopened', () => { if (P.going('ro:' + fk)) return; S.reopen.delete(fk); draw(); }, 'ro:' + fk);
+      return ctx.toast('Finding reopened', {going: 'ro:' + fk, undo: () => { S.reopen.delete(fk); draw(); }});
     }
-    if (d.appr) {  // approve the whole item: goes with the next Send, kept in memory
+    if (d.appr) {  // approve the whole item: goes in the next Send's words
       // past the round check an approval the round carries is not taken back (r12 fix38): taking back, or undoing the approve
       const k = d.appr, on = !S.appr.has(k), flip = v => { if (!v && P.going('ap:' + k)) return; v ? S.appr.add(k) : S.appr.delete(k); draw(); };
       if (!on && P.going('ap:' + k)) return;
       flip(on);
-      return ctx.inert(on ? 'Approved; goes with your next Send' : 'Approval taken back', () => flip(!on), 'ap:' + k);
+      return ctx.toast(on ? 'Approved; goes with your next Send' : 'Approval taken back', {going: 'ap:' + k, undo: () => flip(!on)});
     }
-    if (d.unreopen) { if (P.going('ro:' + d.unreopen)) return; const fk = d.unreopen, t = S.reopen.get(fk); S.reopen.delete(fk); draw(); return ctx.inert('Reopen taken back', () => { S.reopen.set(fk, t); draw(); }, 'ro:' + fk); }
-    if (d.wmopen) return ctx.toast(`Opens “${d.wmopen}” in Windmill, in a new tab`, {inert: true});
+    if (d.unreopen) { if (P.going('ro:' + d.unreopen)) return; const fk = d.unreopen, t = S.reopen.get(fk); S.reopen.delete(fk); draw(); return ctx.toast('Reopen taken back', {going: 'ro:' + fk, undo: () => { S.reopen.set(fk, t); draw(); }}); }
     if (d.sec) { S.sec = d.sec; return draw(); }
     if (d.qview) return P.qOpen(ctx, d.qview);  // the review document's two views, in Needs you's tab (r16 fix)
     if (d.kind) { S.kind = S.kind === d.kind ? '' : d.kind; return draw(); }
@@ -556,19 +588,19 @@
     if (d.fold) { S.open.has(d.fold) ? S.open.delete(d.fold) : S.open.add(d.fold); return draw(); }
     if (d.copy) return copy(d.copy, d.what || (d.copy.startsWith('~/') ? 'Path' : 'Text'));
     if (d.link) return copy(location.origin + location.pathname + '#reference/' + encodeURIComponent(d.link), 'Link');
-    if (d.cpst) {  // Approve, Hold back or Use earlier: kept in memory, the copy sends nothing
+    if (d.cpst) {  // Approve or Use earlier: a draft, which Send writes to api/copy
       const [ck, st] = d.cpst.split('|'), was = S.cp.get(ck);
-      S.cp.set(ck, {st}); draw();
-      return ctx.inert(st === 'ok' ? 'Text approved' : st === 'held' ? 'Text held back' : 'Earlier wording chosen', () => { if (!was && P.going('cp:' + ck)) return; was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }, 'cp:' + ck);
+      S.cp.set(ck, cpChoice(ck, st)); draw();
+      return ctx.toast(st === 'ok' ? 'Text approved' : 'Earlier wording chosen', {going: 'cp:' + ck, undo: () => { was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }});
     }
-    if (d.cpundo) { if (P.going('cp:' + d.cpundo)) return; const ck = d.cpundo, was = S.cp.get(ck); S.cp.delete(ck); draw(); return ctx.inert('Text restored', () => { S.cp.set(ck, was); draw(); }, 'cp:' + ck); }
+    if (d.cpundo) { if (P.going('cp:' + d.cpundo)) return; const ck = d.cpundo, was = S.cp.get(ck); S.cp.delete(ck); draw(); return ctx.toast('Text restored', {going: 'cp:' + ck, undo: () => { S.cp.set(ck, was); draw(); }}); }
     if (d.cped) { S.cpEd = d.cped; draw(); const t = el.querySelector('.rf-rte'); if (t) t.focus(); return; }
     if (d.cpalt !== undefined) { const t = el.querySelector('.rf-rte'); if (t) { t.textContent = d.cpalt; ctx.prefs.set('draft:rcped', {ck: S.cpEd, html: t.innerHTML}); } return; }  // an earlier wording into the editor
     if (d.rte) { document.execCommand(d.rte.split(':')[0], false, d.rte.split(':')[1] || (d.rte === 'createLink' ? prompt('Link address') || '' : undefined)); return; }
     if (d.cpsave) {
       const ck = d.cpsave, t = el.querySelector('.rf-rte'), was = S.cp.get(ck);
-      S.cp.set(ck, {st: 'edit', html: t ? rich(t.innerHTML) : ''}); S.cpEd = ''; ctx.prefs.set('draft:rcped', null); draw();
-      return ctx.inert('Edit saved', () => { if (!was && P.going('cp:' + ck)) return; was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }, 'cp:' + ck);
+      S.cp.set(ck, cpChoice(ck, 'edit', t ? rich(t.innerHTML) : '')); S.cpEd = ''; ctx.prefs.set('draft:rcped', null); draw();
+      return ctx.toast('Edit saved', {going: 'cp:' + ck, undo: () => { was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }});
     }
     if (d.cpcancel !== undefined) { S.cpEd = ''; ctx.prefs.set('draft:rcped', null); return draw(); }
     // a marker's list and the note lifecycle: the code Questions uses (P.notes), so every tab behaves the same (r12 audit15 reference 2, 3)
@@ -742,21 +774,25 @@
   // the notes kit's hooks: Send's Go to it on a re-opened note, a redraw, and a resolution on a plan line, opened there and outlined
   (P.noteHooks = P.noteHooks || {}).reference = {go: r => goRef(itemOf(r.a), r.id, r.a)(), redo, unedit: id => { if (S.edit === id) { S.edit = ''; S.edt = null; } },
     res: n => { S.res = n.ra; S.resGo = true; return goRef(itemOf(n.ra), '', n.ra)(); }};
-  const out = (key, group, html, id, take, put, x) => ({key, group, html, ...x, go: goRef(id), remove: () => { take(); redo(); return () => { put(); redo(); }; }});
+  const out = (key, group, html, id, take, put, x) => ({key, group, html, go: goRef(id), remove: () => { take(); redo(); return () => { put(); redo(); }; }, ...x});
   if (Proto.queue) Proto.queue({
     items: c => {
       ctx = ctx || c; restoreDrafts();  // listed from what was saved, before reference.json is in (r12 fix10 frame 1)
       const it = [], was = JSON.stringify([LBL, SNOTES]);
       const name = (k, fresh, none) => fresh ? (LBL[k] = fresh) : LBL[k] || none;  // with the data: its name, kept for the next reload
+      // a reopen and a Copy library choice are Send's own writes before the round (save), as a typed note is: main's findings
+      // route and api/copy keep them round_pending, and the round carries them to the agent (P6). say: the round check's words
       for (const [fk, why] of S.reopen) { if (!why.trim()) continue;
-        const [id, i] = fk.split('~'), f = (((xOf(id) || {}).find || {}).items || [])[+i] || {};
-        const nm = name('ro:' + fk, f.label, 'a finding');  // say: the full why, for the round check and the round's words (r12 audit32 running 1)
-        it.push(out('ro:' + fk, 'Reference', `Finding “${c.esc(nm)}” → <b>reopened</b>: “${c.esc(cutq(why))}”`, id, () => S.reopen.delete(fk), () => S.reopen.set(fk, why), {say: `Finding “${nm}” → reopened: “${why.trim()}”`})); }
-      for (const [ck, s] of S.cp) { const m = /^ref:(.+)~c~(\d+)$/.exec(ck), x = m && xOf(m[1]); if (!m || (D && !x)) continue;
+        const id = fk.slice(0, fk.indexOf('~')), cid = fk.slice(fk.indexOf('~') + 1), f = (((xOf(id) || {}).fset || {}).items || []).find(f => f.id === cid) || {};
+        const nm = name('ro:' + fk, f.t && `#${f.n} ${cutq(f.t)}`, 'a finding');
+        const send = S.rdone.has(fk) ? {note: cid, remove: null} : {save: async () => {
+          const r = await c.api(`api/comments/${encodeURIComponent(cid)}/reopen`, {text: why.trim()}, undefined, true); S.rdone.add(fk); keepDrafts(); return r; }};
+        it.push(out('ro:' + fk, 'Reference', `Finding “${c.esc(nm)}” → <b>reopened</b>: “${c.esc(cutq(why))}”`, id, () => S.reopen.delete(fk), () => S.reopen.set(fk, why), {say: `Finding “${nm}” → reopened: “${why.trim()}”`, ...send})); }
+      for (const [ck, s] of S.cp) { const m = /^ref:(.+)~c~(\d+)$/.exec(ck), x = m && xOf(m[1]); if (!m || (D && !x) || !s.b) continue;
         // an edit shows its saved wording with its formatting: s.html is already cleaned to the editor's own tags (rich)
-        const what = s.st === 'edit' ? `edited: “<span class="rf-sendrt">${s.html}</span>”` : `<b>${{ok: 'approved', held: 'held back', old: 'earlier wording'}[s.st]}</b>`;
+        const what = s.st === 'edit' ? `edited: “<span class="rf-sendrt">${s.html}</span>”` : `<b>${{ok: 'approved', old: 'earlier wording'}[s.st]}</b>`;
         const nm = name('cp:' + ck, x && `${x.t}, ${(x.copy[+m[2]] || [])[0] || 'line ' + (+m[2] + 1)}`, `Copy library, line ${+m[2] + 1}`);
-        it.push(out('cp:' + ck, 'Reference', `${c.esc(nm)} → ${what}`, m[1], () => S.cp.delete(ck), () => S.cp.set(ck, s))); }
+        it.push(out('cp:' + ck, 'Reference', `${c.esc(nm)} → ${what}`, m[1], () => S.cp.delete(ck), () => S.cp.set(ck, s), {save: () => cpWrite(s)})); }
       for (const k of S.appr) { const id = k.slice(4), x = (D && D.plans.find(p => p.id === id)) || xOf(id);
         it.push(out('ap:' + k, 'Reference', `${c.esc(name('ap:' + k, x && x.t, id))} → <b>approved</b>`, id, () => S.appr.delete(k), () => S.appr.add(k))); }
       // the note being typed, as the mock lists it beside General feedback: Send saves it as its own write before the round goes, and
@@ -795,10 +831,10 @@
       return it;
     },
     // what the round carried is cleared; a reopen, Copy library choice or approval made after the round check stays (r12 audit31 reference 3)
-    sent: (c, was, done) => { const t = new Date().toTimeString().slice(0, 5);  // a sent reopen keeps its status and why, in memory as every simulated write
+    sent: (c, was, done) => { const t = new Date().toTimeString().slice(0, 5);  // a sent reopen shows its time and why in this visit
       // the timeline records the reason the round delivered, as listed; the draft clears if unchanged or emptied since (r12 audit34 reference 2)
       if (was) for (const [k, sig] of was) { const m = /^ro:(.+)$/.exec(k), s = m && /→ reopened: “([\s\S]*)”$/.exec(sig || ''); if (s) S.rsent.set(m[1], [t, s[1]]); }
-      for (const [fk, why] of [...S.reopen]) if (why.trim() && done('ro:' + fk)) { if (!was) S.rsent.set(fk, [t, why]); S.reopen.delete(fk); }
+      for (const [fk, why] of [...S.reopen]) if (why.trim() && done('ro:' + fk)) { if (!was) S.rsent.set(fk, [t, why]); S.reopen.delete(fk); S.rdone.delete(fk); }
         else if (!why.trim() && was && was.has('ro:' + fk)) S.reopen.delete(fk);
       for (const ck of [...S.cp.keys()]) if (done('cp:' + ck)) S.cp.delete(ck);
       for (const k of [...S.appr]) if (done('ap:' + k)) S.appr.delete(k); if (D) allNotes().forEach(NK().gone); SNOTES = []; keepDrafts(); redo(); },

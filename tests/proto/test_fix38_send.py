@@ -78,10 +78,11 @@ CARRY = null; if (P.going('ap:1')) throw new Error('after the round');
                          "P.going(\x27cp:\x27 + d.cpundo)"],
         "links.js": ["if (a.includes(id) && P.going(\x27lappr:\x27 + id)) return;"],
         "history.js": ["P.going(\x27tell:\x27 + o.src)"],
-        "running.js": ["draw(); }, \x27tst:\x27 + id); }","P.going(\x27tst:\x27 + S.task)", "P.going(\x27tcm:\x27 + S.task)"],
+        "running.js": ["{going: \x27tst:\x27 + id, undo:", "P.going(\x27tst:\x27 + S.task)", "P.going(\x27tcm:\x27 + S.task)"],
     }
     for f, want in pins.items():
         src = (WEB / f).read_text()
         for w in want:
             assert w in src, (f, w)
-    assert (WEB / "reference.js").read_text().count("if (!was && P.going(\x27cp:\x27 + ck)) return;") == 2
+    # P6: a Copy library choice's Undo names its row (going: 'cp:' + ck), so the shared toast gate refuses it past the check
+    assert (WEB / "reference.js").read_text().count("{going: \x27cp:\x27 + ck, undo:") == 3

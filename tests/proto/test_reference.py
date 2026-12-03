@@ -183,7 +183,7 @@ WEB = reference.Path(reference.__file__).resolve().parents[1] / "web" / "proto"
 def test_copy_library_save_keeps_formatting():
     """Audit4 finding 2: Save keeps Bold and the other editor formatting, cleaned to the editor's own tags."""
     s = (WEB / "reference.js").read_text()
-    assert "S.cp.set(ck, {st: 'edit', html: t ? rich(t.innerHTML) : ''})" in s and "s.st === 'edit' ? s.html" in s
+    assert "S.cp.set(ck, cpChoice(ck, 'edit', t ? rich(t.innerHTML) : ''))" in s and "s.st === 'edit' ? s.html" in s
     assert "innerText.trim()" not in s
 
 
@@ -213,10 +213,13 @@ def test_edited_copy_shows_its_wording_in_send():
 
 
 def test_sent_reopen_keeps_its_status_and_reason():
-    """Audit5 finding 2: after Send the finding reads Reopened · sent, and the timeline keeps the reason."""
+    """Audit5 finding 2: after Send the finding reads Reopened · sent. P6: Reopen is on the page's own fixed findings, not on an
+    audit file's (main's findings route takes only those), and a written reopen is never written twice."""
     s = (WEB / "reference.js").read_text()
-    assert "if (why.trim() && done('ro:' + fk)) { if (!was) S.rsent.set(fk, [t, why]);" in s
-    assert "Reopened · sent ${esc(rs[0])}" in s and "you reopened “${esc(f.label)}” at ${esc(t)}" in s
+    assert "if (why.trim() && done('ro:' + fk)) { if (!was) S.rsent.set(fk, [t, why]); S.reopen.delete(fk); S.rdone.delete(fk); }" in s
+    assert "Reopened · sent ${esc(rs[0])}" in s and "if (!f.fix && r === undefined && !rs) return '';" in s
+    assert "data-freopen" not in s[s.index("function findView("):s.index("const head = x =>")]
+    assert "S.rdone.has(fk) ? {note: cid, remove: null} : {save:" in s
 
 
 def test_go_to_a_checklist_note_opens_the_checklist():

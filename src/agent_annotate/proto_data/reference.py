@@ -361,7 +361,9 @@ def copy_library(page_dir: Path) -> dict | None:
         ci = next((i for i, r in enumerate(rv) if r.get("id") == b.get("current")), len(rv) - 1)
         lines.append([plain(b.get("title") or b.get("id") or "", 80), _delta_text(rv[ci] if rv else None),
                       COPY_ST.get(b.get("status"), "Done"), _delta_text(rv[ci - 1]) if ci > 0 else "",
-                      list(dict.fromkeys(t for j, r in enumerate(rv) if j != ci and (t := _delta_text(r))))[-5:]])  # its other wordings, earlier and proposed
+                      list(dict.fromkeys(t for j, r in enumerate(rv) if j != ci and (t := _delta_text(r))))[-5:],  # its other wordings, earlier and proposed
+                      # what api/copy/<block>/… takes, as classic's Library sends it: the block, its latest revision, the earlier one
+                      b.get("id"), rv[-1].get("id") if rv else None, rv[ci - 1].get("id") if ci > 0 else None])
     n = {s: sum(1 for x in lines if x[2] == s) for s in COPY_ST.values()}
     return {"id": "copy-library", "t": "Copy library", "kind": "text", "st": "prop", "from": "copy.json",
             "d": datetime.fromtimestamp((page_dir / "copy.json").stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
@@ -858,7 +860,8 @@ def finding_sets(page_dir: Path) -> list:
             continue
         items = [{"n": c.get("number") or i + 1, "t": plain((c.get("finding") or {}).get("title") or c.get("text") or "", 300),
                   "why": plain(((c.get("decision_request") or {}).get("context") or ""), 600), "a": _finding_answer(c), "st": _finding_status(c),
-                  "note": plain(c.get("response_text") or "", 400)} for i, c in enumerate(fs)]
+                  "note": plain(c.get("response_text") or "", 400), "id": c.get("id"),
+                  "fix": bool(c.get("fixed") and not c.get("round_pending"))} for i, c in enumerate(fs)]  # fix: Reopen (main's findings route) takes it
         when = (s.get("created_at") or min((c.get("created_at") or "") for c in fs))[:16].replace("T", " ")
         out.append({"id": "set:" + s["id"], "t": s["label"], "kind": "data", "st": "ref", "from": "Findings", "d": when,
                     "m": f"{pl_(len(items), 'finding')} · " + " · ".join(f"{sum(1 for x in items if x['st'] == k)} {w}" for k, w in

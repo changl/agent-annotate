@@ -48,7 +48,7 @@
       box.innerHTML = `<div class="hv-err" role="alert">${icon('warn')}<div><b>${esc(o.failTitle || 'This version could not load.')}</b> ${esc(why)} Nothing you wrote is lost.
         ${retried ? `<span class="small mut">Retried at ${at}: still failing.</span>` : ''}
         <div class="hv-acts"><button class="btn sm" data-retry>${icon('reload')} Retry</button>
-        ${told() ? `<span class="small h-ok">${icon('tick')} The agent is told with your next Send</span> <button class="lk small" data-untell>Undo</button>` : `<button class="btn sm" data-tell>${icon('msg')} Tell the agent</button>`}${P.inertMark()}</div></div></div>`;
+        ${told() ? `<span class="small h-ok">${icon('tick')} The agent is told with your next Send</span> <button class="lk small" data-untell>Undo</button>` : `<button class="btn sm" data-tell>${icon('msg')} Tell the agent</button>`}</div></div></div>`;
       box.querySelector('[data-retry]').onclick = () => load(true);
       // Undo sits beside the done line, as in the mock (#107); nothing is sent in the prototype
       const tell = box.querySelector('[data-tell]'), untell = box.querySelector('[data-untell]');
