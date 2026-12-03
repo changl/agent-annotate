@@ -44,14 +44,14 @@ def test_links(tmp_path, monkeypatch):
     # a note on a Markdown file's line reloads with its selected words
     assert [(n["a"], n["target"]) for n in d["notes"]] == [("doc:planning/04-delivery-scope.md~3", {"quote": "car"})]
     assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02"}]
-    assert d["people"] == [{"name": "Pat", "email": "member@example.com", "role": "owner", "seen": "2026-11-03"}]
+    assert d["people"] == [{"name": "Pat", "email": "me@gmail.com", "role": "owner", "seen": "2026-11-03"}]
     assert d["links"][0]["url"] == "https://board/p/x" and len(d["folders"]) == 3
     assert d["links"][-1]["name"] == "Tester server" and not d["links"][-1]["url"]  # no address recorded: a row, no link
     assert d["pages"][0]["why"] and d["kept"] == [] and d["docs"]["files"] == []
-    assert "gmail" not in json.dumps(d)
+    assert "Ask me@gmail.com" in json.dumps(d)  # P2: the page's own words, unmasked
 
 
-def test_kept_documents_mask_and_chart(tmp_path, monkeypatch):
+def test_kept_documents_drop_scripts_and_chart(tmp_path, monkeypatch):
     ua, lt = tmp_path / "ua.html", tmp_path / "lt"
     lt.mkdir()
     ua.write_text("<h1>Usage audit</h1><script>x()</script><p>Ask pat@gmail.com about it</p><li>one</li>")
@@ -63,7 +63,7 @@ def test_kept_documents_mask_and_chart(tmp_path, monkeypatch):
     monkeypatch.setattr(links, "MEETING", tmp_path / "missing-meeting")
     ua_doc, lt_doc = links.kept()
     assert ua_doc["blocks"][0] == ["h", "Usage audit"] and ["li", "one"] in ua_doc["blocks"]
-    assert "gmail" not in json.dumps(ua_doc) and "x()" not in json.dumps(ua_doc)
+    assert "Ask pat@gmail.com" in json.dumps(ua_doc) and "x()" not in json.dumps(ua_doc)  # P2: unmasked; scripts still dropped
     assert lt_doc["chart"]["pts"][0] == ["API median", 900] and lt_doc["chart"]["gate"] == 1000
     assert lt_doc["blocks"] == [["p", "API p95 2000 ms, over the gate"]]
 

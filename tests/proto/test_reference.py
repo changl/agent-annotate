@@ -44,7 +44,7 @@ def test_build(page):
     assert [n["id"] for n in d["notes"]] == ["c1"]  # deleted and non-Reference notes left out
     assert d["notes"][0]["target"]["offset"] == {"dx": 0.25, "dy": 0.5}  # a spot note keeps its spot
     assert d["extras"] == []
-    assert "555" not in json.dumps(d) and "a@b.com" not in json.dumps(d)
+    assert "call 555-123-4567 or a@b.com" in json.dumps(d)  # P2: unmasked (a sandbox copy is masked when copied and as sent)
 
 
 def test_copy_gets_its_findings_register_not_fld_files(page, tmp_path, monkeypatch):
@@ -71,7 +71,7 @@ def test_copy_gets_its_findings_register_not_fld_files(page, tmp_path, monkeypat
     assert f["screened"] == [[259, "photoshoot originals"], [21, "owner originals"], [109, "manufacturer pictures"]] and f["untouched"]
     assert [i["state"] for i in f["items"]] == ["No Rebex mark", "Rebex mark seen"]
     assert f["items"][0]["src"].startswith("data:image/jpeg;base64,") and f["items"][1]["src"] == ""  # a missing proof picture is left out
-    assert f["items"][0]["sha"] == "1ca5579343e0" and "a@b.com" not in json.dumps(d)
+    assert f["items"][0]["sha"] == "1ca5579343e0"
     (page / "current.meta.json").write_text("{}")  # the FastLane Drive page itself: its files, no register
     assert reference.build(page)["extras"] == [{"id": "chapter-owner-list"}]
 
@@ -87,8 +87,7 @@ def test_notes_carry_a_sent_flag(tmp_path):
     assert {n["id"]: n["sent"] for n in reference.notes(tmp_path)} == {"open": False, "flagged": True, "pushed": True, "agent": True}
 
 
-def test_hide_and_state():
-    assert reference.hide("mail x.y@z.co or (555) 123-4567") == "mail member@example.com or a phone number"
+def test_state():
     assert reference.state_of({"section": "approved", "title": "Draft"}) == "ok"
     assert reference.state_of({"title": "Old notes"}) == "ref"
 
@@ -104,7 +103,7 @@ def test_extras(tmp_path):
         z.writestr("word/document.xml", '<w:p ><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:t>Intro</w:t></w:p><w:p ><w:t>Body &amp; more</w:t></w:p>')
     x = {i["id"]: i for i in reference.extras(tmp_path)}
     assert set(x) == {"delivery-scope", "legal-review-list", "design-tokens", "ask-nicole-word"}  # missing files skipped
-    assert x["delivery-scope"]["md"] == "# Scope\n\nask member@example.com"
+    assert x["delivery-scope"]["md"] == "# Scope\n\nask a@b.com"
     assert x["legal-review-list"]["parts"] == [["A", ["Item", "Owner"], [["Terms", "Ops"]]], ["B", ["Topic", "Who"], [["Privacy", "Legal"]]]]
     assert x["design-tokens"]["parts"][0][2] == [["color.bg", "#000"], ["color.gap", "4"]]
     assert x["ask-nicole-word"]["md"] == "# Intro\n\nBody & more"
@@ -123,7 +122,7 @@ def test_extras_carry_the_mocks_entries(tmp_path):
     x = {i["id"]: i for i in reference.extras(tmp_path)}
     assert x["delivery-roadmap"]["t"] == "Delivery roadmap, car-first revision" and x["delivery-roadmap"]["kind"] == "plan"
     h = x["email-designs"]["html"]
-    assert "color:red" in h and "url(" not in h and "<script" not in h and "<link" not in h and "x.y" not in h and "gmail" not in h
+    assert "color:red" in h and "url(" not in h and "<script" not in h and "<link" not in h and "x.y" not in h
     assert x["drive-screens"]["img"].startswith("data:image/png;base64,") and "Screen 47" in x["drive-screens"]["note"]
     assert x["chapter-owner-list"]["md"] == "" and "member rows" not in str(x["chapter-owner-list"])
     assert [e[1] for e in reference.EXTRAS if e[0] == "store-review-notes"] == ["App store review notes and trader guide"]
@@ -137,7 +136,7 @@ def test_documents(tmp_path):
     (tmp_path / "secrets" / "keys.md").write_text("no")
     files = {f["n"]: f for f in reference.documents(tmp_path)["files"]}
     assert set(files) == {"plan.md", "spec.docx"}
-    assert files["plan.md"]["md"] == "ring member@example.com" and files["spec.docx"]["k"] == "word"
+    assert files["plan.md"]["md"] == "ring a@b.com" and files["spec.docx"]["k"] == "word"
 
 
 def test_task_titles_come_from_the_pages_own_board(page, monkeypatch):
@@ -172,7 +171,7 @@ def test_copy_library_lists_every_line_needs_you_first(tmp_path):
         {"id": "b", "title": "Hero", "status": "needs_you", "current": "r2", "revisions": [_rev("r1", "Old hero"), _rev("r2", "New hero for a@b.com")]},
         {"id": "c", "title": "Terms", "status": "held", "current": "r1", "revisions": [_rev("r1", "Terms text"), _rev("r2", "Terms proposed")]}]}))
     x = reference.copy_library(tmp_path)
-    assert [c[:4] for c in x["copy"]] == [["Hero", "New hero for member@example.com", "Needs you", "Old hero"],
+    assert [c[:4] for c in x["copy"]] == [["Hero", "New hero for a@b.com", "Needs you", "Old hero"],
                                          ["Terms", "Terms text", "Held back", ""], ["Footer", "Ship fast", "Done", ""]]
     assert x["copy"][0][4] == ["Old hero"] and x["copy"][1][4] == ["Terms proposed"] and x["m"] == "3 pieces of text · 1 needs you · 1 held back · 1 done"
     assert reference.copy_library(tmp_path / "none") is None

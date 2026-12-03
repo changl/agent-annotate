@@ -64,7 +64,7 @@ def test_an_ask_fence_sets_the_kind_with_a_kind_line():
 def test_the_reader_passes_the_fence_kind_and_its_context_without_the_line():
     src = (WEB.parent.parent / "proto_data/questions.py").read_text()
     assert "ev, (ak, actx) = dr.get(\"evidence\") or [], ask_kind(dr)" in src
-    assert '"context": _mask(actx)' in src and '**({"kind": ak} if ak else {})' in src
+    assert '"context": actx' in src and '**({"kind": ak} if ak else {})' in src
 
 
 @pytest.fixture(scope="module")

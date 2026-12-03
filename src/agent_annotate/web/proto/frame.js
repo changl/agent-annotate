@@ -1091,6 +1091,30 @@
     lastY = y;
   }
 
+  // a file of the new view by its content hash, as the server named them in the shell (proto_data.serve)
+  const asset = n => 'proto/' + (window.ProtoAssets && ProtoAssets[n] ? ProtoAssets[n] + '/' : '') + n;
+  // A private review link (#review=<key>) leaves the address bar at once and opens a reviewer session before any read;
+  // with no key and no access, Google sign-in (meta annotate-signin), as classic's shell.js startReviewerSession does.
+  const REVIEW_KEY = (() => {
+    const h = new URLSearchParams(location.hash.slice(1)), key = h.get('review');
+    if (key == null) return null;
+    h.delete('review');
+    const rest = h.toString();
+    history.replaceState(null, '', location.pathname + location.search + (rest ? '#' + rest : ''));
+    return key;
+  })();
+  async function session() {
+    const signin = document.querySelector('meta[name="annotate-signin"]');
+    if (!REVIEW_KEY && signin) { location.replace(signin.content + encodeURIComponent(location.pathname + location.search + location.hash)); return false; }
+    if (!REVIEW_KEY) return true;
+    let name = 'Reviewer';
+    try { name = localStorage.getItem('annotate:reviewer-name') || name; } catch (e) {}
+    const r = await fetch(ROOT + 'api/reviewer/session', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: REVIEW_KEY, name})}).catch(() => null);
+    if (r && r.ok) return true;
+    document.getElementById('p-main').textContent = 'This review link is invalid or expired.';
+    return false;
+  }
+
   const load = (tag, attrs) => new Promise(done => {
     const el = Object.assign(document.createElement(tag), attrs);
     el.onload = done; el.onerror = () => { el.remove(); done(); };  // an area with no file yet is fine
@@ -1098,6 +1122,7 @@
   });
 
   async function start() {
+    if (!(await session())) return;
     applyTheme(themeMode());
     setFs(prefs.get('fs', 100));
     document.body.classList.toggle('opts-first', !!prefs.get('optsFirst', false));
@@ -1118,7 +1143,7 @@
     for (const [id, path] of Object.entries(prefs.get('taken', {}))) TAKEN.set(id, path);
     // one round on a busy host, not three: Questions' read and the tab scripts start with the frame's reads (r12 fix12 perf)
     (pre.questions = api('proto/data/questions.json')).catch(() => {});
-    const scripts = Promise.all(AREAS.flatMap(a => [load('link', {rel: 'stylesheet', href: `proto/${a}.css`}), load('script', {src: `proto/${a}.js`})]));
+    const scripts = Promise.all(AREAS.flatMap(a => [load('link', {rel: 'stylesheet', href: asset(`${a}.css`)}), load('script', {src: asset(`${a}.js`)})]));
     scripts.then(scriptsDone, scriptsDone);  // on their own: the frame's read below waits for them on a copy, so start() must not hold them (fix26 deadlock)
     let why = '';
     // Questions' document starts with the version, beside its data, not after it (r13 speed): questions.js loadDoc takes it over

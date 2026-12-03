@@ -1,7 +1,7 @@
 """History tab data: every answer sent on this page, by version, plus withdrawn questions and Reference changes.
 
-Read-only, from the page's own record: rounds.ndjson, comments.json, current.meta.json and plans/*/meta.json.
-Emails never leave this module: no "by" fields are sent.
+Read-only, from the page's own record: rounds.ndjson, the whole store (comments.json and its cold generations),
+current.meta.json and plans/*/meta.json. No "by" fields are sent.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import json
 import re
 from pathlib import Path
 
+from ..cold import merged
 from .questions import _asked, _flags  # one meaning of "waiting", the Questions tab's
 
 # The agent's words for "your answer no longer stands"; all show under one "overruled" tag (#117).
@@ -18,12 +19,8 @@ _WORD = (("overrul", "overruled"), ("supersed", "superseded"), ("superced", "sup
          ("overrid", "overridden"), ("replac", "replaced"))
 
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-
-
 def _plain(text, n=200) -> str:
-    text = _EMAIL.sub("member@example.com", re.sub(r"<[^>]+>", "", str(text or "")))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", str(text or ""))).strip()
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
@@ -42,8 +39,10 @@ def _lines(path: Path):
 
 
 def _comments(page_dir: Path) -> list[dict]:
+    """Every card and note, the settled ones in the cold generations too, read as /api/history reads them
+    (review_history._records): a split page's History and counts are whole."""
     try:
-        store = json.loads((page_dir / "comments.json").read_bytes())
+        store = merged(page_dir, json.loads((page_dir / "comments.json").read_bytes()))
     except (OSError, ValueError):
         return []
     out = []

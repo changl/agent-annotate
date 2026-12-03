@@ -58,7 +58,9 @@ def serve(tmp_path):
 def test_proto_page_gets_the_prototype(serve, ui):
     get, web = serve({"current": "v1", "history": [], "ui": ui})
     status, body = get("/p/")
-    assert status == 200 and body == (web / "proto" / "shell.html").read_bytes()
+    shell = (web / "proto" / "shell.html").read_bytes()
+    assert status == 200 and body.split(b"<body>")[1] == shell.split(b"<body>")[1]  # the new view's shell; its files by hash (P2)
+    assert b'<script src="proto/' in body and b'src="proto/frame.js"' not in body
     assert get("/p/proto/frame.js") == (200, (web / "proto" / "frame.js").read_bytes())
     assert get("/p/proto/data/nothing_yet.json") == (200, b"{}")
     assert get("/p/proto/missing.js")[0] == 404

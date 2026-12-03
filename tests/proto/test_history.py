@@ -1,4 +1,4 @@
-"""History data: past answers by version, one "overruled" tag, withdrawn questions, plan revisions, no emails."""
+"""History data: past answers by version, one "overruled" tag, withdrawn questions, plan revisions; no Send "by" field (P2: words unmasked)."""
 
 import json
 
@@ -50,13 +50,13 @@ def test_history_record(tmp_path):
     assert oldest["a"] == "Yes more words" and oldest["n"] == 101  # in full, not cut to its first line (audit7 running 3)
     assert oldest["at"] == "2026-11-01T12:00:00Z" and oldest["dl"] == "" and newest["dl"] == "acknowledged"  # the Send's time and delivery (audit7 running 2)
     assert history.build(_page(tmp_path, long=True))["answers"][-1]["a"].endswith("end.")  # a long answer is not cut mid-word
-    assert d["versions"]["v2"] == {"t": "2026-11-02", "at": "2026-11-02T10:00:00Z", "note": "Second, for member@example.com", "items": 2, "open": 1}
+    assert d["versions"]["v2"] == {"t": "2026-11-02", "at": "2026-11-02T10:00:00Z", "note": "Second, for someone@corp.com", "items": 2, "open": 1}
     # an older version jumps to each question waiting now: only c5, first asked in v1 (finding 10)
     assert d["waiting"] == [{"id": "c5", "n": 7, "q": "Who drives?", "from": "v1", "in": ["v1", "v3"]}]
     assert d["withdrawn"] == [{"n": 0, "v": "v2", "t": "2026-11-02", "q": "Old question?", "why": "not asked again"}]
     assert [p["id"] for p in d["plans"]] == ["roadmap"] and len(d["plans"][0]["revs"]) == 2
     text = json.dumps(d)
-    assert "gmail" not in text and "corp.com" not in text
+    assert d["answers"][0]["a"] == "B, mail me@gmail.com" and '"by"' not in text  # P2: his words as written; no Send's sender
 
 
 def test_overruled_words():

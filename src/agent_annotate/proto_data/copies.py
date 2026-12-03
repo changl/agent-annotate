@@ -91,7 +91,10 @@ def refresh(root: Path, key: str, name: str, src: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = trash / f"proto-{key}-new-{stamp}"
     try:
-        subprocess.run(["cp", "-cR", str(src), str(tmp)], check=True)
+        if sys.platform == "darwin":  # APFS clones: a big page copies in no time and no space
+            subprocess.run(["cp", "-cR", str(src), str(tmp)], check=True)
+        else:  # Linux (the CI runner) has no cp -c
+            shutil.copytree(src, tmp, symlinks=True)
         db = tmp / store.DB_NAME
         if db.exists():
             conn = sqlite3.connect(db)

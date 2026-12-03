@@ -91,20 +91,21 @@ async function visit(v) {
     for (let i = 0; i < 100; i++) {
       await sleep(200);
       const ready = await evaluate(`document.readyState === 'complete' && location.host === ${JSON.stringify(plan.host + ':' + plan.port)}
-        && (!document.getElementById('comment-list') || !!document.querySelector(${JSON.stringify(v.card ? '#comment-list .citem.hl' : '#comment-list .citem')}))`).catch(() => false);
+        && (!document.getElementById('comment-list') || !!document.querySelector(${JSON.stringify(v.card ? '#comment-list .citem.hl' : '#comment-list .citem')}))
+        && (!document.getElementById('p-tabs') || !!document.querySelector('#p-tabs > *'))`).catch(() => false);
       if (ready === true) break;
     }
     await sleep(1500);  // the card scrolls into view smoothly; the picture decodes
   };
   const look = async () => {
     const top = await evaluate(`(async () => {
-      const who = document.getElementById('comment-list')
+      const who = document.getElementById('comment-list') || document.getElementById('p-tabs')  // classic's shell, or the new view's
         ? await fetch('./api/identity', {cache: 'no-store'}).then(r => r.json()).then(i => i.email, () => null) : null;
       const card = document.querySelector('#comment-list [data-comment-id="${v.card}"]');
       const r = card && card.getBoundingClientRect();
       const hit = r && document.elementFromPoint(r.left + r.width / 2, Math.min(r.top + 10, innerHeight - 1));
       const frame = document.getElementById('content-frame');
-      return {href: location.href, who, text: document.body.innerText.slice(0, 400),
+      return {href: location.href, who, text: document.body.innerText.slice(0, 400), tabs: document.querySelectorAll('#p-tabs .tab').length,
               card: card ? {highlighted: card.classList.contains('hl'), onScreen: !!hit && card.contains(hit),
                             open: !card.classList.contains('is-line'), text: card.innerText.slice(0, 120)} : null,
               frame: frame ? frame.getAttribute('src') : null};

@@ -25,6 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..cold import merged
+
 HOME = Path.home()
 FLD_BOARD = HOME / "projects/FastLane Drive/fld-main"
 # each project's daily usage reports, by project tag; a project not listed keeps none (only FastLane Drive does on this Mac)
@@ -46,7 +48,6 @@ CHECKOUTS = {"fld": FLD_BOARD, "rebex": PROJECTS / "rebex/repo", "annotate": PRO
 NAMES = {"fld": "FastLane Drive", "rebex": "Rebex", "annotate": "Agent Annotate", "leadory": "Leadory", "windmill": "Windmill",
          "cheer": "Cheer ticketing", "multimac": "Three Macs", "other": "Other"}
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]*\w")
 _lock = threading.Lock()
 _cold = threading.Lock()
 _mem: dict = {}  # page dir -> (built epoch, result)
@@ -54,17 +55,6 @@ _busy: set = set()
 
 
 # ---------------------------------------------------------------- helpers
-
-def mask(x):
-    """Every string with an email address in it reads member@example.com instead, all the way down."""
-    if isinstance(x, str):
-        return _EMAIL.sub("member@example.com", x)
-    if isinstance(x, list):
-        return [mask(y) for y in x]
-    if isinstance(x, dict):
-        return {k: mask(v) for k, v in x.items()}
-    return x
-
 
 _ORCA_READS = (["orchestration", "worker-list"], ["terminal", "list"])
 
@@ -430,7 +420,7 @@ def page_record(d: Path):
     """One review page's Send record: picks, recommended picks, minutes to answer, sends, word answers, per-week picks, comebacks."""
     rec, asked = {}, {}
     try:
-        store = json.loads((d / "comments.json").read_text())
+        store = merged(d, json.loads((d / "comments.json").read_text()))  # the cold generations too: a split page's settled cards count
     except (OSError, ValueError):
         store = {}
     per_version = Counter()
@@ -583,7 +573,7 @@ def _compute(page_dir: Path) -> dict:
         out = {k: v.result() for k, v in f.items()}
     safe(lambda: group_work(out, code, where), {})
     out.update(v=SNAPV, proj=code, pname=NAMES.get(code, code), built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    return mask(out)
+    return out
 
 
 def _refresh(page_dir: Path):

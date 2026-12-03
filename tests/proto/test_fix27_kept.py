@@ -55,7 +55,7 @@ def test_a_release_note_cannot_be_changed_or_removed_here(tmp_path, monkeypatch)
 
 def test_a_copys_mirror_joins_the_release_record_on_the_readers_key(tmp_path, monkeypatch):
     """The Rebex copy holds its policies notes under copy:policies with the same ids: merged by id onto the reader's key,
-    with the mirror's own fields and replies, and put back unchanged by split()."""
+    with the mirror's own fields and replies."""
     page, proto = meeting(tmp_path, monkeypatch)
     mirror = {**RELEASED[0], "anchor_id": "copy:policies", "decision_request": {"prompt": "?"}, "replies": [{"id": "x", "text": "mirror reply"}]}
     store = {"schema_version": 2, "anchors": {"copy:policies": [mirror]}, "archived": {}}
@@ -66,12 +66,9 @@ def test_a_copys_mirror_joins_the_release_record_on_the_readers_key(tmp_path, mo
     assert "copy:policies" not in merged["anchors"]
     w = by_id(merged)["w"][2]
     assert w["decision_request"] == {"prompt": "?"} and [r["text"] for r in w["replies"]] == ["mirror reply"]
-    assert pub.split(proto, merged) == store  # unchanged: the mirror back where it was, nothing else kept
-    # removed: gone from both, with a tombstone
-    merged["anchors"][f"{P}~s:kept:p2"] = []
-    own = pub.split(proto, merged)
-    assert "copy:policies" not in own["anchors"] and [c["status"] for _, _, c in pub._items(own) if c["id"] == "w"] == ["deleted"]
-    assert "w" not in {c["id"] for _, _, c in pub._items(pub.merge(proto, own)) if c.get("status") != "deleted"}
+    # removed here (a tombstone in this page's own store): hidden from the overlay too
+    gone = {**store, "archived": {"copy:policies": [{"id": "w", "anchor_id": "copy:policies", "status": "deleted"}]}}
+    assert "w" not in {c["id"] for _, _, c in pub._items(pub.merge(proto, gone)) if c.get("status") != "deleted"}
 
 
 def test_a_note_on_words_gone_from_the_newest_revision_stays_on_its_revision(tmp_path, monkeypatch):
@@ -102,7 +99,5 @@ def test_another_reviewers_release_notes_are_a_peers(tmp_path, monkeypatch):
         assert live.read_bytes() == before and live.stat().st_mtime_ns == stamp
     finally:
         call.close()
-    merged = pub.merge(proto, json.loads((proto / "comments.json").read_text()))
-    body = json.dumps(merged)
-    assert "@example.test" not in body and "@example.invalid" not in body  # no raw address leaves the overlay
-    assert by_id(merged)["peer"][2]["author"].startswith("reviewer-")
+    # P2: a page names its reviewers, as classic does (a sandbox's copy is masked: test_safety)
+    assert by_id(pub.merge(proto, json.loads((proto / "comments.json").read_text())))["peer"][2]["author"] == "peer@example.test"

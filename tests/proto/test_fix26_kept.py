@@ -122,35 +122,6 @@ def test_release_notes_are_read_only_in_the_new_view(tmp_path, monkeypatch):
     assert got["w"]["text"] == "words" and all(got[i]["ro"] for i in "wrcp")
 
 
-def test_remove_holds_when_two_readers_share_one_publications_folder(tmp_path, monkeypatch):
-    """The auditors' fixture serves the meeting and the usage audit from one folder, so each release note is read twice;
-    the overlay's merge and split still agree (export() and the sandbox shape check use them)."""
-    page, proto = meeting(tmp_path, monkeypatch)
-    (page / "current.html").write_text((page / "versions" / "v1.html").read_text())
-    monkeypatch.setattr(links, "USAGE_AUDIT", page / "current.html")
-    store = pub.merge(proto, json.loads((proto / "comments.json").read_text()))
-    assert len(store["_published"]["pub"]["p"]) == 2
-    first = next(v for v in store["anchors"].values() if any(c["id"] == "p" for c in v))
-    first[:] = [c for c in first if c["id"] != "p"]
-    own = pub.split(proto, store)
-    assert [c["status"] for v in own["archived"].values() for c in v if c["id"] == "p"] == ["deleted"]
-    assert "p" not in {c["id"] for _, _, c in pub._items(pub.merge(proto, own)) if c.get("status") != "deleted"}
-
-
-def test_the_shape_check_export_puts_a_prototype_note_in_2_32_8s_shape(tmp_path, monkeypatch):
-    page, proto = meeting(tmp_path, monkeypatch)
-    store = pub.merge(proto, {"schema_version": 2, "anchors": {}, "archived": {}})
-    store["anchors"][f"{P}~tbl:kept:row:first~p1"] = [
-        {"id": "new", "anchor_id": f"{P}~tbl:kept:row:first~p1", "text": "proto point", "target": {"schema": 1, "tag": "img", "offset": {"dx": .5, "dy": .5}}}]
-    store["anchors"][f"{P}~s:kept:p1"] = [{"id": "q", "anchor_id": f"{P}~s:kept:p1", "text": "words", "target": {"schema": 1, "tag": "p", "quote": "Intro"}}]
-    before = (page / "comments.json").read_bytes()
-    out = by_id(pub.export(proto, page, store))
-    assert (page / "comments.json").read_bytes() == before
-    assert set(out) == {"w", "r", "c", "p", "new", "q"} and out["c"][2] == RELEASED[2]
-    assert out["new"][1] == "tbl:kept:row:first" and out["new"][2]["target"]["css"] == "td:nth-of-type(2) > figure:nth-of-type(1) > img:nth-of-type(1)"
-    assert out["q"][1] == "s:kept:p1" and out["q"][2]["target"]["selected_quote"] == "Intro"
-
-
 def hosted():
     """The hosted prototype's page folder (annotate-proto/env.sh: DEST=$ROOT/reviews/$SLUG)."""
     from agent_annotate.proto_data.replaced import PROTO_ROOT

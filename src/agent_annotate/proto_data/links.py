@@ -21,7 +21,6 @@ from .reference import (
     _kept_src,
     copy_library,
     documents,
-    hide,
     html_blocks,
     kept_picture,  # noqa: F401  re-exported: proto_data.serve and the tests read it here
     notes,
@@ -32,7 +31,6 @@ from .reference import (
 PROJECT = Path.home() / "projects" / "fastlane-drive"  # where the dummy page was copied from
 FLD_SOURCE = PROJECT / "reviews" / "fld-stack-round8"
 REGISTRY = Path.home() / ".claude" / "annotate-state" / "state"  # live page records, read only
-MASK = "member@example.com"
 # documents kept on this page (mock round 9): the usage audit page and the go-live load test's k6 summary
 USAGE_AUDIT = FLD_DIR / "planning/operations/usage-audit-2026-11-06/page/current.html"
 LOAD_TEST = FLD_DIR / "planning/operations/orchestration/run_d169910aea33/reports/go-live-backend-2"
@@ -77,7 +75,7 @@ def _url_of(folder: Path) -> str:
     for rec_file in sorted(REGISTRY.glob("*.json")):
         for rec in (_json(rec_file).get("slugs") or {}).values():
             if isinstance(rec, dict) and Path(str(rec.get("slug_dir") or "")) == folder:
-                return hide(str(rec.get("public_url") or rec.get("url") or ""))
+                return str(rec.get("public_url") or rec.get("url") or "")
     return ""
 
 
@@ -98,7 +96,7 @@ def kept() -> list[dict]:
         km = json.loads((LOAD_TEST / "tiny-summary.json").read_bytes())["metrics"]
         pts = [[f"{w} {s}", round(km[f"http_req_duration{{kind:{k}}}"][p])] for k, w in (("api", "API"), ("web", "Web"))
                for s, p in (("median", "med"), ("p90", "p(90)"), ("p95", "p(95)"))]
-        said = [hide(re.sub(r"\*\*", "", ln.strip().lstrip("- ")))[:900] for ln in (LOAD_TEST / "report.md").read_text(errors="ignore").splitlines() if "p95" in ln][:1]
+        said = [re.sub(r"\*\*", "", ln.strip().lstrip("- "))[:900] for ln in (LOAD_TEST / "report.md").read_text(errors="ignore").splitlines() if "p95" in ln][:1]
         out.append({"id": "load-test", "t": "Load-test graph", "sub": "k6, eight members · from FastLane Drive planning",
                     "chart": {"t": "Request time in the eight-member sample, in milliseconds", "pts": pts, "gate": 1000,
                               "axis": "k6 summary; it keeps the median, p90 and p95"}, "blocks": [["p", s] for s in said]})
@@ -153,7 +151,7 @@ def _earlier(root: Path | None, modules: list | None) -> list[dict]:
             hit = re.search(r"/reviews/([\w.-]+)/", str((it or {}).get("url") or "")) if isinstance(it, dict) else None
             if hit and str(it["url"]).startswith("https://"):
                 tab = str(it.get("label") or "").partition("→")[2].strip()
-                p = _page(root / "reviews" / hit.group(1), hit.group(1).replace("-", " ").capitalize(), hide(it["url"]),
+                p = _page(root / "reviews" / hit.group(1), hit.group(1).replace("-", " ").capitalize(), it["url"],
                           f"read-only: its work moved into this page's {tab or 'tabs'}")
                 out.append({"id": hit.group(1), "t": p["name"], "url": p["url"], "why": p["why"], "when": p["last"]})
     return out
@@ -233,7 +231,7 @@ def _build(page_dir: Path) -> dict:
         if author.startswith("agent") or not c.get("author_name"):
             continue
         name = _plain(c["author_name"], 60)
-        p = people.setdefault(name, {"name": name, "email": MASK, "role": "owner", "seen": ""})
+        p = people.setdefault(name, {"name": name, "email": author, "role": "owner", "seen": ""})
         p["seen"] = max(p["seen"], str(c.get("created_at") or "")[:10])
 
     proj = _json(page_dir / "project.json")
@@ -260,7 +258,7 @@ def _build(page_dir: Path) -> dict:
             url = str((it or {}).get("url") or "") if isinstance(it, dict) else ""
             if url.startswith("https://") and url not in seen and (not fld or re.search(r"^Admin\b|\bLinear\b", str(it.get("label") or ""))):
                 seen.add(url)
-                links.append({"name": _plain(it.get("label") or url, 90), "what": _plain(it.get("description") or "", 400), "url": hide(url), "ic": "ext"})
+                links.append({"name": _plain(it.get("label") or url, 90), "what": _plain(it.get("description") or "", 400), "url": url, "ic": "ext"})
     if fld:  # the tester server's address is in no record the prototype reads, so its row says so instead of linking (mock #82)
         links.append({"name": "Tester server", "what": "its address is not in this project's record yet", "url": ""})
     hist = meta.get("history") or []
