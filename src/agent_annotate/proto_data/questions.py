@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import store
+from ..cold import merged
 from . import bead_links, project
 
 # the seven kinds of ask Needs you draws (questions.js ASK); an ```ask fence sets one with a `kind:` line before its options,
@@ -196,7 +197,8 @@ def _all(page_dir: Path) -> list:
     got = _all_cache.get(str(page_dir))
     if stamp and got and got[0] == stamp:
         return got[1]
-    comments = store.read_comments(page_dir)
+    # read-only, so the cold generation's cached parse (as History reads it), not read_comments' fresh 24 MB parse (P7b)
+    comments = merged(page_dir, store.read_json(page_dir / "comments.json", None) or {})
     # Close (today's archive) moves a card into "archived": it stays in place on the page, closed
     cards = [c for part in ("anchors", "archived") for cs in (comments.get(part) or {}).values() for c in cs]
     if stamp:
