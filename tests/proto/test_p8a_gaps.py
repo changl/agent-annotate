@@ -81,7 +81,8 @@ def test_a_consolidated_page_opens_read_only_with_archived_1(tmp_path, served):
 
 def test_the_new_view_draws_read_only_from_head_json():
     frame, q = [(HERE.parents[1] / "src/agent_annotate/web/proto" / n).read_text() for n in ("frame.js", "questions.js")]
-    assert "P.readOnly = !!(meta && meta.read_only)" in frame and "const sendable = () => !!sendP && !P.readOnly;" in frame
+    assert "P.readOnly = !!(meta && meta.read_only)" in frame and "if (P.readOnly) return archChip();" in frame
+    assert "const openSend = key => sendable() && !P.readOnly && " in frame and "sendP.note && !P.readOnly ?" in frame
     assert "const isWaiting = q => !P.readOnly && " in q and "D.questions.filter(q => P.readOnly || asks(q))" in q
 
 

@@ -44,12 +44,13 @@ const assert = require('assert');
 const I = n => '', pl = (n, a, b) => n + ' ' + (n === 1 ? a : b), SENDTIP = {{'…': 'reading', '?': 'not read'}};
 const el = {{hidden: false, innerHTML: '', classList: {{toggle() {{}}}}, setAttribute() {{}}, removeAttribute() {{}}}};
 const document = {{getElementById: () => el}};
-let st = '…', n = 0; const sendSt = () => st, sendNum = () => n; const S = {{home: false, other: null, menu: null}};
+let st = '…', n = 0; const sendSt = () => st, sendNum = () => n; const S = {{home: false, other: null, menu: null}}, P = {{}};
 {fab}
 drawFab(); assert.strictEqual(el.hidden, true);   // the first read is in: nothing floats
 st = ''; drawFab(); assert.strictEqual(el.hidden, true);  // nothing ready
 n = 1; drawFab(); assert.strictEqual(el.hidden, false);   // a draft: Send 1 floats
 st = '?'; n = 0; drawFab(); assert.strictEqual(el.hidden, false);  // the read failed: it still opens
+P.readOnly = true; st = ''; n = 1; drawFab(); assert.strictEqual(el.hidden, true);  // P8a: an archived page has no Send
 """)
 
 

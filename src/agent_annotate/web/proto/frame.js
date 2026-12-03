@@ -31,9 +31,9 @@
   // saved(ctx) -> what its sheet lists now from the saved drafts alone, at once (the count until the reads are in).
   let sendP = null;
   P.send = spec => { sendP = spec; if (started) refreshTop(); };
-  const sendable = () => !!sendP && !P.readOnly;  // a read-only copy's Send is simulated by Questions: it writes nothing
-  // an archived or consolidated page (head.json read_only): no Send and no Note, as classic's page-read-only
-  const roChip = () => P.readOnly ? '<span class="chip p-ro-chip" title="This page is archived: it takes no answers, notes or Send">Archived · read-only</span>' : '';
+  const sendable = () => !!sendP;  // a read-only copy's Send is simulated by Questions: it writes nothing
+  // an archived or consolidated page (head.json read_only; not a sandbox copy): no Send and no Note, as classic's page-read-only
+  const archChip = () => '<span class="chip p-ro-chip" title="This page is archived: it takes no answers, notes or Send">Archived · read-only</span>';
   // The one Send queue (r12 fix6): what any tab says "goes with your next Send". An area registers a source,
   // P.queue({items: ctx => [{key, group, html, go(), remove() -> undo or null, note?: comment id}], sent: ctx => {}});
   // Questions lists the items in its Send under their group, counts them, and calls sent() on every source after a Send.
@@ -574,6 +574,7 @@
     drawFab();
   }
   function sendBtn(cls) {
+    if (P.readOnly) return archChip();
     // until the counts are in, Send never looks empty: it reads "…", or "?" once the read gave no answer (r12 audit10 frame 1); pressed, it opens with what was saved
     const st = sendSt();
     if (st) return `<button class="btn ${cls || ''}" data-send${st === '…' ? ' aria-busy="true"' : ''} aria-label="Send: ${esc(SENDTIP[st])}" title="${esc(SENDTIP[st])}">${I('send')}<span class="bl">Send</span> ${st}</button>`;
@@ -597,8 +598,8 @@
     const ver = S.meta && S.loadedV ? `<span class="chip hide-ph verchip" title="The version on screen">Version ${esc(String(S.meta.current || '').replace(/^v/, ''))}${/^v\d+$/.test(hv) && hv !== S.meta.current ? ` · viewing ${esc(hv.slice(1))} (older)` : ''}</span>` : '';
     // the top bar keeps only what is about him: the board and the workers sit at the top of Running (r15, his #172)
     // Note: General feedback, a word to the agent not about one question (r16 fix, round15's "Where everything else lives")
-    const nt = sendable() && sendP.note ? `<button class="btn ghost" data-gnote title="A note for the agent that isn't about one question; goes first in your next Send" aria-label="Note: general feedback for the agent${sendP.noted() ? ', written' : ''}">${I(sendP.noted() ? 'tick' : 'pen')}<span class="bl">Note</span></button>` : '';
-    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${nt}${P.readOnly ? roChip() : sendBtn('hide-ph')}${who}`;
+    const nt = sendable() && sendP.note && !P.readOnly ?`<button class="btn ghost" data-gnote title="A note for the agent that isn't about one question; goes first in your next Send" aria-label="Note: general feedback for the agent${sendP.noted() ? ', written' : ''}">${I(sendP.noted() ? 'tick' : 'pen')}<span class="bl">Note</span></button>` : '';
+    top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${nt}${sendBtn('hide-ph')}${who}`;
     drawBar();
     keepPaint();
   }
@@ -740,7 +741,7 @@
   /* ---------- the phone's menu, People and keyboard shortcuts ---------- */
   function navMenu() {
     const tabs = S.home ? '' : `<nav aria-label="Tabs">${TABS.map(t => { const c = chipOf(t.key); return `<button class="pm-tab ${t.tone}${c && c.empty ? ' empty' : ''}" role="tab" data-tab="${t.key}" aria-selected="${S.tab === t.key}">${I(t.icon)}<span class="pl">${esc(t.label)}</span><span data-chip="${t.key}">${chipHtml(c)}</span></button>`; }).join('')}</nav>
-      ${S.other ? '' : `<div class="pm-acts">${(P.readOnly ? roChip() : sendBtn('')) + lastSendChip('')}</div>`}`;
+      ${S.other ? '' : `<div class="pm-acts">${sendBtn('') + lastSendChip('')}</div>`}`;
     return `<div class="pmenu" role="dialog" aria-label="Menu">${tabs}<h3>Projects</h3>${projRows()}<button class="mi" data-home${S.home ? ' aria-current="page"' : ''}><span class="nm ri8">${I('home')} All projects</span></button><div class="smb">${settingsBody()}</div></div>`;
   }
   const KEYS = [['F', 'next question; from another tab it opens Needs you'], ['A', 'previous question; from another tab it opens Needs you'], ['1–9', 'pick that choice on the highlighted question'], ['C', 'write words on the highlighted question'],
@@ -952,7 +953,7 @@
     if (d.fsset) { setFs(d.fsset); drawAll(); return; }
     if (d.zdef) { prefs.set('zoomDef', +d.zdef); drawAll(); return; }
   }
-  const openSend = key => sendable() && Promise.resolve().then(() => sendP.open(ctx, key)).catch(err => toast('Send could not open: ' + err.message));
+  const openSend = key => sendable() && !P.readOnly && Promise.resolve().then(() => sendP.open(ctx, key)).catch(err => toast('Send could not open: ' + err.message));
   function onChange(e) {
     const t = e.target, d = t.dataset;
     if (d.fsin !== undefined) { setFs(parseInt(t.value, 10)); drawAll(); return; }
