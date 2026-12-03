@@ -74,7 +74,9 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               creates/updates many decision cards at once
       POST /api/rounds/submit               → close a review round: clears
                                               decision.round_pending on every deferred
-                                              verdict and emits ONE session_push{round:true}
+                                              verdict and emits ONE session_push{round:true};
+                                              {"current": vN} (the latest the page saw) is
+                                              refused with 409 when Review was published since
       POST /api/rounds/discard              → clear round_pending flags without pushing
       *                                     → serve public assets/attachments from <slug-dir>
 
@@ -4302,6 +4304,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         with self._store_response() as defer:
             if self._refuse_moved_write("/api/rounds/submit", respond=defer):  # see push-session
                 return
+            # agent-annotate-d41: `current` is the Review version the reviewer last saw as the latest.
+            # A publication since then, even one that landed after the browser's own check, holds the
+            # whole Send under the lock that publishing takes; nothing is sent or cleared.
+            latest = self._read_meta().get("current")
+            if payload.get("current") is not None and payload["current"] != latest:
+                return defer(409, json.dumps({"error": "review has a newer version", "current": latest}).encode())
             store = self._v2_load()
             now = _now_iso()
             # A persisted round is the receipt if a process died between the

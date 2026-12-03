@@ -993,6 +993,8 @@ async function apiRoundSubmit(note, send) {
       body: JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {})),
     });
     if (r.ok) { historyDirty = true; return await r.json(); }
+    // d41: Review was published after this page last looked; the server sent nothing.
+    if (r.status === 409 && (await r.json().catch(() => ({}))).error === 'review has a newer version') return { refreshRequired: true };
   } catch {}
   return null;
 }
@@ -1669,7 +1671,9 @@ async function freshTap() {
   try { await pollNow(); } finally { btn.classList.remove('is-checking'); }
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
-    const latest = latestVersion();
+    // d41: the version the button announced (renderVersionBanner). A poll can bring a new
+    // publication's store while its metadata read is still on its way; show that version whole.
+    const latest = (DOC === 'review' && LIVE?.current_version) || latestVersion();
     if (latest && CURRENT_VERSION !== latest) return switchVersion(latest);
     const w = waitingChanges();
     applyLive();
@@ -4676,7 +4680,15 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
+    // d41: the server holds the Send if Review was published after the check above.
+    const current = seenPublish ? { current: seenPublish } : {};
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), current)));
+    if (j?.refreshRequired) {
+      // Nothing went out: answers and saved notes stay pending, as when the check above stops the Send.
+      await pollStore();
+      if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
+      return { refreshRequired: true };
+    }
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
