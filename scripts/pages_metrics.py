@@ -1,6 +1,6 @@
 """The reviewer's side of page decisions from page stores, for gate_overhead.py --pages.
 
-measure(root, since) -> answers, words_mean, one_click, sendback, records_per_answer
+measure(root, since) -> answers, words_mean, one_click, sendback, records_per_answer, meters, meters_by_page
 An option click stores the option's label, so it counts 0 words. Send-back uses round 14's
 rules (copied below from the round14 rounds.py analysis). Needs agent_annotate importable.
 """
@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import re
+import statistics
 import sys
 
 from agent_annotate import eval as ev
@@ -41,7 +42,7 @@ def answers_of(c, rounds_by_comment):
             continue
         seen.add(key)
         out.append({"verdict": d["verdict"], "text": d.get("text") or "", "option_id": d.get("option_id"),
-                    "ts": d.get("ts")})
+                    "ts": d.get("ts"), "meter": d.get("meter")})
     for a in rounds_by_comment.get(c.get("id"), []):
         key = (a.get("verdict"), (a.get("text") or "")[:200])
         if a.get("verdict") and key not in seen:
@@ -99,9 +100,21 @@ def _load(page):
     return comments, rounds
 
 
+def meters(answers):
+    """Round 21 meters (the new view's decision.meter): median seconds from a card's first sight to his answer, and his
+    mean clicks and keys per decision, over the answers that carry one."""
+    m = [a["meter"] for a in answers if isinstance(a.get("meter"), dict)]
+    secs = [max(0.0, (ev.parse_ts(x["answered_at"]) - ev.parse_ts(x["opened_at"])).total_seconds()) for x in m]
+    n = len(m) or 1
+    return {"metered": len(m), "open_to_answer_s": round(statistics.median(secs), 1) if secs else None,
+            "clicks": round(sum(x["clicks"] for x in m) / n, 2) if m else None,
+            "keys": round(sum(x["keys"] for x in m) / n, 2) if m else None}
+
+
 def measure(root, since):
-    answers, records = [], 0
+    answers, records, pages = [], 0, {}
     for cj in glob.glob(os.path.join(root, "**", "comments.json"), recursive=True):
+        page_answers = []
         comments, rounds = _load(os.path.dirname(cj))
         rbc = collections.defaultdict(list)
         for rd in rounds:
@@ -122,12 +135,16 @@ def measure(root, since):
                 t = a.get("text") or ""
                 bare = re.sub(r"\W+", " ", re.sub(r"^\s*[A-Z][.)]\s+", "", t)).strip().lower()
                 click = not bare or bare in labels or bare in ("accept", "reject", "approve", "approved")
-                answers.append({"words": 0 if click else len(re.findall(r"\w+", t)), "click": click,
-                                "sendback": not is_choice_finish(c, a) and not is_word_finish("" if click else t)})
+                page_answers.append({"words": 0 if click else len(re.findall(r"\w+", t)), "click": click,
+                                     "sendback": not is_choice_finish(c, a) and not is_word_finish("" if click else t),
+                                     "meter": a.get("meter")})
+        answers += page_answers
+        if any(a["meter"] for a in page_answers):
+            pages[os.path.relpath(os.path.dirname(cj), root)] = meters(page_answers)
     n = len(answers) or 1
     return {"answers": len(answers), "words_mean": sum(a["words"] for a in answers) / n,
             "one_click": sum(a["click"] for a in answers) / n, "sendback": sum(a["sendback"] for a in answers) / n,
-            "records_per_answer": records / n}
+            "records_per_answer": records / n, "meters": meters(answers), "meters_by_page": pages}
 
 
 if __name__ == "__main__":
