@@ -20,7 +20,7 @@ from r16_attach_fixture import files  # noqa: E402
 
 
 def _browser(mode, base, samples):
-    res = subprocess.run(env={**os.environ, "CHROME": str(CHROME)}, args=["node", str(HERE / "r16_attach_browser.mjs"), base, mode, str(samples)],
+    res = subprocess.run(["node", str(HERE / "r16_attach_browser.mjs"), base, mode, str(samples)], env={**os.environ, "CHROME": str(CHROME)},
                          capture_output=True, text=True, timeout=300)
     return json.loads(res.stdout.strip().splitlines()[-1])
 
@@ -39,7 +39,11 @@ def test_a_file_attached_in_classic_shows_in_the_new_view(tmp_path, monkeypatch)
     meta = page / "current.meta.json"
     flagged = json.loads(meta.read_text())
     meta.write_text(json.dumps({k: v for k, v in flagged.items() if k != "ui"}))  # classic
+    (page / "content").mkdir()  # classic's shell serves a page with chrome-free documents
+    shutil.copyfile(page / "versions/v1.html", page / "content/v1.html")
     httpd = start(page, 0, tmp_path)
+    from agent_annotate.sync_server import WEB_DIR
+    httpd.RequestHandlerClass.skill_dir = WEB_DIR  # as `annotate serve` passes it
     base = "http://127.0.0.1:%d/" % httpd.server_address[1]
     try:
         classic = _browser("classic", base, samples)

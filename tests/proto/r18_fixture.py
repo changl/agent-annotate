@@ -18,7 +18,8 @@ ROWS = {"Android open testing": ["FLD-26f6j"], "Store release requirements, iPho
 
 def make(root: Path) -> Path:
     page = make_watch(root)
-    (page / "project.json").write_text(json.dumps({"board": BOARD}))
+    from agent_annotate.project_state import save_project
+    save_project(page, {"modules": [], "board": BOARD})  # main reads it too: api/board carries the milestones
     f = page / "comments.json"
     c = json.loads(f.read_text())
     for cs in c["anchors"].values():
