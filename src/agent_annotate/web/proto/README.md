@@ -1,6 +1,6 @@
 # Prototype UI: module contract
 
-Served only for a page whose `current.meta.json` has `"ui": "proto"`. Files: `web/proto/<area>.js|.css`, `proto_data/<area>.py`, `tests/proto/`. Areas: `questions`, `reference`, `running` (Running and Analytics tabs), `history`, `links`; the frame owns `frame`. Touch only your own files.
+Served only for a page whose `current.meta.json` has `"ui": "next"` (`"proto"`, the sandbox's old name, is accepted). Files: `web/proto/<area>.js|.css`, `proto_data/<area>.py`, `tests/proto/`. Areas: `questions`, `reference`, `running` (Running and Analytics tabs), `history`, `links`; the frame owns `frame`. Touch only your own files.
 
 **Register a tab.** `frame.js` loads `proto/<area>.css` and `proto/<area>.js` when present, then routes. In your JS:
 

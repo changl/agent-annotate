@@ -43,7 +43,7 @@ out.dataset.mounted = mounted.join(',');
 </script></body>""")
     # Chrome's own shutdown after --dump-dom can hang until its teardown watchdog exits 2, so read the dump
     # and end Chrome ourselves, as tests/browser does with its server (terminate, then wait)
-    proc = subprocess.Popen([str(CHROME), "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={tmp_path / 'c'}",
+    proc = subprocess.Popen([str(CHROME), "--headless=new", "--use-mock-keychain", "--password-store=basic", "--disable-gpu", "--no-first-run", f"--user-data-dir={tmp_path / 'c'}",
                              "--allow-file-access-from-files", "--dump-dom", page.as_uri()],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     guard = threading.Timer(60, proc.kill)  # the old run's limit, if Chrome never dumps at all

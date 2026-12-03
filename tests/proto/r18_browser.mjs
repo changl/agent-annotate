@@ -9,7 +9,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 
 const [BASE, MODE, OUT] = process.argv.slice(2);
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const chrome = spawn(CHROME, ['--headless=new', '--no-first-run', '--disable-background-networking', '--no-default-browser-check',
+const chrome = spawn(CHROME, ['--headless=new', '--use-mock-keychain', '--password-store=basic', '--no-first-run', '--disable-background-networking', '--no-default-browser-check',
   '--hide-scrollbars', '--disable-gpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--remote-debugging-pipe', 'about:blank'],
   {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 process.on('exit', () => chrome.kill());
