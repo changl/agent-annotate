@@ -142,10 +142,10 @@ def test_copy_links_follow_classics_rule():
 
 
 def test_the_editor_has_classics_formats():
-    """Classic's toolbar formats, each in the editor's buttons and in the delta it sends (headings: one level)."""
+    """Classic's toolbar formats, each in the editor's buttons and in the delta it sends (headings: P8c's three levels)."""
     ref = (WEB / "reference.js").read_text()
     rte = _find(r"const RTE = \[.*?\];", ref)
-    for cmd in ("'bold'", "'italic'", "'underline'", "'strikeThrough'", "'formatBlock:h3'", "'formatBlock:blockquote'", "'insertUnorderedList'",
+    for cmd in ("'bold'", "'italic'", "'underline'", "'strikeThrough'", "'formatBlock:p'", "'formatBlock:h1'", "'formatBlock:h2'", "'formatBlock:h3'", "'formatBlock:blockquote'", "'insertUnorderedList'",
                 "'insertOrderedList'", "'createLink'", "'undo'", "'redo'"):
         assert cmd in rte, cmd
     assert "U: 'underline'" in ref and "e.parentNode.nodeName === 'OL' ? 'ordered' : 'bullet'" in ref

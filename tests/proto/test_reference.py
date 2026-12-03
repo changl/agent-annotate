@@ -198,7 +198,7 @@ WEB = reference.Path(reference.__file__).resolve().parents[1] / "web" / "proto"
 def test_copy_library_save_keeps_formatting():
     """Audit4 finding 2: Save keeps Bold and the other editor formatting, cleaned to the editor's own tags."""
     s = (WEB / "reference.js").read_text()
-    assert "S.cp.set(ck, cpChoice(ck, 'edit', t ? rich(t.innerHTML) : ''))" in s and "s.st === 'edit' ? s.html" in s
+    assert "if (t) cpPut(t.innerHTML);" in s and "cpChoice(ck, 'edit', rich(cpDraft().html || ''))" in s and "s.st === 'edit' ? s.html" in s
     assert "innerText.trim()" not in s
 
 

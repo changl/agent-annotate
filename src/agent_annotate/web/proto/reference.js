@@ -21,9 +21,12 @@
     const r = rnote(), ce = ctx.prefs.get('draft:rcped', null);
     // on an earlier plan revision too: render reaches its revision, so the editor opens there again (r12 audit32 running 6)
     if (r && !S.note) { S.note = r.a; S.tgt = r.tgt || null; if (!S.reach) S.reach = r.a; }
-    if (ce && ce.ck && !S.cpEd) S.cpEd = ce.ck;
+    if (ce && ce.ck && ce.html != null && !S.cpEd) S.cpEd = ce.ck;
   }
-  const cpTyped = ck => { const d = ctx && ctx.prefs.get('draft:rcped', null); return d && d.ck === ck ? rich(d.html || '') : null; };
+  // draft:rcped: the open Copy library editor {ck, r: the latest revision when it opened, html: his words once he types}
+  const cpDraft = () => (ctx && ctx.prefs.get('draft:rcped', null)) || {};
+  const cpTyped = ck => { const d = cpDraft(); return d.ck === ck && d.html != null ? rich(d.html) : null; };
+  const cpPut = html => ctx.prefs.set('draft:rcped', {...cpDraft(), ck: S.cpEd, html});
   // what Send names each draft and the unsent notes, saved with the drafts: after a reload Send lists them at once,
   // while reference.json is still on its way or if it fails (r12 fix10 frame 1, reference 2); the feed replaces them once in
   let LBL = {}, SNOTES = [];
@@ -404,16 +407,68 @@
   const head = x => `<div class="rf-acts rf-vh">${ico(x.kind)}<b class="rf-vt">${esc(x.t)}</b>${stPill(stOf(x))}<span class="small mut">${esc(x.m || x.from)} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(x.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>`;
   // the app's text library, as the mock's pairs view: Needs you first, 20 a group; a choice is a draft until Send writes it to api/copy.
   // No Hold back: holding a line back is the agent's (held_note); he says why in a note on it
-  const RTE = [['bold', '<b>B</b>'], ['italic', '<i>I</i>'], ['underline', '<u>U</u>'], ['strikeThrough', '<s>S</s>'], ['formatBlock:h3', 'Heading'], ['formatBlock:blockquote', 'Quote'], ['insertUnorderedList', '• List'], ['insertOrderedList', '1. List'], ['createLink', 'Link'], ['undo', '↶ Undo'], ['redo', '↷ Redo']];
+  // classic's Text style choices (library.js toolbarHtml: Text, Heading 1-3), saved as its Quill header 1-3
+  const RTE = [['formatBlock:p', 'Text', 'Text'], ['formatBlock:h1', 'H1', 'Heading 1'], ['formatBlock:h2', 'H2', 'Heading 2'], ['formatBlock:h3', 'H3', 'Heading 3'],
+    ['bold', '<b>B</b>'], ['italic', '<i>I</i>'], ['underline', '<u>U</u>'], ['strikeThrough', '<s>S</s>'], ['formatBlock:blockquote', 'Quote'], ['insertUnorderedList', '• List'], ['insertOrderedList', '1. List'], ['createLink', 'Link'], ['undo', '↶ Undo'], ['redo', '↷ Redo']];
   const CST = {ok: '✓ Approved', old: 'Earlier wording chosen', edit: 'Edited'};
   // a choice keeps what api/copy needs from the line it was made on (reference.py: block, latest revision, the earlier one) and its own
   // request id, so a Send that wrote it and then failed writes the same revision again, never a second one (copy_state request_id)
-  const cpChoice = (ck, st, html) => { const m = /^ref:(.+)~c~(\d+)$/.exec(ck), l = ((xOf(m[1]) || {}).copy || [])[+m[2]] || [];
+  const cpChoice = (ck, st, html) => { const l = cpLine(ck);
     return {st, ...(html != null ? {html} : {}), b: l[5], r: l[6], e: l[7], rq: crypto.randomUUID()}; };
   // what classic's Library posts for the same click (library.js approve, restore, save): the same route and body, written by Send
   const cpWrite = s => ctx.api(`api/copy/${encodeURIComponent(s.b)}/${{ok: 'approve', old: 'restore', edit: 'revisions'}[s.st]}`,
     s.st === 'ok' ? {revision_id: s.r, request_id: s.rq} : s.st === 'old' ? {revision_id: s.e, base_revision: s.r, request_id: s.rq}
       : {delta: delta(s.html), base_revision: s.r, request_id: s.rq}, undefined, true);
+  // Send's write: an edit refused for a newer revision (classic's 409) opens again with his words and the notice; Save then replaces it
+  const cpSend = (s, ck) => cpWrite(s).catch(async e => {
+    if (s.st === 'edit' && /newer revision/.test(e.message)) { S.cp.delete(ck); keepDrafts(); S.cpEd = ck; ctx.prefs.set('draft:rcped', {ck, r: s.r, html: s.html}); await cpFetch(ck); draw(); }
+    throw e; });
+  // classic's newer-revision notice (library.js STALE_NOTE) and its check: the latest revision, read from api/copy as classic's loadCopy
+  // does at Save and every 8 s while the editor is open, against the one the editor opened on
+  const STALE = 'A newer version was saved while you were editing. Save replaces it with your text; Cancel loads the newer version.';
+  const cpLine = ck => { const m = /^ref:(.+)~c~(\d+)$/.exec(ck); return (m && ((xOf(m[1]) || {}).copy || [])[+m[2]]) || []; };
+  const cpNow = {};  // block -> its latest revision read since the data: {id, ops}
+  const cpNewest = ck => { const l = cpLine(ck); return (cpNow[l[5]] || {}).id || l[6]; };
+  const cpStale = ck => { const d = cpDraft(); return d.ck === ck && !!d.r && cpNewest(ck) !== d.r; };
+  async function cpFetch(ck) {
+    const b = cpLine(ck)[5], c = await ctx.api('api/copy').catch(() => null), rv = ((c && c.blocks || []).find(x => x.id === b) || {}).revisions;
+    if (rv && rv.length) cpNow[b] = {id: rv[rv.length - 1].id, ops: (rv[rv.length - 1].delta || {}).ops || []};
+  }
+  // the poll: with nothing typed the editor shows the newer revision; with words typed they stay and the notice shows
+  let cpT = 0;  // the poll's timer, running only while an editor is open (classic's checkCopy, every 8 s)
+  async function cpCheck() {
+    const ck = S.cpEd;
+    if (!ck) { clearInterval(cpT); cpT = 0; return; }
+    if (!here() || document.hidden || !cpDraft().r) return;
+    await cpFetch(ck);
+    if (ck !== S.cpEd || !cpStale(ck)) return;
+    if (cpTyped(ck) == null) { const f = document.activeElement && document.activeElement.matches('.rf-rte');
+      ctx.prefs.set('draft:rcped', {ck, r: cpNewest(ck)}); draw(); const t = f && el.querySelector('.rf-rte'); if (t) t.focus(); }
+    else { const n = el.querySelector('.rf-cpst'); if (n) n.textContent = STALE; }
+  }
+  async function cpSave(ck) {
+    const t = el.querySelector('.rf-rte'), seen = cpStale(ck) ? cpNewest(ck) : null;
+    if (t) cpPut(t.innerHTML);
+    await cpFetch(ck);
+    const now = cpNewest(ck), was = S.cp.get(ck);
+    if (cpStale(ck) && now !== seen) { draw(); return; }  // a newer revision he has not been told of: the notice, and nothing saved
+    S.cp.set(ck, {...cpChoice(ck, 'edit', rich(cpDraft().html || '')), r: now}); S.cpEd = ''; ctx.prefs.set('draft:rcped', null); draw();
+    ctx.toast('Edit saved', {going: 'cp:' + ck, undo: () => { was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }});
+  }
+  // a revision's Quill document as the editor's tags, the inverse of delta(): what classic's editor shows, as it shows it
+  function fromDelta(ops) {
+    let out = '', line = '', list = '';
+    const IN = [['underline', 'u'], ['strike', 's'], ['italic', 'i'], ['bold', 'b']];
+    for (const o of ops || []) { if (typeof o.insert !== 'string') continue;
+      const a = o.attributes || {}, parts = o.insert.split('\n');
+      parts.forEach((s, i) => {
+        if (s) { let h = esc(s); for (const [k, tg] of IN) if (a[k]) h = `<${tg}>${h}</${tg}>`; line += a.link ? `<a href="${esc(a.link)}">${h}</a>` : h; }
+        if (i === parts.length - 1) return;
+        const l = a.list === 'ordered' ? 'ol' : a.list ? 'ul' : '', tg = l ? 'li' : a.header ? 'h' + a.header : a.blockquote ? 'blockquote' : 'p';
+        if (l !== list) { out += (list ? `</${list}>` : '') + (l ? `<${l}>` : ''); list = l; }
+        out += `<${tg}>${line || '<br>'}</${tg}>`; line = ''; }); }
+    return out + (list ? `</${list}>` : '');
+  }
   // the editor's words as the Quill document classic's editor makes (getContents): line formats on each line's newline, runs merged
   function delta(h) {
     const t = document.createElement('template'), ops = [], IN = {B: 'bold', STRONG: 'bold', I: 'italic', EM: 'italic', S: 'strike', STRIKE: 'strike', DEL: 'strike', U: 'underline'};
@@ -423,17 +478,17 @@
     (function walk(n, a) { for (const e of n.childNodes) {
       if (e.nodeType === 3) { if (e.data) put(e.data.replace(/\n/g, ' '), a); continue; }
       if (e.nodeType !== 1) continue;
-      const tg = e.tagName, line = {H3: {header: 3}, BLOCKQUOTE: {blockquote: true}, LI: {list: e.parentNode.nodeName === 'OL' ? 'ordered' : 'bullet'}}[tg] || (/^(P|DIV)$/.test(tg) ? {} : null);
+      const tg = e.tagName, line = {H1: {header: 1}, H2: {header: 2}, H3: {header: 3}, BLOCKQUOTE: {blockquote: true}, LI: {list: e.parentNode.nodeName === 'OL' ? 'ordered' : 'bullet'}}[tg] || (/^(P|DIV)$/.test(tg) ? {} : null);
       const l = ops[ops.length - 1];
       if ((line || /^(UL|OL)$/.test(tg)) && l && !l.insert.endsWith('\n')) put('\n', {});  // loose words before a block are their own line
-      if (tg === 'BR') { if (e.nextSibling || !/^(P|DIV|LI|H3|BLOCKQUOTE)$/.test(n.tagName || '')) put('\n', {}); continue; }  // a block's last <br> is no extra line
+      if (tg === 'BR') { if (e.nextSibling || !/^(P|DIV|LI|H[1-3]|BLOCKQUOTE)$/.test(n.tagName || '')) put('\n', {}); continue; }  // a block's last <br> is no extra line
       walk(e, IN[tg] ? {...a, [IN[tg]]: true} : tg === 'A' && e.getAttribute('href') ? {...a, link: e.getAttribute('href')} : a);
       if (line) put('\n', line); } })(t.content, {});
     if (!ops.length || !ops[ops.length - 1].insert.endsWith('\n')) put('\n', {});
     return {ops};
   }
   // the editor's formatting, kept on Save: only the tags its buttons make, links only to web or mail addresses
-  const RICH = /^(B|STRONG|I|EM|S|STRIKE|DEL|U|H3|BLOCKQUOTE|UL|OL|LI|A|BR|P|DIV)$/;
+  const RICH = /^(B|STRONG|I|EM|S|STRIKE|DEL|U|H[1-3]|BLOCKQUOTE|UL|OL|LI|A|BR|P|DIV)$/;
   // classic's link rule (library.js safeLink): web or mail only, no spaces, control characters or user:password; else the words stay unlinked
   function safeLink(v) {
     if (typeof v !== 'string' || /[\s\\]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return false;
@@ -453,12 +508,13 @@
     const k = 'ref:' + x.id, q = (S.cq || '').toLowerCase(), rank = cpRank, ckOf = i => `${k}~c~${i}`;
     const L = x.copy.map((c, i) => [c, i]).filter(([c]) => !q || (c[0] + ' ' + c[1]).toLowerCase().includes(q));
     const held = x.copy.filter(c => c[2] === 'Held back').length;
+    if (S.cpEd && !cpT) cpT = setInterval(cpCheck, 8000);
     const grp = r => { const rs = L.filter(([c]) => rank(c[2]) === r), fk = `cpall:${x.id}:${r}`, all = S.open.has(fk) || !!q, n = rs.length;
       if (!n) return '';
-      return `<tr><td colspan="3" class="small"><b>${['Needs you', 'Held back', 'Done'][r]}</b> <span class="mut">· ${pl(n, 'line', 'lines')}</span></td></tr>${(all ? rs : rs.slice(0, 20)).map(([[key, y, nd, old, alts, blk], i]) => {
+      return `<tr><td colspan="3" class="small"><b>${['Needs you', 'Held back', 'Done'][r]}</b> <span class="mut">· ${pl(n, 'line', 'lines')}</span></td></tr>${(all ? rs : rs.slice(0, 20)).map(([[key, y, nd, old, alts, blk, , , ops], i]) => {
         const ck = ckOf(i), nk = 'copy:' + blk, s = S.cp.get(ck), ed = S.cpEd === ck, txt = s && s.st === 'old' ? esc(old) : s && s.st === 'edit' ? s.html : old && old !== y ? wdiff(old, y) : esc(y);
-        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(nk, key)}>${ed ? '' : pin(nk)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l]) => `<button class="btn sm" data-rte="${c}">${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) != null ? cpTyped(ck) : esc(y)}</div>
-          ${alts.length ? `<div class="small mut">Other wordings: ${alts.map(a => `<button class="lk small" data-cpalt="${esc(a)}" title="Put this wording in the editor">${esc(cutq(a))}</button>`).join(' · ')}</div>` : ''}<div class="rf-acts"><button class="btn sm pri" data-cpsave="${esc(ck)}">Save</button><button class="btn sm" data-cpcancel>Cancel</button></div>` : ''}${noteList(nk)}</td>
+        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(nk, key)}>${ed ? '' : pin(nk)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l, t]) => `<button class="btn sm" data-rte="${c}"${t ? ` title="${t}" aria-label="${t}"` : ''}>${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) ?? (rich(fromDelta((cpNow[blk] || {}).ops || ops)) || esc(y))}</div>
+          ${alts.length ? `<div class="small mut">Other wordings: ${alts.map(a => `<button class="lk small" data-cpalt="${esc(a)}" title="Put this wording in the editor">${esc(cutq(a))}</button>`).join(' · ')}</div>` : ''}<div class="rf-acts"><button class="btn sm pri" data-cpsave="${esc(ck)}">Save</button><button class="btn sm" data-cpcancel>Cancel</button><span class="small rf-cpst" role="status">${cpStale(ck) ? STALE : ''}</span></div>` : ''}${noteList(nk)}</td>
           <td class="rf-cact">${s ? `<button class="lk small" data-cpundo="${esc(ck)}">Undo</button>` : ed ? '' : `<button class="lk small" data-cpst="${esc(ck)}|ok">Approve</button> · <button class="lk small" data-cped="${esc(ck)}">Edit</button>${old && old !== y ? ` · <button class="lk small" data-cpst="${esc(ck)}|old">Use earlier</button>` : ''}`}</td></tr>`; }).join('')}${n > 20 && !q ? `<tr><td colspan="3" class="small mut">${all ? `All ${n} shown` : `20 of ${n} shown`} · <button class="lk small" data-fold="${esc(fk)}" aria-expanded="${all}">${all ? 'Show the first 20' : `Show all ${n}`}</button></td></tr>` : ''}`; };
     return `${head(x)}<p class="small mut">Lines that need you come first. Click a piece of text to write a note on it, or select words; approve, edit, or go back to the earlier wording.</p>
       <div class="r8bar"><input type="search" id="rf-cq" placeholder="Find a piece of text or its key" aria-label="Find in the copy library" value="${esc(S.cq || '')}">${q ? `<span class="small mut">${pl(L.length, 'line matches', 'lines match')}</span>` : ''}</div>
@@ -603,15 +659,14 @@
       return ctx.toast(st === 'ok' ? 'Text approved' : 'Earlier wording chosen', {going: 'cp:' + ck, undo: () => { was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }});
     }
     if (d.cpundo) { if (P.going('cp:' + d.cpundo)) return; const ck = d.cpundo, was = S.cp.get(ck); S.cp.delete(ck); draw(); return ctx.toast('Text restored', {going: 'cp:' + ck, undo: () => { S.cp.set(ck, was); draw(); }}); }
-    if (d.cped) { S.cpEd = d.cped; draw(); const t = el.querySelector('.rf-rte'); if (t) t.focus(); return; }
-    if (d.cpalt !== undefined) { const t = el.querySelector('.rf-rte'); if (t) { t.textContent = d.cpalt; ctx.prefs.set('draft:rcped', {ck: S.cpEd, html: t.innerHTML}); } return; }  // an earlier wording into the editor
+    if (d.cped) { const ck = d.cped; S.cpEd = ck; ctx.prefs.set('draft:rcped', {ck});  // opens on the latest revision, read as classic's editor has it
+      return cpFetch(ck).then(() => { if (S.cpEd !== ck) return; ctx.prefs.set('draft:rcped', {ck, r: cpNewest(ck)}); draw(); const t = el.querySelector('.rf-rte'); if (t) t.focus(); }); }
+    if (d.cpalt !== undefined) { const t = el.querySelector('.rf-rte'); if (t) { t.textContent = d.cpalt; cpPut(t.innerHTML); } return; }  // an earlier wording into the editor
     if (d.rte) { document.execCommand(d.rte.split(':')[0], false, d.rte.split(':')[1] || (d.rte === 'createLink' ? prompt('Link address') || '' : undefined)); return; }
-    if (d.cpsave) {
-      const ck = d.cpsave, t = el.querySelector('.rf-rte'), was = S.cp.get(ck);
-      S.cp.set(ck, cpChoice(ck, 'edit', t ? rich(t.innerHTML) : '')); S.cpEd = ''; ctx.prefs.set('draft:rcped', null); draw();
-      return ctx.toast('Edit saved', {going: 'cp:' + ck, undo: () => { was ? S.cp.set(ck, was) : S.cp.delete(ck); draw(); }});
-    }
-    if (d.cpcancel !== undefined) { S.cpEd = ''; ctx.prefs.set('draft:rcped', null); return draw(); }
+    if (d.cpsave) return cpSave(d.cpsave);
+    if (d.cpcancel !== undefined) {  // with the notice showing, Cancel loads the newer version, as classic's
+      if (cpStale(S.cpEd)) { ctx.prefs.set('draft:rcped', {ck: S.cpEd, r: cpNewest(S.cpEd)}); return draw(); }
+      S.cpEd = ''; ctx.prefs.set('draft:rcped', null); return draw(); }
     // a marker's list and the note lifecycle: the code Questions uses (P.notes), so every tab behaves the same (r12 audit15 reference 2, 3)
     const nt = id => allNotes().find(x => x.id === id);
     if (d.spot !== undefined) { S.pin = ''; S.spot = S.spot === d.spot ? '' : d.spot; return draw(); }
@@ -750,7 +805,7 @@
       if (was && !NK().same(was, k, S.tgt)) NK().backs.put(ctx, BK, was);  // typed words at another spot stay a draft there (r12 audit39 running 1)
       NK().backs.drop(ctx, BK, k, S.tgt);
       setR(e.target.value.trim() ? {a: k, l: src ? src.dataset.label : 'Reference', tgt: S.tgt || null, text: e.target.value, m: noteMeta(k), item: S.sel || itemOf(k)} : null); }
-    if (here() && e.target.matches('.rf-rte') && S.cpEd) ctx.prefs.set('draft:rcped', {ck: S.cpEd, html: e.target.innerHTML});  // Copy library wording as typed
+    if (here() && e.target.matches('.rf-rte') && S.cpEd) cpPut(e.target.innerHTML);  // Copy library wording as typed
   }
   const setR = d => { const was = !!rnote(); ctx.prefs.set('draft:rnote', d); if (was !== !!rnote()) ctx.refreshTop(); };  // closing the viewer cancels Move too, as its prompt says (r12 audit17 reference 4)
   function closeZoom() { if (S.full && S.note === S.full.k) S.note = ''; S.full = null; draw(); }
@@ -801,7 +856,7 @@
         // an edit shows its saved wording with its formatting: s.html is already cleaned to the editor's own tags (rich)
         const what = s.st === 'edit' ? `edited: “<span class="rf-sendrt">${s.html}</span>”` : `<b>${{ok: 'approved', old: 'earlier wording'}[s.st]}</b>`;
         const nm = name('cp:' + ck, x && `${x.t}, ${(x.copy[+m[2]] || [])[0] || 'line ' + (+m[2] + 1)}`, `Copy library, line ${+m[2] + 1}`);
-        it.push(out('cp:' + ck, 'Reference', `${c.esc(nm)} → ${what}`, m[1], () => S.cp.delete(ck), () => S.cp.set(ck, s), {save: () => cpWrite(s)})); }
+        it.push(out('cp:' + ck, 'Reference', `${c.esc(nm)} → ${what}`, m[1], () => S.cp.delete(ck), () => S.cp.set(ck, s), {save: () => cpSend(s, ck)})); }
       for (const k of S.appr) { const id = k.slice(4), x = (D && D.plans.find(p => p.id === id)) || xOf(id);
         it.push(out('ap:' + k, 'Reference', `${c.esc(name('ap:' + k, x && x.t, id))} → <b>approved</b>`, id, () => S.appr.delete(k), () => S.appr.add(k))); }
       // the note being typed, as the mock lists it beside General feedback: Send saves it as its own write before the round goes, and

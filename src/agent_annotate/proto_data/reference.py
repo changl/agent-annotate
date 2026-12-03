@@ -374,7 +374,9 @@ def copy_library(page_dir: Path) -> dict | None:
                       COPY_ST.get(b.get("status"), "Done"), _delta_text(rv[ci - 1]) if ci > 0 else "",
                       list(dict.fromkeys(t for j, r in enumerate(rv) if j != ci and (t := _delta_text(r))))[-5:],  # its other wordings, earlier and proposed
                       # what api/copy/<block>/… takes, as classic's Library sends it: the block, its latest revision, the earlier one
-                      b.get("id"), rv[-1].get("id") if rv else None, rv[ci - 1].get("id") if ci > 0 else None])
+                      b.get("id"), rv[-1].get("id") if rv else None, rv[ci - 1].get("id") if ci > 0 else None,
+                      # the latest revision as classic's editor opens it (Quill ops: headings 1-3, lists, marks), whole, never cut
+                      ((rv[-1].get("delta") or {}).get("ops") or []) if rv else []])
     n = {s: sum(1 for x in lines if x[2] == s) for s in COPY_ST.values()}
     return {"id": "copy-library", "t": "Copy library", "kind": "text", "st": "prop", "from": "copy.json",
             "d": datetime.fromtimestamp((page_dir / "copy.json").stat().st_mtime).strftime("%Y-%m-%d %H:%M"),

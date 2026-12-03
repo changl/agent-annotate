@@ -58,7 +58,7 @@ def test_reference_note_and_copy_wording_are_drafts_with_a_send_row():
     assert "save: async () =>" in row and "c.api('api/comments'" in row and "undefined, true)" in row
     assert "now.text === tr.text" in row, "cleared only when delivered as listed"
     # Copy library wording as typed, shown again after a redraw or reload, cleared on Save or Cancel
-    assert "ctx.prefs.set('draft:rcped', {ck: S.cpEd, html: e.target.innerHTML})" in REF
-    assert "cpTyped(ck) != null ? cpTyped(ck) : esc(y)" in REF
+    assert "cpPut(e.target.innerHTML)" in REF and "const cpPut = html => ctx.prefs.set('draft:rcped', {...cpDraft(), ck: S.cpEd, html});" in REF
+    assert "cpTyped(ck) ?? (rich(fromDelta(" in REF
     # History's chart Edit reads and reopens from the kit's draft store
     assert "typed != null && (S.ce = x.id)" in HIST and "unedit: id => { if (S.ce === id) S.ce = ''; }" in HIST
