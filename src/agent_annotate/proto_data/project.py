@@ -101,7 +101,8 @@ def board(page_dir: Path) -> Path | None:
 
 
 def config(page_dir: Path) -> dict:
-    """The page's projects.toml table (its registered project's), as the CLI reads it; {} when it has none."""
+    """The page's projects.toml table (its registered project's), as the CLI reads it, with the page's own sub-table
+    ([<project>.<slug>]) over it, since one project name can hold several projects' pages; {} when it has none."""
     e = entry(page_dir)
     if not e:
         return {}
@@ -110,7 +111,19 @@ def config(page_dir: Path) -> dict:
         t = _load_projects_toml().get(e[0])
     except (OSError, ValueError):
         return {}
-    return t if isinstance(t, dict) else {}
+    if not isinstance(t, dict):
+        return {}
+    return {**t, **t[e[1]]} if isinstance(t.get(e[1]), dict) else t
+
+
+def documents(page_dir: Path) -> tuple[Path | None, list, list]:
+    """(the project's document folder, the subfolders its index lists, its k6 load-test summaries) from project.json's
+    documents; (None, [], []) when it names none."""
+    d = _json(Path(page_dir) / "project.json").get("documents")
+    if not (isinstance(d, dict) and isinstance(d.get("dir"), str) and Path(d["dir"]).is_absolute()):
+        return None, [], []
+    ok = lambda xs: [x for x in xs if isinstance(x, str) and x and not x.startswith(".") and ".." not in Path(x).parts] if isinstance(xs, list) else []
+    return Path(d["dir"]), [f for f in ok(d.get("folders")) if "/" not in f], ok(d.get("load_tests"))
 
 
 def _bare(url) -> str:
@@ -133,13 +146,23 @@ def linked(page_dir: Path) -> tuple[list, list]:
     return refs, list({k[0]: k for k in kept}.values())
 
 
+def _lists(t, path) -> bool:
+    w = t.get("windmill") if isinstance(t, dict) else None
+    return isinstance(w, list) and any(isinstance(p, str) and p and str(path or "").startswith(p) for p in w)
+
+
 def job_owner(path: str) -> str:
-    """The key of the page whose projects.toml table lists this Windmill job's folder (windmill = ["f/ops/"]), else "other";
-    a project with several pages gives it to the one in use (main's workspace.selected_page)."""
+    """The key of the page whose projects.toml table lists this Windmill job's folder (windmill = ["f/ops/"]), else "other":
+    a page's own sub-table ([<project>.<slug>]) first; a project table with several pages gives it to the one in use
+    (main's workspace.selected_page)."""
     from ..cli import _load_projects_toml
     from ..workspace import selected_page
-    for name, t in _load_projects_toml().items():
-        if isinstance(t, dict) and any(isinstance(p, str) and str(path or "").startswith(p) for p in t.get("windmill") or ()):
+    tables = {n: t for n, t in _load_projects_toml().items() if isinstance(t, dict)}
+    for e in entries():
+        if _lists((tables.get(e[0]) or {}).get(e[1]), path):
+            return key(e[0], e[1])
+    for name, t in tables.items():
+        if _lists(t, path):
             hit = selected_page([e for e in entries() if e[0] == name])
             return key(hit[0], hit[1]) if hit else "other"
     return "other"

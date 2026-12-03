@@ -92,9 +92,29 @@ def _board(value: Any) -> dict:
     return result
 
 
+def _documents(value: Any) -> dict:
+    """The project's own document folder (never sent to the page): the subfolders its index lists, and its k6 load-test
+    summaries, both relative to it."""
+    docs = _object(value, {"dir", "folders", "load_tests"}, {"dir", "folders"}, "project.documents")
+    directory = _string(docs["dir"], "documents.dir", 1024)
+    if not os.path.isabs(directory):
+        raise ValueError("documents.dir must be an absolute path")
+    result = {"dir": directory}
+    for key, most in (("folders", 12), ("load_tests", 8)):
+        rels = docs.get(key, [])
+        if not isinstance(rels, list) or len(rels) > most or any(
+                not isinstance(r, str) or not r or len(r) > 300 or os.path.isabs(r) or r.startswith(".") or ".." in Path(r).parts
+                or (key == "folders" and "/" in r) for r in rels):
+            raise ValueError(f"documents.{key} must be at most {most} paths inside documents.dir")
+        if rels or key == "folders":
+            result[key] = list(rels)
+    return result
+
+
 def validate_project(data: Any) -> dict:
     """Validate and copy project data; absent timestamps are generated in UTC."""
-    data = _object(data, {"schema_version", "title", "updated_at", "modules", "tabs", "issue_links", "board"}, {"modules"}, "project")
+    data = _object(data, {"schema_version", "title", "updated_at", "modules", "tabs", "issue_links", "board", "documents"},
+                   {"modules"}, "project")
     version = data.get("schema_version", 1)
     if type(version) is not int or version != 1:
         raise ValueError("project.schema_version must be 1")
@@ -116,6 +136,8 @@ def validate_project(data: Any) -> dict:
             normalized["issue_links"][identifier] = _url(url, "issue link")
     if "board" in data:
         normalized["board"] = _board(data["board"])
+    if "documents" in data:
+        normalized["documents"] = _documents(data["documents"])
     if "updated_at" in data:
         timestamp = _string(data["updated_at"], "project.updated_at")
         try:
@@ -256,7 +278,7 @@ def _save_project(slug_dir: Path | str, data: Any) -> dict:
     refuse_if_moved(slug_dir)
     normalized = validate_project(data)
     previous = load_project(slug_dir)
-    for key in ("issue_links", "board"):
+    for key in ("issue_links", "board", "documents"):
         if key not in data and key in previous:
             normalized[key] = previous[key]
     if {k: v for k, v in previous.items() if k != "updated_at"} == {k: v for k, v in normalized.items() if k != "updated_at"}:

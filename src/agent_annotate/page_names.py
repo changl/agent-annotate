@@ -118,6 +118,7 @@ def project_payload(directory: Path | str, data: dict | None = None) -> dict:
     data = load_project(directory) if data is None else data
     entries = _registry_entries()
     data["name"] = page_name(directory)
+    data.pop("documents", None)  # local paths; the new view reads them on the server
     for tab in data.get("tabs", []):
         if not tab.get("url"):
             continue

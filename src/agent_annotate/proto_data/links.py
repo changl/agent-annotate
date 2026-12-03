@@ -19,6 +19,7 @@ from .history import _comments, _plain, _stamp
 from .reference import (
     _kept_src,
     copy_library,
+    documents,
     html_blocks,
     kept_picture,  # noqa: F401  re-exported: proto_data.serve and the tests read it here
     notes,
@@ -73,6 +74,37 @@ def kept(page_dir: Path) -> list[dict]:
     for doc, title, folder in project.linked(page_dir)[1]:
         if (m := meeting(folder, doc, title)) and folder != _scope(_json(page_dir / "current.meta.json"), page_dir)[1]:
             out.append({**m, "url": _url_of(folder)})
+    return out + load_tests(page_dir)
+
+
+_STATS = (("median", "med"), ("p90", "p(90)"), ("p95", "p(95)"))
+
+
+def load_tests(page_dir: Path) -> list[dict]:
+    """Each k6 summary project.json's documents names (load_tests), as a chart of its request times: median, p90 and p95 for
+    each tagged kind, the limit its p95 threshold sets, and the p95 line of the report.md beside it. One unread is left out."""
+    root, _, tests = project.documents(page_dir)
+    out = []
+    for i, rel in enumerate(tests):
+        f = root / rel
+        try:
+            km = json.loads(f.read_bytes())["metrics"]
+            tagged = sorted(k for k in km if k.startswith("http_req_duration{kind:"))
+            keys = [(k, k[len("http_req_duration{kind:"):-1] + " ") for k in tagged] or [("http_req_duration", "")]
+            pts = [[f"{w}{s}", round(km[k][p])] for k, w in keys for s, p in _STATS if p in km.get(k, {})]
+            gate = next((round(float(m[1])) for k, _ in keys for t in km[k].get("thresholds") or {}
+                         if (m := re.fullmatch(r"p\(95\)\s*<\s*([\d.]+)", t))), None)
+            said = [_plain(re.sub(r"\*\*", "", ln.strip().lstrip("- ")), 900) for ln in (f.parent / "report.md").read_text(errors="ignore").splitlines()
+                    if "p95" in ln][:1] if (f.parent / "report.md").is_file() else []
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if not pts:
+            continue
+        vus = (km.get("vus_max") or {}).get("max")
+        out.append({"id": "load-test" + (f"-{i + 1}" if i else ""), "t": "Load-test graph",
+                    "sub": " · ".join(x for x in (f"k6, {vus} virtual users" if vus else "k6", f.parent.name) if x),
+                    "chart": {"t": "Request time, in milliseconds", "pts": pts, "gate": gate, "axis": "k6 summary; it keeps the median, p90 and p95"},
+                    "blocks": [["p", s] for s in said]})
     return out
 
 
@@ -223,8 +255,8 @@ def _build(page_dir: Path) -> dict:
             "current_t": str((hist[-1] if hist else {}).get("ts") or "")[:16].replace("T", " "),
             "versions": len(hist), "pages": _pages(root, source, page_dir, {f for _, _, f in project.linked(page_dir)[1]}),
             "archived": archived, "folders": folders, "links": links, "people": list(people.values()),
-            # kept documents: the pages project.json links to; no folder index (no record names a project's documents folder)
-            "kept": kd, "docs": {"files": [], "groups": {}}, "notes": _kept_notes(page_dir, was)}
+            # kept documents: the pages project.json links to and its load tests; the folder index: its documents folder
+            "kept": kd, "docs": documents(page_dir), "notes": _kept_notes(page_dir, was)}
 
 
 def moved(a, was: dict):

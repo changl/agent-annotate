@@ -49,6 +49,8 @@
   // running.json lists every project's scheduled jobs (Home counts them all); Running shows the page's own
   const myJobs = d => (Array.isArray(d.jobs) ? d.jobs : []).filter(j => j.proj === PROJ);
   const mine = d => Object.entries(d.workers || {}).filter(([k]) => k !== 'error').flatMap(([m, v]) => (v.workers || []).filter(w => w.proj === PROJ).map(w => ({...w, mac: m})));
+  // the Macs, this one first, as the server's configuration names them (Orca's saved runtimes); an older snapshot: its keys
+  const macsOf = d => (d && d.macs) || [...new Set([...Object.keys((d && d.load) || {}), ...Object.keys((d && d.workers) || {})])].filter(k => k !== 'error');
 
   /* ------------------------------------------------------------ Running */
   function running() {
@@ -77,7 +79,7 @@
     const stack = c => `<span class="stack" role="img" aria-label="${WORDER.filter(s => c[s]).map(s => `${c[s]} ${WS[s][1]}`).join(', ')}">${WORDER.filter(s => c[s]).map(s => `<i class="st-${WS[s][0]}${s === 'stuck' ? ' hatch' : ''}" style="flex:${c[s]}"></i>`).join('')}</span>
       <span class="small">${WORDER.filter(s => c[s]).map(s => `<span class="nw"><i class="dot st-${WS[s][0]}"></i> ${c[s]} ${WS[s][1]}</span>`).join(' · ')}</span>`;
     const count = list => list.reduce((o, w) => (o[w.s] = (o[w.s] || 0) + 1, o), {});
-    const wsec = ['M1 Max', 'M5 Max', 'M1 Max 16'].map(m => {
+    const M = macsOf(d), wsec = M.map(m => {
       const here = ws.filter(w => w.mac === m).sort((x, y) => WORDER.indexOf(x.s) - WORDER.indexOf(y.s)), v = W[m] || {};
       const works = [...new Set(here.map(w => w.work || 'Other work'))];
       return `<div class="mgrp${here.length ? '' : ' none'}" data-mac="${esc(m)}"><div class="mgh"><h3>${ic('mac')} ${esc(m)}</h3><span class="cnt">${pl(here.length, 'worker', 'workers')}</span>
@@ -102,7 +104,7 @@
     // r16: held work, questions decided without him and his set-aside ones, as log lines with one step-in button (questions.js fills it)
     // r18 (his #182): Keeping an eye on first, above everything else Running shows (watch.js fills it)
     return `${P.watchHTML ? P.watchHTML(CTX) : '<div id="wl" class="wl"></div>'}<div class="rn-top" id="p-runtop">${P.runTop ? P.runTop() : ''}</div>${waits}<div class="rn-nylog" data-nylog></div>
-      <section class="rsec" id="workers"><h2 class="ph">Workers <span class="cnt">${ws.length}</span> <span class="small mut nb">live on the three Macs</span></h2>${W.error ? `<p class="mut">Orca could not be read just now.</p>` : wsec}</section>
+      <section class="rsec" id="workers"><h2 class="ph">Workers <span class="cnt">${ws.length}</span> <span class="small mut nb">live on ${M.length > 1 ? `the ${M.length} Macs` : 'this Mac'}</span></h2>${W.error ? `<p class="mut">Orca could not be read just now.</p>` : wsec}</section>
       <div class="rgrid">${b.none ? '' : `<section class="rsec" id="tasks">${d.board && d.board.error
           // an unread board has no count: never show zero for it (audit11 running 2)
           ? `<h2 class="ph">Tasks</h2><p class="small mut">The ${esc(PNAME)} board could not be read just now. <button class="btn sm" data-reread>Try again</button></p>`
@@ -118,7 +120,7 @@
   function termSheet(ws) {
     const w = S.peek && ws.find(x => x.name === S.peek); if (!w) return '';
     return `<div class="sheet rn-peek" role="dialog" aria-label="Terminal of ${esc(wnm(w.name))}"><div class="box"><div class="tpbar"><b>${esc(wnm(w.name))}</b><span class="spacer"></span><button class="ib" data-peek="" aria-label="Close">${ic('x')}</button></div>
-      <p class="small">Its terminal is in Orca on the ${esc(w.mac || 'M1 Max')}. A phone or iPad can't show an Orca terminal from this page, so here is what it said last; Bring it forward puts it on the Mac's screen.</p>
+      <p class="small">Its terminal is in Orca on the ${esc(w.mac || macsOf(D)[0] || 'Mac')}. A phone or iPad can't show an Orca terminal from this page, so here is what it said last; Bring it forward puts it on the Mac's screen.</p>
       <div class="wt st-${WS[w.s][0]}"><div class="wt2"><i class="dot st-${WS[w.s][0]}" role="img" aria-label="${WS[w.s][1]}"></i><span>${WS[w.s][1]}</span><span class="mb ${esc(w.agent)}">${esc(mdl(w))}</span><span class="small">${ago(w.mins)}</span></div>
         <div class="wt3 small">${ic('msg')}<span class="${w.report ? '' : 'mut'}">${esc(scrub(w.report) || 'no report yet')}</span></div></div>
       <p><button class="btn pri" data-termmac="${esc(w.name)}">${ic('term')} Bring it forward on the Mac</button> <button class="btn" data-peek="">Close</button>${P.inertMark()}</p></div></div>`;
@@ -257,7 +259,7 @@
         ${oc ? atile(`${oc.codex.toLocaleString()} · ${oc.claude.toLocaleString()}`, 'Codex · Claude workers') : ''}</div>
       <div class="agrid">
         ${acard('Workers by project and outcome', stacks(orcRows.map(([p, o]) => [N[p] || p, {done: o.ok, failed: Math.max(0, o.failed - o.stopped), stopped: o.stopped}, p === PROJ]), [['done', 'finished', 'done'], ['failed', 'failed', 'failed'], ['stopped', 'stopped by a coordinator', 'none']]) + tbl(['Project', 'Workers', 'Finished', 'Failed', 'Stopped'], orcRows.map(([p, o]) => [N[p] || p, o.workers, o.ok, o.failed, o.stopped])),
-          `Orca's record on this Mac since ${esc(A.orcaSince)}. Work run from the M5 Max's own coordinators is in its record, not here.`)}
+          `Orca's record on this Mac since ${esc(A.orcaSince)}. Work run from another Mac's own coordinators is in that Mac's record, not here.`)}
         ${wks.length ? acard(`Workers per week · ${PNAME}`, lchart(wks.map(([w, n]) => [w.replace(/^\d+-W/, 'week '), n]), {t: 'Workers per week'}) + tbl(['Week', 'Workers'], oc.weeks), `Orca workers started each full ISO week, this Mac.${part ? ` This week so far: ${part[1].toLocaleString()}.` : ''}`) : ''}
         ${oc && oc.codex + oc.claude ? acard('Which agent ran the workers', donut(oc.codex, oc.claude, 'Codex', 'Claude', 'workers') + tbl(['Agent', 'Workers'], [['Codex', oc.codex], ['Claude', oc.claude]]),`Orca's record on this Mac since ${esc(A.orcaSince)}.`) : ''}
         ${acard('Claude Code sessions by project', hbars(sesRows.map(([p, n]) => [N[p] || p, n, p === PROJ])) + tbl(['Project', 'Sessions'], sesRows.map(([p, n]) => [N[p] || p, n])),
@@ -291,21 +293,21 @@
   }
   // machine load: each Mac's recorder (one line a minute, launchd)
   function loadGroup() {
-    const L = D.load || {}, m1 = L['M1 Max'] || {}, h = m1.hist || [];
+    const L = D.load || {}, M = macsOf(D), here = M[0] || 'Mac', m1 = L[here] || {}, h = m1.hist || [];
     const thin = h => { const step = Math.max(1, Math.round(h.length / 144)); return h.filter((_, i) => i % step === 0 || i === h.length - 1); };  // one point per ten minutes over a day
     const pts = thin(h);
     const t = e => new Date(e * 1000).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
-    const charts = ['M1 Max', 'M5 Max', 'M1 Max 16'].filter(m => ((L[m] || {}).hist || []).length).map(m => { const v = L[m], p = thin(v.hist);
+    const charts = M.filter(m => ((L[m] || {}).hist || []).length).map(m => { const v = L[m], p = thin(v.hist);
       return acard(`Load per core, last 24 hours · ${m}`, lchart(p.map(r => [t(r[0]), r[1] / v.cpus]), {fmt: x => x.toFixed(1), t: 'Load per core', gate: [0.9, 'new workers wait']}) + tbl(['Time', 'Load', 'Per core'], p.map(r => [t(r[0]), r[1], (r[1] / v.cpus).toFixed(2)])), `The ${m}'s own recorder: the 1-minute load average over its ${v.cpus} cores, one reading a minute. New workers wait over 0.9 per core.`)
         + acard(`Memory free, last 24 hours · ${m}`, lchart(p.map(r => [t(r[0]), r[2]]), {fmt: x => Math.round(x) + '%', t: 'Memory free', max: 100}) + tbl(['Time', 'Memory free %', 'Disk used %'], p.map(r => [t(r[0]), r[2], r[3]])), 'Free, inactive and speculative memory as a share of the whole, from the same readings.'); }).join('');
     const pc = m1.load ? m1.load[0] / m1.cpus : null, lastMem = h.length ? h[h.length - 1][2] : null, disk = h.length ? h[h.length - 1][3] : null;
-    const rows = ['M1 Max', 'M5 Max', 'M1 Max 16'].map(m => { const v = L[m] || {};
+    const rows = M.map(m => { const v = L[m] || {};
       return `<div class="line sub">${ic('mac')}<b class="grow">${esc(m)}</b>${v.recorded ? `<span class="rn-pill st-done"><i class="dot"></i>recording once a minute</span><span class="small mut">since ${esc(new Date(v.since * 1000).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}))}</span>` : '<span class="rn-pill st-progress"><i class="dot"></i>recorder installed: first readings soon</span>'}</div>`; }).join('');
     return `<div class="agrp cv h3" id="an-mac"><h2 class="ph">Machine load</h2><div class="atiles">
-        ${pc != null ? atile(pc.toFixed(1), `load per core on the M1 Max now (${Math.round(m1.load[0])} over ${m1.cpus} cores)`, pc > 0.9 ? 'bad' : pc > 0.7 ? 'warn' : '', h.length > 1 ? spark(pts.map(r => r[1] / m1.cpus)) : '') : ''}
+        ${pc != null ? atile(pc.toFixed(1), `load per core on the ${esc(here)} now (${Math.round(m1.load[0])} over ${m1.cpus} cores)`, pc > 0.9 ? 'bad' : pc > 0.7 ? 'warn' : '', h.length > 1 ? spark(pts.map(r => r[1] / m1.cpus)) : '') : ''}
         ${lastMem != null ? atile(lastMem + '%', 'memory free or reclaimable at the last reading', lastMem < 10 ? 'warn' : '') : ''}
         ${disk != null ? atile(disk + '%', 'disk used at the last reading', disk > 90 ? 'warn' : '') : ''}
-        ${atile(pl(h.length, 'reading', 'readings'), 'on the M1 Max in the last 24 hours')}</div>
+        ${atile(pl(h.length, 'reading', 'readings'), `on the ${esc(here)} in the last 24 hours`)}</div>
       <div class="agrid">
         ${charts}
         ${acard('Which Macs record their load', rows, 'Recording costs about 15 CPU-seconds a day and 2.5 MB of disk a month on each Mac, with no tokens.')}
@@ -324,7 +326,7 @@
       if (ds.term) { if (innerWidth < 900) { S.peek = ds.term; return draw(); } return CTX.inert(`${wnm(ds.term)}: its terminal opens in Orca`); }
       if (ds.peek != null) { S.peek = ds.peek; return draw(); }
       if (ds.termmac) { const w = mine(D).find(x => x.name === ds.termmac); S.peek = ''; draw();
-        return CTX.inert(`Orca brought the terminal of ${wnm(ds.termmac)} forward on the ${(w && w.mac) || 'M1 Max'}`); }
+        return CTX.inert(`Orca brought the terminal of ${wnm(ds.termmac)} forward on the ${(w && w.mac) || macsOf(D)[0] || 'Mac'}`); }
       if (ds.ask != null) { S.ask = ds.ask; return draw(); }
       if (ds.rerun) { const p = ds.rerun; S.rerun.set(p, Date.now()); S.ask = ''; draw();
         return CTX.inert('Rerun started', () => { S.rerun.delete(p); draw(); }, false); }
@@ -452,7 +454,7 @@
   document.addEventListener('click', () => { if (BOPEN && BAR) { BOPEN = false; BAR(); } });
   addEventListener('keydown', e => { if (e.key === 'Escape' && BOPEN && BAR) { BOPEN = false; BAR(); } });
   function overview(d, ws, jobs, c) {
-    const macs = ['M1 Max', 'M5 Max', 'M1 Max 16'].map(m => [m, ws.filter(w => w.mac === m)]).filter(([, l]) => l.length), mx = Math.max(1, ...macs.map(([, l]) => l.length));
+    const macs = macsOf(d).map(m => [m, ws.filter(w => w.mac === m)]).filter(([, l]) => l.length), mx = Math.max(1, ...macs.map(([, l]) => l.length));
     const H = Array.isArray(d.hours) ? d.hours : [], hm = Math.max(1, ...H);
     const look = ws.filter(w => w.s === 'stuck' || w.s === 'failed');
     return `<div class="rn-bh"><b>${pl(ws.length, 'worker', 'workers')}</b> <span class="small mut">on ${pl(macs.length, 'Mac', 'Macs')}</span></div>
