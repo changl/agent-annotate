@@ -836,7 +836,7 @@
     const title = done && !inList ? `<button class="qfold" data-fold="${q.id}" aria-expanded="true" title="Fold this card">${numChip(q)}<span class="qt">${esc(q.prompt)}</span></button>` : `<span class="qfold static">${numChip(q)}<span class="qt">${esc(q.prompt)}</span></span>`;
     // Cards only: the line shows the number, title, marks and state; under its evidence the card adds its actions on their own row (the mock's ecard inList)
     const lined = S.view === 'list' && !inList;
-    const head = lined ? line() : `<div class="qhead">${title}<span class="qstate">${stateOf(q)}</span><span class="eacts">${P.readOnly ? '' : acts}</span>${marks}</div>`;
+    const head = lined ? line() : `<div class="qhead">${title}<span class="qstate">${stateOf(q)}</span><span class="eacts">${acts}</span>${marks}</div>`;
     const cx = q.context ? `<div class="qctx p-primary">${q.context.split('\n').map(p => `<p>${beadText(esc(p))}</p>`).join('')}</div>` : '';
     const th = q.replies.filter(r => !r.dec), tOpen = S.open.has('th' + q.id);
     const typing = (d.reply || '').trim() ? `<li class="you"><span class="who">You · goes with Send</span> ${esc(d.reply)}</li>` : '';
@@ -851,7 +851,7 @@
       <textarea class="qwords" data-words="${q.id}" aria-label="Answer in words" placeholder="${q.options.length ? 'Answer in words. With no choice picked, this is your answer; with one, it goes with it.' : 'Your answer: there are no choices'}">${esc(d.words || '')}</textarea>
       <p class="hint">Saved as you type · <kbd>⌘↵</kbd> opens Send</p>
       ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Saved as you type; goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}`;
-    const body = `<div class="qbody">${lined ? `<div class="qlacts"><span class="eacts">${P.readOnly ? '' : acts}</span></div>` : ''}<div class="qcx">${cx}${thread}${meta}</div><div class="qan">${an}</div></div>`;
+    const body = `<div class="qbody">${lined ? `<div class="qlacts"><span class="eacts">${acts}</span></div>` : ''}<div class="qcx">${cx}${thread}${meta}</div><div class="qan">${an}</div></div>`;
     return `<div class="${cls}" id="q-${q.id}" data-q="${q.id}">${head}${body}</div>`;
   }
   // tasks the agent names, in his text: a title link, then bead id and state, no pill (the mock's beadIn, #46; r13 questions 06)
