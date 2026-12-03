@@ -186,20 +186,20 @@ def prepared(area: str, page_dir, viewer=_KEEP) -> bytes:
 POOLED = {"reference", "links", "history"}
 _pool = None
 _pool_lock = threading.Lock()
-# P7: a page's worker leaves IDLE seconds after its last build, and at once after warm() if no read asked it in that time:
-# 22 page servers kept 22 idle workers. A read after that starts one again and gets the kept build meanwhile (prebuilt).
+# P7: a page's worker leaves IDLE seconds after its last build: 22 page servers kept 22 idle workers. A read after that
+# starts one again (about 1 CPU s: a spawn and cold caches) and gets the kept build meanwhile (prebuilt).
 IDLE = 300
-_used = _read = 0.0  # when any build, and when a read's build, last asked the worker
+_used = 0.0  # when a build last asked the worker
 
 
-def _retire(pool, reads=False) -> bool:
-    """True once this pool is gone: retired here when no build (reads: no read's build) asked it for IDLE seconds. A build
-    still running finishes first. Its resource tracker, a third process per page, goes with it; the next pool starts one."""
+def _retire(pool) -> bool:
+    """True once this pool is gone: retired here when no build asked it for IDLE seconds. A build still running finishes
+    first. Its resource tracker, a third process per page, goes with it; the next pool starts one."""
     global _pool
     with _pool_lock:
         if _pool is not pool:
             return True
-        if time.time() - (_read if reads else _used) < IDLE:
+        if time.time() - _used < IDLE:
             return False
         _pool = None
     pool.shutdown(wait=True)  # drops the pool's semaphores, so the tracker has nothing left to clean up
@@ -223,14 +223,12 @@ def _orphan_guard(parent: int) -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
-def _pooled(area: str, page_dir, viewer=_KEEP, read=True) -> bytes:
-    global _pool, _used, _read
+def _pooled(area: str, page_dir, viewer=_KEEP) -> bytes:
+    global _pool, _used
     from concurrent.futures import ProcessPoolExecutor
     from concurrent.futures.process import BrokenProcessPool
     with _pool_lock:
         _used = time.time()
-        if read:
-            _read = _used
         if _pool is None:
             import multiprocessing
             _pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"),
@@ -252,7 +250,7 @@ def _pooled(area: str, page_dir, viewer=_KEEP, read=True) -> bytes:
 def warm(page_dir) -> None:
     """At a prototype server's start, behind it: what a first open reads on this page and its copies, so none waits on a build
     (r13 speed): the projects scan the frame reads, Running's first result, and the pooled areas (prebuilt).
-    P7: one page warms at a time on this Mac (a rollout restarts every page server at once), and its worker leaves after."""
+    P7: one page warms at a time on this Mac (a rollout restarts every page server at once)."""
     def run():
         import fcntl
 
@@ -265,9 +263,7 @@ def warm(page_dir) -> None:
             frame.prime(page_dir)
             for d in pages:
                 running.prime(d)
-            prebuilt.warm(pages, POOLED, lambda *k: _pooled(*k, read=False)).join()
-        if _pool is not None:
-            _retire(_pool, reads=True)
+            prebuilt.warm(pages, POOLED, _pooled).join()
     threading.Thread(target=run, daemon=True).start()
 
 

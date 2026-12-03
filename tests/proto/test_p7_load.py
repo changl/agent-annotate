@@ -21,14 +21,10 @@ def test_an_idle_worker_leaves_and_one_in_use_stays(monkeypatch):
     pool = Pool()
     monkeypatch.setattr(P, "_pool", pool)
     monkeypatch.setattr(P, "_used", time.time())
-    monkeypatch.setattr(P, "_read", 0.0)
     assert not P._retire(pool) and not pool.down  # a build a moment ago: it stays
-    assert P._retire(pool, reads=True) and pool.down and P._pool is None  # after warm, no read asked it: it leaves
-    again = Pool()
-    monkeypatch.setattr(P, "_pool", again)
     monkeypatch.setattr(P, "_used", time.time() - P.IDLE - 1)
-    assert P._retire(again) and again.down  # idle IDLE seconds: it leaves
-    assert P._retire(pool)  # a pool already replaced is gone, whatever its times
+    assert P._retire(pool) and pool.down and P._pool is None  # idle IDLE seconds: it leaves
+    assert P._retire(Pool())  # a pool already replaced is gone, whatever its times
 
 
 def test_one_page_warms_at_a_time_on_a_mac(tmp_path, monkeypatch):
