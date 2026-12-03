@@ -74,7 +74,6 @@ assert.deepStrictEqual(savedC(ctx), []);  // a closed note is not sent
 
 
 def _page(tmp_path, monkeypatch):
-    monkeypatch.setattr(questions, "BOARD", str(tmp_path / "no-board"))
     page = tmp_path / "page"
     (page / "versions").mkdir(parents=True)
     (page / "versions" / "v2.html").write_text("<div class=aa>Doc</div>")

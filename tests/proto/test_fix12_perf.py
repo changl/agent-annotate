@@ -6,6 +6,8 @@ import threading
 import time
 from pathlib import Path
 
+from p3_fixture import give_board
+
 import agent_annotate.proto_data as P
 from agent_annotate.proto_data import frame, questions, running
 
@@ -34,18 +36,19 @@ def test_questions_answer_is_prepared_once_until_the_page_changes(tmp_path, monk
 
 def test_questions_stamp_moves_only_when_the_tasks_change(tmp_path, monkeypatch):
     d = _page(tmp_path)
-    monkeypatch.setattr(questions, "_board", {"at": 0.0, "asked": set(), "beads": {}, "busy": False})
+    give_board(monkeypatch, d, tmp_path)
+    monkeypatch.setattr(questions, "_boards", {})
     s = questions.stamp(d)
-    questions._store(d, {"FLD-a"}, {"FLD-a": {"title": "T", "status": "open", "state": "waiting"}})
+    b = questions._state(d)[1]
+    questions._store(d, b, {"FLD-a"}, {"FLD-a": {"title": "T", "status": "open", "state": "waiting"}})
     s2 = questions.stamp(d)
     assert s2 != s
-    questions._store(d, {"FLD-a"}, {"FLD-a": {"title": "T", "status": "open", "state": "waiting"}})  # the minute's read, unchanged
+    questions._store(d, b, {"FLD-a"}, {"FLD-a": {"title": "T", "status": "open", "state": "waiting"}})  # the minute's read, unchanged
     assert questions.stamp(d) == s2
 
 
 def test_running_sends_the_same_bytes_until_a_new_build(tmp_path, monkeypatch):
     monkeypatch.setattr(running, "_mem", {str(tmp_path): (time.time(), {"built": "now", "big": "x" * 1000})})
-    monkeypatch.setattr(running, "project", lambda d: "fld")
     dumps = []
     real = P.json.dumps
     monkeypatch.setattr(P.json, "dumps", lambda *a, **k: dumps.append(1) or real(*a, **k))
@@ -69,9 +72,8 @@ def test_frame_never_waits_on_the_other_pages_re_read(tmp_path, monkeypatch):
     d = _page(tmp_path)
     gate = threading.Event()
     calls = []
-    monkeypatch.setattr(frame, "_root", lambda: tmp_path / "none")
     monkeypatch.setattr(frame, "_projects", lambda now: calls.append(1) or (gate.wait(5), [])[1])
-    monkeypatch.setitem(frame._cache, str(tmp_path / "none"), (time.time() - 120, []))
+    monkeypatch.setitem(frame._cache, frame.ALL, (time.time() - 120, []))
     t = time.monotonic()
     assert frame.build(d)["waiting"] == 0 and time.monotonic() - t < 0.5  # a minute old: answered at once
     frame.build(d)

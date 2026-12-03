@@ -12,7 +12,7 @@
   // the ISO week of a time, as running.py writes it (2026-W48)
   const isoWk = t => { const d = new Date(t || Date.now()); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
     const y = d.getUTCFullYear(); return `${y}-W${String(Math.ceil(((d - Date.UTC(y, 0, 1)) / 864e5 + 1) / 7)).padStart(2, '0')}`; };
-  let PROJ = 'fld', PNAME = 'FastLane Drive';
+  let PROJ = '', PNAME = 'This project';
   // the page's own project (a read-only copy is Rebex's or Agent Annotate's), as running.py read it
   const own = d => { if (d && d.proj) { PROJ = d.proj; PNAME = d.pname || d.proj; } return d; };
   // worker state → the page's one colour per state: working is in progress, no sign of life is blocked, failed is failed
@@ -103,14 +103,14 @@
     // r18 (his #182): Keeping an eye on first, above everything else Running shows (watch.js fills it)
     return `${P.watchHTML ? P.watchHTML(CTX) : '<div id="wl" class="wl"></div>'}<div class="rn-top" id="p-runtop">${P.runTop ? P.runTop() : ''}</div>${waits}<div class="rn-nylog" data-nylog></div>
       <section class="rsec" id="workers"><h2 class="ph">Workers <span class="cnt">${ws.length}</span> <span class="small mut nb">live on the three Macs</span></h2>${W.error ? `<p class="mut">Orca could not be read just now.</p>` : wsec}</section>
-      <div class="rgrid"><section class="rsec" id="tasks">${d.board && d.board.error
+      <div class="rgrid">${b.none ? '' : `<section class="rsec" id="tasks">${d.board && d.board.error
           // an unread board has no count: never show zero for it (audit11 running 2)
           ? `<h2 class="ph">Tasks</h2><p class="small mut">The ${esc(PNAME)} board could not be read just now. <button class="btn sm" data-reread>Try again</button></p>`
           : `<h2 class="ph">Tasks <span class="cnt">${b.tasks.length}</span> <span class="small mut nb">not closed on the board · ${b.ready || 0} ready</span></h2>
-          ${(b.groups || []).map(tgroup).join('')}<p class="small mut">${b.none ? esc(b.none) : `The ${esc(PNAME)} board, read only${b.closed ? `; the ${b.closed.toLocaleString()} closed tasks are not listed` : ''}.`}</p>`}</section>
-        <div><section class="rsec" id="jobs"><h2 class="ph">Scheduled jobs <span class="cnt${nfail ? ' bad' : ''}">${nfail ? nfail + ' failing' : jobs.length}</span></h2>${jobs.map(jrow).join('') || `<p class="mut small">${d.jobs && d.jobs.error ? 'Windmill could not be read just now.' : `${esc(PNAME)} has no scheduled jobs, so none are listed.`}</p>`}</section>
-          <section class="rsec" id="prs"><h2 class="ph"><button class="fold" data-fold="prs" aria-expanded="${po}">${ic('chev')} Pull requests <span class="cnt">${opn ? opn + ' open' : prs.length}</span></button></h2>
-            ${po ? prs.map(p => `<div class="line sub"><span class="grow"><b>${esc(p.id)}</b> · ${esc(cut(p.title, 110))}</span>${stPill(p.state === 'merged' ? 'closed' : p.state === 'open' ? 'in progress' : 'deferred').replace(/>[a-z ]+<\/span>$/, `>${esc(p.draft ? 'draft' : p.state)}</span>`)}<button class="ib" data-copy="${esc(p.url)}" title="Copy the link to ${esc(p.id)}" aria-label="Copy the link to ${esc(p.id)}">${ic('copy')}</button></div>`).join('') || `<p class="small mut">${d.prs && d.prs.error ? 'GitHub could not be read just now.' : `${esc(PNAME)} has no pull requests this page can read, so none are listed.`}</p>` : ''}</section></div></div>
+          ${(b.groups || []).map(tgroup).join('')}<p class="small mut">${b.none ? esc(b.none) : `The ${esc(PNAME)} board, read only${b.closed ? `; the ${b.closed.toLocaleString()} closed tasks are not listed` : ''}.`}</p>`}</section>`}
+        <div>${jobs.length || (d.jobs && d.jobs.error) ? `<section class="rsec" id="jobs"><h2 class="ph">Scheduled jobs <span class="cnt${nfail ? ' bad' : ''}">${nfail ? nfail + ' failing' : jobs.length}</span></h2>${jobs.map(jrow).join('') || '<p class="mut small">Windmill could not be read just now.</p>'}</section>` : ''}
+          ${prs.length || (d.prs && d.prs.error) ? `<section class="rsec" id="prs"><h2 class="ph"><button class="fold" data-fold="prs" aria-expanded="${po}">${ic('chev')} Pull requests <span class="cnt">${opn ? opn + ' open' : prs.length}</span></button></h2>
+            ${po ? prs.map(p => `<div class="line sub"><span class="grow"><b>${esc(p.id)}</b> · ${esc(cut(p.title, 110))}</span>${stPill(p.state === 'merged' ? 'closed' : p.state === 'open' ? 'in progress' : 'deferred').replace(/>[a-z ]+<\/span>$/, `>${esc(p.draft ? 'draft' : p.state)}</span>`)}<button class="ib" data-copy="${esc(p.url)}" title="Copy the link to ${esc(p.id)}" aria-label="Copy the link to ${esc(p.id)}">${ic('copy')}</button></div>`).join('') || '<p class="small mut">GitHub could not be read just now.</p>' : ''}</section>` : ''}</div></div>
       <p class="small mut rn-src">Read ${esc(new Date(d.built).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}))}; each source is read at most once a minute.</p>
       ${panel()}${termSheet(ws)}`;
   }
@@ -266,7 +266,8 @@
     const last = U[U.length - 1] || {}, w7 = U.slice(-7), wUsd = w7.reduce((s, d) => s + d.usd, 0), wC = w7.reduce((s, d) => s + d.commits, 0);
     const ROLE = {'orchestrator': 'coordinators', 'design-ui': 'screen design', 'worker-other': 'other workers', 'uat-device': 'phone tests', 'gate-runner': 'checks before merge', 'page-annotate': 'review pages', 'review-judge': 'reviews', 'sweep': 'clean-ups', 'team-lead': 'leads', 'ci-build-merge': 'builds and merges', 'interactive': 'your own sessions'};
     const roles = (last.roles || []).map(([r, v]) => [ROLE[r] || r.replace(/-/g, ' '), v]).sort((a, b) => b[1] - a[1]);
-    const UC = `<div class="agrp cv h2" id="an-use"><h2 class="ph">Usage and cost</h2>${U.length ? `<div class="atiles">
+    // a project whose records name no usage reports has no usage group (P3: a section with no source hides)
+    const UC = !U.length ? '' : `<div class="agrp cv h2" id="an-use"><h2 class="ph">Usage and cost</h2><div class="atiles">
         ${atile('$' + Math.round(last.usd).toLocaleString(), `spent on ${dm(last.d)}, API-equivalent; ${U.length} days`, '', spark(U.map(d => d.usd)))}${atile('$' + Math.round(wUsd).toLocaleString(), 'the last 7 days', '', spark(w7.map(d => d.usd)))}
         ${atile('$' + (wC ? (wUsd / wC).toFixed(1) : '—'), `per merged app change, last 7 days (${wC} changes)`, '', spark(w7.map(d => d.commits ? d.usd / d.commits : 0)))}${atile(last.cacheM + 'M', `tokens of context saved for reuse that day; ${U.length} days`, '', spark(U.map(d => d.cacheM || 0)))}</div>
       <div class="agrid">
@@ -274,9 +275,9 @@
         ${acard('Requests per day', lchart(U.map(d => [dm(d.d), d.req]), {t: 'Requests per day'}) + tbl(['Day', 'Requests'], U.map(d => [d.d, d.req])), `${PNAME}'s daily usage reports.`)}
         ${acard('Most workers at once, per day', cols(U.map(d => [dm(d.d), d.peak]), {t: 'Most workers at once', gate: [8, 'cap 8'], hl: U.length - 1}) + tbl(['Day', 'Workers at once'], U.map(d => [d.d, d.peak])), `${PNAME}'s daily usage reports.`)}
         ${roles.length ? acard(`Where ${dm(last.d)}'s spend went, by role`, segbar([...roles.slice(0, 5), ...(roles.length > 5 ? [['Other roles', roles.slice(5).reduce((s, x) => s + x[1], 0)]] : [])], 'dollars') + tbl(['Role', 'Dollars'], roles), "The newest daily usage report's split by worker role: the five largest, the rest as other roles.") : ''}
-      </div>` : PROJ === 'fld' ? `<p class="mut">No usage reports could be read.</p>` : `<p class="mut dim">Nothing yet: ${PNAME} keeps no usage reports. FastLane Drive's daily reports are the only ones on this Mac.</p>`}</div>`;
+      </div></div>`;
     const SV = `<div class="agrp" id="an-saves"><h2 class="ph">What this page saves</h2>${savesHtml(q, cb)}</div>`;
-    return `<nav class="ajump small" aria-label="Analytics groups">${[['an-qa', 'Questions and answers'], ['an-work', 'Sessions and workers'], ['an-use', 'Usage and cost'], ['an-mac', 'Machine load'], ['an-saves', 'What this page saves']].map(([i, t]) => `<a href="#analytics/${i}">${t}</a>`).join('')}</nav>${QA}${SW}${UC}${loadGroup()}${SV}`;
+    return `<nav class="ajump small" aria-label="Analytics groups">${[['an-qa', 'Questions and answers'], ['an-work', 'Sessions and workers'], ...(UC ? [['an-use', 'Usage and cost']] : []), ['an-mac', 'Machine load'], ['an-saves', 'What this page saves']].map(([i, t]) => `<a href="#analytics/${i}">${t}</a>`).join('')}</nav>${QA}${SW}${UC}${loadGroup()}${SV}`;
   }
   // What this page saves, from the mock: clicks measured by its click script against today's page, and one round projected from them
   const SAVES = [['Answer with the recommended choice', 1, 1], ['Answer with another choice', 1, 1], ['Send what you answered', 2, 2], ['Pin a note on a picture', 3, 2], ['Compare two versions', 3, 2], ['Find a past decision', 2, 1, 'one click and a scroll'], ['Open the bead board', 1, 1], ['Switch light and dark', 1, 1]];

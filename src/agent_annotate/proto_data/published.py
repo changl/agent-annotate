@@ -1,5 +1,4 @@
-"""Published pages' notes in the prototype: a kept document (Admin team meeting, Usage audit) or a copy's Reference
-policies page keeps 2.32.8's notes in its own comments.json (keyed by the page's data-anchor-id; a point on a cell picture
+"""Published pages' notes in the prototype: a kept document or a Reference source (project.linked) keeps 2.32.8's notes in its own comments.json (keyed by the page's data-anchor-id; a point on a cell picture
 is on its row, with the picture's css). Those folders are read only: the prototype is a dummy copy.
 
 merge() reads each publication's notes into a copy of this page's store under the readers' keys, for Reference and
@@ -15,7 +14,7 @@ import re
 import threading
 from pathlib import Path
 
-from .reference import POLICIES, _kept_src, html_blocks
+from .reference import _kept_src, html_blocks
 
 KEY = "_published"  # the merged store's {pub: release notes as read, cur: each one's publication's current version}
 _homes: dict = {}  # (folder, html file, its mtime) -> its Home
@@ -78,23 +77,21 @@ def _home(folder: Path, html: Path, doc: str, prefix: str, whole: str, by_index:
 
 
 def homes(page_dir) -> list[Home]:
-    """This page's publications: FastLane Drive's kept documents, or a copy's Reference policies page (links._kept_dir)."""
-    from . import links
-    meta = links._json(Path(page_dir) / "current.meta.json")
-    root, _, fld = links._scope(meta)
+    """This page's publications (project.linked): the kept documents its project.json links name, each with its revisions
+    (notes go on the newest that has their anchor), and the pages its tabs name (Reference, keyed by index)."""
+    from . import links, project
+    refs, kept = project.linked(Path(page_dir))
     out = []
-    if fld:
-        revs = []  # the meeting's revisions (links.meeting); its notes go on the newest that has their anchor
-        for h in links._json(links.MEETING / "current.meta.json").get("history") or []:
-            f = links.MEETING / "versions" / f"{(h or {}).get('version') if isinstance(h, dict) else ''}.html"
-            if f.is_file() and (r := _home(links.MEETING, f, "admin-meeting", "doc:kept-admin-meeting~p", "doc:kept-admin-meeting", False)):
+    for doc, _, folder in kept:
+        revs = []
+        for h in links._json(folder / "current.meta.json").get("history") or []:
+            f = folder / "versions" / f"{(h or {}).get('version') if isinstance(h, dict) else ''}.html"
+            if f.is_file() and (r := _home(folder, f, doc, f"doc:kept-{doc}~p", f"doc:kept-{doc}", False)):
                 revs.append(r)
         if revs:
             revs[-1].older = revs[-2::-1]
             out.append(revs[-1])
-        out.append(_home(links.USAGE_AUDIT.parent, links.USAGE_AUDIT, "usage-audit", "doc:kept-usage-audit~p", "doc:kept-usage-audit", False))
-    elif root:
-        out.append(_home(root / POLICIES, root / POLICIES / "current.html", "policies", "ref:policies~x", "ref:policies", True))
+    out += [_home(folder, folder / "current.html", tid, f"ref:{tid}~x", f"ref:{tid}", True) for tid, _, folder in refs]
     return [h for h in out if h]
 
 

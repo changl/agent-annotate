@@ -2,6 +2,8 @@
 
 import json
 
+from p3_fixture import give_board
+
 from agent_annotate.proto_data import questions
 
 
@@ -11,7 +13,6 @@ def _q(cid, n, version, prompt, **extra):
 
 
 def _page(tmp_path, monkeypatch):
-    monkeypatch.setattr(questions, "BOARD", str(tmp_path / "no-board"))  # never the live board
     page = tmp_path / "page"
     (page / "versions").mkdir(parents=True)
     (page / "versions" / "v2.html").write_text("<div class=aa>Doc</div>")
@@ -46,7 +47,6 @@ def test_build(tmp_path, monkeypatch):
 def test_task_blocking_topic_and_page_counts(tmp_path, monkeypatch):
     """Round 12 #03 #07 #12 #14 #15 #16: the tracking table names a task, Blocked items marks it,
     same-topic answers show, and the tiles, section ages and carried notes come with the data."""
-    monkeypatch.setattr(questions, "BOARD", str(tmp_path / "no-board"))
     page = tmp_path / "page"
     (page / "versions").mkdir(parents=True)
     same = '<section data-anchor-id="s:old"><h2>Old</h2><p data-anchor-id="s:old:p">Same text</p></section>'
@@ -67,7 +67,12 @@ def test_task_blocking_topic_and_page_counts(tmp_path, monkeypatch):
     (page / "rounds.ndjson").write_text('{"a":1}\n{"a":2}\n')
     d = questions.build(page)
     q = d["questions"][0]
-    assert q["bead"] == "FLD-abc1" and q["blocking"]
+    # P3: no board in its project.json, so no task and no pills, whatever ids the words name
+    assert q["bead"] is None and q["beads"] == [] and d["beads"] == {} and d["board"] == ""
+    give_board(monkeypatch, page, None)  # its board names the FLD prefix (its folder unread here)
+    d = questions.build(page)
+    q = d["questions"][0]
+    assert q["bead"] == "FLD-abc1" and q["beads"] == ["FLD-abc1"] and q["blocking"]
     assert [e["a"] for e in q["earlier"]] == ["Off"]  # firebase, cli, login in common
     assert d["done"] == 1 and d["tiles"] == {"versions": 2, "open": 1, "addressed": 0, "sends": 2}
     assert d["since"] == {"s:old": "v1", "s:blocked-items": ""}

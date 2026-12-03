@@ -20,56 +20,6 @@ def _page(d, waiting=0, versions=0):
     return d
 
 
-def test_home_counts_group_pages_by_project_and_this_page_comes_first(tmp_path, monkeypatch):
-    root = tmp_path / "projects"
-    _page(root / "rebex" / "reviews" / "one", waiting=2, versions=3)
-    _page(root / "rebex" / "reviews" / "two", waiting=1, versions=1)
-    _page(root / "leadory" / "reviews" / "plan")
-    (root / "leadory" / "reviews" / "not-a-page").mkdir()
-    old = root / "leadory" / "reviews" / "plan" / "versions" / "v0.html"
-    old.write_text("x")
-    os.utime(old, (time.time() - 40 * 86400,) * 2)
-    this = _page(tmp_path / "copy", waiting=3, versions=2)
-    monkeypatch.setenv("ANNOTATE_PROTO_PROJECTS_ROOT", str(root))
-
-    data = frame.build(this)
-
-    assert data["waiting"] == 3
-    keys = [p["key"] for p in data["projects"]]
-    assert keys[0] == "this" and data["projects"][0]["this"] is True
-    rebex = next(p for p in data["projects"] if p["key"] == "rebex")
-    assert (rebex["name"], rebex["pages"], rebex["waiting"], sum(rebex["vday"])) == ("Rebex", 2, 3, 4)
-    leadory = next(p for p in data["projects"] if p["key"] == "leadory")
-    assert leadory["pages"] == 1 and sum(leadory["vday"]) == 0 and leadory["lastAgoH"] > 24 * 30
-    json.dumps(data)  # the page gets it as JSON
-
-
-def test_project_code_owner_and_last_send(tmp_path, monkeypatch):
-    root = tmp_path / "projects"
-    rebex = _page(root / "rebex" / "reviews" / "one")
-    meta = json.loads((rebex / "current.meta.json").read_text())
-    meta["owner"] = {"owner_agent": "claude", "claimed_at": "2026-11-20T08:00:00Z", "target": {"pid": os.getpid()}}
-    (rebex / "current.meta.json").write_text(json.dumps(meta))
-    fld = _page(root / "fastlane-drive" / "reviews" / "page")
-    meta = json.loads((fld / "current.meta.json").read_text())
-    meta["owner"] = {"owner_agent": "codex", "claimed_at": "2026-11-19T08:00:00Z", "target": {"pid": 999999999}}
-    (fld / "current.meta.json").write_text(json.dumps(meta))
-    this = _page(tmp_path / "copy")
-    (this / "project.json").write_text(json.dumps({"board": {"project": "fastlane-drive"}}))
-    (this / "rounds.ndjson").write_text('{"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "answers": [1, 2]}\nnot json\n')
-    monkeypatch.setenv("ANNOTATE_PROTO_PROJECTS_ROOT", str(root))
-    frame._cache.clear()
-
-    data = frame.build(this)
-
-    by = {p["key"]: p for p in data["projects"]}
-    assert by["rebex"]["code"] == "rebex" and "fastlane-drive" not in by  # the copy is FastLane Drive's one row
-    assert by["rebex"]["owner"] == {"agent": "claude", "at": "2026-11-20T08:00:00Z", "alive": True}
-    # a copy has no owner of its own: its project's session stands in, so Settings can name where a Send goes
-    assert by["this"]["code"] == "fld" and by["this"]["owner"]["agent"] == "codex" and by["this"]["owner"]["alive"] is False
-    assert data["lastSend"] == {"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "n": 2}
-
-
 def _proto(d, **meta):
     _page(d)
     m = json.loads((d / "current.meta.json").read_text())
@@ -78,35 +28,63 @@ def _proto(d, **meta):
     return d
 
 
-def test_copies_stand_in_for_their_projects_one_row_each(tmp_path, monkeypatch):
-    root = tmp_path / "projects"
-    src = _page(root / "rebex" / "reviews" / "rebex", waiting=1)
-    _page(root / "fastlane-drive" / "reviews" / "page")
-    _page(root / "leadory" / "reviews" / "plan")
-    this = _proto(tmp_path / "reviews" / "fld-proto")
-    (this / "project.json").write_text(json.dumps({"board": {"project": "fastlane-drive"}}))
-    # copied today, published two days ago: the meta's history dates it, not the copy's file times
-    two_days = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 86400))
-    _proto(tmp_path / "reviews" / "proto-rebex", name="Rebex", proto_copy_of="rebex", proto_source=str(src), history=[{"version": "v1", "ts": two_days}])
-    _proto(tmp_path / "reviews" / "misnamed", name="X", proto_copy_of="leadory")  # serve_other could never find it
-    reg = tmp_path / "registry"
-    reg.mkdir()
-    (reg / "s.json").write_text(json.dumps({"slugs": {"r": {"slug_dir": str(src), "public_url": "https://host.example/annotate/reviews/rebex/#review=SECRET"}}}))
-    monkeypatch.setenv("ANNOTATE_PROTO_PROJECTS_ROOT", str(root))
-    monkeypatch.setenv("ANNOTATE_PROTO_REGISTRY", str(reg))
-    frame._cache.clear()
+def test_the_project_list_is_every_registered_page_with_its_waiting_count(tmp_path, register):
+    """P3 (F3): one row per page in main's page registry, named from its own records; this page comes first."""
+    one = _page(tmp_path / "rebex" / "one", waiting=2, versions=3)
+    _page(tmp_path / "rebex" / "two", waiting=1, versions=1)
+    plan = _page(tmp_path / "leadory" / "plan")
+    (plan / "project.json").write_text(json.dumps({"title": "Leadory plan"}))
+    old = plan / "versions" / "v0.html"
+    old.write_text("x")
+    os.utime(old, (time.time() - 40 * 86400,) * 2)
+    register(one, "rebex", public_url="https://h.test/annotate/reviews/one/#review=SECRET")
+    register(tmp_path / "rebex" / "two", "rebex")
+    register(plan, "leadory")
+    register(tmp_path / "gone", "leadory")  # no page there any more: no row
+    this = _page(tmp_path / "copy", waiting=3, versions=2)
 
     data = frame.build(this)
 
-    codes = [p["code"] for p in data["projects"] if p["code"] != "other"]
-    assert len(codes) == len(set(codes)), codes  # one FastLane Drive row, one Rebex row (#2, #11)
+    assert data["waiting"] == 3
     by = {p["key"]: p for p in data["projects"]}
-    assert "fastlane-drive" not in by and by["this"]["code"] == "fld" and by["this"]["href"] == ""
-    rebex = by["rebex"]
-    assert rebex["href"] == "proto/p/rebex/" and rebex["name"] == "Rebex"
-    assert rebex["url"] == "https://host.example/annotate/reviews/rebex/"  # its real page, never its key
-    assert rebex["vday"][frame.DAYS - 3] == 1 and sum(rebex["vday"]) == 1
-    assert "href" not in by["leadory"] and "SECRET" not in json.dumps(data)  # a project without a copy keeps its summary
+    assert [p["key"] for p in data["projects"]][0] == "this" and data["projects"][0]["this"] is True
+    assert set(by) == {"this", "rebex-one", "rebex-two", "leadory-plan"}
+    assert (by["rebex-one"]["name"], by["rebex-one"]["waiting"], sum(by["rebex-one"]["vday"])) == ("one", 2, 3)
+    assert by["rebex-one"]["url"] == "https://h.test/annotate/reviews/one/" and "SECRET" not in json.dumps(data)
+    assert by["rebex-two"]["waiting"] == 1 and by["rebex-two"]["url"] is None
+    assert by["leadory-plan"]["name"] == "Leadory plan" and by["leadory-plan"]["lastAgoH"] > 24 * 30
+    json.dumps(data)  # the page gets it as JSON
+
+
+def test_a_copy_stands_in_for_its_registered_page_with_its_owner(tmp_path, register):
+    """A copy's code is its source page's key: one row a page, and the source's session stands in as its owner."""
+    rebex = _page(tmp_path / "rebex" / "one")
+    meta = json.loads((rebex / "current.meta.json").read_text())
+    meta["owner"] = {"owner_agent": "claude", "claimed_at": "2026-11-20T08:00:00Z", "target": {"pid": os.getpid()}}
+    (rebex / "current.meta.json").write_text(json.dumps(meta))
+    src = _page(tmp_path / "big" / "page")
+    meta = json.loads((src / "current.meta.json").read_text())
+    meta["owner"] = {"owner_agent": "codex", "claimed_at": "2026-11-19T08:00:00Z", "target": {"pid": 999999999}}
+    (src / "current.meta.json").write_text(json.dumps(meta))
+    register(rebex, "rebex")
+    big = register(src, "reviews", "big-page", public_url="https://h.test/annotate/reviews/big-page/")
+    this = _proto(tmp_path / "reviews" / "big-proto", proto_source=str(src))
+    (this / "rounds.ndjson").write_text('{"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "answers": [1, 2]}\nnot json\n')
+    reb = _proto(tmp_path / "reviews" / "proto-rebex", name="Rebex", proto_copy_of="rebex", proto_source=str(rebex))
+    (reb / "project.json").write_text(json.dumps({"title": "Rebex"}))
+    _proto(tmp_path / "reviews" / "misnamed", name="X", proto_copy_of="leadory")  # serve_other could never find it
+
+    data = frame.build(this)
+
+    codes = [p["code"] for p in data["projects"]]
+    assert len(codes) == len(set(codes)), codes  # one row a page (#2, #11)
+    by = {p["key"]: p for p in data["projects"]}
+    assert set(by) == {"this", "rebex"} and by["this"]["code"] == big and by["this"]["href"] == ""
+    assert by["this"]["owner"]["agent"] == "codex" and by["this"]["owner"]["alive"] is False
+    assert by["this"]["url"] == "https://h.test/annotate/reviews/big-page/"
+    assert by["rebex"]["href"] == "proto/p/rebex/" and by["rebex"]["name"] == "Rebex" and by["rebex"]["code"] == "rebex-one"
+    assert by["rebex"]["owner"] == {"agent": "claude", "at": "2026-11-20T08:00:00Z", "alive": True}
+    assert data["lastSend"] == {"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "n": 2}
 
 
 def test_serve_other_reads_the_copy_and_nothing_writes_to_it(tmp_path):

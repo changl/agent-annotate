@@ -7,8 +7,6 @@ from pathlib import Path
 from test_fix14_frame import grab, node
 from test_fix17_media import LNK, MEDIA, QS, REF, STUB
 
-from agent_annotate.proto_data import reference
-
 WEB = Path(__file__).resolve().parents[2] / "src" / "agent_annotate" / "web" / "proto"
 HIS = (WEB / "history.js").read_text()
 
@@ -29,16 +27,6 @@ assert.match(M.fig('/a.png#wh=480x300', 'Cap', 1, 50), /<img src="\\/a.png#wh=48
 """)
     assert "P.media.sized(u, +e.getAttribute('width'), +e.getAttribute('height'))" in REF  # the published HTML's size is kept
     assert '<img src="${esc(t)}"${P.media.wh(t)}' in REF
-
-
-def test_feed_puts_each_found_pictures_size_on_its_address(tmp_path):
-    (tmp_path / "design").mkdir()
-    (tmp_path / "design" / "a.png").write_bytes(png(480, 300))
-    (tmp_path / "design" / "bad.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
-    md = tmp_path / "design" / "p.md"
-    out = reference.doc_pictures("![A](a.png)\n![B](bad.png)\n| ![C](a.png) |", md, tmp_path).split("\n")
-    assert out == ["![A](proto/doc/design/a.png#wh=480x300)", "![B](proto/doc/design/bad.png)", "| ![C](proto/doc/design/a.png#wh=480x300) |"]
-    assert reference.sized("assets/x.png", tmp_path / "none.png") == "assets/x.png"
 
 
 def test_history_sizes_are_per_version():

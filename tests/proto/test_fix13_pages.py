@@ -11,11 +11,10 @@ RUN, LINKS = ((WEB / n).read_text() for n in ("running.js", "links.js"))
 
 
 def test_a_board_whose_location_did_not_answer_is_an_error_not_zero(tmp_path, monkeypatch):
-    """Running 2: the checkout is there but `bd where` failed, so the board is unread, not empty."""
-    monkeypatch.setattr(R, "CHECKOUTS", {"fld": tmp_path})
+    """Running 2: project.json names a board but its folder did not answer, so the board is unread, not empty."""
     with pytest.raises(RuntimeError):
-        R.board("fld", None)
-    assert "error" in R.safe(lambda: R.board("fld", None), None)
+        R.board(None, "Proj", named=True)
+    assert "error" in R.safe(lambda: R.board(None, "Proj", named=True), None)
 
 
 def test_an_unread_board_is_read_again_at_once(tmp_path, monkeypatch):
