@@ -215,3 +215,16 @@ def test_go_to_it_keeps_an_earlier_revision_for_a_row_and_a_cell_picture():
     for k in ("ref:plan~v1~4", "ref:plan~v1~4~r2", "ref:plan~v1~4~r2~p1"):
         assert rx.fullmatch(k).group(2) == "v1", k
     assert rx.fullmatch("ref:lib~c~3").group(2) == "c"
+
+
+def test_a_kept_document_links_to_its_own_page_for_notes(tmp_path, monkeypatch):
+    """P1 (decision 2): "Open its page to comment" opens the meeting's own page, found in the page registry (read only)."""
+    page, proto = meeting(tmp_path, monkeypatch)
+    reg = tmp_path / "registry"
+    reg.mkdir()
+    (reg / "fastlane-drive.json").write_text(json.dumps({"slugs": {"fld-admin-meeting": {"slug_dir": str(page), "public_url": "https://example.test/meeting/"}}}))
+    monkeypatch.setattr(links, "REGISTRY", reg)
+    (m,) = [d for d in links.kept() if d["id"] == "admin-meeting"]
+    assert m["url"] == "https://example.test/meeting/"
+    js = (Path(__file__).resolve().parents[2] / "src/agent_annotate/web/proto/links.js").read_text()
+    assert "Open its page to comment" in js and "Write a note</button>${apprBtn" not in js

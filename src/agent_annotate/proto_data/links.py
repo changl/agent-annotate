@@ -23,8 +23,10 @@ from .reference import (
     documents,
     hide,
     html_blocks,
+    kept_picture,  # noqa: F401  re-exported: proto_data.serve and the tests read it here
     notes,
     old_lines,
+    sized,  # noqa: F401  re-exported, as kept_picture
 )
 
 PROJECT = Path.home() / "projects" / "fastlane-drive"  # where the dummy page was copied from
