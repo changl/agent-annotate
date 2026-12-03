@@ -120,7 +120,7 @@ def test_no_faked_action_is_left():
     """No inert(...), no 'prototype: not sent' marker, no simulated Running action or plan filing, anywhere in the new view."""
     for f in [*WEB.glob("*.js"), *WEB.glob("*.css"), *WEB.glob("*.html"), *DATA.glob("*.py")]:
         s = f.read_text()
-        for bad in ("inert(", "inertMark", "p-inert", "prototype: not sent", "data-rerun", "data-termmac", "data-plansec", "data-wmopen", "ref-file"):
+        for bad in ("inert(", "inertMark", "p-inert", "inert: true", "prototype: not sent", "data-rerun", "data-termmac", "data-plansec", "data-wmopen", "ref-file"):
             assert bad not in s, (f.name, bad)
 
 
