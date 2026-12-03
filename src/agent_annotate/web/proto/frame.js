@@ -412,7 +412,7 @@
   const curName = () => S.other ? S.other.name : projName();
   const myName = () => (S.who && S.who.name) || 'You';
   // One waiting count: the Questions tab's, with his unsent answers; the server's same rule until it loads.
-  const waitingHere = () => S.qWait != null ? S.qWait : (S.fd && S.fd.waiting) || 0;
+  const waitingHere = () => P.readOnly ? 0 : S.qWait != null ? S.qWait : (S.fd && S.fd.waiting) || 0;  // an archived page waits on no one
   const projs = () => ((S.fd && S.fd.projects) || []).map(x => x.this ? {...x, waiting: waitingHere()} : x);
   // One ready count: Running's, read from the board with `bd ready`.
   const readyHere = () => S.ready != null ? S.ready : null;

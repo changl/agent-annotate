@@ -132,7 +132,7 @@ def test_plans_in_reference_as_classic_lists_them(browser):
 def test_an_archived_page_opens_read_only_as_classic_shows_it(browser):
     for w in ("1440", "390"):
         a = browser[f"archived-{w}-light"]
-        assert a["ro"] and not a["send"] and not a["fab"] and not a["note"], a
+        assert a["ro"] and not a["send"] and not a["fab"] and not a["note"] and not a["need"], a
         assert a["waiting"] in ("0 waiting", ""), a["waiting"]  # nothing waits on him
         assert a["cards"] == a["prompts"] == a["roMarks"] > 0 and a["textareas"] == 0 and a["choices"] == 0
         assert a["head"].startswith("This page is archived")

@@ -38,7 +38,7 @@ const GAPS = {
   archived: {base: () => ARCH, hash: 'questions', ready: `D.querySelector('.p-view.tab-questions .nc')`,
     read: `const v = D.querySelector('.p-view.tab-questions'), t = e => e ? e.textContent.replace(/\\s+/g, ' ').trim() : null;
       return {ro: D.body.classList.contains('p-ro'), send: !!D.querySelector('#p-top [data-send]'), fab: !D.getElementById('p-fab').hidden,
-        note: !!D.querySelector('#p-top [data-gnote]'), chip: t(D.querySelector('#p-top .p-ro-chip')), waiting: t(D.querySelector('[data-chip="questions"]')),
+        note: !!D.querySelector('#p-top [data-gnote]'), need: !!D.querySelector('#p-top .badge.qw'), chip: t(D.querySelector('#p-top .p-ro-chip')), waiting: t(D.querySelector('[data-chip="questions"]')),
         cards: v.querySelectorAll('.nc').length, prompts: v.querySelectorAll('.nc h3').length, roMarks: v.querySelectorAll('.nc .p-ro-chip').length,
         textareas: v.querySelectorAll('textarea').length, choices: v.querySelectorAll('[data-pick]').length, head: t(v.querySelector('.nyhead .order'))};`},
   // the same page, not archived: answers and Send are there (classic's test removes the marker and sees needs again)
