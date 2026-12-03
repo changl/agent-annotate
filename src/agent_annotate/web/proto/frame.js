@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const P = window.Proto = window.Proto || {};
-  const AREAS = ['questions', 'reference', 'running', 'history', 'links', 'watch'];  // watch: Keeping an eye on, drawn at the top of Running (r18, his #182)
+  const AREAS = ['questions', 'reference', 'running', 'history', 'links', 'watch'];  // watch: main's Milestones, drawn at the top of Running (r18, his #182; P4)
   // Built-in order and defaults; an area's Proto.tab({key, ...}) fills in render and chip.
   const TABS = [
     {key: 'questions', label: 'Needs you', icon: 'q', area: 'questions', tone: 'k-q'},  // the key and #questions stay, so old links open it (r15, his #171)
@@ -280,7 +280,7 @@
   }
   // a refused write already said so: a caller that does not catch it logs nothing (r12 audit35 frame 1)
   addEventListener('unhandledrejection', e => { if (P.carried(e.reason)) e.preventDefault(); });
-  // r18 bead pills (his #182): one small link per bead a card or a watched row names, to the project's board at ?bead=<id>,
+  // r18 bead pills (his #182): one small link per bead a card or a milestone names, to the project's board at ?bead=<id>,
   // the main page's rule (shell.js boardIssueUrl); no board, no pills. The server picks the ids (proto_data/bead_links.py)
   P.beadPills = (ids, url) => !url || !ids || !ids.length ? '' : `<span class="bpills">${ids.map(id =>
     `<a class="bpill" href="${esc(url + (url.includes('?') ? '&' : '?') + 'bead=' + encodeURIComponent(id))}" target="_blank" rel="noopener noreferrer" title="Open ${esc(id)} on the bead board">${esc(id)}</a>`).join('')}</span>`;

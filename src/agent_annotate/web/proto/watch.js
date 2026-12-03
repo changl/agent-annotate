@@ -1,122 +1,151 @@
-/* Keeping an eye on (r16 track): a short list at the top of Running (r18, his #182; r16 had it above the questions in Needs you),
-   at most 5 rows, each a status, the latest change with its date, its bead pills and the next step; More opens done-when, older
-   updates and Stop. While any row is New the Running tab carries one small New mark, gone once each new row is opened. Rows come
-   from the agent's ```watch fences and his own marks (proto_data/watch.py). Hooks: P.watchHTML(ctx) (Running, at its top),
-   P.watchItem(q) (each card's ⋯), P.watchHistory(el, ctx) (History). His marks and stops go to the agent in the round's words,
-   through the Send queue. */
+/* Milestones in the new view (P4): main's milestones (milestones.py), the same rows classic draws, at the top of Running
+   (r18, his #182). Rows ride on api/board; his marks (a card's ⋯ › Track as a milestone), stops and opened rows go to
+   api/milestones, and his marks and stops reach the agent in the round's words through the Send queue, in classic's words
+   (app.js markLine, stopLine). The agent tracks a bead with `annotate milestone`; there is no fence.
+   Hooks: P.watchHTML(ctx) (Running, at its top), P.watchItem(q) (each card's ⋯), P.watchHistory(el, ctx) (History). */
 (function () {
   'use strict';
   const P = window.Proto = window.Proto || {};
-  const W = {data: null, ctx: null, open: new Set(), loading: null, ask: null, kept: new Map()};  // kept: Done rows shown this visit
+  const W = {data: null, board: null, read: false, ctx: null, open: new Set(), loading: null, ask: null, kept: new Map()};  // kept: Done rows shown this visit
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const ic = (k, l) => (P.icon ? P.icon(k, l) : '');
-  const keyOf = q => 'n:' + q.n;
-  const live = () => (W.data ? W.data.rows : []);
-  const watched = key => live().some(r => r.key === key);
-  const newN = () => live().filter(r => r.new).length;
+  const day = s => (/^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(s + 'T00:00') : new Date(s)).toLocaleDateString('en-US', {month: 'short', day: 'numeric'});
+  const rows = () => (W.data ? W.data.rows : []), marks = () => (W.data ? W.data.marks : []);
+  const MAX = () => (W.data && W.data.max) || 5;
+  const newN = () => rows().filter(r => r.new).length;
+  const marked = id => marks().some(m => m.card === id);
+  const rowOf = bead => rows().find(r => r.bead === bead) || W.kept.get(bead);
+  const pills = bead => P.beadPills ? P.beadPills([bead], W.board && W.board.url) : '';
+  const markLine = m => `Track as a milestone: ${m.n ? '#' + m.n + ' ' : ''}${m.title}`;
+  const stopLine = r => `Stop tracking: ${r.title} (${r.bead})`;
+  // the lines his next Send carries, [{say, card?}], kept like his other drafts (frame.js DRAFT)
+  const lines = () => (W.ctx ? W.ctx.prefs.get('draft:ms', []) : []);
 
   function load(ctx) {
     if (ctx) W.ctx = ctx;
     if (!W.ctx) return Promise.resolve();
-    return W.loading = W.loading || W.ctx.api('proto/data/watch.json').then(d => {
-      for (const r of W.kept.values()) if (!d.rows.some(x => x.key === r.key)) d.rows.push(r);  // Done stays until he leaves; History has it from the next visit
-      const was = newN(); W.data = d; if (newN() !== was && W.ctx.refreshChips) W.ctx.refreshChips(); }, e => console.warn('watch', e))
+    return W.loading = W.loading || W.ctx.api('api/board').then(b => {
+      const was = newN(); W.data = b.milestones || null; W.board = b.board || null; W.read = true;
+      // Done shows once: this visit keeps it on screen; History has it from the next
+      for (const r of W.data ? W.data.done : []) if (!W.kept.has(r.bead)) { W.kept.set(r.bead, r); W.ctx.api('api/milestones', {ops: [{op: 'shown', bead: r.bead}]}).catch(() => {}); }
+      if (newN() !== was && W.ctx.refreshChips) W.ctx.refreshChips();
+    }, e => console.warn('milestones', e))
       .finally(() => { W.loading = null; paint(); if (W.ctx.refreshTop) W.ctx.refreshTop(); });
   }
-  const write = ops => W.ctx.api('proto/watch', {ops}).then(() => load());
+  // words: [[line, on, card?]]; a line on goes with the next Send, a line off leaves it
+  async function write(ops, words) {
+    try { await W.ctx.api('api/milestones', {ops}); } catch (e) {
+      const m = ops.find(o => o.op === 'mark');
+      if (/at most/.test(e.message) && m) { W.ask = {ops: [m], title: m.title}; paint(); return false; }  // another device filled the five
+      if (!P.carried || !P.carried(e)) W.ctx.toast('Milestones: ' + e.message);
+      return false;
+    }
+    const off = new Set((words || []).map(w => w[0]));
+    W.ctx.prefs.set('draft:ms', lines().filter(x => !off.has(x.say)).concat((words || []).filter(w => w[1]).map(([say, , card]) => card ? {say, card} : {say})));
+    await load();
+    return true;
+  }
 
   function row(r) {
-    const open = W.open.has(r.key), u = r.latest;
+    const open = W.open.has(r.bead), u = r.update, isNew = r.new && !open, p = r.progress;
     const stale = r.stale ? `<span class="stale">No change in ${r.stale} weeks.</span> ` : '';
-    const next = r.done ? '<span class="mut">Moves to History.</span> ' : r.next ? `<b>Next:</b> ${esc(r.next)} ` : '';
-    const more = `<button class="lk" data-wmore="${esc(r.key)}" aria-expanded="${open}">${open ? 'Less ‹' : 'More ›'}</button>`;
-    const older = (r.older || []).map(x => `<p class="wln"><span class="d">${esc(x.d)}</span>${esc(x.t)}</p>`).join('');
-    return `<div class="wr${r.new ? ' new' : ''}${open ? ' open' : ''}${r.done ? ' isdone' : ''}" data-wkey="${esc(r.key)}">
-      <div class="wtl">${r.new ? '<span class="newt">New</span>' : ''}<span class="wtt">${esc(r.title)}</span>${P.beadPills ? P.beadPills(r.beads, W.data.board) : ''}</div>
-      <div class="ws ${r.tone}">${esc(r.status)}</div>
-      ${u ? `<p class="wu"><span class="d">${esc(u.d)}</span>${esc(u.t)}</p>` : ''}
+    const next = r.done_at ? '<span class="mut">Moves to History.</span> ' : r.next ? `<b>Next:</b> ${esc(r.next)} ` : '';
+    const prog = p && p.n > 1 ? ` · ${p.counts.done}/${p.n - p.counts.parked} done` : '';
+    const more = `<button class="lk" data-wmore="${esc(r.bead)}" aria-expanded="${open}">${open ? 'Less ‹' : 'More ›'}</button>`;
+    const older = (r.earlier || []).map(x => `<p class="wln"><span class="d">${esc(day(x.at))}</span>${esc(x.text)}</p>`).join('');
+    return `<div class="wr${isNew ? ' new' : ''}${open ? ' open' : ''}${r.done_at ? ' isdone' : ''}" data-wkey="${esc(r.bead)}">
+      <div class="wtl">${isNew ? '<span class="newt">New</span>' : ''}<span class="wtt">${esc(r.title)}</span>${pills(r.bead)}</div>
+      <div class="ws ${esc(r.tone)}">${esc(r.status)}${prog}</div>
+      ${u ? `<p class="wu"><span class="d">${esc(day(u.at))}</span>${esc(u.text)}</p>` : ''}
       <p class="wln"><span class="wnx">${stale}${next}</span>${more}</p>
       <div class="wx">${r.done_when ? `<p class="wln"><b>Done when:</b> ${esc(r.done_when)}</p>` : ''}${older}
-        <p class="wln"><button class="lk" data-wstop="${esc(r.key)}">Stop keeping an eye on it</button></p></div>
+        <p class="wln"><button class="lk" data-wstop="${esc(r.bead)}">Stop tracking</button></p></div>
     </div>`;
   }
-  // a sixth mark asks which one to drop first
-  const askBox = () => !W.ask ? '' : `<div class="wask" role="group" aria-label="Which one to drop"><p><b>You keep an eye on ${W.data.max} things already.</b> Which one should go, to make room for “${esc(W.ask.title)}”?</p>
-    ${live().filter(r => !r.done).map(r => `<button class="btn sm" data-wdrop="${esc(r.key)}">${esc(r.title)}</button>`).join('')}<button class="lk" data-wcancel>Keep them all</button></div>`;
+  const markRow = m => `<div class="wr new mark"><div class="wtl"><span class="newt">Marked</span><span class="wtt">${m.n ? '#' + esc(m.n) + ' ' : ''}${esc(m.title)}</span></div>
+    <p class="wln">${lines().some(x => x.say === markLine(m)) ? 'It goes to the agent with your next Send.' : 'Sent. The agent adds its bead here.'} <button class="lk" data-wunmark="${esc(m.card)}">Stop</button></p></div>`;
+  // a sixth asks which one to stop first
+  const tracked = () => rows().map(r => ({key: 'b:' + r.bead, title: r.title})).concat(marks().map(m => ({key: 'c:' + m.card, title: m.title})));
+  const askBox = () => !W.ask ? '' : `<div class="wask" role="group" aria-label="Which milestone to stop"><p><b>You track ${MAX()} already.</b> Which one should stop, to make room for “${esc(W.ask.title)}”?</p>
+    ${tracked().map(t => `<button class="btn sm" data-wdrop="${esc(t.key)}">${esc(t.title)}</button>`).join('')}<button class="lk" data-wcancel>Keep them all</button></div>`;
   function inner() {
-    const rows = live();
-    if (!rows.length && !W.ask) return '';  // nothing to follow: no list at all
-    const over = W.data.over ? `<p class="small mut wover">${W.data.over} more not shown: at most ${W.data.max} at a time.</p>` : '';
-    return `<h2 class="wh">Keeping an eye on</h2>${askBox()}<section class="watch" aria-label="Keeping an eye on">${rows.map(row).join('')}</section>${over}`;
+    const all = rows().concat([...W.kept.values()].filter(r => !rows().some(x => x.bead === r.bead)));
+    if (!all.length && !marks().length && !W.ask) return '';  // nothing tracked: no list at all
+    return `<h2 class="wh">Milestones</h2>${askBox()}<section class="watch" aria-label="Milestones">${all.map(row).join('')}${marks().map(markRow).join('')}</section>`;
   }
   function paint() {
     const el = document.getElementById('wl');  // Running draws the box at its top, empty when it drew before this script arrived
     if (el) el.innerHTML = inner();
-    for (const b of document.querySelectorAll('[data-watch]')) b.lastChild.textContent = watched('n:' + b.dataset.wn) ? ' Stop keeping an eye on it' : ' Keep an eye on this';
-    // Done shows once: on screen now, it is in History from the next visit
-    for (const r of live()) if (r.done && el && !W.kept.has(r.key)) { W.kept.set(r.key, r); W.ctx.api('proto/watch', {ops: [{op: 'shown', key: r.key, sig: r.sig}]}).catch(() => {}); }
+    for (const b of document.querySelectorAll('[data-watch]')) b.lastChild.textContent = marked(b.dataset.watch) ? ' Stop tracking as a milestone' : ' Track as a milestone';
   }
 
-  P.watchHTML = ctx => { if (!W.data && !W.loading) load(ctx); else W.ctx = ctx || W.ctx; return `<div id="wl" class="wl">${W.data ? inner() : ''}</div>`; };
-  P.watchItem = q => q && q.n ? `<button class="lk" data-watch="${esc(q.id)}" data-wn="${q.n}">${ic('eye')} ${watched(keyOf(q)) ? 'Stop keeping an eye on it' : 'Keep an eye on this'}</button>` : '';
+  P.watchHTML = ctx => { if (!W.read && !W.loading) load(ctx); else W.ctx = ctx || W.ctx; return `<div id="wl" class="wl">${inner()}</div>`; };
+  // classic offers it only with a board: the agent tracks a bead
+  P.watchItem = q => !q || (W.read && !W.board) ? '' : `<button class="lk" data-watch="${esc(q.id)}" data-wn="${q.n || ''}">${ic('eye')} ${marked(q.id) ? 'Stop tracking as a milestone' : 'Track as a milestone'}</button>`;
 
   async function mark(b) {
-    const card = b.closest('.nc'), title = card ? (card.querySelector('h3') || {}).textContent || '' : '', key = 'n:' + b.dataset.wn;
     const det = b.closest('details'); if (det) det.removeAttribute('open');
-    if (watched(key)) return stop(key);
-    const ops = [{op: 'mark', key, n: +b.dataset.wn, title}];
-    if (W.data && W.data.active >= W.data.max) {  // the list is in Running: it asks there, at the top
-      W.ask = {ops, title}; paint();
+    const id = b.dataset.watch, m = marks().find(x => x.card === id);
+    if (m) return write([{op: 'unmark', card: id}], [[markLine(m), false]]);
+    const card = b.closest('.nc'), title = card ? ((card.querySelector('h3') || {}).textContent || '').trim() : '';
+    const op = {op: 'mark', card: id, n: b.dataset.wn ? +b.dataset.wn : null, title};
+    if (rows().length + marks().length >= MAX()) {  // the list is in Running: it asks there, at the top
+      W.ask = {ops: [op], title}; paint();
       const el = document.getElementById('wl');
       return el ? el.scrollIntoView({block: 'nearest'}) : W.ctx.go('running');
     }
-    try { await write(ops); } catch (x) { return W.ctx.toast('Not kept: ' + x.message); }  // the server's cap, from another device
-    W.ctx.toast('Keeping an eye on it · goes with your next Send', {undo: () => write([{op: 'unmark', key}])});
-  }
-  async function stop(key) {
-    const r = live().find(x => x.key === key);
-    W.kept.delete(key);
-    await write([{op: 'stop', key, title: r ? r.title : ''}]);
-    W.ctx.toast('Stopped keeping an eye on it', {undo: () => write([{op: 'unstop', key}])});
+    if (await write([op], [[markLine(op), true, id]])) W.ctx.toast('Marked as a milestone · goes with your next Send', {undo: () => write([{op: 'unmark', card: id}], [[markLine(op), false]])});
   }
   document.addEventListener('click', e => {
-    const b = e.target.closest && e.target.closest('[data-watch],[data-wmore],[data-wstop],[data-wdrop],[data-wcancel]');
+    const b = e.target.closest && e.target.closest('[data-watch],[data-wmore],[data-wstop],[data-wunmark],[data-wdrop],[data-wcancel]');
     if (!b || !W.ctx) return;
     e.preventDefault();
     if (b.dataset.watch) return mark(b);
-    if (b.dataset.wstop) return stop(b.dataset.wstop);
+    if (b.dataset.wunmark) { const m = marks().find(x => x.card === b.dataset.wunmark); return m && write([{op: 'unmark', card: m.card}], [[markLine(m), false]]); }
+    if (b.dataset.wstop) {
+      const r = rowOf(b.dataset.wstop); if (!r) return;
+      W.kept.delete(r.bead);
+      return write([{op: 'stop', bead: r.bead}], [[stopLine(r), true]]).then(ok => ok && W.ctx.toast('Stopped tracking · goes with your next Send'));
+    }
     if (b.hasAttribute('data-wcancel')) { W.ask = null; return paint(); }
-    if (b.dataset.wdrop) { const was = W.ask, gone = live().find(x => x.key === b.dataset.wdrop); W.ask = null;
-      return write([{op: 'stop', key: b.dataset.wdrop, title: gone ? gone.title : ''}, ...was.ops]).then(() => W.ctx.toast('Swapped · goes with your next Send')); }
-    const key = b.dataset.wmore, r = live().find(x => x.key === key);
-    W.open.has(key) ? W.open.delete(key) : W.open.add(key);
+    if (b.dataset.wdrop) {
+      const was = W.ask, k = b.dataset.wdrop, r = k.startsWith('b:') && rowOf(k.slice(2)), m = k.startsWith('c:') && marks().find(x => x.card === k.slice(2));
+      W.ask = null;
+      if (!was || (!r && !m)) return paint();
+      const words = [r ? [stopLine(r), true] : [markLine(m), false], ...was.ops.map(o => [markLine(o), true, o.card])];
+      return write([r ? {op: 'stop', bead: r.bead} : {op: 'unmark', card: m.card}, ...was.ops], words).then(ok => ok && W.ctx.toast('Swapped · goes with your next Send'));
+    }
+    const r = rowOf(b.dataset.wmore);
+    W.open.has(b.dataset.wmore) ? W.open.delete(b.dataset.wmore) : W.open.add(b.dataset.wmore);
     if (r && r.new) {  // New stays until he opens the row; the tab's mark goes with the last New
-      r.new = false; write([{op: 'seen', key, sig: r.sig}]).catch(() => {});
+      r.new = false; W.ctx.api('api/milestones', {ops: [{op: 'seen', bead: r.bead}]}).catch(() => {});
       if (W.ctx.refreshChips) W.ctx.refreshChips();
     }
     paint();
   });
   // the Running tab's one small mark while any row is New, so a new update is never buried (r18, his #182); none otherwise
   if (P.tab) P.tab({key: 'running', chip: async ctx => {
-    if (!W.data) await load(ctx);
+    if (!W.read) await load(ctx);
     const n = newN();
-    return n ? {text: 'New', tone: 'blue', title: `${n === 1 ? '1 new update' : n + ' new updates'} in Keeping an eye on`} : null;
+    return n ? {text: 'New', tone: 'blue', title: `${n === 1 ? '1 new update' : n + ' new updates'} in Milestones`} : null;
   }});
 
   // his marks and stops reach the agent in the round's words
-  const say = x => x.kind === 'stop' ? `Stop keeping an eye on: ${x.title}` : `Keep an eye on: ${x.n ? `Q ${x.n} · ` : ''}${x.title}`;
   if (P.queue) P.queue({
-    items: ctx => { if (!W.ctx) { W.ctx = ctx; load(ctx); } return (W.data ? W.data.queue : []).map(x => ({key: 'watch:' + x.key + ':' + x.kind, group: 'Keeping an eye on', say: say(x),
-      html: esc(say(x)), go: () => ctx.go('running'), remove: async () => { await write([{op: x.kind === 'stop' ? 'unstop' : 'unmark', key: x.key}]); return null; }})); },
-    sent: (ctx, was, done) => { const keys = (W.data ? W.data.queue : []).filter(x => done('watch:' + x.key + ':' + x.kind)).map(x => x.key);
-      if (keys.length) write([{op: 'sent', key: keys}]).catch(() => {}); },
+    items: ctx => { if (!W.ctx) { W.ctx = ctx; load(ctx); } return lines().map(x => ({key: 'ms:' + x.say, group: 'Milestones', say: x.say, html: esc(x.say), go: () => ctx.go('running'),
+      remove: async () => {
+        if (x.card) await write([{op: 'unmark', card: x.card}], [[x.say, false]]);  // a mark not sent is taken back
+        else ctx.prefs.set('draft:ms', lines().filter(y => y.say !== x.say));
+        return null;
+      }})); },
+    sent: (ctx, was, done) => { ctx.prefs.set('draft:ms', lines().filter(x => !done('ms:' + x.say))); paint(); },
   });
 
-  // History: the things kept an eye on until done, each with its one-line proof
+  // History: the milestones done, each with its proof
   P.watchHistory = async (el, ctx) => {
     if (!el) return;
     await load(ctx);
-    const h = W.data ? W.data.history : [];
-    el.innerHTML = h.length ? `<div class="whist"><h3 class="small">Kept an eye on until done</h3>${h.map(r => `<p class="wln"><b>${esc(r.title)}</b> <span class="d">${esc(r.latest ? r.latest.d : '')}</span>${esc(r.latest ? r.latest.t : '')}</p>`).join('')}</div>` : '';
+    const h = (W.data ? W.data.history : []).concat([...W.kept.values()]);
+    el.innerHTML = h.length ? `<div class="whist"><h3 class="small">Milestones done</h3>${h.map(r => `<p class="wln"><b>${esc(r.title)}</b> ${pills(r.bead)}<span class="d">${esc(day(r.done_at))}</span>${r.update ? esc(r.update.text) : ''}</p>`).join('')}</div>` : '';
   };
 })();
