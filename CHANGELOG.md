@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.40.2
 
 - Attach (2.39.0) and Milestones (2.40.0, 2.40.1) are taken back out (agent-annotate-q0x0, Chang's card #186); they were meant for the prototype only. Pages keep any milestone or attachment files already saved, and nothing reads them.
 
