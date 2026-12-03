@@ -1062,3 +1062,103 @@ def test_ifyt_first_open_after_a_restart_reads_the_open_record_not_the_generatio
     cold._FILES.clear()
     monkeypatch.setattr(cold, "_read_record", lambda *args: pytest.fail("record read"))
     assert json.dumps(store.read_comments(root_a)) == json.dumps(store.read_comments(root_b))
+
+
+@pytest.mark.parametrize("damage", ["rows", "tally", "briefs", "briefs-checked"])
+def test_ifyt_a_damaged_open_record_is_ignored_and_never_blames_the_generation(tmp_path, sandbox, damage):
+    root = _page(tmp_path / "a")
+    a, _ = sandbox(root, "proj-a")
+    reviewer = ("/comments.json?view=page", "/api/categories")
+    before = [json.loads(request(a, path)[2]) for path in reviewer]
+    gen = _raw(root)[cold.KEY]["gen"]
+    saved = root / ".cold" / f"{gen}.open"
+    record = json.loads(saved.read_bytes())
+    record.pop("check", None)
+    if damage == "rows":
+        record["rows"][1] = {}
+    elif damage == "tally":  # still JSON, still the right shape: only the record's check can tell
+        record["tally:0"][1][0]["review"]["done"] = 0
+    else:
+        del next(iter(record["items"]["anchors"].values()))[:]
+    if damage == "briefs-checked":  # a record that passes its check, its ranges do not
+        cold._write_record(root, gen, record)
+    else:  # the bytes changed behind the record's check
+        body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
+        saved.write_bytes(saved.read_bytes()[:getattr(cold, "_CHECKED", 1)] + body[1:])
+
+    cold._FILES.clear()  # a server restart
+    a, _ = sandbox(root, "proj-a")
+    responses = [request(a, path) for path in reviewer]
+    assert [status for status, _, _ in responses] == [200, 200]
+    assert [json.loads(body) for _, _, body in responses] == before
+    # The generation was parsed and its record saved again, valid.
+    stat = cold._stat(_cold_path(root).stat())
+    again = cold._read_record(root, gen, stat, _raw(root)[cold.KEY]["digest"])
+    assert again and all(again["items"]["anchors"].values())
+
+
+def test_ifyt_a_generation_replaced_while_its_record_is_read_is_read_again(tmp_path, sandbox, monkeypatch):
+    root = _page(tmp_path / "a")
+    a, _ = sandbox(root, "proj-a")
+    request(a, "/comments.json?view=page")
+    archive, real = _cold_path(root), cold._read_record
+
+    def restore():  # a valid restore: another generation under the same name, comments.json naming it
+        body = _cold_data(root)
+        body["anchors"]["d:settled"][0].update(number=1001, text="Restored feedback")
+        data = json.dumps(body).encode()
+        (root / "restored").write_bytes(data)
+        os.replace(root / "restored", archive)
+        hot = _raw(root)
+        hot[cold.KEY]["digest"] = cold._digest(data)
+        (root / "restored-hot").write_text(json.dumps(hot))
+        os.replace(root / "restored-hot", root / "comments.json")
+
+    def read_then_restore(*args):
+        record = real(*args)
+        if record is not None and not (root / "restored-feedback").exists():
+            (root / "restored-feedback").touch()
+            restore()
+        return record
+
+    cold._FILES.clear()  # a server restart; the restore lands after the reader accepted the record
+    monkeypatch.setattr(cold, "_read_record", read_then_restore)
+    a, _ = sandbox(root, "proj-a")
+    status, _, page = request(a, "/comments.json?view=page")
+    assert status == 200 and json.loads(page)["number_max"] == 1001
+    status, _, whole = request(a, "/comments.json")
+    assert status == 200 and b"Restored feedback" in whole
+
+    # An index from its record reads the file the record was checked against, not a new one by its name.
+    monkeypatch.setattr(cold, "_read_record", real)
+    cold._FILES.clear()
+    raw = _raw(root)[cold.KEY]
+    index = cold.load_index(root, raw["gen"], raw["digest"], lazy=True)
+    assert index.record and index._lists is None
+    (root / "other").write_bytes(archive.read_bytes().replace(b"Restored feedback", b"Other feedback", 1))
+    os.replace(root / "other", archive)
+    assert index.lists["anchors"]["d:settled"][0]["text"] == "Restored feedback"
+
+
+@pytest.mark.parametrize("interrupt", [None, 1])
+def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, interrupt):
+    root = _page(tmp_path / "a")
+    (root / ".cold").mkdir()
+    first = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    newest = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    cold.cleanup(root, now=100)
+    if interrupt:  # the pass stops after its first removal
+        unlink = Path.unlink
+
+        def stop(self, *args, **kwargs):
+            unlink(self, *args, **kwargs)
+            if self.stem == str(first):
+                raise SystemExit("interrupted")
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "unlink", stop)
+            with pytest.raises(SystemExit):
+                cold.cleanup(root, now=100 + cold.GRACE + 1)
+    else:  # an older release's cleanup removes the generation alone
+        (root / ".cold" / f"{first}.json").unlink()
+    cold.cleanup(root, now=100 + cold.GRACE + 2)
+    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.json", f"{newest}.open", cold.RETIRED]

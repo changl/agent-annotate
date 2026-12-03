@@ -53,6 +53,7 @@ import re
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from .store import Unreadable as _Unreadable
@@ -91,10 +92,12 @@ class Index:
     Loaded from its open record (`data` None), it is parsed only when something reads `lists`:
     a page open after a restart takes what it needs from the record (see _save_record)."""
 
-    def __init__(self, data, gen=None, digest=None, *, slug_dir=None, record=None):
+    def __init__(self, data, gen=None, digest=None, *, slug_dir=None, record=None, fd=None):
         self.gen, self.digest = gen, digest
         self._slug_dir, self.record = slug_dir, record
         self._lists = None if data is None else _lists_of(data)
+        # A lazy index reads the file its record was checked against, never whatever has its name now.
+        self._fd, self._close = fd, (weakref.finalize(self, os.close, fd) if fd is not None else None)
         self._lock = threading.Lock()
         self._ids = None
         self._stamps = None
@@ -105,14 +108,14 @@ class Index:
         if self._lists is None:
             with self._lock:
                 if self._lists is None:
-                    path = Path(self._slug_dir) / DIR / f"{self.gen}.json"
                     try:
-                        body = path.read_bytes()
-                    except FileNotFoundError:
-                        raise Unreadable(self._slug_dir, f"{DIR}/{self.gen}.json is missing") from None
+                        with open(self._fd, "rb", closefd=False) as stream:
+                            stream.seek(0)
+                            body = stream.read()
                     except OSError as exc:
                         raise Unreadable(self._slug_dir, f"{DIR}/{self.gen}.json: {exc}") from None
                     self._lists = _lists_of(_parse(self._slug_dir, self.gen, self.digest, body))
+                    self._close()
         return self._lists
 
     def length(self, area, aid) -> int:
@@ -227,9 +230,10 @@ def stamp(slug_dir) -> tuple:
     return tuple((n, *_stat(st)) for n, st in sorted(_numbers(slug_dir).items()))
 
 
-def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False) -> Index:
+def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=True) -> Index:
     """Generation `gen`, its digest checked on first read. `fresh`: parsed anew, objects nobody else holds.
-    `lazy` (the server's store): from its open record when that is valid, else parsed and the record saved."""
+    `lazy` (the server's store): from its open record when that is valid (and `use_record`), else parsed
+    and the record saved."""
     if type(gen) is not int or gen < 1 or not isinstance(digest, str):
         raise Unreadable(slug_dir, f"comments.json names no valid cold generation ({gen!r})")
     path, key = Path(slug_dir) / DIR / f"{gen}.json", (str(Path(slug_dir)), gen)
@@ -238,13 +242,13 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False) -> Index:
             stat = _stat(os.fstat(stream.fileno()))
             with _FILES_LOCK:
                 hit = _FILES.get(key)
-            if not fresh and hit and hit[:2] == (stat, digest):
+            if not fresh and hit and hit[:2] == (stat, digest) and (use_record or hit[2]._lists is not None):
                 if lazy and hit[2].record is None:  # parsed by a whole-store reader in this process
                     _save_record(hit[2], stat)
                 return hit[2]
-            record = _read_record(slug_dir, gen, stat, digest) if lazy and not fresh else None
+            record = _read_record(slug_dir, gen, stat, digest) if lazy and use_record and not fresh else None
             if record is not None:
-                index = Index(None, gen, digest, slug_dir=slug_dir, record=record)
+                index = Index(None, gen, digest, slug_dir=slug_dir, record=record, fd=os.dup(stream.fileno()))
                 _remember(key, (stat, digest, index))
                 return index
             body = stream.read()
@@ -279,7 +283,11 @@ def _lists_of(data: dict) -> dict:
 # {"version": package version, "digest", "stat": the file's stat (as `_stat`), "plan_docs": [...],
 #  "items": {area: {anchor: [[stamp hex, brief], ...]}}, and Index.memo entries {name: [key, value]}}.
 # Trusted only for that version, digest and stat (a file is never rewritten); anything else: parse as before.
+# On disk the object starts with "check": the digest of the rest (the object without it), so a damaged
+# record is never read: the archive digest covers only the archive.
 _BRIEF = ("id", "number", "version", "created_at", "status", "withdrawn")
+_CHECK = b'{"check":"'
+_CHECKED = len(_CHECK) + 2 * 16 + 2  # through the digest's closing quote and comma
 
 
 def _record_path(slug_dir, gen) -> Path:
@@ -289,7 +297,11 @@ def _record_path(slug_dir, gen) -> Path:
 def _read_record(slug_dir, gen, stat, digest):
     from . import __version__
     try:
-        record = json.loads(_record_path(slug_dir, gen).read_bytes())
+        raw = _record_path(slug_dir, gen).read_bytes()
+        body = b"{" + raw[_CHECKED:]
+        if raw[:_CHECKED] != _CHECK + _digest(body).encode() + b'",':
+            return None
+        record = json.loads(body)
     except (OSError, ValueError):
         return None
     ok = (isinstance(record, dict) and record.get("version") == __version__ and record.get("digest") == digest
@@ -314,8 +326,9 @@ def _write_record(slug_dir, gen, record) -> None:
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
         try:
+            body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
-                output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode())
+                output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
             os.replace(temporary, _record_path(slug_dir, gen))
         finally:
             Path(temporary).unlink(missing_ok=True)
@@ -388,8 +401,8 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             continue
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
+            _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
             (base / f"{n}.json").unlink(missing_ok=True)
-            _record_path(slug_dir, n).unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
                 _FILES.pop((str(Path(slug_dir)), n), None)
@@ -397,6 +410,10 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             records[str(n)] = since if isinstance(since, (int, float)) else now
     if records != retired:
         write_bytes(base / RETIRED, json.dumps(records).encode())
+    # Records whose generation is gone (an older release's cleanup leaves them): nothing reads them.
+    for orphan in base.glob("*.open"):
+        if not orphan.with_suffix(".json").exists():
+            orphan.unlink(missing_ok=True)
     return removed
 
 
@@ -423,7 +440,14 @@ def attach(slug_dir, raw: dict, *, fresh=False, lazy=False) -> Hot:
         if not isinstance(summary, dict):
             raise Unreadable(slug_dir, "comments.json has a malformed cold summary")
         hot.index = load_index(slug_dir, summary.get("gen"), summary.get("digest"), fresh=fresh, lazy=lazy)
-        _check(slug_dir, hot)
+        try:
+            _check(slug_dir, hot)
+        except Unreadable:
+            if hot.index._lists is not None:
+                raise
+            # Ranges checked against the record only: the generation itself decides (and replaces the record).
+            hot.index = load_index(slug_dir, hot.index.gen, hot.index.digest, lazy=lazy, use_record=False)
+            _check(slug_dir, hot)
     return hot
 
 
