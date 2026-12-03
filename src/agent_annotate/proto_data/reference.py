@@ -1,14 +1,11 @@
-"""Reference tab data: the page's plans by topic, the go-live checklist, Windmill workflows and the project's files and findings.
-(The project's documents are listed in Pages & links only; documents() serves it.)
-
-Reads the page dir; reads the page's own project's board (bd --readonly), FastLane Drive's project folder and the round-9 Windmill
-snapshot, all read only. Writes nothing.
+"""Reference tab data: the page's plans by topic, the go-live checklist, the pages its project.json tabs name, and the
+project's own files and findings. Reads the page dir, its own board (bd --readonly, project.board) and the pages and
+folders its own records name, all read only. Writes nothing.
 """
 from __future__ import annotations
 
 import html
 import json
-import os
 import re
 import subprocess
 import threading
@@ -19,15 +16,9 @@ from pathlib import Path
 
 from ..categories import is_archive_plan, list_plans
 from ..plan_topics import file_plans
-from . import running, scrub
+from . import bead_links, project, scrub
 from .questions import _mine, note_thread, was_sent
 
-FLD_DIR = Path("/Users/changlee/projects/FastLane Drive")
-# shortcut: the round-9 snapshot of `wmill flow get` / `job get` (build/r9_wmflows.py); read Windmill live when the prototype graduates
-WM_FLOWS = Path("/Users/changlee/projects/agent-annotate/shared/agents/uiux-lead-20261116/round9/final/build/wm-flows.json")
-
-BEAD = re.compile(r"\b(?:FLD|RBX|agent-annotate)-[a-z0-9]{3,6}(?:\.\d+)*\b")  # each copied project's bead ids
-POLICIES = "reviews/rebex-policies"  # a copied project's published policies page, under its project folder (copied, links._kept_dir)
 PHONE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)")
 
 
@@ -41,40 +32,39 @@ def plain(s: str, n: int = 200) -> str:
     return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + "…"
 
 
-_boards: dict = {}  # project tag -> {"at", "beads"}
+_boards: dict = {}  # board folder -> {"at", "beads"}
 _board_lock = threading.Lock()
 
 
-def board(code: str = "fld") -> dict:
-    """{id: [title, state]} from this project's own board (Running's lookup: `bd where` in its checkout), read only,
-    cached a minute. A project with no board it can reach gets none: never another project's titles.
+def board(where: Path | None) -> dict:
+    """{id: [title, state]} from this page's own board (project.board), read only, cached a minute. A page with no board
+    gets none: never another project's titles.
     The list takes 2-14 s, so only the first read waits; past a minute the last list answers and a new one runs in the background."""
-    c = _boards.get(code)
+    if where is None:
+        return {}
+    c = _boards.get(str(where))
     if c is None or not c["at"]:  # never read yet, or the first read is on its way
         with _board_lock:  # one read at a time: overlapping requests wait and share it
-            return _board_read(code)
+            return _board_read(where)
     if time.time() - c["at"] > 60 and _board_lock.acquire(blocking=False):
         def again():
             try:
-                _board_read(code)
+                _board_read(where)
             finally:
                 _board_lock.release()
         threading.Thread(target=again, daemon=True).start()
     return c["beads"]
 
 
-def _board_read(code: str) -> dict:
-    c = _boards.setdefault(code, {"at": 0.0, "beads": {}})
+def _board_read(where: Path) -> dict:
+    c = _boards.setdefault(str(where), {"at": 0.0, "beads": {}})
     if time.time() - c["at"] > 60:
-        where = running.board_dir(code)
         try:
-            if where is None:
-                raise ValueError("no board")
             out = subprocess.run(["bd", "-C", str(where), "--readonly", "list", "--all", "--limit", "0", "--brief", "--flat", "--json"],
                                  capture_output=True, text=True, timeout=20, check=True).stdout
             c["beads"] = {b["id"]: [hide(b.get("title") or ""), (b.get("status") or "").replace("_", " ")] for b in json.loads(out)}
         except (OSError, subprocess.SubprocessError, ValueError):
-            pass  # no board: task lines show the id alone
+            pass  # an unreadable board: task lines show the id alone
         c["at"] = time.time()
     return c["beads"]
 
@@ -86,8 +76,8 @@ def state_of(plan: dict) -> str:
     return "prop" if re.search(r"\b(draft|proposal|proposed)\b", plan.get("title") or "", re.I) else "ref"
 
 
-def checklist(page_dir: Path) -> dict | None:
-    """The go-live checklist plan's status table, one row per item: [platform, item, state, who, bead]."""
+def checklist(page_dir: Path, rx=None) -> dict | None:
+    """The go-live checklist plan's status table, one row per item: [platform, item, state, who, bead (its board's id, rx)]."""
     vd = page_dir / "plans" / "go-live-checklist" / "versions"
     files = sorted(vd.glob("v*.html"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0)) if vd.is_dir() else []
     if not files:
@@ -96,105 +86,10 @@ def checklist(page_dir: Path) -> dict | None:
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", files[-1].read_text(errors="ignore"), re.S):
         td = [plain(c, 120) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
         if len(td) >= 5 and td[2] in ("done", "in progress", "not started", "blocked"):
-            bead = (BEAD.findall(tr) or [""])[0]
+            bead = ((rx.findall(tr) if rx else []) or [""])[0]
             rows.append([td[0], re.sub(r"\s+A\d\d\b.*$", "", td[1]), td[2], td[3], bead])
     return {"plan": "go-live-checklist", "version": files[-1].stem,
             "when": datetime.fromtimestamp(files[-1].stat().st_mtime).strftime("%Y-%m-%d"), "items": rows}
-
-
-# Windmill's step summaries said plainly (from round 9's build.py): [name, when, what it does, {step id: plain name}]
-FLOWS = {
-    "f/sweep/board_checks": ["Hourly board checks", "every hour", "Checks the FastLane Drive bead board for stuck or wrongly settled tasks. It changes nothing unless its apply switch is on. No AI.",
-                             {"prepare": "Pick a dated folder for this run", "checks": "Run the board checks on the M1 Max", "result": "Return the findings", "failure": "Write one line to the error log"}],
-    "f/sweep/member_sheet_check": ["Members sheet check", "every 2 hours", "Reads the members sheet and the open invitations, and tells the coordinator once about each new problem. It writes no member data. No AI.",
-                                   {"prepare": "Pick a dated folder for this run", "checks": "Run the read-only sheet check on the Mac", "result": "Return the counts and new problems"}],
-    "f/sweep/sweep_trigger": ["Six-hourly board sweep", "every 6 hours", "A lighter read-only pass over the bead board between the hourly checks. No AI.",
-                              {"prepare": "Pick a folder for this run", "checks": "Run the read-only board checks on the Mac", "result": "Return the result", "failure": "Write one line to the error log"}],
-    "f/sweep/admin_todo_check": ["Admin to-do sheet check", "every day", "Reads the admin team's to-do sheet and reports what changed. Report only. No AI.",
-                                 {"prepare": "Pick a dated folder for this run", "checks": "Run the read-only to-do check on the Mac", "result": "Return the findings", "failure": "Write one line to the error log"}],
-    "f/test/change": ["Test one app change", "on each pushed change", "Tests one change to an app: checks the test Mac, lets rules pick the tests, runs them, reruns failures once, and sorts the results. An AI agent looks only at a new kind of failure.",
-                      {"validate": "Check the request", "setup": "Check the test Mac: simulator, disk, checkout", "setup_out": "Read the Mac check", "gate": "Skip if the Mac is not ready or this change already passed",
-                       "tests": "Pick, run, rerun once, sort", "pick": "Check out the change and plan which tests to run", "pick_out": "Read the plan", "plan": "Log the plan",
-                       "run": "Run the tests on the ready test Mac", "first": "Read the run and pick failures for one rerun", "rerun": "Rerun the failures once", "rerun_out": "Read the rerun",
-                       "classify": "Sort the failures by rules, no AI", "not_run": "Record why nothing ran", "make_report": "Write the receipt", "report": "Save the receipt on the M1 Max",
-                       "report_out": "Read where it was saved", "commit_status": "Post a pass or fail mark on GitHub (off unless asked)", "agent": "New kind of failure only: an AI agent names the cause and files one task",
-                       "agent_out": "Read the agent's finding", "result": "Give the verdict and the receipt"}],
-    "f/uat/suite": ["Acceptance test suite", "on request", "Runs the chosen acceptance tests on the M5 Max, in order where one needs another, and brings back the results with pictures.",
-                    {"host": "Run the tests on the M5 Max and wait, holding no worker", "result": "Bring back the results and pictures"}],
-    "f/build/item": ["Build one work item", "on request", "From a written spec to working software: tests first, then rounds of build, check and review until both pass, then your sign-off.",
-                     {"prep": "Check the code folder and the spec", "tests": "An AI agent writes the acceptance tests first", "tests_done": "Read the test writer's result", "freeze": "Lock the tests; they must fail before anything is built",
-                      "freeze_done": "Check they fail", "rounds": "Build, check and review, up to 3 rounds", "build": "An AI agent builds and deploys", "build_done": "Read the build result",
-                      "amend": "Only if the builder found problems in the tests", "amend_tests": "The test writer rules on them and fixes the tests", "amend_done": "Read the fix", "refreeze": "Lock the fixed tests again",
-                      "refreeze_done": "Read the lock", "verify": "Check: tests unchanged, unit and acceptance tests pass", "verify_done": "Read the check", "review": "A second AI agent checks it does what was meant",
-                      "judge": "Decide: done, or another round", "outcome": "Sum up the rounds", "signoff": "Waits for your sign-off", "finish": "Close it, or start a rework run with your note"}],
-}
-AGENT_STEPS = {"tests", "build", "amend_tests", "review", "agent"}
-
-
-def _steps(path: str, modules: list, last: dict) -> list:
-    out = []
-    for m in modules or []:
-        s = last.get(m["id"]) or {}
-        step = {"id": m["id"], "n": FLOWS[path][3].get(m["id"]) or plain(m.get("summary") or m["id"], 80), "t": m.get("type", ""),
-                "wait": bool(m.get("suspend")), "stop": bool(m.get("stop_if")),
-                "ai": m["id"] in AGENT_STEPS and m.get("type") == "script" and not (path == "f/test/change" and m["id"] == "tests"),
-                "st": "" if not s else "skipped" if s.get("skipped") else {"Success": "ok", "Failure": "fail"}.get(s.get("type"), "")}
-        if m.get("modules") is not None:
-            step["sub"] = _steps(path, m["modules"], {})
-        if m.get("branches") is not None:
-            chosen = s.get("branch_chosen") or {}
-            step["br"] = [[plain(b.get("summary") or "", 60) or "If", _steps(path, b.get("modules"), {}),
-                           bool(s) and chosen.get("type") == "branch" and chosen.get("branch") == i] for i, b in enumerate(m["branches"])]
-            step["br"].append(["Otherwise", _steps(path, m.get("default"), {}), bool(s) and chosen.get("type") == "default"])
-        out.append(step)
-    return out
-
-
-def flows() -> list:
-    try:
-        raw = json.loads(WM_FLOWS.read_text())
-    except (OSError, ValueError):
-        return []
-    out = []
-    for path, f in raw.items():
-        if path not in FLOWS:
-            continue
-        last = f.get("last") or {}
-        steps = {s["id"]: s for s in last.get("steps") or []}
-        out.append({"id": "flow:" + path.split("/")[-1], "t": FLOWS[path][0], "when": FLOWS[path][1], "what": FLOWS[path][2],
-                    "edited": (f.get("edited_at") or "")[:10], "steps": _steps(path, f.get("modules"), steps),
-                    "fail": _steps(path, f.get("failure") or [], {}), "queued": f.get("queued") or 0,
-                    "last": {"at": (last.get("started_at") or "")[:16].replace("T", " "), "ok": last.get("success"),
-                             "s": round((last.get("duration_ms") or 0) / 1000)} if last else None})
-    return out
-
-
-DOC_EXT = {".md": "md", ".pdf": "pdf", ".docx": "word", ".doc": "word", ".csv": "sheet", ".xlsx": "sheet", ".mov": "video", ".mp4": "video"}
-DOC_SKIP = {"orchestration", "evidence", "node_modules", ".git", "archive", "tools", "usage-reports"}
-DOC_GROUPS = {"": "Project folder", "planning": "Planning", "design": "Design", "analysis": "Analysis", "outputs": "Audits and outputs"}
-MD_INLINE = 120_000  # a longer Markdown file is listed but opens nowhere
-
-
-DOC_PIC = "proto/doc/"  # where the page serves a document's picture (proto_data.serve)
-_PIC_LINE = re.compile(r"^(\s*!\[[^\]\n]*\]\(\s*)([^)\s]+)(\s*\)\s*)$", re.M)  # a picture on its own line, as pagegen._IMAGE
-_TABLE_LINE = re.compile(r"^\s*\|.*$", re.M)
-_PIC_CELL = re.compile(r"(!\[[^\]\n]*\]\(\s*)([^)\s]+)(\s*\))")  # each picture in a table cell, as pagegen._CELL_IMAGE
-
-
-def doc_picture(rel: str, root: Path = FLD_DIR) -> Path | None:
-    """The picture file at rel under the project's document folders (planning, design, analysis, outputs), or None:
-    an image of at most 10 MB, as today's release takes, inside the folder, never a hidden one."""
-    from ..images import IMAGE_SUFFIXES, MAX_IMAGE_BYTES
-    parts = Path(rel).parts
-    if not parts or parts[0] not in ("planning", "design", "analysis", "outputs") or any(p.startswith(".") or p == ".." for p in parts):
-        return None
-    p = root / rel
-    try:
-        real, top = p.resolve(), root.resolve()
-        ok = real.is_relative_to(top) and real.suffix.lower() in IMAGE_SUFFIXES and real.is_file() and real.stat().st_size <= MAX_IMAGE_BYTES
-    except OSError:
-        return None
-    return p if ok else None
 
 
 def sized(url: str, f: Path) -> str:
@@ -208,155 +103,15 @@ def sized(url: str, f: Path) -> str:
     return f"{url}#wh={size[0]}x{size[1]}" if size and size[0] > 0 and size[1] > 0 else url
 
 
-def doc_pictures(text: str, md: Path, root: Path = FLD_DIR) -> str:
-    """Each picture line's file found as today's release finds it (pagegen.ImageStore: relative to the Markdown file's folder,
-    or an absolute path), linked to where the page serves it; a URL or a file not found keeps its description only."""
-    import urllib.parse
-
-    def one(m: re.Match) -> str:
-        ref, url = m[2], ""
-        if not re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", ref):
-            p = Path(urllib.parse.unquote(ref)).expanduser()
-            p = p if p.is_absolute() else md.parent / p
-            try:
-                rel = Path(os.path.normpath(p)).relative_to(root).as_posix()
-            except ValueError:
-                rel = ""
-            f = doc_picture(rel, root) if rel else None
-            if f:
-                url = sized(DOC_PIC + urllib.parse.quote(rel), f)
-        return m[1] + url + m[3]
-    return _TABLE_LINE.sub(lambda t: _PIC_CELL.sub(one, t[0]), _PIC_LINE.sub(one, text))
-
-
-def documents(root: Path = FLD_DIR) -> dict:
-    """This project's own document files (his #111): planning, design, analysis and outputs, two folders deep.
-    Markdown carries its text (emails and phone numbers masked) so it opens in place."""
-    files = []
-    if not root.is_dir():
-        return {"files": files, "groups": {}}
-    for d, ds, fs in os.walk(root):
-        rel = Path(d).relative_to(root)
-        top = rel.parts[0] if rel.parts else ""
-        if rel.parts and top not in ("planning", "design", "analysis", "outputs"):  # app checkouts, keys, member data, agent notes
-            ds[:] = []
-            continue
-        ds[:] = sorted(x for x in ds if x not in DOC_SKIP and not x.startswith(("run_", ".")))
-        if len(rel.parts) >= 3:
-            ds[:] = []
-        for name in sorted(fs):
-            p, kind = Path(d) / name, DOC_EXT.get(Path(name).suffix.lower())
-            if not kind or name in ("AGENTS.md", "CLAUDE.md") or ".bak" in name:
-                continue
-            st = p.stat()
-            group = "/".join(rel.parts[:2]) if top == "planning" and len(rel.parts) > 1 else top
-            row = {"n": hide(name), "g": group, "sub": "/".join(rel.parts[(2 if top == "planning" else 1):]), "k": kind,
-                   "kb": max(1, round(st.st_size / 1024)), "d": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")}
-            if kind == "md" and st.st_size <= MD_INLINE:
-                row["md"] = hide(doc_pictures(p.read_text(errors="ignore"), p, root))
-            files.append(row)
-    groups = {g: DOC_GROUPS.get(g) or g.split("/")[-1].replace("-", " ").capitalize() for g in {f["g"] for f in files}}
-    return {"files": files, "groups": groups}
-
-
-# project files the approved mock files under Reference (round9/final/build/build.py setref, round5/project/build/ref.py):
-# id, title, kind, state, path. As in the mock, the trader guide's text (a home address) and the sheets' rows (member data)
-# stay out; the guide keeps its place in the title and the sheet is listed without its contents.
-EXTRAS = [
-    ("delivery-roadmap", "Delivery roadmap, car-first revision", "plan", "ref", "planning/05-roadmap.md"),
-    ("delivery-scope", "Delivery scope", "plan", "ref", "planning/04-delivery-scope.md"),
-    ("stack-choice", "Stack choice: Railway, Matrix or Payload", "plan", "ok", "planning/02-stack-decision.md"),
-    ("legal-review-list", "Legal review list", "check", "ref", "planning/10-legal-review-list.csv"),
-    ("store-review-notes", "App store review notes and trader guide", "check", "ref",
-     "planning/operations/orchestration/run_c9d587c967ba/reports/store-review-cards/src/droid-review-store-review-droid.md"),
-    ("email-designs", "Email change messages, alternate designs", "design", "prop", "design/alt-emails-v1/app/m3-confirm.html"),
-    ("drive-screens", "Drive screens, before and after", "design", "ref", "design/page-v135/shots/390-screen-47-compare.png"),
-    ("design-tokens", "Design tokens and platform mapping", "design", "ref", "design/tokens.json"),
-    # the approved "finding the way back" thinking animation (card 4909); its file names it, the recordings are not on this Mac
-    ("route-animation", "Route thinking animation; app store drive video", "design", "ref",
-     "planning/operations/orchestration/run_c9d587c967ba/reports/ui-lead/approved.md"),
-    ("chapter-owner-list", "Chapter owner list; tester sheet", "data", "ref", "FLD Chapter Owner List.xlsx"),
-    ("ask-nicole-word", "Ask Nicole, edited Word file", "data", "ref", "Ask-Nicole (edited).docx"),
-]
-NOTE = {"store-review-notes": "Google Play review notes · the trader guide is left out: it holds a home address",
-        "email-designs": "the “confirm your new email” message as the member sees it, 1 of 10 screens · addresses and links masked",
-        "drive-screens": "Screen 47 on a phone: before and after, round 135",
-        "route-animation": "Opens here: a video player that takes a note at a moment. Not in this copy: the approved thinking animation's "
-                           "recordings are not on this Mac, and the only videos here are members' own uploads, private to them.",
-        "chapter-owner-list": "a sheet of member names and contacts · its rows stay out of this copy"}
-NOTE_ONLY = {"route-animation"}  # listed with its note; the file is a record of approvals, not the item itself
-KIT_CSS = "design/apps-v2/kit/fld.css"
-
-
-def _flat(o, p=""):
-    if isinstance(o, dict):
-        for k, v in o.items():
-            yield from _flat(v, f"{p}.{k}" if p else k)
-    else:
-        yield [p, o if isinstance(o, str) else json.dumps(o)]
-
-
-def extras(root: Path = FLD_DIR) -> list:
-    """The project files above as Reference items: Markdown as text, the CSV as one table per section, tokens as one table."""
-    import csv
-    out = []
-    for iid, title, kind, st, rel in EXTRAS:
-        p = root / rel
-        if not p.is_file():
-            continue
-        item = {"id": iid, "t": title, "kind": kind, "st": st, "from": rel, "d": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")}
-        if iid in NOTE:
-            item["note"] = NOTE[iid]
-        if p.suffix == ".xlsx" or iid in NOTE_ONLY:  # member data: listed, never read
-            item["md"] = ""
-        elif p.suffix == ".png":
-            import base64
-            item["img"] = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
-        elif p.suffix == ".html":  # shown sandboxed with its design kit inlined: no scripts, links go nowhere, addresses masked
-            try:
-                kit = (root / KIT_CSS).read_text(errors="ignore")
-            except OSError:
-                kit = ""
-            page = re.sub(r"<script\b.*?</script>", "", p.read_text(errors="ignore"), flags=re.S | re.I)
-            page = re.sub(r"<link\b[^>]*>", "", page)
-            page = re.sub(r"(https?:)?//[^\s\"'<>)]+", "#", page)
-            item["html"] = hide(page.replace("</head>", f"<style>{re.sub(r'url[(][^)]*[)]', 'none', kit)}</style></head>", 1))
-        elif p.suffix == ".md":
-            item["md"] = hide(doc_pictures(p.read_text(errors="ignore"), p, root))
-        elif p.suffix == ".csv":  # one table per section: a change in the first column starts one, and its first row is the header
-            parts = []
-            for r in csv.reader(p.open(errors="ignore")):
-                if not r:
-                    continue
-                if not parts or parts[-1][0] != hide(r[0]):
-                    parts.append([hide(r[0]), [hide(c) for c in r[1:]], []])
-                else:
-                    parts[-1][2].append([plain(c, 400) for c in r[1:]])
-            item["parts"] = parts
-        elif p.suffix == ".docx":  # its paragraphs, headings marked, as the mock reads it
-            import zipfile
-            xml = zipfile.ZipFile(p).read("word/document.xml").decode(errors="ignore")
-            lines = []
-            for para in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S):
-                t = hide(html.unescape("".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", para)))).strip()
-                if t:
-                    lines.append(("# " if re.search(r'w:val="(Heading|Title)', para) else "") + t)
-            item["md"] = "\n\n".join(lines)
-        else:
-            item["parts"] = [["Tokens", ["Token", "Value"], [[a, plain(b, 300)] for a, b in _flat(json.loads(p.read_text()))]]]
-        out.append(item)
-    return out
-
-
 # the mock's names for the audits it lists (round9/final/build/build.py); any other audit keeps its folder name
 FIND_TITLES = {"burnt-damascus-etching-audit-2026-10-27": "Etching audit: Burnt Damascus knives"}
 
 
-def findings(meta: dict) -> list:
-    """A copied project's audits (outputs/<audit>/findings.json in its own folder, read only) as findings registers,
+def findings(meta: dict, page_dir: Path | None = None) -> list:
+    """The project's audits (outputs/<audit>/findings.json in its own folder, read only) as findings registers,
     the way the mock shows Rebex's etching audit: what was screened, the conclusion, each finding with its proof picture."""
     import base64
-    src = meta.get("proto_source")
+    src = meta.get("proto_source") or page_dir
     root = Path(src).parents[1] if src and len(Path(src).parents) > 1 else None  # <project>/reviews/<slug>
     out = []
     for fj in sorted(root.glob("outputs/*/findings.json")) if root and root.is_dir() else []:
@@ -774,20 +529,28 @@ def _opt_tables(f: Path) -> list:
 ANSWERS_SHOWN = 200  # the newest answers; the page record holds thousands
 
 
+def sources(page_dir: Path) -> list:
+    """The registered pages project.json's tabs name (project.linked), each a Reference item read from its published page."""
+    out = []
+    for tid, label, folder in project.linked(page_dir)[0]:
+        f = folder / "current.html"
+        if f.is_file():
+            out.append({"id": tid, "t": hide(label), "kind": "plan", "st": "ref", "from": f"{folder.name}/current.html",
+                        "d": datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "blocks": html_blocks(f.read_text(errors="ignore"), _kept_src(tid, folder))})
+    return out
+
+
 def copied(page_dir: Path, meta: dict) -> list:
-    """A copied project's own Reference material, read only, from its page and its project folder, as the mock lists it
-    for Rebex: App text (Copy library, policies), designs (action images, preview store), sheets and findings."""
+    """The project's own Reference material, read only, from its page and its project folder (<project>/reviews/<page>):
+    the Copy library, designs (action images, preview store), its answers, compared options, sheets and findings."""
     import csv
-    src = meta.get("proto_source")
-    root = Path(src).parents[1] if src and len(Path(src).parents) > 1 else None
+    src = Path(meta.get("proto_source") or page_dir)
+    root = src.parents[1] if len(src.parents) > 1 else None
     out = []
     lib = copy_library(page_dir)
     if lib:
         out.append(lib)
-    pol = root / POLICIES / "current.html" if root else None
-    if pol and pol.is_file():
-        out.append({"id": "policies", "t": "Privacy, terms and shipping", "kind": "text", "st": "ref", "from": "reviews/rebex-policies/current.html",
-                    "d": datetime.fromtimestamp(pol.stat().st_mtime).strftime("%Y-%m-%d %H:%M"), "blocks": html_blocks(pol.read_text(errors="ignore"), _kept_src("policies", pol.parent))})
     act = page_dir / "active-action-image-review.md"
     if act.is_file():
         bl, n = [], 0
@@ -821,9 +584,9 @@ def copied(page_dir: Path, meta: dict) -> list:
                            plain(a.get("prompt") or "General feedback", 160), plain((a.get("text") or a.get("verdict") or "").split("\n")[0], 200)])
         ra.reverse()
         if ra:
-            out.append({"id": "cutover-decisions", "t": "Cutover owner decisions", "kind": "data", "st": "ref", "from": "rounds.ndjson",
+            out.append({"id": "cutover-decisions", "t": "Your answers", "kind": "data", "st": "ref", "from": "rounds.ndjson",
                         "d": datetime.fromtimestamp(rounds.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
-                        "m": f"{len(ra):,} answers · from Rebex's page record" + (f" · the newest {ANSWERS_SHOWN} shown" if len(ra) > ANSWERS_SHOWN else ""),
+                        "m": f"{len(ra):,} answers · from this page's record" + (f" · the newest {ANSWERS_SHOWN} shown" if len(ra) > ANSWERS_SHOWN else ""),
                         "parts": [["Your answers, newest first", ["When", "Question", "Your answer"], ra[:ANSWERS_SHOWN]]]})
     if root:
         ct, seen = [], set()
@@ -832,12 +595,12 @@ def copied(page_dir: Path, meta: dict) -> list:
                 k = json.dumps([t[1], t[2]])
                 if t[2] and k not in seen:
                     seen.add(k)
-                    t[0] = f"{t[0]} · {f.parent.parent.name.replace('rebex-', '').replace('rebex', 'main page')}, version {f.stem[1:]}"
+                    t[0] = f"{t[0]} · {f.parent.parent.name}, version {f.stem[1:]}"
                     ct.append(t)
         if ct:
             out.append({"id": "compared-options", "t": "Compared options", "kind": "data", "st": "ref", "from": "reviews/*/source",
                         "d": datetime.fromtimestamp(max(p.stat().st_mtime for p in root.glob("reviews/*/source/v*.md"))).strftime("%Y-%m-%d %H:%M"),
-                        "m": f"{len(ct)} compared tables · from Rebex's pages", "parts": ct})
+                        "m": f"{len(ct)} compared tables · from this project's pages", "parts": ct})
     cat = root / "catalog" / "catalog.csv" if root else None
     if cat and cat.is_file():
         rows = list(csv.DictReader(cat.open(errors="ignore")))
@@ -950,6 +713,8 @@ def _build(page_dir: Path) -> dict:
     plans = list_plans(page_dir)
     topics = file_plans(page_dir, plans)
     out, ids = [], set()
+    bd = bead_links.board(page_dir)
+    rx = bead_links.pattern(bd["prefix"]) if bd else None  # no board: no ids, no titles
     for p in plans:
         if p.get("section") == "hidden" or is_archive_plan(p):
             continue
@@ -959,23 +724,22 @@ def _build(page_dir: Path) -> dict:
         title = hide(p.get("title") or p["id"])
         for h in hist[-2:]:  # the bead ids the two newest revisions name
             f = page_dir / "plans" / p["id"] / "versions" / f"{h['version']}.html"
-            if f.is_file():
-                ids.update(BEAD.findall(f.read_text(errors="ignore")))
+            if f.is_file() and rx:
+                ids.update(rx.findall(f.read_text(errors="ignore")))
         out.append({"id": p["id"], "t": title, "topic": p.get("topic") or "Unsorted", "st": state_of(p),
                     "kind": "check" if re.search(r"checklist", title, re.I) else "plan", "current": p.get("current") or hist[-1]["version"],
                     "revs": [[h["version"], (h.get("ts") or "")[:16], plain(h.get("label") or "", 120)] for h in hist]})
-    cl = checklist(page_dir)
+    cl = checklist(page_dir, rx)
     if cl:
         ids.update(r[4] for r in cl["items"] if r[4])
-    beads = board(running.project(page_dir))
+    beads = board(project.board(page_dir)) if rx else {}
     try:
         meta = json.loads((page_dir / "current.meta.json").read_text())
     except (OSError, ValueError):
         meta = {}
-    fld = not meta.get("proto_copy_of")  # a copy of another project gets its own audits, never FastLane Drive's files and workflows
-    return {"plans": out, "topics": topics, "checklist": cl, "flows": flows() if fld else [],  # documents are listed in Pages & links only, as in the mock
-
-            "extras": (extras() if fld else copied(page_dir, meta)) + findings(meta),
+    # flows: Windmill workflows have no per-project source yet, so the section stays empty (P3: no source, nothing shown)
+    return {"plans": out, "topics": topics, "checklist": cl, "flows": [],
+            "extras": sources(page_dir) + copied(page_dir, meta) + findings(meta, page_dir),
             "beads": {i: beads[i] for i in sorted(ids) if i in beads}, "notes": notes(page_dir)}
 
 

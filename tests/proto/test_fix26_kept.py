@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from p3_fixture import name_pages
 from test_fix24_kept import published
 
 from agent_annotate.proto_data import links, reference
@@ -24,8 +25,17 @@ RELEASED = [note("w", "s:kept:p2", "words", {"schema": 1, "tag": "p", "selected_
             note("p", "fig:wide", "point", {"tag": "img", "offset": {"dx": .3, "dy": .4}, "css": "img:nth-of-type(1)"})]
 
 
-def meeting(tmp_path, monkeypatch):
+URL = "https://h.test/annotate/reviews/admin-meeting/"
+
+
+def meeting(tmp_path, monkeypatch, tabs=()):
+    """P3: the meeting is a registered page the prototype page's project.json links to."""
+    from agent_annotate import cli
+    from agent_annotate.proto_data import project
     html, page = published(tmp_path)
+    page = page.rename(tmp_path / "admin-meeting")
+    monkeypatch.setattr(cli, "_registry_entries", lambda: [("proj", "admin-meeting", {"slug_dir": str(page), "public_url": URL})])
+    project._reg.clear()
     (page / "versions").mkdir()
     (page / "versions" / "v1.html").write_text(html)
     (page / "current.meta.json").write_text(json.dumps({"history": [{"version": "v1", "ts": "2026-11-20T00:00:00Z"}]}))
@@ -33,11 +43,8 @@ def meeting(tmp_path, monkeypatch):
     for n in RELEASED:
         store["anchors"].setdefault(n["anchor_id"], []).append(n)
     (page / "comments.json").write_text(json.dumps(store))
-    monkeypatch.setattr(links, "MEETING", page)
-    monkeypatch.setattr(links, "USAGE_AUDIT", tmp_path / "missing.html")
-    monkeypatch.setattr(links, "LOAD_TEST", tmp_path / "missing")
     proto = tmp_path / "proto"
-    proto.mkdir()
+    name_pages(proto, tabs=tabs, kept=[("Admin team meeting", URL)])
     (proto / "current.meta.json").write_text(json.dumps({"ui": "proto"}))
     (proto / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {}, "archived": {}}))
     return page, proto
@@ -123,11 +130,10 @@ def test_release_notes_are_read_only_in_the_new_view(tmp_path, monkeypatch):
 
 
 def test_remove_holds_when_two_readers_share_one_publications_folder(tmp_path, monkeypatch):
-    """The auditors' fixture serves the meeting and the usage audit from one folder, so each release note is read twice;
+    """One folder is both a kept document and a Reference tab, so each release note is read twice;
     the overlay's merge and split still agree (export() and the sandbox shape check use them)."""
-    page, proto = meeting(tmp_path, monkeypatch)
+    page, proto = meeting(tmp_path, monkeypatch, tabs=[("audit", "Usage audit", URL)])
     (page / "current.html").write_text((page / "versions" / "v1.html").read_text())
-    monkeypatch.setattr(links, "USAGE_AUDIT", page / "current.html")
     store = pub.merge(proto, json.loads((proto / "comments.json").read_text()))
     assert len(store["_published"]["pub"]["p"]) == 2
     first = next(v for v in store["anchors"].values() if any(c["id"] == "p" for c in v))
@@ -193,16 +199,16 @@ def test_the_store_layer_has_no_published_hook(tmp_path, monkeypatch):
     h._v2_save(h._v2_load())  # no guard in the save path any more
 
 
-def test_policies_notes_by_the_readers_line_numbers(tmp_path):
+def test_policies_notes_by_the_readers_line_numbers(tmp_path, register):
     html, page = published(tmp_path)
     root = tmp_path / "rebex"
     (root / "reviews").mkdir(parents=True)
     page.rename(root / "reviews" / "rebex-policies")
     (root / "reviews" / "rebex-policies" / "current.html").write_text(html)
     (root / "reviews" / "rebex-policies" / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"tbl:kept:row:first": [RELEASED[2]]}, "archived": {}}))
+    register(root / "reviews" / "rebex-policies", public_url="https://h.test/annotate/reviews/rebex-policies/")
     proto = tmp_path / "copy"
-    proto.mkdir()
-    (proto / "current.meta.json").write_text(json.dumps({"proto_copy_of": "rebex", "proto_source": str(root / "reviews" / "rebex")}))
+    name_pages(proto, tabs=[("policies", "Policies", "https://h.test/annotate/reviews/rebex-policies/")])
     (n,) = reference.notes(proto)
     b = links.html_blocks(html, reference._kept_src("policies", root / "reviews" / "rebex-policies"))
     i = next(i for i, x in enumerate(b) if x[0] == "tbl")
@@ -220,11 +226,7 @@ def test_go_to_it_keeps_an_earlier_revision_for_a_row_and_a_cell_picture():
 def test_a_kept_document_links_to_its_own_page_for_notes(tmp_path, monkeypatch):
     """P1 (decision 2): "Open its page to comment" opens the meeting's own page, found in the page registry (read only)."""
     page, proto = meeting(tmp_path, monkeypatch)
-    reg = tmp_path / "registry"
-    reg.mkdir()
-    (reg / "fastlane-drive.json").write_text(json.dumps({"slugs": {"fld-admin-meeting": {"slug_dir": str(page), "public_url": "https://example.test/meeting/"}}}))
-    monkeypatch.setattr(links, "REGISTRY", reg)
-    (m,) = [d for d in links.kept() if d["id"] == "admin-meeting"]
-    assert m["url"] == "https://example.test/meeting/"
+    (m,) = [d for d in links.kept(proto) if d["id"] == "admin-meeting"]
+    assert m["url"] == URL
     js = (Path(__file__).resolve().parents[2] / "src/agent_annotate/web/proto/links.js").read_text()
     assert "Open its page to comment" in js and "Write a note</button>${apprBtn" not in js

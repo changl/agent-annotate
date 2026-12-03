@@ -14,15 +14,17 @@ def test_hours_counts_this_projects_workers_per_hour(monkeypatch):
     now = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)  # hours() reads the last 7 days of the real clock
     iso = lambda h: (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
     db = sqlite3.connect(":memory:")
-    db.execute("create table runs (id, objective)")
-    db.execute("create table dispatch_contexts (run_id, dispatched_at, completed_at)")
-    db.executemany("insert into runs values (?, ?)", [("f", "FLD go-live"), ("o", "Rebex copy")])
+    db.execute("create table dispatch_contexts (id, dispatched_at, completed_at)")
+    db.execute("create table worker_dispatches (dispatch_id, worktree_id)")
     db.executemany("insert into dispatch_contexts values (?, ?, ?)", [
-        ("f", iso(2), None),          # still running: counts in the last three hours
-        ("f", iso(30), iso(28)),      # ended before the window
-        ("o", iso(1), None)])         # another project's worker
+        ("a", iso(2), None),          # still running: counts in the last three hours
+        ("b", iso(30), iso(28)),      # ended before the window
+        ("c", iso(1), None)])         # another project's worker
+    db.executemany("insert into worker_dispatches values (?, ?)", [("a", "r::/w/fld-1"), ("b", "r::/w/fld-2"), ("c", "r::/w/rebex")])
     monkeypatch.setattr(R, "_orca_db", lambda: db)
-    h = R.hours(now.timestamp())
+    # P3: a worker's project is the registered page whose workspace holds its worktree (main's workspace.candidates)
+    monkeypatch.setattr(R.project, "owner", lambda p: "fld" if p and "/fld-" in p else "other")
+    h = R.hours("fld", now.timestamp())
     assert len(h) == 24 and h[-3:] == [1, 1, 1] and sum(h) == 3
 
 

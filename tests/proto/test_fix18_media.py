@@ -6,8 +6,6 @@ from pathlib import Path
 from test_fix14_frame import grab, node
 from test_fix17_media import LNK, MEDIA, REF, STUB
 
-from agent_annotate.proto_data import reference
-
 ROOT = Path(__file__).resolve().parents[2]
 REFCSS = (ROOT / "src/agent_annotate/web/proto/reference.css").read_text()
 FIXTURE = "---\\ntitle: Audit\\n---\\n\\n## Evidence\\n\\nThe first line.\\n\\n![Audit PNG](proto/doc/design/a.png)\\n\\n![Gone]()\\n\\n```sh\\nprintf 'audit fixture\\\\n'\\n```\\n\\n| A | B |\\n| --- | --- |\\n| First | 1 |\\n| Second | 2 |\\n"
@@ -79,46 +77,3 @@ def test_full_size_toolbar_never_covers_the_picture():
     assert ".tab-reference .zoomv .zbar{position:sticky;top:0;" in REFCSS
     assert "padding:52px" not in REFCSS
 
-
-def test_feed_resolves_pictures_as_the_release_does(tmp_path):
-    (tmp_path / "design" / "out" / "assets").mkdir(parents=True)
-    (tmp_path / "design" / "out" / "assets" / "a b.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
-    (tmp_path / "design" / "notes.txt").write_text("x")
-    (tmp_path / "secret.png").write_bytes(b"x")
-    md = tmp_path / "design" / "out" / "page.md"
-    text = "\n".join(["![Ok](assets/a%20b.png)", "![Ok2](assets/a b.png)", "![Web](https://example.com/x.png)", "![Up](../../secret.png)",
-                      "![Txt](../notes.txt)", "![Missing](assets/none.png)", "inline ![x](assets/a%20b.png) stays"])
-    out = reference.doc_pictures(text, md, tmp_path).split("\n")
-    assert out[0] == "![Ok](proto/doc/design/out/assets/a%20b.png)"
-    assert out[1] == "![Ok2](assets/a b.png)"  # not a picture line to the release either (a space ends the path)
-    assert out[2:6] == ["![Web]()", "![Up]()", "![Txt]()", "![Missing]()"]
-    assert out[6] == "inline ![x](assets/a%20b.png) stays"
-    cell = reference.doc_pictures("| A |\n| --- |\n| ![Cell](assets/a%20b.png) and ![Web](https://x.test/y.png) |", md, tmp_path)
-    assert cell.split("\n")[2] == "| ![Cell](proto/doc/design/out/assets/a%20b.png) and ![Web]() |"  # each cell picture, as _CELL_IMAGE
-    assert reference.doc_picture("design/out/assets/a b.png", tmp_path)
-    for bad in ("secret.png", "design/../secret.png", "design/notes.txt", "design/.hidden/a.png", ""):
-        assert reference.doc_picture(bad, tmp_path) is None
-
-
-def test_route_serves_only_a_document_picture(tmp_path, monkeypatch):
-    from agent_annotate import proto_data
-    (tmp_path / "proj" / "design").mkdir(parents=True)
-    (tmp_path / "proj" / "design" / "a.png").write_bytes(b"\x89PNG")
-    page = tmp_path / "page"
-    page.mkdir()
-    monkeypatch.setattr(reference, "FLD_DIR", tmp_path / "proj")
-    monkeypatch.setattr(reference.doc_picture, "__defaults__", (tmp_path / "proj",))
-    got = []
-
-    class H:
-        artifact_dir, skill_dir, headers = str(page), None, {}
-
-        def _respond(self, code, body, *a, **k):
-            got.append((code, body, a))
-
-    proto_data.serve(H(), "/proto/doc/design/a.png")
-    proto_data.serve(H(), "/proto/doc/design/..%2F..%2Fpage%2Fx.png")
-    (page / "current.meta.json").write_text('{"proto_copy_of": "x"}')  # another project's copy: no FastLane Drive files
-    proto_data.serve(H(), "/proto/doc/design/a.png")
-    assert got[0] == (200, b"\x89PNG", ("image/png",))
-    assert [g[0] for g in got[1:]] == [404, 404]

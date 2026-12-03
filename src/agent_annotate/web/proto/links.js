@@ -10,7 +10,7 @@
   const BK = 'draft:lback';  // the notes kit's drafts kept at their own spots (P.notes.backs)
   const DK = {md: ['MD', 'Markdown'], pdf: ['PDF', 'PDF'], word: ['DOC', 'Word'], sheet: ['XLS', 'Sheet'], video: ['VID', 'Video']};
   const kb = n => n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${n} KB`;
-  const fpath = f => ['~/projects/FastLane Drive', f.g, f.sub, f.n].filter(Boolean).join('/');
+  const fpath = f => [f.g, f.sub, f.n].filter(Boolean).join('/');
   const dm = d => { const t = new Date(String(d).slice(0, 10) + 'T12:00'); return isNaN(t) ? String(d || '') : t.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'}); };
   const mdBlocks = t => P.media.blocks(t);  // the one Markdown reader, shared with Reference (Proto.media)
   const rowsOf = b => Array.isArray(b[1]) ? b[1] : b[2];  // a kept document's table is [tbl, rows]; a Markdown one [tbl, text, rows]

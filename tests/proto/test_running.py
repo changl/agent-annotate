@@ -64,22 +64,11 @@ def test_page_record_counts_picks_time_and_comebacks(tmp_path):
     assert qpv == [[1, 1], [2, 1]]
 
 
-def test_usage_parses_the_daily_reports(tmp_path, monkeypatch):
-    (tmp_path / "2026-11-19.md").write_text("Total $617.40 across 12,345 requests\nPeak concurrent workers (any time): 9\nMerged app commits: 14\n"
-                                            "Cache writes: x (1.5M / 2.0M tokens)\nBy role: orchestrator $300, design-ui $40\n")
-    (tmp_path / "2026-11-18.md").write_text("no totals here")
-    monkeypatch.setattr(R, "USAGE", {"fld": tmp_path})
-    assert R.usage("fld") == [{"d": "2026-11-19", "usd": 617.4, "req": 12345, "peak": 9, "commits": 14, "cacheM": 3.5,
-                               "roles": [["orchestrator", 300], ["design-ui", 40]]}]
-    # another project's copy never shows FastLane Drive's reports as its own
-    assert R.usage("rebex") == R.usage("annotate") == []
-
-
 def test_build_serves_the_snapshot_and_refreshes_once_in_the_background(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(R, "_compute", lambda d: calls.append(d) or {"workers": {}, "built": "now"})
     monkeypatch.setattr(R, "_mem", {})
-    (tmp_path / R.SNAP).write_text(json.dumps({"workers": {}, "built": "earlier", "proj": "other", "v": R.SNAPV}))
+    (tmp_path / R.SNAP).write_text(json.dumps({"workers": {}, "built": "earlier", "proj": R.project.code(tmp_path), "v": R.SNAPV}))
     old = time.time() - 600
     os.utime(tmp_path / R.SNAP, (old, old))
     first = R.build(tmp_path)
@@ -108,38 +97,6 @@ def _copy(tmp_path, name, meta, board=None):
     return d
 
 
-def test_each_copy_is_its_own_project(tmp_path):
-    # needs running (fix2/frame): Rebex's copy listed FastLane Drive's beads because the board was hard-coded
-    assert R.project(_copy(tmp_path, "proto-rebex", {"name": "Rebex", "proto_copy_of": "rebex"})) == "rebex"
-    assert R.project(_copy(tmp_path, "proto-agent-annotate", {"name": "Agent Annotate", "proto_copy_of": "agent-annotate"},
-                           {"project": "agent-annotate"})) == "annotate"
-    assert R.project(_copy(tmp_path, "fld-proto", {"name": "FastLane Drive (prototype)"}, {"project": "fld"})) == "fld"
-
-
-def test_board_reads_only_the_board_bd_where_found(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(R, "CHECKOUTS", {"rebex": tmp_path})
-    monkeypatch.setattr(R, "run_json", lambda argv, timeout=30: calls.append(argv) or {"path": "/boards/rebex/.beads"})
-    where = R.board_dir("rebex")
-    assert str(where) == "/boards/rebex" and calls[0] == ["bd", "-C", str(tmp_path), "where", "--json"]
-    calls.clear()
-    monkeypatch.setattr(R, "run_json", lambda argv, timeout=30: calls.append(argv) or ({"count": 3} if "count" in argv else []))
-    R.board("rebex", where)
-    assert calls and all(a[:4] == ["bd", "-C", "/boards/rebex", "--readonly"] for a in calls)
-
-
-def test_no_board_means_empty_sections_and_a_line_never_another_board(tmp_path, monkeypatch):
-    def never(*a, **k):
-        raise AssertionError("no board may be read")
-    monkeypatch.setattr(R, "run_json", never)
-    assert R.board_dir("leadory") is None
-    monkeypatch.setattr(R, "CHECKOUTS", {"rebex": tmp_path / "gone"})
-    assert R.board_dir("rebex") is None
-    b = R.board("leadory", None)
-    assert (b["tasks"], b["beads"], b["waiting"], b["groups"]) == ([], {}, [], [])
-    assert b["none"].startswith("Leadory has no task board")
-
-
 def test_a_snapshot_of_another_project_is_not_served(tmp_path, monkeypatch):
     d = _copy(tmp_path, "proto-rebex", {"name": "Rebex", "proto_copy_of": "rebex"})
     (d / R.SNAP).write_text(json.dumps({"board": {"tasks": [{"id": "FLD-1"}]}, "built": "old"}))  # written before boards were per project
@@ -151,17 +108,70 @@ def test_a_snapshot_of_another_project_is_not_served(tmp_path, monkeypatch):
     assert R.build(d)["built"] == "fresh"
 
 
-def test_jobs_are_tagged_with_their_project():
-    assert [R.job_proj(p) for p in ("f/fld_ops/bill_alerts_schedule", "f/sweep/board_checks", "f/test/qlty_version_check",
-                                    "u/chang/mac_daily_update", "f/rebex/catalog_sync", "f/misc/thing")] == ["fld", "fld", "annotate", "multimac", "rebex", "other"]
+
+def _toml(monkeypatch, tables):
+    from agent_annotate import cli
+    monkeypatch.setattr(cli, "_load_projects_toml", lambda: tables)
 
 
-def test_pull_requests_come_from_the_projects_own_repository(monkeypatch):
+def test_usage_parses_the_projects_own_daily_reports(tmp_path, monkeypatch, register):
+    rep = tmp_path / "reports"
+    rep.mkdir()
+    (rep / "2026-11-19.md").write_text("Total $617.40 across 12,345 requests\nPeak concurrent workers (any time): 9\nMerged app commits: 14\n"
+                                      "Cache writes: x (1.5M / 2.0M tokens)\nBy role: orchestrator $300, design-ui $40\n")
+    (rep / "2026-11-18.md").write_text("no totals here")
+    register(tmp_path / "big", "big")
+    register(tmp_path / "shop", "shop")
+    _toml(monkeypatch, {"big": {"usage_reports": str(rep)}})
+    assert R.usage(tmp_path / "big") == [{"d": "2026-11-19", "usd": 617.4, "req": 12345, "peak": 9, "commits": 14, "cacheM": 3.5,
+                                         "roles": [["orchestrator", 300], ["design-ui", 40]]}]
+    # another project's page, or an unregistered one, never shows those reports as its own
+    assert R.usage(tmp_path / "shop") == R.usage(tmp_path / "loose") == []
+
+
+def test_each_copy_is_its_source_pages_project(tmp_path, register):
+    """needs running (fix2/frame): a copy's key is its registered source page's, so Running shows that page's own workers and board."""
+    src = tmp_path / "rebex" / "reviews" / "rebex"
+    rebex = register(src, "rebex")
+    assert R.project.code(_copy(tmp_path, "proto-rebex", {"name": "Rebex", "proto_copy_of": "rebex", "proto_source": str(src)})) == rebex
+    assert R.project.code(src) == rebex
+    loose = R.project.code(_copy(tmp_path, "proto-other", {"name": "Other", "proto_copy_of": "other"}))
+    assert loose == "page-proto-other" and loose != rebex
+
+
+def test_board_reads_only_the_board_it_is_given(monkeypatch):
+    from pathlib import Path
+    calls = []
+    monkeypatch.setattr(R, "run_json", lambda argv, timeout=30: calls.append(argv) or ({"count": 3} if "count" in argv else []))
+    R.board(Path("/boards/rebex"))
+    assert calls and all(a[:4] == ["bd", "-C", "/boards/rebex", "--readonly"] for a in calls)
+
+
+def test_no_board_means_empty_sections_and_a_line_never_another_board(tmp_path, monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("no board may be read")
+    monkeypatch.setattr(R, "run_json", never)
+    page = _copy(tmp_path, "plain", {"name": "Leadory"})
+    assert R.project.board(page) is None  # its project.json names no board
+    b = R.board(None, "Leadory")
+    assert (b["tasks"], b["beads"], b["waiting"], b["groups"]) == ([], {}, [], [])
+    assert b["none"].startswith("Leadory has no task board")
+
+
+def test_jobs_are_tagged_with_the_project_whose_projects_toml_lists_their_folder(tmp_path, monkeypatch, register):
+    big = register(tmp_path / "big", "big")
+    shop = register(tmp_path / "shop", "shop")
+    _toml(monkeypatch, {"big": {"windmill": ["f/big_ops/", "f/sweep/"]}, "shop": {"windmill": ["f/shop/"]}, "bare": {}})
+    assert [R.project.job_owner(p) for p in ("f/big_ops/bill_alerts", "f/sweep/board_checks", "f/shop/catalog_sync", "f/misc/thing")] == [
+        big, big, shop, "other"]
+
+
+def test_pull_requests_come_from_the_projects_own_repository(tmp_path, monkeypatch, register):
     calls = []
     monkeypatch.setattr(R, "run_json", lambda argv, timeout=30: calls.append(argv) or [
-        {"number": 7, "title": "T", "repository": {"name": "shopify-rebex"}, "state": "open", "updatedAt": "2026-11-20T00:00:00Z", "url": "u"}])
-    assert R.prs("rebex")[0]["id"] == "shopify-rebex #7" and calls[0][3:5] == ["--repo", "changl/shopify-rebex"]
-    assert R.prs("annotate") and calls[1][3:5] == ["--repo", "changl/agent-annotate"]
-    assert R.prs("fld") and calls[2][3:5] == ["--owner", "Fast-Lane-Drive"]
+        {"number": 7, "title": "T", "repository": {"name": "shop"}, "state": "open", "updatedAt": "2026-11-20T00:00:00Z", "url": "u"}])
+    register(tmp_path / "shop", "shop", workspace_repos=["git:github.com/someone/shop"])
+    register(tmp_path / "plan", "plan", workspace_repos=[])
+    assert R.prs(tmp_path / "shop")[0]["id"] == "shop #7" and calls[0][3:5] == ["--repo", "someone/shop"]
     calls.clear()
-    assert R.prs("leadory") == [] and calls == []  # no repository listed: none, never another project's
+    assert R.prs(tmp_path / "plan") == [] and calls == []  # no repository in its workspace: none, never another project's

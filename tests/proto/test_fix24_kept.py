@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from p3_fixture import name_pages
 from test_fix14_frame import node
 from test_fix17_media import MEDIA, STUB
 from test_fix23_media import png
@@ -89,32 +90,37 @@ def test_a_picture_with_no_file_keeps_its_description_and_only_assets_are_served
         assert src(a, {"width": "1440", "height": "760"}) == "proto/kept/usage-audit/assets/x.png#wh=1440x760"
 
 
-def test_kept_meeting_revision_carries_its_pictures(tmp_path, monkeypatch):
+def test_kept_meeting_revision_carries_its_pictures(tmp_path, register):
     html, page = published(tmp_path)
     (page / "versions").mkdir()
     (page / "versions" / "v1.html").write_text(html)
     (page / "current.meta.json").write_text(json.dumps({"history": [{"version": "v1", "ts": "2026-11-20T00:00:00Z"}]}))
-    monkeypatch.setattr(links, "MEETING", page)
-    monkeypatch.setattr(links, "USAGE_AUDIT", tmp_path / "missing.html")
-    monkeypatch.setattr(links, "LOAD_TEST", tmp_path / "missing")
-    (d,) = links.kept()
+    # P3: a kept document is a registered page this page's project.json links to
+    register(page, public_url="https://h.test/annotate/reviews/page/#review=k")
+    name_pages(tmp_path / "this", kept=[("Admin team meeting", "https://h.test/annotate/reviews/page/")])
+    (d,) = links.kept(tmp_path / "this")
+    assert d["id"] == "page" and d["t"] == "Admin team meeting" and d["url"].startswith("https://h.test/annotate/reviews/page/")
+    assert "review=k" not in d["url"]  # its review key is masked, as every address the prototype sends
     assert [x[0] for x in d["blocks"] if x[0] in ("img", "tbl", "pre")] == ["img", "tbl", "pre"]
-    assert links._kept_dir("admin-meeting") == page
+    assert links._kept_dir("page", tmp_path / "this") == page and links._kept_dir("page", tmp_path / "other") is None
     # a removed picture or table is named by its words in the revision marks, not its address
     assert "<del>${esc(blockText(R[last - 1].blocks[x.a]))}</del>" in LNK
 
 
-def test_a_copied_projects_policies_page_reads_through_the_same_reader(tmp_path):
+def test_a_projects_reference_tab_page_reads_through_the_same_reader(tmp_path, register):
+    """P3: a page its project.json's tabs name (Rebex's policies) is a Reference item, read with the same reader."""
     html, page = published(tmp_path)
     root = tmp_path / "rebex"
     (root / "reviews").mkdir(parents=True)
     page.rename(root / "reviews" / "rebex-policies")
     (root / "reviews" / "rebex-policies" / "current.html").write_text(html)
-    meta = {"proto_copy_of": "rebex", "proto_source": str(root / "reviews" / "rebex")}
-    (pol,) = [d for d in reference.copied(tmp_path / "copy", meta) if d["id"] == "policies"]
+    register(root / "reviews" / "rebex-policies", public_url="https://h.test/annotate/reviews/rebex-policies/")
+    name_pages(tmp_path / "copy", tabs=[("policies", "Privacy, terms and shipping", "https://h.test/annotate/reviews/rebex-policies/")])
+    (pol,) = [d for d in reference.sources(tmp_path / "copy") if d["id"] == "policies"]
+    assert pol["t"] == "Privacy, terms and shipping"
     assert pol["blocks"] == links.html_blocks(html, reference._kept_src("policies", root / "reviews" / "rebex-policies"))
     assert [x[0] for x in pol["blocks"] if x[0] in ("img", "tbl", "pre")] == ["img", "tbl", "pre"]
     assert [p[0] for p in next(x for x in pol["blocks"] if x[0] == "tbl")[4][1][1]] == ["t", "img", "t", "img", "t"]
-    # its pictures are served from that page's assets only; a copy never reaches FastLane Drive's kept documents
-    assert links._kept_dir("policies", meta) == root / "reviews" / "rebex-policies"
-    assert links._kept_dir("admin-meeting", meta) is None and links._kept_dir("policies") is None
+    # its pictures are served from that page's assets only; a page reaches only the pages its own project.json names
+    assert links._kept_dir("policies", tmp_path / "copy") == root / "reviews" / "rebex-policies"
+    assert links._kept_dir("admin-meeting", tmp_path / "copy") is None and links._kept_dir("policies", tmp_path / "other") is None

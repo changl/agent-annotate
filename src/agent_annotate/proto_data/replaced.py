@@ -11,10 +11,10 @@ import shutil
 import sys
 from pathlib import Path
 
-PROTO_ROOT = Path("/Users/changlee/annotate-proto")
+PROTO_ROOT = Path.home() / "annotate-proto"
 # shutil.rmtree only below this folder; tests point it at their sandbox (inherited by the background re-copy's process)
 ENV = "ANNOTATE_PROTO_ROOT"
-NEVER = ("/Users/changlee/projects", "/Volumes")  # refused whatever ROOT says
+NEVER = (str(Path.home() / "projects"), "/Volumes")  # refused whatever ROOT says
 
 
 def _size(p: Path) -> int:

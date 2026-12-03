@@ -72,7 +72,7 @@ def overruled(comment: dict):
     return None
 
 
-_built: dict = {}  # page dir -> (its files' stamps, the build): FastLane Drive's takes 5 s, and every reload's chip asked again
+_built: dict = {}  # page dir -> (its files' stamps, the build): the biggest page's takes 5 s, and every reload's chip asked again
 
 
 def _stamp(f: Path):

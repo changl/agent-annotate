@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+from p3_fixture import name_pages
+
 from agent_annotate.proto_data import links
 
 WEB = Path(__file__).resolve().parents[2] / "src" / "agent_annotate" / "web" / "proto"
@@ -37,7 +39,7 @@ def test_task_panel_beside_questions_redraws_on_undo():
     assert "tabNow === 'side' || EL.classList.contains('tab-' + tabNow)" in RUN
 
 
-def test_admin_meeting_is_kept_with_its_revisions(tmp_path, monkeypatch):
+def test_admin_meeting_is_kept_with_its_revisions(tmp_path, register):
     """Reference 7: the meeting sits under Documents with every revision, and its whole text, not a page row."""
     m = tmp_path / "meeting"
     (m / "versions").mkdir(parents=True)
@@ -45,11 +47,10 @@ def test_admin_meeting_is_kept_with_its_revisions(tmp_path, monkeypatch):
     (m / "current.meta.json").write_text(json.dumps({"history": hist + [{"version": "v9"}]}))  # v9 has no file: skipped
     (m / "versions" / "v1.html").write_text("".join(f"<p>line {i}</p>" for i in range(120)))
     (m / "versions" / "v2.html").write_text("<h1>Moved</h1><p>line 0</p>")
-    monkeypatch.setattr(links, "MEETING", m)
-    monkeypatch.setattr(links, "USAGE_AUDIT", tmp_path / "missing.html")
-    monkeypatch.setattr(links, "LOAD_TEST", tmp_path / "missing")
-    (d,) = links.kept()
-    assert d["id"] == "admin-meeting" and [r["v"] for r in d["revs"]] == ["v1", "v2"]
+    register(m, public_url="https://h.test/m/")
+    name_pages(tmp_path / "this", kept=[("Meeting", "https://h.test/m/")])
+    (d,) = links.kept(tmp_path / "this")
+    assert d["id"] == "meeting" and [r["v"] for r in d["revs"]] == ["v1", "v2"]
     assert len(d["revs"][0]["blocks"]) == 120  # not cut short, so the removed count is true
     assert d["blocks"] == d["revs"][-1]["blocks"] and "2 revisions" in d["sub"]
     assert links.meeting(tmp_path / "missing") is None
