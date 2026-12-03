@@ -1017,3 +1017,44 @@ def test_round4_a_generation_is_as_private_as_its_hot_file(tmp_path, monkeypatch
     (root / "comments.json").chmod(0o600 if private else 0o644)
     _split_with(root, None, monkeypatch)
     assert _cold_path(root).stat().st_mode & 0o777 == (0o400 if private else 0o444)
+
+
+@pytest.mark.parametrize("record", ["kept", "missing", "damaged", "stale"])
+def test_ifyt_first_open_after_a_restart_reads_the_open_record_not_the_generation(tmp_path, sandbox, monkeypatch, record):
+    root_a, root_b = _page(tmp_path / "a"), _page(tmp_path / "b")
+    a, _ = sandbox(root_a, "proj-a")
+    b, _ = sandbox(root_b, "proj-b", split=False)
+    reviewer = [("/comments.json?view=page", None), ("/api/categories", None)]  # the browser's open
+    opening = reviewer + [(path, {"X-Annotate-Agent": "agent:test"}) for path, _ in reviewer]
+    for path, h in opening:  # splits the page; the record keeps what these reads derived
+        request(a, path, headers=h)
+    saved = root_a / ".cold" / f"{_raw(root_a)[cold.KEY]['gen']}.open"
+    assert {"rows", "tally:0", "tally:1"} <= set(json.loads(saved.read_bytes()))
+    if record == "missing":
+        saved.unlink()
+    elif record == "damaged":
+        saved.write_text("{")
+    elif record == "stale":  # as after a copy of the page: another inode
+        data = json.loads(saved.read_bytes())
+        data["stat"][0] += 1
+        saved.write_text(json.dumps(data))
+
+    cold._FILES.clear()  # a server restart
+    a, _ = sandbox(root_a, "proj-a")
+    parsed = []
+    real = cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    first = [json.loads(request(a, path)[2]) for path, _ in reviewer]
+    assert bool(parsed) == (record != "kept")
+    first += [json.loads(request(a, path, headers=h)[2]) for path, h in opening[len(reviewer):]]  # agents read it whole
+    # Every view as the one-file page shows it: the open, counts, History and the whole store.
+    for page in first:
+        page.pop("store_mark", None)
+    assert [json.dumps(p) for p in first] == [_views(b, h)[path] for path, h in opening]
+    _same(a, b, root_a, root_b)
+    assert parsed  # History reads the generation
+    # The record's stamps are the items' own; a fallback saved a valid record again.
+    index = cold.load_index(root_a, *(_raw(root_a)[cold.KEY][k] for k in ("gen", "digest")))
+    assert index.record and cold._read_record(root_a, index.gen, cold._stat(_cold_path(root_a).stat()), index.digest)
+    whole = cold.load_index(root_a, index.gen, index.digest, fresh=True)
+    assert all(index.stamp(*key) == whole.stamp(*key) for key in cold.live_keys(cold.attach(root_a, _raw(root_a))))

@@ -12,7 +12,9 @@ link that fails if the name exists. A file is never renamed, rewritten or reused
 The summary names `gen` (n) and `digest` (blake2b of the file's bytes): the first
 read of a file checks the digest and every range, later reads trust it while its
 stat (inode, size, mtime_ns, ctime_ns) is unchanged, and every cache over merged
-data keys on that stat too (`stamp`). Any failure raises Unreadable: readers fail
+data keys on that stat too (`stamp`). Each generation's open record (.cold/<n>.open, see
+_save_record) carries that trust across a restart: the page open reads it instead of parsing the
+generation. Any failure raises Unreadable: readers fail
 loudly, writers cannot load a store to persist. Once comments.json stops naming a
 generation, the next `cleanup` records it retired (RETIRED) and removes it GRACE
 seconds later; the newest file always stays, so numbers only grow.
@@ -48,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -83,14 +86,53 @@ class Hot(dict):
 
 
 class Index:
-    """One parsed cold generation, read-only, with what readers derive from it."""
+    """One cold generation, read-only, with what readers derive from it.
 
-    def __init__(self, data: dict, gen=None, digest=None):
+    Loaded from its open record (`data` None), it is parsed only when something reads `lists`:
+    a page open after a restart takes what it needs from the record (see _save_record)."""
+
+    def __init__(self, data, gen=None, digest=None, *, slug_dir=None, record=None):
         self.gen, self.digest = gen, digest
-        self.lists = {area: data.get(area) if isinstance(data.get(area), dict) else {} for area in AREAS}
+        self._slug_dir, self.record = slug_dir, record
+        self._lists = None if data is None else _lists_of(data)
+        self._lock = threading.Lock()
         self._ids = None
         self._stamps = None
         self._derived: dict = {}
+
+    @property
+    def lists(self) -> dict:
+        if self._lists is None:
+            with self._lock:
+                if self._lists is None:
+                    path = Path(self._slug_dir) / DIR / f"{self.gen}.json"
+                    try:
+                        body = path.read_bytes()
+                    except FileNotFoundError:
+                        raise Unreadable(self._slug_dir, f"{DIR}/{self.gen}.json is missing") from None
+                    except OSError as exc:
+                        raise Unreadable(self._slug_dir, f"{DIR}/{self.gen}.json: {exc}") from None
+                    self._lists = _lists_of(_parse(self._slug_dir, self.gen, self.digest, body))
+        return self._lists
+
+    def length(self, area, aid) -> int:
+        source = self.record["items"] if self._lists is None else self.lists
+        return len(source[area].get(aid) or ())
+
+    def brief(self, area, aid, i) -> dict:
+        """The item, or before a parse the fields its label reads (cli._item_numbers) from the record."""
+        return self.record["items"][area][aid][i][1] if self._lists is None else self.lists[area][aid][i]
+
+    def memo(self, name, key: str, compute):
+        """compute() (JSON values), kept in the open record while `key` is unchanged: a restart reuses it."""
+        saved = (self.record or {}).get(name)
+        if saved and saved[0] == key:
+            return saved[1]
+        value = compute()
+        if self.record is not None:
+            self.record = {**self.record, name: [key, value]}
+            _write_record(self._slug_dir, self.gen, self.record)
+        return value
 
     def size(self) -> int:
         return sum(len(items) for area in AREAS for items in self.lists[area].values())
@@ -109,6 +151,8 @@ class Index:
         if self._stamps is None:
             self._stamps = {}
         key = (area, aid, i)
+        if key not in self._stamps and self.record is not None:
+            self._stamps[key] = bytes.fromhex(self.record["items"][area][aid][i][0])
         if key not in self._stamps:
             from .sync_server import _item_stamp
             # As the browser's copy is stamped (sync_server._v2_get_store drops carry_history).
@@ -117,6 +161,8 @@ class Index:
         return self._stamps[key]
 
     def plan_docs(self) -> set:
+        if "plan_docs" not in self._derived and self._lists is None:
+            self._derived["plan_docs"] = set(self.record["plan_docs"])
         if "plan_docs" not in self._derived:
             self._derived["plan_docs"] = {c.get("doc") for area in AREAS for items in self.lists[area].values()
                                           for c in items if str(c.get("doc") or "").startswith("plan:")}
@@ -193,21 +239,84 @@ def load_index(slug_dir, gen, digest, *, fresh=False) -> Index:
                 hit = _FILES.get(key)
             if not fresh and hit and hit[:2] == (stat, digest):
                 return hit[2]
+            record = None if fresh else _read_record(slug_dir, gen, stat, digest)
+            if record is not None:
+                index = Index(None, gen, digest, slug_dir=slug_dir, record=record)
+                _remember(key, (stat, digest, index))
+                return index
             body = stream.read()
     except FileNotFoundError:
         raise Unreadable(slug_dir, f"{DIR}/{gen}.json is missing") from None
     except OSError as exc:
         raise Unreadable(slug_dir, f"{DIR}/{gen}.json: {exc}") from None
+    index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
+    if not fresh:
+        _remember(key, (stat, digest, index))
+        _save_record(index, stat)
+    return index
+
+
+def _parse(slug_dir, gen, digest, body: bytes) -> dict:
     if _digest(body) != digest:
         raise Unreadable(slug_dir, f"{DIR}/{gen}.json does not match its content")
     try:
         data = json.loads(body)
     except ValueError as exc:
         raise Unreadable(slug_dir, f"{DIR}/{gen}.json: {exc}") from None
-    index = Index(data if isinstance(data, dict) else {}, gen, digest)
-    if not fresh:
-        _remember(key, (stat, digest, index))
-    return index
+    return data if isinstance(data, dict) else {}
+
+
+def _lists_of(data: dict) -> dict:
+    return {area: data.get(area) if isinstance(data.get(area), dict) else {} for area in AREAS}
+
+
+# ── open records ─────────────────────────────────────────────────────────
+# .cold/<n>.open: what a page open needs from generation n, so a server start need not parse it.
+# {"version": package version, "digest", "stat": the file's stat (as `_stat`), "plan_docs": [...],
+#  "items": {area: {anchor: [[stamp hex, brief], ...]}}, and Index.memo entries {name: [key, value]}}.
+# Trusted only for that version, digest and stat (a file is never rewritten); anything else: parse as before.
+_BRIEF = ("id", "number", "version", "created_at", "status", "withdrawn")
+
+
+def _record_path(slug_dir, gen) -> Path:
+    return Path(slug_dir) / DIR / f"{gen}.open"  # not *.json: no generation
+
+
+def _read_record(slug_dir, gen, stat, digest):
+    from . import __version__
+    try:
+        record = json.loads(_record_path(slug_dir, gen).read_bytes())
+    except (OSError, ValueError):
+        return None
+    ok = (isinstance(record, dict) and record.get("version") == __version__ and record.get("digest") == digest
+          and record.get("stat") == list(stat) and isinstance(record.get("plan_docs"), list)
+          and isinstance(record.get("items"), dict) and all(isinstance(record["items"].get(a), dict) for a in AREAS))
+    return record if ok else None
+
+
+def _save_record(index: Index, stat) -> None:
+    """Write generation `index`'s open record (it was just parsed or written)."""
+    from . import __version__
+    items = {area: {aid: [[index.stamp(area, aid, i).hex(), {k: c[k] for k in _BRIEF if k in c}]
+                          for i, c in enumerate(items)]
+                    for aid, items in index.lists[area].items()} for area in AREAS}
+    index.record = {"version": __version__, "digest": index.digest, "stat": list(stat),
+                    "plan_docs": sorted(index.plan_docs()), "items": items}
+    _write_record(index._slug_dir, index.gen, index.record)
+
+
+def _write_record(slug_dir, gen, record) -> None:
+    """Best effort: without its record a generation is parsed at the next start, as before."""
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode())
+            os.replace(temporary, _record_path(slug_dir, gen))
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
 
 
 def _remember(key, entry) -> None:
@@ -254,8 +363,9 @@ def _write_generation(slug_dir, cold: dict, floor=0) -> Index:
     _fsync_dir(base)
     stat = _stat((base / f"{gen}.json").stat())  # after the unlink: it changes the inode's ctime
     # Parsed from the bytes: no object shared with the store split.
-    index = Index(json.loads(body), gen, _digest(body))
+    index = Index(json.loads(body), gen, _digest(body), slug_dir=slug_dir)
     _remember((str(Path(slug_dir)), gen), (stat, index.digest, index))
+    _save_record(index, stat)
     return index
 
 
@@ -275,6 +385,7 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
             (base / f"{n}.json").unlink(missing_ok=True)
+            _record_path(slug_dir, n).unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
                 _FILES.pop((str(Path(slug_dir)), n), None)
@@ -294,7 +405,7 @@ def _check(slug_dir, hot: Hot) -> None:
         if not isinstance(lists, dict) or not isinstance((summary.get("keys") or {}).get(area), list):
             raise Unreadable(slug_dir, "comments.json has a malformed cold summary")
         for aid, tokens in lists.items():
-            size = len(index.lists[area].get(aid) or ())
+            size = index.length(area, aid)
             for t in tokens:
                 if isinstance(t, list) and not (len(t) == 2 and 0 <= t[0] < t[1] <= size):
                     raise Unreadable(slug_dir, f"{DIR}/{index.gen}.json lacks {area}/{aid} items {t}")
@@ -367,18 +478,22 @@ def ordered(hot: Hot) -> dict:
     return out
 
 
-def live(hot: Hot):
-    """(area, anchor, i, item) for each cold item the summary still points at."""
+def live_keys(hot: Hot):
+    """(area, anchor, i) for each cold item the summary still points at (the generation stays unparsed)."""
     if KEY not in hot or hot.index is None:
         return
     for area in AREAS:
-        cold = hot.index.lists[area]
         for aid, tokens in hot[KEY]["lists"][area].items():
-            items = cold.get(aid) or []
             for t in tokens:
                 if isinstance(t, list):
                     for i in range(t[0], t[1]):
-                        yield area, aid, i, items[i]
+                        yield area, aid, i
+
+
+def live(hot: Hot):
+    """(area, anchor, i, item) for each cold item the summary still points at."""
+    for area, aid, i in live_keys(hot):
+        yield area, aid, i, hot.index.lists[area][aid][i]
 
 
 # ── writing ──────────────────────────────────────────────────────────────
@@ -532,13 +647,14 @@ def numbered(hot, number) -> list:
 
 def phantoms(hot, also=()) -> list:
     """The cold items cli._item_numbers needs to label every hot item as in the merged store:
-    those sharing a number a hot item claims, and the highest."""
+    those sharing a number a hot item claims, and the highest (Index.brief: read them, never mutate)."""
     if not isinstance(hot, Hot) or hot.index is None or KEY not in hot:
         return []
     from .cli import _claimed_number, _iter_comments
     wanted = {_claimed_number(c) for _, c in _iter_comments(hot, include_archived=True)} | set(also)
     out, top = [], None
-    for _, _, _, c in live(hot):
+    for key in live_keys(hot):
+        c = hot.index.brief(*key)
         n = c.get("number")
         if n in wanted:
             out.append(c)
