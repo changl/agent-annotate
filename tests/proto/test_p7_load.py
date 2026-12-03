@@ -1,10 +1,8 @@
 """P7 load: 22 page servers on one Mac. A page's pooled worker leaves when idle, one page warms at a time per Mac, Running's
 Mac-wide reads (orca, ssh, sysctl, wmill) are shared by every server, and the minute check asks api/poll first."""
 
-import json
 import threading
 import time
-import types
 from pathlib import Path
 
 import agent_annotate.proto_data as P
