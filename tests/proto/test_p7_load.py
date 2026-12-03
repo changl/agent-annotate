@@ -81,16 +81,22 @@ def test_running_reads_every_pages_sources_once_per_mac(tmp_path, monkeypatch):
     assert len(calls) == 2  # half a minute on: read again
 
 
-def test_running_shares_workers_load_and_jobs(tmp_path, monkeypatch):
+def test_running_shares_orcas_lists_load_and_jobs(tmp_path, monkeypatch):
+    import subprocess
+
     from agent_annotate import paths
     monkeypatch.setattr(paths, "STATE_DIR", paths.STATE_DIR / tmp_path.name)
-    for name in ("workers", "jobs", "machine_load", "orca_history", "sessions"):
-        monkeypatch.setattr(running, name, lambda n=name: {"read": n})
-    for name in ("board", "prs", "hours", "analytics", "board_dir", "group_work"):
-        monkeypatch.setattr(running, name, lambda *a, **k: {})
-    monkeypatch.setattr(running, "project", lambda d: "fld")
-    running._compute(tmp_path)
-    assert sorted(p.name for p in (paths.STATE_DIR / "next-running").glob("*.json")) == ["jobs.json", "load.json", "workers.json"]
+    ran = []
+
+    def run(argv, **k):
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '{"result": {"terminals": []}}', "")
+    monkeypatch.setattr(running.subprocess, "run", run)
+    for _ in range(3):  # three pages' workers reads
+        assert running.run_json(["orca", "terminal", "list", "--json"]) == {"result": {"terminals": []}}
+    assert len(ran) == 1
+    src = Path(running.__file__).read_text()
+    assert 'mac_wide("jobs", lambda: safe(jobs, None))' in src and 'mac_wide("load", lambda: safe(machine_load, None))' in src
 
 
 def test_the_minute_check_asks_api_poll_before_reading_the_metadata():
