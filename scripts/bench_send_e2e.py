@@ -169,7 +169,9 @@ def browser_run(base, log, samples):
     from single_page import CHROME
     results = []
     with sync_playwright() as runner:
-        browser = runner.chromium.launch(executable_path=str(CHROME), headless=True)
+        # never the Keychain: run it on the M1 Max 16 or CI, never the M5 Max
+        browser = runner.chromium.launch(executable_path=str(CHROME), headless=True,
+                                         args=["--use-mock-keychain", "--password-store=basic"])
         try:
             page = browser.new_context(viewport={"width": 1440, "height": 960}).new_page()
             page.goto(base + "#view=review", wait_until="networkidle", timeout=120000)  # warm-up, discarded

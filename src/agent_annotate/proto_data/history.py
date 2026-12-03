@@ -6,6 +6,7 @@ current.meta.json and plans/*/meta.json. No "by" fields are sent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -80,6 +81,32 @@ def _stamp(f: Path):
         return f.name, st.st_mtime_ns, st.st_size
     except OSError:
         return None
+
+
+_notes: dict = {}  # (area, page dir) -> (comments.json's stamp, its digest)
+
+
+def notes_stamp(page_dir: Path, area: str, matters) -> str:
+    """comments.json's part of an area's stamp (P7c): a digest of only the notes that matter(anchor, note) to the area, so
+    an agent's note elsewhere leaves it, Reference and Pages & links are not built again after one, and a reload does not
+    wait on the pooled worker for bytes it already has. The same notes give the same digest in every process (prebuilt)."""
+    f, key = Path(page_dir) / "comments.json", (area, str(page_dir))
+    st, hit = _stamp(f), _notes.get(key)
+    if hit and hit[0] == st:
+        return hit[1]
+    try:
+        store = json.loads(f.read_bytes())
+    except (OSError, ValueError):
+        store = {}
+    h = hashlib.blake2b(digest_size=12)
+    for part in ("anchors", "archived"):
+        groups = store.get(part) if isinstance(store, dict) else None
+        for a, items in (groups.items() if isinstance(groups, dict) else ()):
+            for c in items if isinstance(items, list) else ():
+                if not isinstance(c, dict) or matters(a, c):
+                    h.update(json.dumps([part, a, c], sort_keys=True, default=str).encode())
+    _notes[key] = (st, h.hexdigest())
+    return _notes[key][1]
 
 
 def build(page_dir: Path) -> dict:

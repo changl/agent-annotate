@@ -61,11 +61,17 @@ def test_reference_is_built_once_until_a_note_or_plan_changes(tmp_path, monkeypa
     built = []
     monkeypatch.setattr(reference, "_build", lambda p: built.append(1) or {"n": len(built)})
     assert reference.build(d) == reference.build(d) == {"n": 1} and reference.stamp(d) == reference.stamp(d)
-    (d / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"ref:x": []}}))
+    agent = {"id": "a1", "author": "agent:x", "text": "Done."}
+    (d / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"s:1": [agent]}}))
+    assert reference.build(d) == {"n": 1}  # P7c: an agent's note on a section: nothing Reference reads
+    (d / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"s:1": [agent], "ref:x": [{**agent, "id": "a2"}]}}))
     assert reference.build(d) == {"n": 2}  # a Reference note shows at once
+    plan = {"id": "a3", "author": "agent:x", "category": "plans", "doc": "p1", "text": "Approve?"}
+    (d / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"s:1": [agent, plan], "ref:x": [{**agent, "id": "a2"}]}}))
+    assert reference.build(d) == {"n": 3}  # so does a plan's card (waiting_plans)
     (d / "plans" / "p1").mkdir(parents=True)
     (d / "plans" / "p1" / "meta.json").write_text("{}")
-    assert reference.build(d) == {"n": 3}  # so does a new plan
+    assert reference.build(d) == {"n": 4}  # so does a new plan
 
 
 def test_frame_never_waits_on_the_other_pages_re_read(tmp_path, monkeypatch):

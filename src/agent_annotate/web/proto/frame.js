@@ -1092,9 +1092,8 @@
     // one round on a busy host, not three: Questions' read and the tab scripts start with the frame's reads (r12 fix12 perf)
     (pre.questions = api('proto/data/questions.json')).catch(() => {});
     const k0 = location.hash.replace(/^#/, '').split('/')[0];
-    // the tab chips and Send read these whole: after a note each waits for its build in the pooled worker (its own process),
-    // so they start now, beside Questions', not after the first screen (P7b: they were the reload's last reads)
-    if (k0 !== 'project') for (const a of ['links', 'reference']) (pre[a] = api(`proto/data/${a}.json`)).catch(() => {});
+    // P7c: Pages & links' and Reference's reads (the tab chips, Send) wait for the first screen again: a note neither shows no
+    // longer holds them for a build, and read beside Questions' they took the server's time from it on a busy host
     const scripts = Promise.all(AREAS.flatMap(a => [load('link', {rel: 'stylesheet', href: asset(`${a}.css`)}), load('script', {src: asset(`${a}.js`)})]));
     scripts.then(scriptsDone, scriptsDone);  // on their own: the frame's read below waits for them on a copy, so start() must not hold them (fix26 deadlock)
     let why = '';

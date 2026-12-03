@@ -107,6 +107,6 @@ State defaults remain `~/.claude/annotate-state` and `~/.claude/annotate-bus`; e
 
 [Page format](src/agent_annotate/skills/claude/references/page.md), [commands](docs/skill-commands.md), [interaction contract](docs/interaction-contract.md), [architecture](docs/architecture.md), [telemetry and evaluation](docs/telemetry-and-eval.md).
 
-Development: install `.[dev,browser,mcp]` into a venv, then run `pytest` and `ruff check src tests`. Tests isolate machine state; browser checks use Chrome or Playwright Chromium. Public pages require a separate real Funnel/reviewer check.
+Development: install `.[dev,browser,mcp]` into a venv, then run `pytest` and `ruff check src tests`. Tests isolate machine state. Tests that start Chrome, Chromium or WebKit skip unless `ANNOTATE_BROWSER_TESTS=1`; CI sets it. Run them on the M1 Max 16, never the M5 Max: `ssh m1max16`, then `ANNOTATE_BROWSER_TESTS=1 python scripts/ci.py --full --local` in a synced checkout. Public pages require a separate real Funnel/reviewer check.
 
 MIT. See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md).

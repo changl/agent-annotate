@@ -890,10 +890,19 @@ _built: dict = {}  # (page dir, reader) -> (its own files' stamps, when built, t
 _again = threading.Lock()
 
 
+def matters(anchor: str, c: dict) -> bool:
+    """A note Reference reads: a reviewer's, one at a Reference line (notes), a plan's or finding's card (waiting_plans,
+    finding_sets), or a removal (published.merge)."""
+    from ..categories import comment_category
+    return (not str(c.get("author") or "").startswith("agent") or anchor.startswith(NOTE_ANCHORS)
+            or comment_category(c) in ("plans", "findings") or c.get("status") == "deleted")
+
+
 def _own(page_dir: Path) -> tuple:
-    from .history import _stamp
+    from .history import _stamp, notes_stamp
     from .published import signature
-    return tuple(_stamp(page_dir / n) for n in ("current.meta.json", "comments.json", "project.json", "copy.json")) + tuple(
+    return tuple(_stamp(page_dir / n) for n in ("current.meta.json", "project.json", "copy.json")) + (
+        notes_stamp(page_dir, "reference", matters),) + tuple(
         (m.parent.name, _stamp(m)) for m in sorted((page_dir / "plans").glob("*/meta.json"))) + signature(page_dir)
 
 

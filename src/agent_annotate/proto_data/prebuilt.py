@@ -11,6 +11,7 @@ never waits on a build: Reference's took 17-56 s cold on a loaded host (r13 spee
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 
 # the page's own files a pooled build reads (reference._own, links._stamps, history.build), plus its database when it has one
 OWN = ("current.meta.json", "comments.json", "project.json", "copy.json", "rounds.ndjson", "seen.json", "page.db", "page.db-wal")
+STORE = ("comments.json", "page.db", "page.db-wal")  # the notes: an area with a notes rule reads them by it (source)
 _sums: dict = {}  # (file, size, mtime) -> its digest: a copy's fresh clone has new times but often the same bytes
 # P7b: every note rewrites page.db (71 MB on the biggest page); hashing it cost each pooled read 55 ms idle, several times that on a busy host
 BIG = 16 << 20
@@ -63,14 +65,21 @@ def _pub(folders) -> list:
     return out
 
 
-def source(page_dir, folders=None) -> dict:
+def source(page_dir, folders=None, area=None) -> dict:
     """What a build of this page reads: its own files by content, and its publications' note stores (published.signature) by
-    stat. folders: the stores to look at (a kept record's); None reads them from the page."""
+    stat. folders: the stores to look at (a kept record's); None reads them from the page. P7c: an area with a notes rule
+    (its module's `matters`: Reference, Pages & links) has its notes by that rule (history.notes_stamp), not the store's
+    files, so a note it never shows does not hold its read for a build."""
     d = Path(page_dir)
     if folders is None:
         from .published import signature
         folders = [s[0] for s in signature(d)[1:]]
-    own = [[str(f.relative_to(d)), s] for f in [d / n for n in OWN] + sorted(d.glob("plans/*/meta.json")) if (s := _sum(f))]
+    rule = getattr(importlib.import_module(f"{__package__}.{area}"), "matters", None) if area else None
+    names = [n for n in OWN if not (rule and n in STORE)]
+    own = [[str(f.relative_to(d)), s] for f in [d / n for n in names] + sorted(d.glob("plans/*/meta.json")) if (s := _sum(f))]
+    if rule:
+        from .history import notes_stamp
+        own.append(["notes", notes_stamp(d, area, rule)])
     return {"own": own, "pub": _pub(folders)}
 
 
@@ -120,7 +129,7 @@ def made(area: str, page_dir: str, viewer) -> bytes:
     file changed during the build makes the kept one older, never newer."""
     from . import prepared
     key = (area, str(page_dir), viewer)
-    src = source(page_dir) if _file(key) else None
+    src = source(page_dir, area=area) if _file(key) else None
     body = prepared(area, page_dir, viewer)
     if src is not None and _saved.get(key) != (src, body):
         try:
@@ -151,7 +160,7 @@ def _start(key, build) -> Future:
 
     def run():
         try:
-            src = source(key[1], _folders(_known(key)))
+            src = source(key[1], _folders(_known(key)), key[0])
             body = build(*key)
             _last[key] = (src, body)
             f.set_result(body)
@@ -170,7 +179,7 @@ def get(area: str, page_dir, viewer, whole: bool, build) -> bytes:
     key = (area, str(page_dir), viewer)
     f = _start(key, build)
     last = _known(key)
-    if last is not None and not f.done() and (not whole or source(page_dir, _folders(last)) == last[0]):
+    if last is not None and not f.done() and (not whole or source(page_dir, _folders(last), area) == last[0]):
         return last[1]
     return f.result(timeout=60)
 

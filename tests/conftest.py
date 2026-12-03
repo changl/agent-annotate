@@ -9,9 +9,12 @@ that binds a root at import time sees the sandbox.
 """
 
 import atexit
+import inspect
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -60,6 +63,73 @@ import pytest  # noqa: E402
 
 from agent_annotate import paths  # noqa: E402
 
+# Browser tests are opt-in: Chrome on the M5 Max can put a Keychain dialog on Chang's screen.
+# Run them on the M1 Max 16 or in CI (which sets it) with ANNOTATE_BROWSER_TESTS=1.
+BROWSER_OPT_IN = "ANNOTATE_BROWSER_TESTS"
+_TESTS = Path(__file__).resolve().parent
+# What starts a browser: Playwright, the Chrome binary, or a .mjs runner (each drives headless Chrome).
+_LAUNCH = re.compile(r"sync_playwright\(|\.(?:chromium|webkit|firefox)\.launch\(|str\(CHROME\)|\"chrome\": CHROME|\w\.mjs\b")
+_launchers = {}
+
+
+def _source(func):
+    try:
+        return inspect.getsource(func)
+    except (OSError, TypeError):
+        return ""
+
+
+def _calls(source, names):
+    return any(re.search(rf"\b{re.escape(name)}\(", source) for name in names)
+
+
+def _module_launchers(module):
+    """Functions in a module's namespace (its own or imported) that start a browser, directly or through each other."""
+    if module.__name__ not in _launchers:
+        sources = {name: _source(f) for name, f in vars(module).items() if inspect.isfunction(f)}
+        found = {name for name, source in sources.items() if _LAUNCH.search(source)}
+        while more := {name for name, source in sources.items() if name not in found and _calls(source, found)}:
+            found |= more
+        _launchers[module.__name__] = found
+    return _launchers[module.__name__]
+
+
+def _launches_browser(item):
+    if _TESTS / "browser" in item.path.parents:
+        return True
+    info = getattr(item, "_fixtureinfo", None)
+    fixtures = [d.func for defs in info.name2fixturedefs.values() for d in defs] if info else []
+    for func in filter(None, [getattr(item, "function", None), *fixtures]):
+        try:
+            path = Path(inspect.getfile(func)).resolve()
+        except TypeError:
+            continue
+        if path.name == "conftest.py" or _TESTS not in path.parents:
+            continue
+        source = _source(func)
+        names = set(_module_launchers(inspect.getmodule(func)))
+        for module, imported in re.findall(r"from (\w+) import ([\w, ]+)", source):  # a helper imported inside the test
+            if module in sys.modules:
+                names |= _module_launchers(sys.modules[module]) & {n.strip() for n in imported.split(",")}
+        if _LAUNCH.search(source) or _calls(source, names):
+            return True
+    return False
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", f"browser: starts Chrome, Chromium or WebKit; runs only with {BROWSER_OPT_IN}=1")
+
+
+@pytest.hookimpl(tryfirst=True)  # before -m "not browser" deselects
+def pytest_collection_modifyitems(config, items):
+    skip = pytest.mark.skip(reason=f"starts a browser: set {BROWSER_OPT_IN}=1 (M1 Max 16 or CI, never the M5 Max)")
+    opted_in = os.environ.get(BROWSER_OPT_IN) == "1"
+    for item in items:
+        if _launches_browser(item):
+            item.add_marker(pytest.mark.browser)
+            if not opted_in:
+                item.add_marker(skip)
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _stop_test_servers(tmp_path_factory):
@@ -81,6 +151,10 @@ def _assert_sandboxed(monkeypatch):
     original_run = subprocess.run
     original_popen = subprocess.Popen
     def safe_popen(command, *args, **kwargs):
+        # Backstop for a launch the collection check missed: no Chrome binary or .mjs runner without the opt-in.
+        if (isinstance(command, (list, tuple)) and os.environ.get(BROWSER_OPT_IN) != "1"
+                and any(re.search(r"\.mjs$|chrom(e|ium)$", Path(str(arg)).name, re.I) for arg in command[:2])):
+            pytest.fail(f"starts a browser without {BROWSER_OPT_IN}=1: {command[:2]}")
         if (isinstance(command, (list, tuple)) and "agent_annotate.sync_server" in command
                 and "--port" in command):
             port = int(command[command.index("--port") + 1])
