@@ -1924,7 +1924,7 @@
       for (const q of answers) {
         const d = snap.get(q.id), w = [(d.words || '').trim(), AT.text(q.id)].filter(Boolean).join('\n\n');  // his files, each by its path, with the answer (r16 attach)
         const evidence = loadDoc.ev && loadDoc.ev.v === D.version ? loadDoc.ev.of[q.id] : undefined;
-        const meter = meterOf(q.id);  // round 21: stored on the decision only, read by scripts/pages_metrics.py
+        const meter = typeof meterOf === 'function' ? meterOf(q.id) : undefined;  // round 21: on the decision only (pages_metrics.py); typeof: older tests run post on its own
         const body = d.pick ? {verdict: 'select', text: optLabel(q, d.pick) + (w ? '\n\n' + w : ''), option_id: d.pick, evidence, defer_push: true, meter} : {verdict: 'comment', text: w, evidence, defer_push: true, meter};
         await call(`api/comments/${encodeURIComponent(q.id)}/decision`, body, undefined, true); WROTEQ.add(q.id);
         if (same(q.id, ['pick', 'words'])) setDraft(q.id, {pick: null, words: null});
