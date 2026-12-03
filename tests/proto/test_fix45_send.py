@@ -62,7 +62,7 @@ def test_another_spot_keeps_the_typed_note():
     assert "if (!P.notes.keep(ctx, {anchor_id: d.a, anchor_label: d.l, text, target: d.tgt || undefined}," in LINKS
     # Reference: line, picture point, a spot's +, Write a note and Enter all open through openAt
     assert REF.count("openAt(") == 5
-    assert "if (!NK().keep(ctx, {anchor_id: d.a, anchor_label: d.l, text, target: d.tgt || undefined, ...(d.m || {})}," in REF
+    assert "if (!NK().keep(ctx, {anchor_id: d.a, anchor_label: d.l, text, target: tg(d.a, d.tgt || undefined), ...(d.m || {})}," in REF
     assert "S.tgt = d.tgt || null; const t = document.getElementById('rf-nt')" in REF
     # a Save still out when another spot opens: that Save stores the note once, and closes only its own composer
     assert "if (SAVING && P.notes.same(d, SAVING.a, SAVING.tgt)) {" in LINKS

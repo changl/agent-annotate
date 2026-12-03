@@ -962,7 +962,7 @@ def _build(page_dir: Path) -> dict:
             "beads": {i: beads[i] for i in sorted(ids) if i in beads}, "notes": notes(page_dir, store)}
 
 
-NOTE_ANCHORS = ("ref:", "doc:", "chk:")
+NOTE_ANCHORS = ("ref:", "doc:", "chk:", "copy:")  # copy:<block>: a Copy library line, classic's Library anchor
 
 
 def whole_store(page_dir: Path) -> dict:
@@ -973,7 +973,7 @@ def whole_store(page_dir: Path) -> dict:
 
 
 def notes(page_dir: Path, store: dict | None = None) -> list:
-    """The notes written in Reference (anchors ref:, doc:, chk:), oldest first, so each shows at its line."""
+    """The notes written in Reference (anchors ref:, doc:, chk:, copy:), oldest first, so each shows at its line."""
     from .published import KEY, merge
     # with the published pages' own notes, 2.32.8's included
     out, store = [], merge(page_dir, whole_store(page_dir) if store is None else store)

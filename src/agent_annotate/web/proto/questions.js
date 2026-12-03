@@ -74,9 +74,12 @@
   function attChanged() { if (!ctx) return; marks(); ctx.refreshChips(); updateBar(); if (host && (S.armed || S.pending)) drawHost(); }
   async function who() {
     if (who.q != null) return who.q;
-    try { const i = await ctx.api.identity(); who.q = i && i.email ? '?author=' + encodeURIComponent(i.name && i.name !== i.email ? `${i.name} <${i.email}>` : i.email) : ''; } catch { who.q = ''; }
+    let a = null; try { a = authorOf(await ctx.api.identity()); } catch { /* no identity: no ?author= */ }
+    who.q = a ? '?author=' + encodeURIComponent(a) : '';
     return who.q;
   }
+  // classic's AUTHOR (shell.js authorValue): a review link's reader by name, else "Name <email>", else the email
+  const authorOf = i => !i || !i.email ? null : i.email.startsWith('reviewer:') ? i.name || 'Reviewer' : i.name && i.name !== i.email ? `${i.name} <${i.email}>` : i.email;
   const call = async (path, body, method, own) => ctx.api(path + await who(), body, method, own);
   const ibw = (k, word, label, attrs) => `<button class="ib ibw" title="${esc(label)}" aria-label="${esc(label)}" ${attrs}>${ic(k)}<span class="ibt">${word}</span></button>`;
   const ib = (k, label, attrs) => `<button class="ib sm" title="${esc(label)}" aria-label="${esc(label)}" ${attrs}>${ic(k)}</button>`;
@@ -133,7 +136,7 @@
       if (m[n.id] && !m[n.id].a) NK.put(c, n.id, {...NK.rec(n), st: m[n.id].st || stOf(n)});
       return n.id in m;
     },
-    tabOf: a => /^doc:/.test(a) ? 'links' : /^(ref|chk):/.test(a) ? 'reference' : /^chart:/.test(a) ? 'history' : 'questions',
+    tabOf: a => /^doc:/.test(a) ? 'links' : /^(ref|chk|copy):/.test(a) ? 'reference' : /^chart:/.test(a) ? 'history' : 'questions',
     rec: n => { const a = n.anchor || n.a || '', t = n.target || {};
       return {st: stOf(n), a, tab: NK.tabOf(a), text: n.text || '', on: t.quote || n.line || n.label || n.l || '', img: t.tag === 'img'}; },
     // vis: the visit that re-opened it, kept through every rewrite of its record, so settle() can tell an earlier visit's (r12 audit21 frame 2)
@@ -276,8 +279,9 @@
     },
     // Move: today's manual re-pin to the spot he clicks next, with Undo (catalog 65); apply(p) shows it (p null: it failed)
     async move(c, id, from, to, api, apply) {
+      const by = api.identity ? authorOf(await api.identity().catch(() => null)) : null;  // classic's re-pin names who moved it (shell.js completeRepin)
       const put = async (p, again) => {
-        const w = await api(`api/comments/${encodeURIComponent(id)}`, {...p, reanchor: {strategy: 'manual-repin', confidence: 1.0, ts: new Date().toISOString()}}, 'PUT');
+        const w = await api(`api/comments/${encodeURIComponent(id)}`, {...p, reanchor: {strategy: 'manual-repin', confidence: 1.0, ts: new Date().toISOString(), by}}, 'PUT');
         // a Move on a sent note is his edit: the server's round now carries it (edited_at), so every tab lists it as his row
         // from now, the summary, round and receipt agreeing, a held Move landing after a round too (r12 audit31 running 2)
         if (w && w.flagged_for_session && w.edited_at) NK.put1(id, {moved: true});
@@ -616,7 +620,7 @@
   }
   P.copyWrite = fake;
   // the copy's notes on Reference (ref:, chk:) and Pages & links (doc:), in their feeds' shape, so each tab lists its own after a reload
-  const FEED = {reference: /^(ref|chk):/, links: /^doc:/};
+  const FEED = {reference: /^(ref|chk|copy):/, links: /^doc:/};
   P.copyData = (area, d) => {
     simLoad();
     // the copy's notes join the questions feed for every tab that reads it, so History lists a chart note from any read (r12 audit14 running 1)
@@ -2031,7 +2035,7 @@
     if (k.startsWith('ab:')) return goAB(k.slice(3));
     // a note another tab owns, listed here before that tab claimed it: Go to it opens its own tab, never Questions (audit9 running 1)
     const on = k.startsWith('n:') && (D ? D.notes : savedNotes()).find(x => x.id === k.slice(2)), a = (on && on.anchor) || '';
-    const own = /^chart:/.test(a) ? ['history'] : /^ref:/.test(a) ? ['reference', a.slice(4).split('~')[0]] : /^chk:/.test(a) ? ['reference'] : /^doc:/.test(a) ? ['links'] : null;
+    const own = /^chart:/.test(a) ? ['history'] : /^ref:/.test(a) ? ['reference', a.slice(4).split('~')[0]] : /^chk:/.test(a) ? ['reference'] : /^copy:/.test(a) ? ['reference', 'copy-library'] : /^doc:/.test(a) ? ['links'] : null;
     if (own) { host ? drawHost() : draw(true); return ctx.go(...own); }
     const nn = k === 'nn:' && typingNote();  // the note still being typed: its open editor (audit7 #03)
     if (nn) S.note = nn;

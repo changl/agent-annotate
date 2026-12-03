@@ -131,7 +131,7 @@ a.btn{color:inherit;font-weight:400}
 @media (max-width:900px){#p-stall{padding:0 12px}}
 .p-qlist{list-style:none;margin:0;padding:0}.p-qlist li{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
 
-/* sheets: keyboard shortcuts, People */
+/* sheets: keyboard shortcuts */
 .sheet{position:fixed;inset:0;z-index:30;background:color-mix(in oklab,#000 40%,transparent);display:flex;justify-content:center;align-items:flex-start;padding:60px 16px}
 .sheet .box{background:var(--color-base-100);border-radius:var(--radius-box);width:min(640px,100%);max-height:calc(100vh - 90px);overflow:auto;padding:16px 20px}
 .ph{display:flex;align-items:center;gap:8px;font-size:var(--fs-xl);margin:0 0 8px}

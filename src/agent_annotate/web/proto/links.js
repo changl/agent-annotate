@@ -1,6 +1,7 @@
 /* Pages & links tab (#84): this project's pages, each with a Copy link icon that copies at once, no access check
    (#85, #147); repos and folders with Copy path (#86); a version that fails to load says why, with Retry and Tell
-   the agent (#87, shared with History through Proto.viewVersion); People, with two roles (#128). No usage report
+   the agent (#87, shared with History through Proto.viewVersion). No People page: classic has no route to change who
+   can open a page (P8b). No usage report
    and no other projects' documents. */
 (function () {
   'use strict';
@@ -82,9 +83,6 @@
     return `${bar}<div class="l-r8v"><div class="l-rtext">${doc}</div>${list}</div>`;
   }
   const pl = (n, one, many) => `${Number(n).toLocaleString()} ${n === 1 ? one : many}`;
-  const ROLE = {view: 'Can view', send: 'Can answer and send'}, ROLEIC = {view: 'eye', send: 'edit'};
-  const ROLEHINT = {view: 'Reads the page, its questions, Reference and History', send: 'Also answers, writes notes and presses Send'};
-  const MASK = 'member@example.com';
 
   async function copyText(text) {
     try { await navigator.clipboard.writeText(text); return true; } catch {}
@@ -97,7 +95,7 @@
   const abs = u => new URL(u, location.href).href;
 
   // what the first slice's own lists serve: folds, copies and going to a page (r13 speed)
-  const SLICE = '[data-copylink],[data-copypath],[data-archall],[data-arch],[data-bad],[data-people],[data-goq],[data-goref],[data-fold],[data-dk],[data-marks]';
+  const SLICE = '[data-copylink],[data-copypath],[data-archall],[data-arch],[data-bad],[data-goq],[data-goref],[data-fold],[data-dk],[data-marks]';
   async function render(el, ctx, anchor) {
     P.notes.slot(S, 'links');  // S.move is the kit's one Move; navigating here ended any earlier one (r12 audit17 reference 4, fix20)
     // the lists first, from a slice with no document texts or notes; the whole read draws in the same place (r13 speed).
@@ -112,7 +110,6 @@
     const after = hand && w0.isConnected ? hand() : null;
     if (!after) el.innerHTML = '<div class="l-wrap"></div>';
     const w = after ? w0 : el.firstElementChild;
-    if (anchor === 'people') return people(w, ctx, D);
     // every return to the tab reads its list again behind what is on screen, so a link added since shows without a reload;
     // no throttle: the server answers from its cache (audit10 running 5, audit11 running 4). The visit's first read was just
     // made, so it is not made twice: Pages & links' 2.5 MB was read twice at every load (r13 speed)
@@ -153,12 +150,10 @@
       `<button class="lk" data-goq>${esc(D.name)}</button>`);
     const others = D.pages.map(p => pageRow(p.name, `${esc(p.why || 'its own page')}${p.versions != null ? ` · ${pl(p.versions, 'version', 'versions')}` : ''}${p.last ? ` · last ${esc(dm(p.last))}` : ''}`, p.ref ? `#reference/${encodeURIComponent(p.ref)}` : p.url,
       p.ref ? `<button class="lk" data-goref="${esc(p.ref)}">${esc(p.name)}</button>` : `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)} ${icon('ext')}</a>`)).join('');
-    const ppl = 1 + ctx.prefs.get('people', []).length;
     const arch = S.arch ? D.archived.map(a => a.url ? `<div class="l-line l-subrow">${icon('archive')}<span class="l-grow"><a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.t)} ${icon('ext')}</a>
         <span class="small mut l-sub">${esc(a.why)}${a.when ? ` · last ${esc(dm(a.when))}` : ''}</span></span>${copyBtn(a.url, a.t)}</div>` : `<div class="l-line l-subrow">${icon('archive')}<span class="l-grow"><button class="lk l-left" data-arch="${esc(a.id)}" aria-expanded="${S.view === a.id}">${esc(a.t)}</button>
         <span class="small mut l-sub">${a.size ? `Finished · ${esc(a.size)} · ` : ''}${esc(a.when)} · read-only, takes no answers</span></span>${copyBtn(`plans/${a.id}/${a.v}.html`, a.t)}</div>${S.view === a.id ? '<div class="l-view" data-view></div>' : ''}`).join('') : '';
     w.innerHTML = `<div class="l-cols"><section><h2 class="l-ph">${icon('pages')} Pages of this project <span class="badge grey">${1 + D.pages.length}</span></h2>${me}${others}
-        <div class="l-line">${icon('people')}<span class="l-grow"><button class="lk" data-people>People</button><span class="small mut l-sub">who can open this page · ${pl(ppl, 'person', 'people')}</span></span>${icon('chev')}</div>
         <div class="l-grp"><button class="l-fold" data-archall aria-expanded="${S.arch}">${icon('chev')}<b>Archived pages</b> <span class="small mut">${D.archived.length ? D.archived.some(a => a.url) ? pl(D.archived.length, 'page', 'pages') : pl(D.archived.length, 'snapshot', 'snapshots') : 'none'}</span></button>${arch}</div>
         <div class="l-line">${icon('warn')}<span class="l-grow"><button class="lk l-left" data-bad aria-expanded="${S.view === 'bad'}">${esc(badTitle(D))}</button><span class="small mut l-sub"><span class="l-errt">could not load</span> · an example, to try Retry and Tell the agent</span></span></div>
         ${S.view === 'bad' ? '<div class="l-view" data-view></div>' : ''}</section>
@@ -327,7 +322,6 @@
     } else if (b.hasAttribute('data-archall')) { S.arch = !S.arch; draw(w, ctx, D); }
     else if (b.dataset.arch) { S.view = S.view === b.dataset.arch ? '' : b.dataset.arch; draw(w, ctx, D); }
     else if (b.hasAttribute('data-bad')) { S.view = S.view === 'bad' ? '' : 'bad'; draw(w, ctx, D); }
-    else if (b.hasAttribute('data-people')) ctx.go('links', 'people');
     else if (b.hasAttribute('data-goq')) ctx.go('questions');
     else if (b.dataset.kappr) { const id = b.dataset.kappr, a = apprs(ctx); if (a.includes(id) && P.going('lappr:' + id)) return;  // carried by the round past its check (r12 fix38)
       ctx.prefs.set('draft:lappr', a.includes(id) ? a.filter(x => x !== id) : [...a, id]); draw(w, ctx, D); ctx.refreshTop(); }
@@ -431,45 +425,6 @@
     let undo; try { undo = takeNote(ctx, n); } catch (e) { if (P.carried(e)) return; throw e; }  // past the round check: refused, and said so
     if (S.edit === id) S.edit = '';
     ctx.toast('Note removed', {going: [id, 'ln:' + id], undo}); ctx.refreshTop();
-  }
-
-  /* ---------- People: two roles; edits change only this copy, kept in this browser ---------- */
-  function people(w, ctx, D) {
-    const {esc, icon} = ctx;
-    let list = ctx.prefs.get('people', []), role = 'view', err = '';
-    const save = l => { list = l; ctx.prefs.set('people', l); ctx.refreshChips(); draw(); };
-    const owners = D.people.length ? D.people : [{name: 'You', email: MASK, role: 'owner', seen: ''}];
-    const seg = (cur, attr, label) => `<span class="l-seg" role="group" aria-label="${esc(label)}">${['view', 'send'].map(r => `<button type="button" ${attr}="${r}" aria-pressed="${cur === r}" title="${esc(ROLEHINT[r])}">${icon(ROLEIC[r])}${ROLE[r]}</button>`).join('')}</span>`;
-    function draw() {
-      w.innerHTML = `<div class="l-people"><button class="lk small l-back" data-back>${icon('chev')} Pages &amp; links</button>
-        <h2 class="l-ph">${icon('people')} People on ${esc(D.name)} <span class="badge grey">${owners.length + list.length}</span></h2>
-        <p class="small mut">Only you, the owner, add or remove people and change what they can do. In this prototype a change stays in this copy: nobody's real access changes.</p>
-        <div role="list">${owners.map(o => `<div class="l-prow" role="listitem"><span class="l-av" aria-hidden="true">${esc(o.name[0])}</span><div class="l-grow"><b>${esc(o.name)}</b> <span class="small mut">(you)</span><div class="small mut">${esc(o.email || MASK)} · Google sign-in · owner</div></div><span class="chip">${icon('key')} Owner</span></div>`).join('')}
-        ${list.map((x, i) => `<div class="l-prow" role="listitem"><span class="l-av" aria-hidden="true">${esc(x.name[0] || '?')}</span><div class="l-grow"><b>${esc(x.name)}</b><div class="small mut">${MASK} · added ${esc(x.added)} · has not opened it yet</div></div>
-          ${seg(x.role, `data-prole="${i}" data-r`, `What ${x.name} can do`)}<button class="ib" data-prm="${i}" title="Remove ${esc(x.name)}" aria-label="Remove ${esc(x.name)}">${icon('trash')}</button></div>`).join('')}</div>
-        <form class="l-add" data-add><input type="text" id="l-pname" placeholder="Their name" aria-label="Their name" required>
-          <input type="email" id="l-pmail" placeholder="Their Google email" aria-label="Their Google email" required>
-          ${seg(role, 'data-newrole', 'What they can do')}<button class="btn pri sm" type="submit">${icon('plus')} Add</button></form>
-        ${err ? `<p class="small l-err" role="alert">${esc(err)}</p>` : ''}
-        <p class="small mut l-hint">${icon('eye')} Can view: reads the page, its questions, Reference and History. ${icon('edit')} Can answer and send: also answers, writes notes and presses Send.</p></div>`;
-      w.querySelector('[data-back]').onclick = () => ctx.go('links');
-      w.querySelectorAll('[data-newrole]').forEach(b => { b.onclick = () => { role = b.dataset.newrole; w.querySelectorAll('[data-newrole]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); }; });
-      w.querySelectorAll('[data-prole]').forEach(b => { b.onclick = () => { const i = +b.dataset.prole, was = list[i].role, n = list.map((x, j) => j === i ? {...x, role: b.dataset.r} : x);
-        save(n); ctx.toast(`${list[i].name}: ${ROLE[b.dataset.r].toLowerCase()}`, {going: false, undo: () => save(list.map((x, j) => j === i ? {...x, role: was} : x))}); }; });
-      w.querySelectorAll('[data-prm]').forEach(b => { b.onclick = () => { const before = list, x = list[+b.dataset.prm];
-        save(list.filter((_, j) => j !== +b.dataset.prm)); ctx.toast(`${x.name} removed`, {going: false, undo: () => save(before)}); }; });
-      w.querySelector('[data-add]').onsubmit = e => {
-        e.preventDefault();
-        const name = w.querySelector('#l-pname').value.trim(), mail = w.querySelector('#l-pmail').value.trim();
-        err = !name ? 'Type their name.' : !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail) ? 'Type their full Google email address.'
-          : list.some(x => x.name.toLowerCase() === name.toLowerCase()) ? `${name} is already on the list.` : '';
-        if (err) return draw();
-        const before = list;  // the email itself is never kept: every email shows as member@example.com
-        save([...list, {name, role, added: new Date().toISOString().slice(0, 10)}]);
-        ctx.toast(`${name} added: ${ROLE[role].toLowerCase()}`, {going: false, undo: () => save(before)});
-      };
-    }
-    draw();
   }
 
   // notes on kept documents go with the one Send, under Notes; Go to it opens that document (r12 fix6, running 4)

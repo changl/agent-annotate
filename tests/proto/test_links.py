@@ -1,4 +1,4 @@
-"""Pages & links data: this project's pages only, archived snapshots, folders, and People, named as the page names them (P2)."""
+"""Pages & links data: this project's pages only, archived snapshots and folders, named as the page names them (P2)."""
 
 import json
 
@@ -37,7 +37,7 @@ def test_links(tmp_path, register):
     # a note on a Markdown file's line reloads with its selected words
     assert [(n["a"], n["target"]) for n in d["notes"]] == [("doc:planning/04-delivery-scope.md~3", {"quote": "car"})]
     assert d["archived"] == [{"id": "archive-2026-11-02", "v": "v1", "t": "Snap", "when": "2026-11-02", "size": ""}]
-    assert d["people"] == [{"name": "Pat", "email": "me@gmail.com", "role": "owner", "seen": "2026-11-03"}]
+    assert "people" not in d  # P8b: no People page (classic has no route to change who can open a page)
     assert d["links"][0]["url"] == "https://board/p/x" and [f["name"] for f in d["folders"]] == ["reviews/copy"]
     assert all(l["url"] for l in d["links"])  # no address-less rows named for one project
     assert d["pages"][0]["why"] and d["kept"] == [] and d["docs"]["files"] == []

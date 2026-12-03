@@ -78,7 +78,11 @@
   // `old`: on a picture, its spots also include the point notes saved under its key before this one (Proto.media.was)
   const notesAt = (k, old) => { const o = old && P.media.was(k); return allNotes().filter(n => n.a === k || (o && n.a === o && n.target && n.target.offset)); };
   const planOf = k => { const m = /^ref:([^~]+)~/.exec(k); return m && D.plans.find(p => p.id === m[1]); };
+  // a note on a Copy library line is classic's Library comment (library.js saveComment): anchor copy:<block>, category library,
+  // and target {copy_block, selected_quote}; the new view's own quote keys stay beside them, so it marks the same words
+  const tg = (a, t) => !/^copy:/.test(a) ? t : {...(t || {}), copy_block: a.slice(5), ...(t && t.quote ? {selected_quote: t.quote} : {})};
   function noteMeta(k) {
+    if (k.startsWith('copy:')) return {category: 'library'};
     if (k.startsWith('chk:') && D.checklist) return {category: 'plans', doc: 'plan:' + D.checklist.plan, version: D.checklist.version};
     const p = planOf(k);
     if (!p) return {};
@@ -400,7 +404,7 @@
   const head = x => `<div class="rf-acts rf-vh">${ico(x.kind)}<b class="rf-vt">${esc(x.t)}</b>${stPill(stOf(x))}<span class="small mut">${esc(x.m || x.from)} · read-only here</span><span class="spacer"></span><button class="ib" data-link="${esc(x.id)}" title="Copy a link to this item" aria-label="Copy a link to this item">${ico('link')}</button></div>`;
   // the app's text library, as the mock's pairs view: Needs you first, 20 a group; a choice is a draft until Send writes it to api/copy.
   // No Hold back: holding a line back is the agent's (held_note); he says why in a note on it
-  const RTE = [['bold', '<b>B</b>'], ['italic', '<i>I</i>'], ['strikeThrough', '<s>S</s>'], ['formatBlock:h3', 'Heading'], ['formatBlock:blockquote', 'Quote'], ['insertUnorderedList', '• List'], ['createLink', 'Link'], ['undo', '↶ Undo'], ['redo', '↷ Redo']];
+  const RTE = [['bold', '<b>B</b>'], ['italic', '<i>I</i>'], ['underline', '<u>U</u>'], ['strikeThrough', '<s>S</s>'], ['formatBlock:h3', 'Heading'], ['formatBlock:blockquote', 'Quote'], ['insertUnorderedList', '• List'], ['insertOrderedList', '1. List'], ['createLink', 'Link'], ['undo', '↶ Undo'], ['redo', '↷ Redo']];
   const CST = {ok: '✓ Approved', old: 'Earlier wording chosen', edit: 'Edited'};
   // a choice keeps what api/copy needs from the line it was made on (reference.py: block, latest revision, the earlier one) and its own
   // request id, so a Send that wrote it and then failed writes the same revision again, never a second one (copy_state request_id)
@@ -430,11 +434,16 @@
   }
   // the editor's formatting, kept on Save: only the tags its buttons make, links only to web or mail addresses
   const RICH = /^(B|STRONG|I|EM|S|STRIKE|DEL|U|H3|BLOCKQUOTE|UL|OL|LI|A|BR|P|DIV)$/;
+  // classic's link rule (library.js safeLink): web or mail only, no spaces, control characters or user:password; else the words stay unlinked
+  function safeLink(v) {
+    if (typeof v !== 'string' || /[\s\\]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return false;
+    try { const u = new URL(v); return u.protocol === 'mailto:' ? !!u.pathname : /^https?:$/.test(u.protocol) && !!u.hostname && !u.username && !u.password; } catch { return false; }
+  }
   function rich(h) {
     const t = document.createElement('template'); t.innerHTML = h;
     (function walk(n) { for (const e of [...n.children]) { walk(e);
       if (!RICH.test(e.tagName)) { e.replaceWith(...e.childNodes); continue; }
-      const href = e.tagName === 'A' && /^(https?:|mailto:)/i.test(e.getAttribute('href') || '') ? e.getAttribute('href') : null;
+      const href = e.tagName === 'A' && safeLink(e.getAttribute('href')) ? e.getAttribute('href') : null;
       [...e.attributes].forEach(a => e.removeAttribute(a.name));
       if (href) { e.setAttribute('href', href); e.setAttribute('target', '_blank'); e.setAttribute('rel', 'noopener'); } } })(t.content);
     return t.innerHTML.trim();
@@ -446,10 +455,10 @@
     const held = x.copy.filter(c => c[2] === 'Held back').length;
     const grp = r => { const rs = L.filter(([c]) => rank(c[2]) === r), fk = `cpall:${x.id}:${r}`, all = S.open.has(fk) || !!q, n = rs.length;
       if (!n) return '';
-      return `<tr><td colspan="3" class="small"><b>${['Needs you', 'Held back', 'Done'][r]}</b> <span class="mut">· ${pl(n, 'line', 'lines')}</span></td></tr>${(all ? rs : rs.slice(0, 20)).map(([[key, y, nd, old, alts], i]) => {
-        const ck = ckOf(i), s = S.cp.get(ck), ed = S.cpEd === ck, txt = s && s.st === 'old' ? esc(old) : s && s.st === 'edit' ? s.html : old && old !== y ? wdiff(old, y) : esc(y);
-        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(ck, key)}>${ed ? '' : pin(ck)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l]) => `<button class="btn sm" data-rte="${c}">${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) != null ? cpTyped(ck) : esc(y)}</div>
-          ${alts.length ? `<div class="small mut">Other wordings: ${alts.map(a => `<button class="lk small" data-cpalt="${esc(a)}" title="Put this wording in the editor">${esc(cutq(a))}</button>`).join(' · ')}</div>` : ''}<div class="rf-acts"><button class="btn sm pri" data-cpsave="${esc(ck)}">Save</button><button class="btn sm" data-cpcancel>Cancel</button></div>` : ''}${noteList(ck)}</td>
+      return `<tr><td colspan="3" class="small"><b>${['Needs you', 'Held back', 'Done'][r]}</b> <span class="mut">· ${pl(n, 'line', 'lines')}</span></td></tr>${(all ? rs : rs.slice(0, 20)).map(([[key, y, nd, old, alts, blk], i]) => {
+        const ck = ckOf(i), nk = 'copy:' + blk, s = S.cp.get(ck), ed = S.cpEd === ck, txt = s && s.st === 'old' ? esc(old) : s && s.st === 'edit' ? s.html : old && old !== y ? wdiff(old, y) : esc(y);
+        return `<tr><td class="rf-ck"><b>${esc(key)}</b><br><span class="tag">${esc(nd)}</span>${alts.length ? ` <span class="small mut">${pl(alts.length, 'other wording', 'other wordings')}, under Edit</span>` : ''}</td><td ${ed ? '' : at(nk, key)}>${ed ? '' : pin(nk)}${txt}${s ? `<span class="cst">${CST[s.st]}</span>` : ''}${ed ? `<div class="rf-acts rf-rtb">${RTE.map(([c, l]) => `<button class="btn sm" data-rte="${c}">${l}</button>`).join('')}</div><div class="rf-rte" contenteditable="true" aria-label="Edit the text of ${esc(key)}">${cpTyped(ck) != null ? cpTyped(ck) : esc(y)}</div>
+          ${alts.length ? `<div class="small mut">Other wordings: ${alts.map(a => `<button class="lk small" data-cpalt="${esc(a)}" title="Put this wording in the editor">${esc(cutq(a))}</button>`).join(' · ')}</div>` : ''}<div class="rf-acts"><button class="btn sm pri" data-cpsave="${esc(ck)}">Save</button><button class="btn sm" data-cpcancel>Cancel</button></div>` : ''}${noteList(nk)}</td>
           <td class="rf-cact">${s ? `<button class="lk small" data-cpundo="${esc(ck)}">Undo</button>` : ed ? '' : `<button class="lk small" data-cpst="${esc(ck)}|ok">Approve</button> · <button class="lk small" data-cped="${esc(ck)}">Edit</button>${old && old !== y ? ` · <button class="lk small" data-cpst="${esc(ck)}|old">Use earlier</button>` : ''}`}</td></tr>`; }).join('')}${n > 20 && !q ? `<tr><td colspan="3" class="small mut">${all ? `All ${n} shown` : `20 of ${n} shown`} · <button class="lk small" data-fold="${esc(fk)}" aria-expanded="${all}">${all ? 'Show the first 20' : `Show all ${n}`}</button></td></tr>` : ''}`; };
     return `${head(x)}<p class="small mut">Lines that need you come first. Click a piece of text to write a note on it, or select words; approve, edit, or go back to the earlier wording.</p>
       <div class="r8bar"><input type="search" id="rf-cq" placeholder="Find a piece of text or its key" aria-label="Find in the copy library" value="${esc(S.cq || '')}">${q ? `<span class="small mut">${pl(L.length, 'line matches', 'lines match')}</span>` : ''}</div>
@@ -636,7 +645,7 @@
       try {
         // while its Save is out the typed row has no Remove: the note is being stored, and Remove would hide it until it lands (r12 audit33 reference 1)
         SAVING = {a: k, tgt: target || null, text}; ctx.refreshTop();
-        const c = await ctx.api('api/comments', {anchor_id: k, anchor_label: src ? src.dataset.label : 'Reference', text, target, ...noteMeta(k)}).finally(() => { SAVING = false; });
+        const c = await ctx.api('api/comments', {anchor_id: k, anchor_label: src ? src.dataset.label : 'Reference', text, target: tg(k, target), ...noteMeta(k)}).finally(() => { SAVING = false; });
         mine.push({id: c.id, a: k, l: src ? src.dataset.label : '', text: c.text, who: c.author_name || 'You', at: c.created_at || new Date().toISOString(), v: c.version, target: c.target || target});
         // another spot opened while it was out keeps its own composer and draft (r12 fix45 pass 3)
         const now = rnote(); if (!now || NK().same(now, k, target)) setR(null);
@@ -665,7 +674,7 @@
     // its Save is out: that Save stores it (and puts it back if it fails); words typed since that Save stay a draft at its spot
     else if (d && SAVING && NK().same(d, SAVING.a, SAVING.tgt)) { if (d.text.trim() !== SAVING.text) NK().backs.put(ctx, BK, d); setR(null); }
     else if (d) { const text = d.text.trim();
-      if (!NK().keep(ctx, {anchor_id: d.a, anchor_label: d.l, text, target: d.tgt || undefined, ...(d.m || {})},
+      if (!NK().keep(ctx, {anchor_id: d.a, anchor_label: d.l, text, target: tg(d.a, d.tgt || undefined), ...(d.m || {})},
         () => { putBack(d); redo(); },
         r => { mine.push({id: r.id, a: d.a, l: d.l, text: r.text || text, who: r.author_name || 'You', at: r.created_at || new Date().toISOString(), v: r.version, target: r.target || d.tgt || undefined});
           redo(); ctx.refreshChips(); ctx.toast('Note saved', {going: [r.id, 'rn:' + r.id], undo: () => undoNote(r.id)}); })) {
@@ -675,7 +684,7 @@
   }
   function moveNote(id, a, l, target) {
     const n = allNotes().find(x => x.id === id); S.move = ''; if (!n) return draw();
-    return NK().move(ctx, id, {anchor_id: n.a, anchor_label: n.l, target: n.target || null}, {anchor_id: a, anchor_label: l, target: target || null}, ctx.api,
+    return NK().move(ctx, id, {anchor_id: n.a, anchor_label: n.l, target: n.target || null}, {anchor_id: a, anchor_label: l, target: tg(a, target || null)}, ctx.api,
       p => { if (p) Object.assign(n, {a: p.anchor_id, l: p.anchor_label, target: p.target}); S.hl = p ? id : ''; draw(); });
   }
   // Remove, as Send's Remove: the record stays in the store until Undo is gone, so Undo puts back the very note
@@ -759,7 +768,7 @@
   // notes from an earlier visit are listed too, while reference.json says they are unsent (r12 fix7)
   // Go to it: opens the item (a checklist row's note opens the checklist) and, for a note, highlights it; the same hash fires no hashchange, so redraw then
   // a checklist note before reference.json is in: '' (the list), and render opens the checklist once it is read (r12 audit17 frame 4)
-  const itemOf = a => a.startsWith('chk:') ? (D && D.checklist ? D.checklist.plan : '') : a.replace(/^ref:/, '').split('~')[0];
+  const itemOf = a => a.startsWith('copy:') ? 'copy-library' : a.startsWith('chk:') ? (D && D.checklist ? D.checklist.plan : '') : a.replace(/^ref:/, '').split('~')[0];
   // a note in a folded copy group or on an older plan revision: open that group or revision first (r12 fix9)
   function reach(a) {
     // a row (~r<n>) or a cell picture's point (~r<n>~p<j>) keeps its revision as a paragraph does (r12 audit22 reference 2)
@@ -800,7 +809,7 @@
       const tr = rnote(), one = d => D ? NK().hit(allNotes(), d) : NK().hit(NK().qlisted(), d, undefined, true);  // a draft whose Save the store has is that saved note's row; before reference.json is in, only where Questions lists it (r12 audit43 questions 3)
       if (tr && !one(tr)) it.push({key: 'rnn:' + tr.a, tgt: tr.tgt || undefined, group: 'Notes', say: tr.text.trim(), html: `On “${c.esc(cutq((tr.tgt && tr.tgt.quote) || tr.l || 'Reference'))}”:${c.esc(tr.text.trim().length > 140 ? tr.text.trim().slice(0, 139) + '…' : tr.text.trim())}`,
         put: () => putBack(tr), go: () => { goRef(tr.item || itemOf(tr.a), '', tr.a)(); S.note = tr.a; S.tgt = tr.tgt || null; redo(); },
-        save: async () => { const r = await c.api('api/comments', {anchor_id: tr.a, anchor_label: tr.l, text: tr.text.trim(), target: tr.tgt || undefined, ...(tr.m || {})}, undefined, true);
+        save: async () => { const r = await c.api('api/comments', {anchor_id: tr.a, anchor_label: tr.l, text: tr.text.trim(), target: tg(tr.a, tr.tgt || undefined), ...(tr.m || {})}, undefined, true);
           mine.push({id: r.id, a: tr.a, l: tr.l, text: r.text || tr.text.trim(), who: r.author_name || 'You', at: r.created_at || new Date().toISOString(), v: r.version, target: r.target || tr.tgt || undefined});
           // the same spot is the full target too: a second point on the same picture is another note, whose draft stays (r12 audit36 reference)
           const now0 = rnote(), now = now0 && JSON.stringify(now0.tgt || null) === JSON.stringify(tr.tgt || null) ? now0 : null;
@@ -813,7 +822,7 @@
       for (const b of NK().backs.all(c, BK).filter(b => !one(b))) it.push({key: 'rnb:' + b.a + ' ' + JSON.stringify(b.tgt || null), spot: b.a, tgt: b.tgt || undefined, group: 'Notes', say: b.text.trim(),
         html: `On “${c.esc(cutq((b.tgt && b.tgt.quote) || b.l || 'Reference'))}”:${c.esc(b.text.trim().length > 140 ? b.text.trim().slice(0, 139) + '…' : b.text.trim())}`,
         put: () => putBack(b), go: () => { goRef(b.item || itemOf(b.a), '', b.a)(); S.note = b.a; S.tgt = b.tgt || null; redo(); },
-        save: async () => { const r = await c.api('api/comments', {anchor_id: b.a, anchor_label: b.l, text: b.text.trim(), target: b.tgt || undefined, ...(b.m || {})}, undefined, true);
+        save: async () => { const r = await c.api('api/comments', {anchor_id: b.a, anchor_label: b.l, text: b.text.trim(), target: tg(b.a, b.tgt || undefined), ...(b.m || {})}, undefined, true);
           mine.push({id: r.id, a: b.a, l: b.l, text: r.text || b.text.trim(), who: r.author_name || 'You', at: r.created_at || new Date().toISOString(), v: r.version, target: r.target || b.tgt || undefined});
           NK().backs.drop(c, BK, b.a, b.tgt, b.text.trim()); if (NK().same({a: S.note, tgt: S.tgt}, b.a, b.tgt)) { S.note = ''; S.tgt = null; } redo(); return r; },
         remove: () => { NK().backs.drop(c, BK, b.a, b.tgt); redo(); return () => { NK().backs.put(c, BK, b); redo(); }; }});

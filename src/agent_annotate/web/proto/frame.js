@@ -742,7 +742,7 @@
     }, 30);
   }
 
-  /* ---------- the phone's menu, People and keyboard shortcuts ---------- */
+  /* ---------- the phone's menu and keyboard shortcuts ---------- */
   function navMenu() {
     const tabs = S.home ? '' : `<nav aria-label="Tabs">${TABS.map(t => { const c = chipOf(t.key); return `<button class="pm-tab ${t.tone}${c && c.empty ? ' empty' : ''}" role="tab" data-tab="${t.key}" aria-selected="${S.tab === t.key}">${I(t.icon)}<span class="pl">${esc(t.label)}</span><span data-chip="${t.key}">${chipHtml(c)}</span></button>`; }).join('')}</nav>
       ${S.other ? '' : `<div class="pm-acts">${sendBtn('') + lastSendChip('')}</div>`}`;
