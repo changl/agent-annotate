@@ -1,15 +1,18 @@
-"""Reference tab data: the page's plans by topic, the go-live checklist, the pages its project.json tabs name, and the
-project's own files and findings. Reads the page dir, its own board (bd --readonly, project.board) and the pages and
-folders its own records name, all read only. Writes nothing.
+"""Reference tab data: the page's plans by topic, the go-live checklist, the pages its project.json tabs name, its Windmill
+workflows and the project's own files and findings. (Its documents are listed in Pages & links only; documents() serves it.)
+Reads the page dir, its own board (bd --readonly, project.board), the Windmill folders its projects.toml table lists
+(wmill, read only) and the pages and folders its own records name, all read only. Writes nothing.
 """
 from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -94,6 +97,213 @@ def sized(url: str, f: Path) -> str:
     except OSError:
         size = None
     return f"{url}#wh={size[0]}x{size[1]}" if size and size[0] > 0 and size[1] > 0 else url
+
+
+# ---------------------------------------------------------------- Windmill workflows: the page's own folders (projects.toml windmill)
+
+FLOWS_TTL = 600  # seconds: one read is a wmill call per flow and per run, so flows are read at most every 10 minutes
+FLOWS_MAX = 16
+_flows: dict = {}  # folders -> (when read, records)
+_flows_lock = threading.Lock()
+
+
+def _wm(*a):
+    """One read-only wmill call's JSON with its stored login (no token is read or passed here); None when it fails."""
+    from .running import run_json
+    try:
+        return run_json(["wmill", *a, "--json"], timeout=60)
+    except Exception:
+        return None
+
+
+def _mods(ms) -> list:
+    """A flow's steps as Windmill keeps them: id, name, kind, branch and loop shape; never code, arguments or results."""
+    out = []
+    for m in ms or []:
+        v = m.get("value") or {}
+        x = {"id": m.get("id"), "summary": m.get("summary") or "", "type": v.get("type"), "suspend": bool(m.get("suspend")),
+             "stop_if": bool(m.get("stop_after_if"))}
+        if v.get("modules") is not None:
+            x["modules"] = _mods(v["modules"])
+        if v.get("branches") is not None:
+            x["branches"] = [{"summary": b.get("summary") or "", "modules": _mods(b.get("modules"))} for b in v["branches"]]
+            x["default"] = _mods(v.get("default"))
+        out.append(x)
+    return out
+
+
+def wm_flows(folders: list) -> dict:
+    """{path: record} for each flow in these Windmill folders, read only: its steps, its enabled schedule, its newest
+    finished run (each step's state) and how many runs wait before it."""
+    if not folders:
+        return {}
+    paths = [f["path"] for f in _wm("flow", "list") or [] if isinstance(f, dict) and not f.get("archived")
+             and any(str(f.get("path") or "").startswith(p) for p in folders)][:FLOWS_MAX]
+    when = {s.get("script_path"): (s.get("schedule"), s.get("timezone") or "") for s in _wm("schedule", "list") or []
+            if isinstance(s, dict) and s.get("enabled") and s.get("is_flow")}
+
+    def one(p):
+        f, last, queued = _wm("flow", "get", p) or {}, None, 0
+        for jb in _wm("job", "list", "--script-path", p, "--limit", "6") or []:
+            j = _wm("job", "get", jb.get("id"))
+            if j and j.get("completed_at"):
+                last = j
+                break
+            queued += 1
+        v, fs = f.get("value") or {}, (last or {}).get("flow_status") or {}
+        return {"summary": f.get("summary"), "description": f.get("description"), "edited_at": f.get("edited_at"),
+                "cron": (when.get(p) or ("", ""))[0], "tz": (when.get(p) or ("", ""))[1], "queued": queued,
+                "modules": _mods(v.get("modules")), "failure": _mods([v["failure_module"]] if v.get("failure_module") else []),
+                "last": {"started_at": last.get("started_at"), "success": last.get("success"), "duration_ms": last.get("duration_ms"),
+                         "steps": [{k: s.get(k) for k in ("id", "type", "branch_chosen", "skipped") if s.get(k) is not None}
+                                   for s in fs.get("modules") or []]} if last else None}
+    with ThreadPoolExecutor(4) as ex:
+        return dict(zip(paths, ex.map(one, paths)))
+
+
+def _flows_read(folders: tuple) -> dict:
+    """wm_flows, kept FLOWS_TTL and read behind the answer: an older read answers while a fresh one is made. The first waits
+    up to 10 s; a slower Windmill shows its flows on the next build (Reference rebuilds behind once a minute)."""
+    hit = _flows.get(folders)
+    if (hit is None or time.time() - hit[0] > FLOWS_TTL) and _flows_lock.acquire(blocking=False):
+        def again():
+            try:
+                _flows[folders] = (time.time(), wm_flows(list(folders)))
+            finally:
+                _flows_lock.release()
+        t = threading.Thread(target=again, daemon=True)
+        t.start()
+        if hit is None:
+            t.join(10)
+    return (_flows.get(folders) or (0, {}))[1]
+
+
+def every(cron: str | None, tz: str = "") -> str:
+    """A Windmill schedule (six fields, seconds first) in words, for the usual shapes; no schedule runs on request."""
+    f = (cron or "").split()
+    if len(f) != 6:
+        return f"on schedule {cron}" if cron else "on request"
+    _, mi, h, dom, mon, dow = f
+    n = lambda x: (re.fullmatch(r"(?:\*|\d+)/(\d+)", x) or [None, None])[1]
+    if dom != "*" or mon != "*":
+        return f"on schedule {cron}"
+    if h == "*" and (mi == "*" or n(mi)):
+        return f"every {n(mi)} minutes" if n(mi) else "every minute"
+    if mi.isdigit() and (h == "*" or n(h)):
+        return f"every {n(h)} hours" if n(h) else "every hour"
+    if mi.isdigit() and h.isdigit():
+        return f"every {'day' if dow == '*' else dow.capitalize()} at {int(h):02}:{int(mi):02}" + (f" {tz}" if tz else "")
+    return f"on schedule {cron}"
+
+
+def _steps(modules: list, last: dict) -> list:
+    out = []
+    for m in modules or []:
+        s = last.get(m["id"]) or {}
+        step = {"id": m["id"], "n": plain(m.get("summary") or m["id"], 80), "t": m.get("type") or "", "wait": bool(m.get("suspend")),
+                "stop": bool(m.get("stop_if")), "st": "" if not s else "skipped" if s.get("skipped") else {"Success": "ok", "Failure": "fail"}.get(s.get("type"), "")}
+        if m.get("modules") is not None:
+            step["sub"] = _steps(m["modules"], {})
+        if m.get("branches") is not None:
+            chosen = s.get("branch_chosen") or {}
+            step["br"] = [[plain(b.get("summary") or "", 60) or "If", _steps(b.get("modules"), {}),
+                           bool(s) and chosen.get("type") == "branch" and chosen.get("branch") == i] for i, b in enumerate(m["branches"])]
+            step["br"].append(["Otherwise", _steps(m.get("default"), {}), bool(s) and chosen.get("type") == "default"])
+        out.append(step)
+    return out
+
+
+def flows(page_dir: Path) -> list:
+    """The page's own Windmill workflows: the folders its projects.toml table lists (windmill); [] when it lists none."""
+    w = project.config(page_dir).get("windmill")
+    folders = tuple(p for p in w if isinstance(p, str) and p) if isinstance(w, list) else ()
+    out = []
+    for path, f in (_flows_read(folders) if folders else {}).items():
+        last = f.get("last") or {}
+        done = {s["id"]: s for s in last.get("steps") or [] if s.get("id")}
+        out.append({"id": "flow:" + path.split("/", 1)[-1].replace("/", "-"), "t": plain(f.get("summary") or path.rsplit("/", 1)[-1].replace("_", " "), 90),
+                    "when": every(f.get("cron"), f.get("tz") or ""), "what": plain(f.get("description") or "", 400),
+                    "edited": (f.get("edited_at") or "")[:10], "steps": _steps(f.get("modules"), done), "fail": _steps(f.get("failure"), {}),
+                    "queued": f.get("queued") or 0, "last": {"at": (last.get("started_at") or "")[:16].replace("T", " "), "ok": last.get("success"),
+                                                            "s": round((last.get("duration_ms") or 0) / 1000)} if last else None})
+    return out
+
+
+# ---------------------------------------------------------------- the project's documents (project.json documents)
+
+DOC_EXT = {".md": "md", ".pdf": "pdf", ".docx": "word", ".doc": "word", ".csv": "sheet", ".xlsx": "sheet", ".mov": "video", ".mp4": "video"}
+DOC_SKIP = {"orchestration", "evidence", "node_modules", ".git", "archive", "tools", "usage-reports"}
+MD_INLINE = 120_000  # a longer Markdown file is listed but opens nowhere
+DOC_PIC = "proto/doc/"  # where the page serves a document's picture (proto_data.serve)
+_PIC_LINE = re.compile(r"^(\s*!\[[^\]\n]*\]\(\s*)([^)\s]+)(\s*\)\s*)$", re.M)  # a picture on its own line, as pagegen._IMAGE
+_TABLE_LINE = re.compile(r"^\s*\|.*$", re.M)
+_PIC_CELL = re.compile(r"(!\[[^\]\n]*\]\(\s*)([^)\s]+)(\s*\))")  # each picture in a table cell, as pagegen._CELL_IMAGE
+
+
+def doc_picture(page_dir: Path, rel: str) -> Path | None:
+    """The picture file at rel under one of the folders the page's project.json documents lists, or None: an image of at
+    most 10 MB, as today's release takes, inside the folder, never a hidden one."""
+    from ..images import IMAGE_SUFFIXES, MAX_IMAGE_BYTES
+    root, folders, _ = project.documents(page_dir)
+    parts = Path(rel).parts
+    if root is None or not parts or parts[0] not in folders or any(p.startswith(".") or p == ".." for p in parts):
+        return None
+    p = root / rel
+    try:
+        ok = p.resolve().is_relative_to(root.resolve()) and p.suffix.lower() in IMAGE_SUFFIXES and p.is_file() and p.stat().st_size <= MAX_IMAGE_BYTES
+    except OSError:
+        return None
+    return p if ok else None
+
+
+def doc_pictures(text: str, md: Path, page_dir: Path, root: Path) -> str:
+    """Each picture line's file found as today's release finds it (pagegen.ImageStore: relative to the Markdown file's folder,
+    or an absolute path), linked to where the page serves it; a URL or a file not found keeps its description only."""
+    import urllib.parse
+
+    def one(m: re.Match) -> str:
+        ref, url = m[2], ""
+        if not re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", ref):
+            p = Path(urllib.parse.unquote(ref)).expanduser()
+            try:
+                rel = Path(os.path.normpath(p if p.is_absolute() else md.parent / p)).relative_to(root).as_posix()
+            except ValueError:
+                rel = ""
+            f = doc_picture(page_dir, rel) if rel else None
+            if f:
+                url = sized(DOC_PIC + urllib.parse.quote(rel), f)
+        return m[1] + url + m[3]
+    return _TABLE_LINE.sub(lambda t: _PIC_CELL.sub(one, t[0]), _PIC_LINE.sub(one, text))
+
+
+def documents(page_dir: Path) -> dict:
+    """The project's own document files: the files at the top of the folder its project.json documents names and in the
+    subfolders it lists, two folders deep. Markdown carries its text so it opens in place. None named: none listed."""
+    root, folders, _ = project.documents(page_dir)
+    files = []
+    if root is None or not root.is_dir():
+        return {"files": files, "groups": {}}
+    for d, ds, fs in os.walk(root):
+        rel = Path(d).relative_to(root)
+        top = rel.parts[0] if rel.parts else ""
+        if rel.parts and top not in folders:  # app checkouts, keys, member data, agent notes: only the listed folders
+            ds[:] = []
+            continue
+        ds[:] = sorted(x for x in ds if x not in DOC_SKIP and not x.startswith(("run_", ".")))
+        if len(rel.parts) >= 3:
+            ds[:] = []
+        for name in sorted(fs):
+            p, kind = Path(d) / name, DOC_EXT.get(Path(name).suffix.lower())
+            if not kind or name in ("AGENTS.md", "CLAUDE.md") or ".bak" in name:
+                continue
+            st = p.stat()
+            row = {"n": name, "g": top, "sub": "/".join(rel.parts[1:]), "k": kind,
+                   "kb": max(1, round(st.st_size / 1024)), "d": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")}
+            if kind == "md" and st.st_size <= MD_INLINE:
+                row["md"] = doc_pictures(p.read_text(errors="ignore"), p, page_dir, root)
+            files.append(row)
+    groups = {g: g.replace("-", " ").capitalize() if g else "Project folder" for g in {f["g"] for f in files}}
+    return {"files": files, "groups": groups}
 
 
 # the mock's names for the audits it lists (round9/final/build/build.py); any other audit keeps its folder name
@@ -730,8 +940,7 @@ def _build(page_dir: Path) -> dict:
         meta = json.loads((page_dir / "current.meta.json").read_text())
     except (OSError, ValueError):
         meta = {}
-    # flows: Windmill workflows have no per-project source yet, so the section stays empty (P3: no source, nothing shown)
-    return {"plans": out, "topics": topics, "checklist": cl, "flows": [],
+    return {"plans": out, "topics": topics, "checklist": cl, "flows": flows(page_dir),
             "extras": sources(page_dir) + copied(page_dir, meta) + findings(meta, page_dir),
             "beads": {i: beads[i] for i in sorted(ids) if i in beads}, "notes": notes(page_dir)}
 

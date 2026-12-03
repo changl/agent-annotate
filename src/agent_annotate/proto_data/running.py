@@ -9,6 +9,7 @@ Sources, each read at most once a minute (the whole result is cached; a stale co
 Each worker, past worker and session belongs to the registered page whose workspace holds its folder (project.owner); a scheduled
 job to the page whose projects.toml table lists its Windmill folder (project.job_owner).
 - machine load: the launchd recorder's file (~/.local/share/machine-load/load.tsv) on this Mac, and on the others through `ssh`, read only.
+The Macs are this one and the other Macs' Orca runtimes it has saved (`orca environment list`, macs()); none is named here.
 Workers, jobs and machine load are every page's: one read a half minute serves every page server on this Mac (mac_wide, P7).
 The only writes are the snapshot file proto-running.json in the page dir and those shared reads in the state dir.
 """
@@ -37,17 +38,33 @@ LOAD_TSV = HOME / ".local/share/machine-load/load.tsv"
 TTL = 60  # seconds a read stays fresh: the page never asks a source more than once a minute
 SNAP = "proto-running.json"
 SNAPV = 4  # a saved snapshot of an older shape (projects keyed by word tags, not registered pages) is not served
-MACS = [("M1 Max", None), ("M5 Max", "M5Max"), ("M1 Max 16", "M1Max16")]
 
 _lock = threading.Lock()
 _cold = threading.Lock()
 _mem: dict = {}  # page dir -> (built epoch, result)
 _busy: set = set()
+_macs: list = []  # [when read, [(name, Orca environment)]]
 
 
 # ---------------------------------------------------------------- helpers
 
-_ORCA_READS = (["orchestration", "worker-list"], ["terminal", "list"])
+_ORCA_READS = (["orchestration", "worker-list"], ["terminal", "list"], ["environment", "list"])
+
+
+def spaced(n: str) -> str:
+    """A Mac's own name as it is said: "M1Max16" -> "M1 Max 16"."""
+    return re.sub(r"(?<=[a-z\d])(?=[A-Z])|(?<=[a-z])(?=\d)", " ", n)
+
+
+def macs() -> list:
+    """[(name, Orca environment)]: this Mac (its local host name, environment None), then each other Mac's Orca runtime this
+    Mac has saved (`orca environment list`), read at most once a minute. Their ssh shortcuts are those names in lower case."""
+    if not _macs or time.time() - _macs[0] > TTL:
+        here = safe(lambda: subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=5).stdout.strip(), "")
+        envs = safe(lambda: run_json(["orca", "environment", "list", "--json"], timeout=25)["result"]["environments"], [])
+        _macs[:] = [time.time(), [(spaced(here) or "This Mac", None)] + [(spaced(e["name"]), e["name"]) for e in envs
+                                                                         if isinstance(e, dict) and e.get("name")]]
+    return _macs[1]
 
 
 def run_json(argv, timeout=30, shared=True):
@@ -197,11 +214,11 @@ def group_work(out, code, where=None):
 
 
 def workers(rx=None):
-    """{machine: {ok, why?, workers: [...]}}. The M1 Max record coordinates every Mac's work, so run and report come from it.
+    """{machine: {ok, why?, workers: [...]}}. This Mac's record coordinates every Mac's work, so run and report come from it.
     A worker's project is the registered page whose workspace holds its worktree (project.owner)."""
     db = _orca_db()
     res, remote_ids = {}, set()
-    for name, env in MACS[1:]:
+    for name, env in macs()[1:]:
         try:
             rows = run_json(["orca", "orchestration", "worker-list", "--terminal-state", "active", "--full", "--limit", "100",
                              "--environment", env, "--json"], timeout=25)["result"]["workers"]
@@ -250,7 +267,7 @@ def workers(rx=None):
                    "effort": la.get("effort") or "", "work": work, "proj": project.owner(worktree(wt or so.get("resolvedWorktreeId"))),
                    "heard": heard, "mins": mins_since(at) if st == "dispatched" else (mins_since(at) or 0) - (mins_since(done) or 0),
                    "report": rep, "bead": _bead(db, tid, rx)})
-    res["M1 Max"] = {"ok": True, "workers": m1}
+    res[macs()[0][0]] = {"ok": True, "workers": m1}
     db.close()
     return res
 
@@ -289,8 +306,8 @@ def machine_load():
             f.seek(max(0, f.tell() - _TAIL))
             tsv = f.read().decode(errors="ignore")
     here = subprocess.run(_SYSCTL.split(), capture_output=True, text=True, timeout=5).stdout
-    out = {"M1 Max": load_entry(here, tsv)}
-    for name, env in MACS[1:]:
+    out = {macs()[0][0]: load_entry(here, tsv)}
+    for name, env in macs()[1:]:
         out[name] = safe(lambda: _remote_load(env), {"recorded": False})
     return out
 
@@ -573,7 +590,7 @@ def _compute(page_dir: Path) -> dict:
               ("an", lambda: analytics(page_dir, code)))}
         out = {k: v.result() for k, v in f.items()}
     safe(lambda: group_work(out, code, where), {})
-    out.update(v=SNAPV, proj=code, pname=name, built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    out.update(v=SNAPV, proj=code, pname=name, macs=[m for m, _ in safe(macs, [])], built=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     return out
 
 
