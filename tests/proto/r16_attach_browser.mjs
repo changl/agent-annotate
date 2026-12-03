@@ -59,9 +59,13 @@ async function page(width, theme) {
   };
   // the real picker: the files go into the card's <input type=file>, as a phone or desk picker would put them
   const pick = async (sel, files) => {
-    const {root} = await send('DOM.getDocument', {depth: -1});
-    const {nodeId} = await send('DOM.querySelector', {nodeId: root.nodeId, selector: sel});
-    await send('DOM.setFileInputFiles', {nodeId, files: files.map(f => `${FILES}/${f}`)});
+    for (let i = 0; ; i++) {  // a redraw between the lookup and the pick replaces the node: look it up again
+      try {
+        const {root} = await send('DOM.getDocument', {depth: -1});
+        const {nodeId} = await send('DOM.querySelector', {nodeId: root.nodeId, selector: sel});
+        return await send('DOM.setFileInputFiles', {nodeId, files: files.map(f => `${FILES}/${f}`)});
+      } catch (e) { if (i >= 4 || !/Could not find node|No node/.test(e.message)) throw e; await wait(500); }
+    }
   };
   const reload = async () => { await send('Page.reload', {ignoreCache: true}); await wait(500); await until(`D.readyState === 'complete' && D.querySelector('.ny .nc')`); };
   return {send, ev, until, nav, reload, shoot, pick, close: () => cdp('Target.closeTarget', {targetId})};
@@ -137,7 +141,7 @@ try {
     const p = await page(1440, 'light');
     const BOX = '[data-attbox="say:c39223"]';
     await p.nav(BASE, `D.querySelector('${BOX} input[data-attin]')`);
-    out.shell = await p.ev(`return D.querySelector('script[src*="proto/frame.js"]') ? 'next' : 'classic';`);
+    out.shell = await p.ev(`return D.getElementById('p-toast') ? 'next' : 'classic';`);
     await p.pick(`${BOX} input[data-attin]`, [THREE[0]]);
     await p.until(`D.querySelectorAll('[data-att="say:c39223"] .fc:not(.up)').length === 1`);
     out.chips = await p.ev(`return [...D.querySelectorAll('[data-att="say:c39223"] .fc .nm')].map(n => n.textContent);`);
@@ -145,7 +149,7 @@ try {
     // step 2, the page flipped to ui: next: another browser, the same card, the file from the server
     const p = await page(1440, 'light');
     await p.nav(BASE + '#questions');
-    out.shell = await p.ev(`return D.querySelector('script[src*="proto/frame.js"]') ? 'next' : 'classic';`);
+    out.shell = await p.ev(`return D.getElementById('p-toast') ? 'next' : 'classic';`);
     await p.until(`D.querySelectorAll('${CARD} .att .fc').length === 1`, 10000);
     out.chips = (await chips(p, CARD)).map(c => c.name);
     await p.ev(`D.querySelector('${CARD} .att .fc [data-attx]').click(); return 1;`);
