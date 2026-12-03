@@ -137,7 +137,7 @@ def test_finding_status_follows_the_live_findings_view():
 
 def test_preview_store_is_staged_working(tmp_path):
     """Audit4 finding 1: the store runs (Shop Damascus opens, Quick add fills the demo cart) with this Mac's pictures."""
-    Image = pytest.importorskip("PIL.Image")  # Pillow is not a dependency of the package or its CI
+    from PIL import Image  # a dev dependency, so CI runs this too (agent-annotate-46ea)
     proj, page = tmp_path / "rebex", tmp_path / "proto-rebex"
     site = proj / "prototype" / "site"
     (site / "js").mkdir(parents=True)

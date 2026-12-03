@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..categories import is_archive_plan, list_plans
 from ..plan_topics import file_plans
-from . import bead_links, project
+from . import bead_links, project, scrub
 from .questions import _mine, note_thread, was_sent
 
 
@@ -419,7 +419,8 @@ def stage_store(copy_dir: Path) -> int:
     def read(rel: str) -> str:
         t = (site / rel).read_text(errors="ignore") if (site / rel).is_file() else ""
         t = re.sub(r"<link[^>]+fonts\.googleapis\.com[^>]*>", "", t)
-        return re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/"))
+        # masked here: these pages are served as files, and only a copy's JSON replies are masked on the way out
+        return scrub(re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/")))
 
     logo = site / "img" / "logo-mono.png"
     css = read("css/site.css").replace("../img/logo-mono.png", "data:image/png;base64," + base64.b64encode(logo.read_bytes()).decode() if logo.is_file() else "")

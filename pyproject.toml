@@ -22,7 +22,7 @@ classifiers = [
 dependencies = ["platformdirs>=4.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.9"]
+dev = ["pytest>=8", "ruff>=0.9", "pillow>=10"]
 mcp = ["mcp>=1.0"]
 browser = ["playwright>=1.50"]
 
