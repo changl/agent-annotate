@@ -352,7 +352,7 @@ def test_board_page_pin_routes_cards_and_followups_without_changing_board_repo(c
         calls.append((argv, kw))
         if argv[0] == "annotate":
             return json.dumps([{"number": 123, "verdict": "select"}])
-        assert argv[:4] == ("bd", "--readonly", "-C", str(repo))
+        assert argv[:2] == ("bd", "--readonly") and "-C" not in argv and kw == {"cwd": str(repo)}
         if "config" in argv:
             return "FLD"
         if "export" in argv:
@@ -451,6 +451,40 @@ def test_page_sharing_a_board_lists_only_its_own_followups(tmp_path, monkeypatch
     assert cli.run_command(parser.parse_args(["board", "p/s", "--settle", "sort-other:aa-0", "wait"])) == 1
     assert cli.run_command(parser.parse_args(["board", "p/selected", "--json"])) == 0
     assert [item["key"] for item in json.loads(capsys.readouterr().out)] == ["sort-other:aa-0"]
+
+
+FAKE_BD = """#!/bin/sh
+# bd as seen from an Orca worktree with no .beads of its own: run inside it, bd finds the board;
+# with -C, bd falls through to ~/.beads, where no prefix is set.
+case " $* " in *" -C "*) echo "issue_prefix (not set)"; exit 0;; esac
+case "$(pwd -P)" in "$FAKE_BD_WORKTREE") ;; *) echo "no beads" >&2; exit 1;; esac
+case " $* " in
+  *" where "*) printf '{"path": "%s"}\\n' "$FAKE_BD_BOARD";;
+  *" config get issue_prefix "*) echo agent-annotate;;
+  *) exit 1;;
+esac
+"""
+
+
+def test_a_page_owned_from_a_worktree_without_beads_is_found(checks, tmp_path, monkeypatch):
+    # agent-annotate-98lb: every reviews/* page owned from an Orca worktree failed "invalid board prefix",
+    # so the board's home fell to the one page owned from a checkout with .beads (ponytail/installation).
+    state, worktree, bin_dir = tmp_path / "state", tmp_path / "worktree", tmp_path / "bin"
+    for d in (state, worktree, bin_dir, tmp_path / "page"):
+        d.mkdir()
+    (bin_dir / "bd").write_text(FAKE_BD)
+    (bin_dir / "bd").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_BD_WORKTREE", str(worktree.resolve()))
+    monkeypatch.setenv("FAKE_BD_BOARD", str(tmp_path / "board/.beads"))
+    monkeypatch.setenv("ANNOTATE_STATE_DIR", str(state))
+    record = {"slug_dir": str(tmp_path / "page"), "owner_session": "owner", "started_at": 1,
+              "owner_target": {"worktree": "id::" + str(worktree)}}
+    (state / "reviews.json").write_text(json.dumps({"project": "reviews", "slugs": {"conformity": record}}))
+    found, unchecked = checks.discover_boards()
+    assert unchecked == []
+    assert [(b["slug"], b["prefix"], b["repo"]) for b in found] == [("conformity", "agent-annotate", str(worktree))]
+    assert checks.bd(found[0], "config", "get", "issue_prefix").strip() == "agent-annotate"
 
 
 def test_board_presence_reads_only_local_metadata_and_pins(tmp_path, monkeypatch):
