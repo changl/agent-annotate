@@ -42,7 +42,6 @@ def test_the_project_list_is_every_registered_page_with_its_waiting_count(tmp_pa
     register(plan, "leadory")
     register(tmp_path / "gone", "leadory")  # no page there any more: no row
     this = _page(tmp_path / "copy", waiting=3, versions=2)
-    frame._cache.clear()
 
     data = frame.build(this)
 
@@ -74,7 +73,6 @@ def test_a_copy_stands_in_for_its_registered_page_with_its_owner(tmp_path, regis
     reb = _proto(tmp_path / "reviews" / "proto-rebex", name="Rebex", proto_copy_of="rebex", proto_source=str(rebex))
     (reb / "project.json").write_text(json.dumps({"title": "Rebex"}))
     _proto(tmp_path / "reviews" / "misnamed", name="X", proto_copy_of="leadory")  # serve_other could never find it
-    frame._cache.clear()
 
     data = frame.build(this)
 

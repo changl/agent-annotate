@@ -38,15 +38,20 @@ def _shop(tmp_path, register):
     return page, me
 
 
-def test_a_page_of_any_project_builds_every_tab(tmp_path, monkeypatch, register):
-    page, me = _shop(tmp_path, register)
+def _still(monkeypatch):
+    """No live Orca record, Windmill, Mac, transcript, board or repository is read here."""
     for name, value in (("workers", lambda rx=None: {}), ("jobs", lambda: []), ("machine_load", lambda: {}),
                         ("hours", lambda code, now=None: [0] * 24), ("orca_history", lambda: ({}, "")), ("sessions", lambda: {})):
-        monkeypatch.setattr(R, name, value)  # no live Orca record, Windmill, Mac or transcript is read here
+        monkeypatch.setattr(R, name, value)
 
     def never(*a, **k):
         raise AssertionError("no board or repository may be read")
     monkeypatch.setattr(R, "run_json", never)
+
+
+def test_a_page_of_any_project_builds_every_tab(tmp_path, monkeypatch, register):
+    page, me = _shop(tmp_path, register)
+    _still(monkeypatch)
     built = {a: proto_data.build(a, page) for a in ("frame", "questions", "reference", "history", "links")}
     built["running"] = R._compute(page)
     text = json.dumps(built)
@@ -64,3 +69,4 @@ def test_a_page_of_any_project_builds_every_tab(tmp_path, monkeypatch, register)
     assert [p["name"] for p in ln["pages"]] == ["Shop copy"]  # its own project's other page; the kept one sits under kept
     assert [d["t"] for d in ln["kept"]] == ["Launch notes"] and [x["name"] for x in ln["links"]] == ["Launch notes", "Storefront"]
     assert built["history"]
+

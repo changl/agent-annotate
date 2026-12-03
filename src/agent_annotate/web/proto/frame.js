@@ -494,7 +494,7 @@
   const waitTasks = () => { const b = board(); return b && Array.isArray(b.waiting) ? [...b.waiting].sort((a, c) => (c[2] ? 1 : 0) - (a[2] ? 1 : 0)) : []; };
   function beadsCtl(phone) {
     const b = board(), ready = readyHere(), wy = waitTasks(), wyN = wy.length;
-    if (S.other || (!b && !S.boardUrl && !prefs.get('hadBoard', false))) return '';
+    if (S.other || (b && b.none) || (!b && !S.boardUrl && !prefs.get('hadBoard', false))) return '';  // no board (P3): no Beads
     // an unread board has no counts: never "Nothing ready" or "0 tasks", as Tasks (r12 fix14 frame)
     // before its first read the board is unknown, not empty: Questions' read may hold it back (r12 audit13 frame 2)
     const unread = !!(S.runErr || (b && b.error)), unknown = !b && !unread;
