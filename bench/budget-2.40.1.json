@@ -1,0 +1,184 @@
+[
+  {
+    "answers": 3,
+    "tokenizer": "chars/4",
+    "budget": {
+      "session_start": {
+        "commands": 0,
+        "tokens": 700
+      },
+      "ask_markup": {
+        "commands": 0,
+        "tokens": 10
+      },
+      "read_one_round": {
+        "commands": 1,
+        "tokens": 220
+      },
+      "resolve_a_round": {
+        "commands": 1,
+        "tokens": 45
+      },
+      "publish_small_update": {
+        "commands": 1,
+        "tokens": 25,
+        "input_ratio": 1.2
+      },
+      "ask": {
+        "commands": 1,
+        "tokens": 25
+      },
+      "claim": {
+        "commands": 1,
+        "tokens": 25
+      },
+      "small_round": {
+        "commands": 3,
+        "tokens": 1000
+      }
+    },
+    "measured": {
+      "session_start": {
+        "commands": 0,
+        "tokens": 699,
+        "skill_tokens": 699,
+        "reference_tokens": 1586,
+        "reference_loaded_at_start": false
+      },
+      "ask_markup": {
+        "commands": 0,
+        "tokens": 4
+      },
+      "read_one_round": {
+        "commands": 1,
+        "tokens": 81,
+        "retries": 0
+      },
+      "resolve_a_round": {
+        "commands": 1,
+        "tokens": 6,
+        "retries": 0
+      },
+      "publish_small_update": {
+        "commands": 1,
+        "tokens": 7,
+        "retries": 0,
+        "input_ratio": 1.0
+      },
+      "ask": {
+        "commands": 1,
+        "tokens": 6,
+        "retries": 0
+      },
+      "claim": {
+        "commands": 1,
+        "tokens": 7,
+        "retries": 0
+      },
+      "small_round": {
+        "commands": 3,
+        "tokens": 135,
+        "retries": 0
+      }
+    },
+    "over": [],
+    "outputs": {
+      "ask:annotate publish review --from page.md --project fixture": "v1 live \u00b7 3 cards #1\u2013#3\n",
+      "claim:annotate claim fixture/review": "claimed Round measurement\n",
+      "read_one_round:annotate inbox fixture/review --unread": "round 2026-12-03T01:43Z, 3 answers \u00b7 note: Please proceed with these layouts.\n#1 select \"Use layout 1?\" \u2192 Use it. Keep the receipt visible.\n#2 select \"Use layout 2?\" \u2192 Use it. Keep the receipt visible.\n#3 select \"Use layout 3?\" \u2192 Use it. Keep the receipt visible.\nresolve when done: annotate resolve fixture/review 1 2 3\n",
+      "publish_small_update:annotate publish fixture/review --from result.md --section Evidence": "v2 live \u00b7 Evidence replaced\n",
+      "resolve_a_round:annotate resolve fixture/review 1 2 3 --anchor s:result": "resolved #1\u2013#3 in v2\n"
+    }
+  },
+  {
+    "answers": 5,
+    "tokenizer": "chars/4",
+    "budget": {
+      "session_start": {
+        "commands": 0,
+        "tokens": 700
+      },
+      "ask_markup": {
+        "commands": 0,
+        "tokens": 10
+      },
+      "read_one_round": {
+        "commands": 1,
+        "tokens": 340
+      },
+      "resolve_a_round": {
+        "commands": 1,
+        "tokens": 75
+      },
+      "publish_small_update": {
+        "commands": 1,
+        "tokens": 25,
+        "input_ratio": 1.2
+      },
+      "ask": {
+        "commands": 1,
+        "tokens": 25
+      },
+      "claim": {
+        "commands": 1,
+        "tokens": 25
+      },
+      "small_round": {
+        "commands": 3,
+        "tokens": 1000
+      }
+    },
+    "measured": {
+      "session_start": {
+        "commands": 0,
+        "tokens": 699,
+        "skill_tokens": 699,
+        "reference_tokens": 1586,
+        "reference_loaded_at_start": false
+      },
+      "ask_markup": {
+        "commands": 0,
+        "tokens": 4
+      },
+      "read_one_round": {
+        "commands": 1,
+        "tokens": 113,
+        "retries": 0
+      },
+      "resolve_a_round": {
+        "commands": 1,
+        "tokens": 6,
+        "retries": 0
+      },
+      "publish_small_update": {
+        "commands": 1,
+        "tokens": 7,
+        "retries": 0,
+        "input_ratio": 1.0
+      },
+      "ask": {
+        "commands": 1,
+        "tokens": 6,
+        "retries": 0
+      },
+      "claim": {
+        "commands": 1,
+        "tokens": 7,
+        "retries": 0
+      },
+      "small_round": {
+        "commands": 3,
+        "tokens": 168,
+        "retries": 0
+      }
+    },
+    "over": [],
+    "outputs": {
+      "ask:annotate publish review --from page.md --project fixture": "v1 live \u00b7 5 cards #1\u2013#5\n",
+      "claim:annotate claim fixture/review": "claimed Round measurement\n",
+      "read_one_round:annotate inbox fixture/review --unread": "round 2026-12-03T01:43Z, 5 answers \u00b7 note: Please proceed with these layouts.\n#1 select \"Use layout 1?\" \u2192 Use it. Keep the receipt visible.\n#2 select \"Use layout 2?\" \u2192 Use it. Keep the receipt visible.\n#3 select \"Use layout 3?\" \u2192 Use it. Keep the receipt visible.\n#4 select \"Use layout 4?\" \u2192 Use it. Keep the receipt visible.\n#5 select \"Use layout 5?\" \u2192 Use it. Keep the receipt visible.\nresolve when done: annotate resolve fixture/review 1 2 3 4 5\n",
+      "publish_small_update:annotate publish fixture/review --from result.md --section Evidence": "v2 live \u00b7 Evidence replaced\n",
+      "resolve_a_round:annotate resolve fixture/review 1 2 3 4 5 --anchor s:result": "resolved #1\u2013#5 in v2\n"
+    }
+  }
+]
