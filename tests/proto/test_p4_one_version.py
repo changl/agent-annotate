@@ -33,7 +33,7 @@ def test_the_page_these_tests_serve_is_the_new_view(server):
     c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
     c.request("GET", "/")
     body = c.getresponse().read().decode()
-    assert "proto/frame.js" in body and "proto/attach.js" in body  # web/proto/shell.html, not main's shell
+    assert 'id="p-toast"' in body and "attach.js" in body  # web/proto/shell.html, not main's shell
 
 
 def test_the_prototypes_copies_are_gone():
