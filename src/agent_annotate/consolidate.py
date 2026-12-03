@@ -41,7 +41,7 @@ _SOURCE = re.compile(r"(?P<ref>[^:\s]+):(?P<tab>[a-z]+)(?:=(?P<id>[a-z0-9][a-z0-
 # The files a server or the CLI writes while a page is live. They are hashed
 # when read and again after the target is written; a change aborts the run.
 _MUTABLE = ("comments.json", "read-state.json", "seen.json", "current.meta.json", "rounds.ndjson",
-            "copy.json", "categories.json", "project.json", "milestones.json")
+            "copy.json", "categories.json", "project.json")
 # Fields consolidation may set on a comment. Every other field is compared
 # byte for byte between source and target.
 _TAB_FIELDS = ("category", "doc", "finding", "anchor_id", "number", "moved_from", "moved_from_anchor")
@@ -472,8 +472,6 @@ def build(target_dir: Path, target: tuple[str, str], sources: list[Source], *, n
     project.pop("updated_at", None)
 
     copy = validate_copy(copy) if copy["blocks"] else None
-    from .milestones import merged as merged_milestones
-    tracked = merged_milestones([primary.dir, *(s.dir for s in sources if s is not primary)])
     rounds.sort(key=lambda item: str(item.get("ts") or ""))
     categories_by_id = {}
     for _bucket, _anchor, comment in _all_comments(store):
@@ -489,7 +487,7 @@ def build(target_dir: Path, target: tuple[str, str], sources: list[Source], *, n
     return {"target": {"project": target[0], "slug": target[1], "dir": str(Path(target_dir).resolve())},
             "primary": primary, "sources": sources, "store": store, "read_state": read_state,
             "rounds": rounds, "plans": plans, "findings_sets": findings_sets, "copy": copy,
-            "project": project, "milestones": tracked, "assets": assets, "attachments": attachments, "per_source": per_source, "origins": origins,
+            "project": project, "assets": assets, "attachments": attachments, "per_source": per_source, "origins": origins,
             "hashes": hashes, "at": now}
 
 
@@ -533,8 +531,6 @@ def write_target(result: dict) -> Path:
             _write_json(staging / "copy.json", result["copy"])
         if result["project"]["modules"] or result["project"].get("title") or (primary.dir / "project.json").exists():
             _write_json(staging / "project.json", result["project"])
-        if result["milestones"]:
-            _write_json(staging / "milestones.json", result["milestones"])
         for plan_id, plan in result["plans"].items():
             for version, text in plan["versions"].items():
                 path = staging / "plans" / plan_id / "versions" / f"{version}.html"
@@ -622,10 +618,6 @@ def verify(result: dict) -> list[str]:
         problems.append("findings sets were not all written")
     if result["copy"] and len(load_copy(final)["blocks"]) != len(result["copy"]["blocks"]):
         problems.append("Library items were not all written")
-    from .milestones import _read as read_milestones
-    if ([r.get("bead") for r in (result["milestones"] or {}).get("rows", [])]
-            != [r.get("bead") for r in read_milestones(final)["rows"]]):
-        problems.append("milestones were not all written")
     return problems
 
 

@@ -13,12 +13,9 @@ The reviewer looks and decides on the page. Chat points to it.
 
    **Settle what you can.** No card when an earlier answer covers it (cite it), you have access to do it, it is housekeeping within the reviewer's rules, or research or common practice settles it; log the call as a progress item with one way to step in.
 
-   **Milestones** (what the reviewer wants followed through): `annotate milestone SLUG ID --status --update --next` (`--card N` if marked; update ≤20 words, next ≤12; `--done-when` once, `--target` if real). Never count tasks.
-
 3. **Keep questions live.** A new version withdraws unanswered questions it leaves out; to keep one in a rewritten section, lead it with its number (`#12 …`). Drop one: `annotate withdraw SLUG N --why "Reason"`.
 
-4. **After Send**, run `annotate inbox SLUG --unread` once, unfiltered. Act on each numbered answer or note, show the result on the page, then close all at once: `annotate resolve SLUG 1 2 3`. Reply in chat: one line and the URL. Fixed finding: `annotate finding SLUG --fixed N --proof shot.png`. Answer files: open the path, or `curl -fO` its URL from another Mac.
-
+4. **After Send**, run `annotate inbox SLUG --unread` once, unfiltered. Act on each numbered answer or note, show the result on the page, then close all at once: `annotate resolve SLUG 1 2 3`. Reply in chat: one line and the URL. Fixed finding: `annotate finding SLUG --fixed N --proof shot.png`.
 5. **Hand-off.** Put the page URL first. The successor runs `annotate claim SLUG`, inheriting the read position and feedback.
 
 6. **Failures.** Report an error once; keep doing authorized work.
