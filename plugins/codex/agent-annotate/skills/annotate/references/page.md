@@ -74,3 +74,7 @@ Brief a worker by kind of work:
 Persistent project modules are independent of review versions. A `project` fence or `annotate project SLUG --from project.json` updates them; omitting the fence preserves them.
 
 Progress statuses: `todo`, `in_progress`, `done`, `blocked`; optional `failed_count` records repeated failures. Links use `{label,url,description?}`; notes modules use `{text}` items. Keep module IDs stable and use verified HTTP(S) links without credentials. Publish independent plans with `annotate plan SLUG rollout --from plan.md --section tracking|approved|reference`: tracking for lists the reviewer asked you to keep current, approved for plans the reviewer approved, reference (the default, listed last) for agent material. Library copy uses `annotate copy SLUG --from copy.json`; read a proposed block with `annotate copy SLUG --block ID`.
+
+Milestones (what the reviewer wants followed through; a marked card arrives as `Track as a milestone: #N …`): `annotate milestone SLUG ID --status --update --next` (`--card N` if marked; update ≤20 words, next ≤12; `--done-when` once, `--target` if real). Never count tasks. `annotate milestone SLUG` lists them.
+
+Answer files: an answer lists each attached file's path and URL; open the path, or `curl -fO` its URL from another Mac.

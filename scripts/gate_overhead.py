@@ -12,7 +12,8 @@
             for the window and for each page that has any)
 --orch      `scripts/orch_cost.py SESSION --json` receipts from a soak or a sandbox run
 
-Limits are 2.40.1's numbers (18 Nov - 2 Dec 2026). Exit 1 when any gate fails.
+Limits are 2.40.1's numbers (18 Nov - 2 Dec 2026), except G1 (the session-start guide): 2.40.2's tokens
+and words. Exit 1 when any gate fails.
 """
 import argparse
 import json
@@ -21,8 +22,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TODAY = {  # 2.40.1, 18 Nov - 2 Dec 2026
-    "session_start_tokens": 700,           # hard cap (bench_budget)
-    "guide_words": 441,                    # words in 2.40.1's SKILL.md; every step is net zero or fewer
+    "session_start_tokens": 625,           # G1: 2.40.2's SKILL.md (bench_budget, chars/4), card #188
+    "guide_words": 397,                    # G1: words in 2.40.2's SKILL.md; every step is net zero or fewer
     "small_round_tokens_3": 135,           # bench_budget, 3 answers
     "small_round_commands": 3,
     "words_per_decision_mean": 23.7,       # pages_metrics on the 2 Dec copies, since 2026-11-18
@@ -39,9 +40,10 @@ def budget_gates(new, base):
     n3 = next(r for r in new if r["answers"] == 3)["measured"]
     b3 = next(r for r in base if r["answers"] == 3)["measured"] if base else None
     start = n3["session_start"]
-    out.append(("session-start guide <= 700 tokens", start["tokens"] <= TODAY["session_start_tokens"], start["tokens"]))
+    out.append((f"session-start guide tokens <= 2.40.2 ({TODAY['session_start_tokens']})",
+                start["tokens"] <= TODAY["session_start_tokens"], start["tokens"]))
     if "skill_words" in start:  # bench_budget before round 21 did not count words
-        out.append((f"guide words <= 2.40.1 ({TODAY['guide_words']})", start["skill_words"] <= TODAY["guide_words"],
+        out.append((f"guide words <= 2.40.2 ({TODAY['guide_words']})", start["skill_words"] <= TODAY["guide_words"],
                     start["skill_words"]))
     lim = b3["small_round"]["tokens"] if b3 else TODAY["small_round_tokens_3"]
     out.append((f"tokens per small round <= today ({lim})", n3["small_round"]["tokens"] <= lim, n3["small_round"]["tokens"]))
