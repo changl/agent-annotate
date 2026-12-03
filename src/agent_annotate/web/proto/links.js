@@ -250,7 +250,7 @@
     const sh = F.filter(f => hit(f) && (!S.dk || f.k === S.dk)), kinds = Object.keys(DK).filter(k => F.some(f => f.k === k));
     const gs = Object.keys(groups).filter(g => sh.some(f => f.g === g)).sort((a, b) => (a === '' ? -1 : b === '' ? 1 : 0) || sh.filter(f => f.g === b).length - sh.filter(f => f.g === a).length);
     const dic = k => `<span class="l-dk k-${k}" title="${DK[k][1]}">${DK[k][0]}</span>`;
-    const row = f => `<div class="l-d9"${S.dsel === f.i ? ' aria-current="true"' : ''}>${dic(f.k)}<button class="lk l-nm" data-dopen="${f.i}" ${f.md ? `aria-expanded="${S.dsel === f.i}" title="Open it here"` : 'title="Opens in a new tab"'}>${esc(f.n)}${f.md ? '' : ' ↗'}${f.sub ? `<span class="small mut l-dsub">${esc(f.sub)}</span>` : ''}</button><span class="small mut l-sz">${kb(f.kb)}</span><span class="small mut l-dt">${esc(dm(f.d))}</span><button class="ib" data-copypath="${esc(fpath(f))}" title="Copy its path" aria-label="Copy the path of ${esc(f.n)}">${icon(S.copied === fpath(f) ? 'copied' : 'copy')}</button></div>
+    const row = f => `<div class="l-d9"${S.dsel === f.i ? ' aria-current="true"' : ''}>${dic(f.k)}<button class="lk l-nm" data-dopen="${f.i}" ${f.md ? `aria-expanded="${S.dsel === f.i}" title="Open it here"` : 'title="It opens on the Mac: click to copy its path"'}>${esc(f.n)}${f.sub ? `<span class="small mut l-dsub">${esc(f.sub)}</span>` : ''}</button><span class="small mut l-sz">${kb(f.kb)}</span><span class="small mut l-dt">${esc(dm(f.d))}</span><button class="ib" data-copypath="${esc(fpath(f))}" title="Copy its path" aria-label="Copy the path of ${esc(f.n)}">${icon(S.copied === fpath(f) ? 'copied' : 'copy')}</button></div>
       ${S.dsel === f.i && f.md ? mdView(ctx, D, f, dic, groups) : ''}`;
     const list = gs.map(g => { const l = sh.filter(f => f.g === g), key = 'dg:' + g, op = !!q || S.open.has(key) || (S.dsel >= 0 && F[S.dsel] && F[S.dsel].g === g && sh.includes(F[S.dsel])), all = S.open.has('dga:' + g);
       return `<div class="l-grp"><button class="l-fold" data-fold="${esc(key)}" aria-expanded="${op}">${icon('chev')}<b>${esc(groups[g])}</b> <span class="small mut">${pl(l.length, 'file', 'files')}${new Set(l.map(f => f.k)).size > 1 ? ' · ' + Object.keys(DK).filter(k => l.some(f => f.k === k)).map(k => `${l.filter(f => f.k === k).length} ${DK[k][1]}`).join(', ') : ''}</span></button>
@@ -334,8 +334,8 @@
     else if (b.dataset.fold) { S.open.has(b.dataset.fold) ? S.open.delete(b.dataset.fold) : S.open.add(b.dataset.fold); draw(w, ctx, D); }
     else if (b.dataset.dopen) {
       const i = +b.dataset.dopen, f = D.docs.files[i];
-      // as in the mock: other kinds open in a new tab; the prototype stays inert, so it only says so
-      if (!f.md) return ctx.toast(`Opens “${f.n}” in a new tab${f.k === 'pdf' ? '; PDFs open in place later' : ''}`, {inert: true});
+      // other kinds have no route on this page (P6: no faked open): the click copies the path, as the row's Copy path does
+      if (!f.md) { const ok = await copyText(fpath(f)); return ctx.toast(ok ? `“${f.n}” opens on the Mac, not from this page; its path is copied` : 'Copy failed: your browser blocked the clipboard'); }
       S.dsel = S.dsel === i ? -1 : i; draw(w, ctx, D);
     } else if (b.hasAttribute('data-goref')) ctx.go('reference', b.dataset.goref);
     else if (b.dataset.nclose || b.dataset.nopen || b.dataset.nreopen || b.dataset.nres) {

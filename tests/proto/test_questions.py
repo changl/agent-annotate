@@ -110,7 +110,7 @@ def test_copy_writes_are_simulated():
     web = questions.Path(questions.__file__).resolve().parents[1] / "web/proto"
     s, f = (web / "questions.js").read_text(), (web / "frame.js").read_text()
     assert "const write = body !== undefined || !!method;" in f
-    assert "if (COPY && write && P.copyWrite) { wroteAt = Date.now(); const r = P.copyWrite(path, body, method); wrote(path, own); return r; }" in f
+    assert "if (COPY && write && P.copyWrite) { const r = P.copyWrite(path, body, method); wrote(path, own); return r; }" in f
     assert f.index("P.copyWrite(path") < f.index("fetch(base")  # the hook runs before any request
     fake = s[s.index("function fake("):s.index("P.copyWrite = fake;")]
     assert "fetch(" not in fake and "ctx.api" not in fake and "call(" not in fake
@@ -127,8 +127,8 @@ def test_third_check_fixes_stay():
     # questions 01: an answered card offers no Close, and a stale close draft never joins its answer in Send
     assert "${done ? '' : ibw('archive', 'Close'" in s
     assert "const isClosing = q => !q.closed && !isDraft(q) && !!draft(q.id).close;" in s
-    # questions 02 / reference 05: the frame marks every undoable or just-written toast on a copy
-    assert "const mark = opts.inert || (COPY && (opts.undo || Date.now() - wroteAt < 3000));" in f
+    # questions 02 / reference 05: P6 dropped the "prototype: not sent" marker; a copy says so in its banner and receipt
+    assert "inertMark" not in f and "nothing saved in this copy" in s
     # frame 03: a copy floats Send like FastLane Drive; Questions' bar Send stays hidden on the phone
     assert "!COPY && S.menu !== 'nav'" not in f and ".qcopy" not in c
     # frame 04: the receipt counts every item it sent

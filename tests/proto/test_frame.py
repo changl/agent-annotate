@@ -162,8 +162,8 @@ def test_broken_items_keep_their_fixes():
     # 7 F and A from any tab open Questions and hand the key over; Esc closes an area's dialog
     assert "if ((k !== 'f' && k !== 'a') || onQuestions()) return;" in js and "new KeyboardEvent('keydown'" in js
     assert "[data-sendclose]" in js
-    # 8 sign out shows the sign-in screen
-    assert "function signOut" in js and "body.p-gated" in css
+    # 8 P6: no simulated sign-out, People list or denial screen (no backend); sign-in is the real one (session, P2)
+    assert "function signOut" not in js and "body.p-gated" not in css and "peopleSheet" not in js
     # the Running fixer's stale render: each render draws into its own box
     assert "view.isConnected" in js and ".p-view{display:contents}" in css
     # 17 three skip links
@@ -205,14 +205,14 @@ def test_fourth_check_frame_fixes_stay():
     js, css, q, run, links = (_src(n) for n in ("frame.js", "frame.css", "questions.js", "running.js", "links.js"))
     # frame 1: the document skip waits for the loaded text, after Questions has put back its old scroll
     assert "find(x => vis(x) && x.childElementCount)" in js
-    # frame 2: People opens the sample denial screen, with a way back
-    assert "data-denied>See what someone without access sees" in js and "data-signin=\"back\">Back to the page" in js
+    # frame 2: P6 removed the sample denial screen with the People sheet
+    assert "data-denied" not in js and "data-signin" not in js
     # frame 3: the phone menu carries the last Send
     assert "sendBtn('') + lastSendChip('')" in js
     # frame 5: zero waiting still reads "0 waiting", never "N later"
     assert "text: `${n} waiting`, tone: n ? 'red' : 'green'" in q and " later`, title" not in q
-    # frame 6: Owner keeps its own row on the phone, unwrapped
-    assert '<span class="roleseg"><span class="ri8 small"' in js and ".prow .roleseg{grid-column:2/4" in css and ".roleseg .ri8{white-space:nowrap}" in css
+    # frame 6: the People sheet's Owner row
+    assert "roleseg" not in js + css and ".prow" not in css  # P6: gone with the People sheet, which reached nothing
     # running 3: a role button inside the Add form never submits it
     assert '<button type="button" ${attr}=' in links
     # questions 04: a task link opens Running's full panel beside Questions, not an inline preview

@@ -1549,7 +1549,7 @@
     : `Reading ${qIn() ? 'the notes on other tabs' : 'the questions'} first: Send works in a moment`;
   function sendPanel(n) {
     // past the countdown Undo is gone for good: no redraw brings it back (r12 audit30 frame 2)
-    if (S.pending) return `<div class="qsend sending" role="status">${ic('send')} Sending ${pl(S.pending.n, 'item', 'items')}… ${S.pending.going ? '' : '<button class="lk" data-sendundo>Undo</button> '}${P.inertMark()}</div>`;
+    if (S.pending) return `<div class="qsend sending" role="status">${ic('send')} Sending ${pl(S.pending.n, 'item', 'items')}… ${S.pending.going ? '' : '<button class="lk" data-sendundo>Undo</button> '}</div>`;
     if (!S.armed) return '';
     if (!oin() && !oerr()) readOthers(ctx);  // whichever button or key opened it, the sheet starts its own reads, once (r12 audit25 questions 1)
     const it = sendItems(), g = {}, un = waitingCount(), lat = D ? D.questions.filter(FILTERS.later).length : 0;
@@ -1557,7 +1557,7 @@
     const ORD = ['Answers', 'Replies to the agent', 'Notes', 'Reference', 'Tasks'], at = k => (ORD.indexOf(k) + 1 || 99);  // the mock's order, whatever order the tabs loaded in
     it.slice().sort((a, b) => at(a[0]) - at(b[0])).forEach(x => (g[x[0]] = g[x[0]] || []).push(x));
     return `<div class="qsheet" data-sendclose><div class="qsend" role="dialog" aria-label="Send"><h2>Send to the agent · ${pl(n, 'item', 'items')}</h2>${decidedLine()}
-      <p class="small mut">${S.copyOf ? `Would go to the ${esc(S.copyOf)} agent session; this read-only copy only shows the steps.` : S.copyOf === '' ? 'Goes to this page’s agent session.' : ''} Nothing goes until you press Send. ${P.inertMark()}</p>
+      <p class="small mut">${S.copyOf ? `Would go to the ${esc(S.copyOf)} agent session; this read-only copy only shows the steps.` : S.copyOf === '' ? 'Goes to this page’s agent session.' : ''} Nothing goes until you press Send.</p>
       ${S.sendKey && ok ? `<div class="qsendkey" role="status">${ic('send')} Press <kbd>⌘↵</kbd> again to send ${pl(n, 'item', 'items')} · <kbd>Esc</kbd> keeps editing</div>` : ''}
       <h4>General feedback · goes first</h4><textarea class="qwords" data-general placeholder="Not tied to one spot (optional)">${esc(gen())}</textarea><div class="sayw" data-attbox="note">${AT.ui('note')}</div>
       ${Object.entries(g).map(([t, l]) => `<h4>${esc(t)} · ${l.length}</h4><ul class="qhist">${l.map(([, h, go, rm, pe]) => `<li${pe ? ' data-speer' : ''}>${h}${pe ? ' <span class="small mut">· another reviewer’s, not sent</span>' : ''} <button class="lk small" data-sgo="${esc(go)}">Go to it</button>${rm ? ` · <button class="lk small" data-srm="${esc(rm)}">Remove</button>` : ''}</li>`).join('')}</ul>`).join('') || (settled() ? `<p class="small mut" data-snone${gen().trim() ? ' hidden' : ''}>Nothing ready yet.</p>` : '')}
@@ -1938,11 +1938,11 @@
       NK.L = Object.fromEntries(L1); ctx.prefs.set('draft:nkput', NK.L);
       if (ctx.queueWent) ctx.queueWent(listed.q);  // each row's delivered words: a failed round later drops a draft back at them
       if (typeof qWent === 'function') qWent(answers.map(q => [q.id, snap.get(q.id)]), abs, fb);
-      if (ctx.queueSent) ctx.queueSent(got, listed.q);  // the other tabs' items went with it: inert, each tab clears its own; the frame shows this round as the last Send
+      if (ctx.queueSent) ctx.queueSent(got, listed.q);  // the other tabs' items went with it: each tab clears its own; the frame shows this round as the last Send
       S.pending = null;
       document.querySelectorAll('.qsend.sending').forEach(x => x.remove());  // straight to the receipt, as in the mock, while the tab re-reads
       updateBar();  // the toolbar's Send count follows the store with the top bar's, not after the re-read
-      ctx.toast(got ? `Sent ${pl(got, 'item', 'items')}: ${S.copyOf ? 'nothing saved in this copy' : 'saved as a round in this copy'}` : 'Nothing new was sent: these items had already gone in an earlier Send', {inert: true, hold: 4000});
+      ctx.toast(got ? `Sent ${pl(got, 'item', 'items')}: ${S.copyOf ? 'nothing saved in this copy' : 'saved as a round'}` : 'Nothing new was sent: these items had already gone in an earlier Send', {hold: 4000});
       ROUND = null; CARRY = null; open();  // the round is in: a write that waited goes now, for the next Send
       // a new note's words changed while the round was out: they stay open as an Edit of the note it posted, never a second note,
       // and that open correction is the next Send's row (openEd), never a silent edit marked sent (r12 audit32 questions 2)

@@ -1,5 +1,5 @@
 /* Prototype Running and Analytics tabs, from round9/final/mock.html (running(), taskPanel(), analytics()) on live, read-only data:
-   proto/data/running.json (proto_data/running.py). Rerun, status changes and comments are inert: they look done, say so, offer Undo, reach nothing. */
+   proto/data/running.json (proto_data/running.py). A status change or comment goes to the agent in the next Send's words; a job opens in Windmill. */
 (function () {
   'use strict';
   const P = window.Proto;
@@ -33,7 +33,7 @@
   };
   Object.keys(ICONS).forEach(k => { if (!P.ICONS[k]) P.ICONS[k] = ICONS[k]; });
 
-  const S = {open: new Set(), ask: '', rerun: new Map(), task: '', list: [], peek: ''};
+  const S = {open: new Set(), task: '', list: []};
   let CTX = null, EL = null, D = null;
 
   /* ------------------------------------------------------------ the chip: only the most urgent state */
@@ -93,12 +93,10 @@
       return `<div class="grp"><button class="fold" data-fold="tg:${g}" aria-expanded="${o}">${ic('chev')} ${esc(label)} <span class="cnt">${c}</span></button>${o ? all.slice(0, full ? all.length : 12).map(tline).join('')
         + (all.length > 12 ? `<p class="small mut"><button class="lk small" data-fold="tgall:${g}" aria-expanded="${full}">${full ? 'Show the first 12' : `Show all ${all.length}`}</button></p>` : '') : ''}</div>`; };
     const jobs = myJobs(d), nfail = jobs.filter(j => j.failing).length;
-    const jrow = j => { const q = S.rerun.get(j.path), when = t => t ? new Date(t).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}) : '';
+    const jrow = j => { const when = t => t ? new Date(t).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}) : '';
       return `<div class="line job"><i class="dot st-${j.failing ? 'failed' : 'done'}" role="img" aria-label="${j.failing ? 'failing' : 'passing'}"></i><span class="grow">${esc(j.name)}${j.failing ? ` <span class="err-t small nw">failing${j.since ? ' since ' + esc(when(j.since)) : ''}</span>` : ''}</span>
         <span class="runs" role="img" aria-label="Last ${j.runs.length} runs, newest first">${j.runs.slice(0, 12).map(r => `<i class="st-${r.ok === false ? 'failed' : r.ok == null ? 'progress' : 'done'}" title="${esc(when(r.t))}: ${r.ok === false ? 'failed' : r.ok == null ? 'running' : 'passed'}"></i>`).join('')}</span>
-        ${q ? `<span class="saved small">Rerun started</span>${P.inertMark()}<button class="lk small" data-unrerun="${esc(j.path)}">Undo</button>`
-          : S.ask === j.path ? `<span class="small">Rerun now?</span><button class="btn sm" data-rerun="${esc(j.path)}">Rerun</button><button class="lk small" data-ask="">Keep</button>${P.inertMark()}`
-          : `<button class="ib" data-ask="${esc(j.path)}" title="Rerun ${esc(j.name)}" aria-label="Rerun ${esc(j.name)}">${ic('rerun')}</button>`}</div>`; };
+        ${j.url ? `<a class="ib" href="${esc(j.url)}" target="_blank" rel="noopener" title="Open ${esc(j.name)} in Windmill: its runs, and Run again there" aria-label="Open ${esc(j.name)} in Windmill">${ic('ext')}</a>` : ''}</div>`; };
     const prs = Array.isArray(d.prs) ? d.prs : [], po = S.open.has('prs'), opn = prs.filter(p => p.state === 'open').length;
     // the task board count and the worker status, moved here from the top bar (r15, his #172): the frame draws and repaints them
     // r16: held work, questions decided without him and his set-aside ones, as log lines with one step-in button (questions.js fills it)
@@ -114,20 +112,11 @@
           ${prs.length || (d.prs && d.prs.error) ? `<section class="rsec" id="prs"><h2 class="ph"><button class="fold" data-fold="prs" aria-expanded="${po}">${ic('chev')} Pull requests <span class="cnt">${opn ? opn + ' open' : prs.length}</span></button></h2>
             ${po ? prs.map(p => `<div class="line sub"><span class="grow"><b>${esc(p.id)}</b> · ${esc(cut(p.title, 110))}</span>${stPill(p.state === 'merged' ? 'closed' : p.state === 'open' ? 'in progress' : 'deferred').replace(/>[a-z ]+<\/span>$/, `>${esc(p.draft ? 'draft' : p.state)}</span>`)}<button class="ib" data-copy="${esc(p.url)}" title="Copy the link to ${esc(p.id)}" aria-label="Copy the link to ${esc(p.id)}">${ic('copy')}</button></div>`).join('') || '<p class="small mut">GitHub could not be read just now.</p>' : ''}</section>` : ''}</div></div>
       <p class="small mut rn-src">Read ${esc(new Date(d.built).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}))}; each source is read at most once a minute.</p>
-      ${panel()}${termSheet(ws)}`;
+      ${panel()}`;
   }
-  // Open terminal on a phone or iPad: Orca's terminal can't show here, so the worker's last report and Bring it forward on the Mac (the mock's termSheet, #120)
-  function termSheet(ws) {
-    const w = S.peek && ws.find(x => x.name === S.peek); if (!w) return '';
-    return `<div class="sheet rn-peek" role="dialog" aria-label="Terminal of ${esc(wnm(w.name))}"><div class="box"><div class="tpbar"><b>${esc(wnm(w.name))}</b><span class="spacer"></span><button class="ib" data-peek="" aria-label="Close">${ic('x')}</button></div>
-      <p class="small">Its terminal is in Orca on the ${esc(w.mac || macsOf(D)[0] || 'Mac')}. A phone or iPad can't show an Orca terminal from this page, so here is what it said last; Bring it forward puts it on the Mac's screen.</p>
-      <div class="wt st-${WS[w.s][0]}"><div class="wt2"><i class="dot st-${WS[w.s][0]}" role="img" aria-label="${WS[w.s][1]}"></i><span>${WS[w.s][1]}</span><span class="mb ${esc(w.agent)}">${esc(mdl(w))}</span><span class="small">${ago(w.mins)}</span></div>
-        <div class="wt3 small">${ic('msg')}<span class="${w.report ? '' : 'mut'}">${esc(scrub(w.report) || 'no report yet')}</span></div></div>
-      <p><button class="btn pri" data-termmac="${esc(w.name)}">${ic('term')} Bring it forward on the Mac</button> <button class="btn" data-peek="">Close</button>${P.inertMark()}</p></div></div>`;
-  }
-  // a worker as a tile, every worker, as in the mock: state and name with Open terminal; model, time running, last sign of life; last report; no Stop
-  const tile = w => `<div class="wt st-${WS[w.s][0]}${w.s === 'stuck' ? ' hatch' : ''}"><div class="wt1"><i class="dot st-${WS[w.s][0]}" role="img" aria-label="${WS[w.s][1]}"></i><b class="wn" title="${esc(w.name)}">${esc(wnm(w.name))}</b>
-        <button class="ib" data-term="${esc(w.name)}" title="Open its terminal in Orca" aria-label="Open the terminal of ${esc(wnm(w.name))} in Orca">${ic('term')}</button></div>
+  // a worker as a tile, every worker, as in the mock: state and name; model, time running, last sign of life; last report; no Stop.
+  // No Open terminal: Orca has no web link to a terminal, and this page never drives Orca (P6, decision 3)
+  const tile = w => `<div class="wt st-${WS[w.s][0]}${w.s === 'stuck' ? ' hatch' : ''}"><div class="wt1"><i class="dot st-${WS[w.s][0]}" role="img" aria-label="${WS[w.s][1]}"></i><b class="wn" title="${esc(w.name)}">${esc(wnm(w.name))}</b></div>
       <div class="wt2"><span class="mb ${esc(w.agent)}">${esc(mdl(w))}</span><span class="tbar" title="Running ${ago(w.mins)}"><i style="width:${Math.max(4, Math.min(100, (w.mins || 0) / 120 * 100))}%"></i></span><span class="small nw">${ago(w.mins)}</span>
         ${w.s !== 'failed' && w.heard != null ? `<span class="small nw ${w.s === 'stuck' ? 'stuck-t' : 'mut'}" title="Its last sign of life">${ic('pulse')} ${ago(w.heard)} ago</span>` : ''}</div>
       <div class="wt3 small" title="${esc(w.report || 'No report yet')}">${ic('msg')}<span class="${w.report ? '' : 'mut'}">${esc(scrub(w.report) || 'no report yet')}</span></div></div>`;
@@ -151,7 +140,7 @@
     const need = wyx ? wyx[1].charAt(0).toUpperCase() + wyx[1].slice(1) : b.st === 'blocked' && openOn.length ? `Waits on ${pl(openOn.length, 'task', 'tasks')} first: ${tclean(openOn[0][1])}` : b.st === 'in progress' ? 'Being worked on' : cut(scrub(b.desc).split(/(?<=\.)\s/)[0] || 'No description written.', 140);
     const tst = CTX.prefs.get('tst', {}), base = tbase(id, b), pend = tst[id] !== base ? tst[id] : undefined, cur = pend || base;
     const seg = `<div class="tseg" role="radiogroup" aria-label="Status">${['open', 'in progress', 'blocked', 'closed'].map(s => `<button role="radio" aria-checked="${cur === s}" data-tst="${esc(s)}" title="${s === b.st ? 'Its state on the board' : 'Change it to ' + s}">${dot(s)}<span class="l">${s.charAt(0).toUpperCase() + s.slice(1)}</span></button>`).join('')}</div>
-      ${pend ? `<div class="tpend" role="status">${dot(base)}${esc(base)} →${dot(pend)}<b>${esc(pend)}</b><span class="mut">· goes to the board with your next Send</span>${P.inertMark()}<button class="lk small" data-untst="1">Undo</button></div>` : ''}`;
+      ${pend ? `<div class="tpend" role="status">${dot(base)}${esc(base)} →${dot(pend)}<b>${esc(pend)}</b><span class="mut">· goes to the agent with your next Send</span><button class="lk small" data-untst="1">Undo</button></div>` : ''}`;
     const chips = (h, xs) => `<div class="small mut tph">${h} <span class="cnt">${xs.length}</span></div>${xs.length ? `<div class="dchips">${xs.map(([x, t, st]) => `<button class="dchip" ${((D.board || {}).beads || {})[x] ? `data-task="${esc(x)}"` : 'disabled'} title="${esc(tclean(t))} · ${esc(x)} · ${esc(st)}">${dot(st)}<span class="t">${esc(cut(tclean(t), 44))}</span><span class="bid">${esc(x)}</span></button>`).join('')}</div>` : '<p class="small mut nothing">nothing</p>'}`;
     const fold = (h, v, n) => { const o = S.open.has('tp:' + h); return `<div class="tfold"><button data-fold="tp:${h}" aria-expanded="${o}">${ic('chev')}${h}${n != null ? ` <span class="cnt">${n}</span>` : ''}${!v && n == null ? ' <span class="small mut nb">none written</span>' : ''}</button>${o ? v || '' : ''}</div>`; };
     const da = S.open.has('tp:descall'), long = (b.desc || '').length > 600;
@@ -165,7 +154,7 @@
         ${fold('Comments', b.cm.map(([at, t]) => `<div class="tcm"><span class="small mut">${esc(at)}</span><div class="tpt">${esc(scrub(t))}</div></div>`).join('') || `<p class="small mut">${b.ncm ? pl(b.ncm, 'comment', 'comments') + ' on the board' : 'none yet'}</p>`, b.ncm || b.cm.length)}
         <p class="small mut">${esc(b.type)} · opened ${esc(b.made)} · updated ${esc(b.upd)} · from the ${PNAME} board, read only</p></div>
       <div class="tcbox"><textarea data-tcm data-edkey="tcm:${esc(id)}" aria-label="Comment on this task" placeholder="Comment on this task">${esc(ctext)}</textarea>
-        <div class="acts small mut"><span data-tcmsay>${ctext.trim() ? 'Saved as you type · goes to the board with your next Send' : 'Goes to the board with your next Send'}</span>${P.inertMark()}<button class="lk small" data-untcm ${ctext.trim() ? '' : 'hidden'}>Remove</button></div></div></aside>`;
+        <div class="acts small mut"><span data-tcmsay>${ctext.trim() ? 'Saved as you type · goes to the agent with your next Send' : 'Goes to the agent with your next Send'}</span><button class="lk small" data-untcm ${ctext.trim() ? '' : 'hidden'}>Remove</button></div></div></aside>`;
   }
 
   /* ------------------------------------------------------------ chart helpers (the mock's, after the dataviz method) */
@@ -323,20 +312,12 @@
       const ds = t.dataset;
       if (ds.fold != null) { S.open.has(ds.fold) ? S.open.delete(ds.fold) : S.open.add(ds.fold); return draw(); }
       if (ds.task != null) { openTask(ds.task); return; }  // draw() sets the arrows' list to the task lines on screen
-      if (ds.term) { if (innerWidth < 900) { S.peek = ds.term; return draw(); } return CTX.inert(`${wnm(ds.term)}: its terminal opens in Orca`); }
-      if (ds.peek != null) { S.peek = ds.peek; return draw(); }
-      if (ds.termmac) { const w = mine(D).find(x => x.name === ds.termmac); S.peek = ''; draw();
-        return CTX.inert(`Orca brought the terminal of ${wnm(ds.termmac)} forward on the ${(w && w.mac) || macsOf(D)[0] || 'Mac'}`); }
-      if (ds.ask != null) { S.ask = ds.ask; return draw(); }
-      if (ds.rerun) { const p = ds.rerun; S.rerun.set(p, Date.now()); S.ask = ''; draw();
-        return CTX.inert('Rerun started', () => { S.rerun.delete(p); draw(); }, false); }
-      if (ds.unrerun) { S.rerun.delete(ds.unrerun); return draw(); }
       if (ds.copy) { navigator.clipboard && navigator.clipboard.writeText(ds.copy).catch(() => {}); t.innerHTML = ic('tick'); setTimeout(() => { t.innerHTML = ic('copy'); }, 2000); return CTX.toast('Copied'); }
       if (ds.tst) { const all = CTX.prefs.get('tst', {}), id = S.task, b = D.board.beads[id], prev = all[id];
         // kept even when it reads as the board: a round past its check may carry another status, and then this one is the next Send's (r12 audit33 questions 2)
         // only past the check: during Undo the round can still stop, and then a draft equal to its base is no change (r12 audit34 running 3)
         if (ds.tst === tbase(id, b) && !(P.past && P.past())) delete all[id]; else all[id] = ds.tst; CTX.prefs.set('tst', all); draw();
-        return CTX.inert(`Status ${ds.tst === tbase(id, b) ? 'back to ' + ds.tst : 'set to ' + ds.tst}: goes with your next Send`, () => { const a = CTX.prefs.get('tst', {}); if (prev) a[id] = prev; else delete a[id]; CTX.prefs.set('tst', a); draw(); }, 'tst:' + id); }
+        return CTX.toast(`Status ${ds.tst === tbase(id, b) ? 'back to ' + ds.tst : 'set to ' + ds.tst}: goes with your next Send`, {going: 'tst:' + id, undo: () => { const a = CTX.prefs.get('tst', {}); if (prev) a[id] = prev; else delete a[id]; CTX.prefs.set('tst', a); draw(); }}); }
       // past the round check a status or comment the round carries is not taken back (r12 fix38)
       if (ds.untst) { if (P.going('tst:' + S.task)) return; const a = CTX.prefs.get('tst', {}); delete a[S.task]; CTX.prefs.set('tst', a); return draw(); }
       if (t.hasAttribute('data-untcm')) { if (P.going('tcm:' + S.task)) return; const k = 'tcm:' + S.task, old = CTX.prefs.get(k, ''); CTX.prefs.set(k, ''); draw(); return CTX.toast('Comment removed', {going: k, undo: () => { CTX.prefs.set(k, old); draw(); }}); }
@@ -344,7 +325,7 @@
     el.oninput = e => { if (!e.target.matches('[data-tcm]')) return;
       CTX.prefs.set('tcm:' + S.task, e.target.value);
       const say = el.querySelector('[data-tcmsay]'), rm = el.querySelector('[data-untcm]');
-      if (say) say.textContent = e.target.value.trim() ? 'Saved as you type · goes to the board with your next Send' : 'Goes to the board with your next Send';
+      if (say) say.textContent = e.target.value.trim() ? 'Saved as you type · goes to the agent with your next Send' : 'Goes to the agent with your next Send';
       if (rm) rm.hidden = !e.target.value.trim(); };
   }
   // Try again on an unread board: the server answers from memory and builds afresh behind it, so read until the board answers
@@ -371,7 +352,6 @@
     EL = host; tabNow = 'side'; S.list = list; bind(host); openTask(id);
   };
   addEventListener('keydown', e => {
-    if (e.key === 'Escape' && S.peek && EL && EL.isConnected) { S.peek = ''; return draw(); }
     if (!EL || !EL.isConnected || !EL.classList.contains('tab-running') || !S.task || e.target.closest('textarea,input')) return;
     const pos = S.list.indexOf(S.task);
     if (e.key === 'Escape') openTask('');

@@ -22,7 +22,7 @@ def test_the_shared_toast_undo_asks_the_gate():
     toast = grab(FRAME, "  function toast(msg, opts = {}) {", "\n  }")
     assert "const keys = opts.going === undefined ? [true] : [].concat(opts.going);" in toast
     assert "if (undo) undo.onclick = () => { if (P.going && keys.some(k => P.going(typeof k === 'function' ? k() : k))) return; el.innerHTML = ''; clearUnder(); opts.undo(); };" in toast
-    assert "const inert = (msg, undo, going) => toast(msg, {inert: true, undo: undo || (() => {}), going: undo ? going : false});" in FRAME
+    assert "inert" not in FRAME  # P6: no faked action is left to bypass the gate
     # true: any Undo naming no row is refused while the round is held; a note id the round carries counts too
     assert "key === false || !(key === true || GOING.has(key) || GOING.has('x:' + key) || CARRY.has(key))" in Q
 
@@ -41,8 +41,7 @@ NAMES_ROWS = {
 }
 CHANGES_NO_ROW = {
     "links.js": ["${list[i].name}: ${ROLE[b.dataset.r].toLowerCase()}", "${x.name} removed", "${name} added: ${ROLE[role].toLowerCase()}"],
-    "reference.js": ["msg", "Filed “${cutq(p.t)}” as ${SN[d.plansec][0]}", "${pl(ps.length, 'plan', 'plans')} filed under “${topic}”", "Moved back to “Unsorted”"],
-    "running.js": ["Rerun started"],
+    "reference.js": ["msg", "${pl(ps.length, 'plan', 'plans')} filed under “${topic}”", "Moved back to “Unsorted”"],
 }
 
 
@@ -91,7 +90,7 @@ def test_bypass_enumeration_every_undo_and_every_store_write():
             assert "data-undo>" not in src and "#p-toast [data-undo]" not in src, f  # only the shared toast draws and wires its Undo
             assert not re.search(r"fetch\([^;]*(method|POST|PUT|DELETE)", src), f  # every store write passes the api() wrapper; fetch only reads
     for f, pin in [
-        ("running.js", "draw(); }, 'tst:' + id); }"),  # status toast (running 1)
+        ("running.js", "{going: 'tst:' + id, undo:"),  # status toast (running 1)
         ("questions.js", "c.toast('Note changed · goes with Send', {going: [n.id, 'n:' + n.id, 'ty:edit:' + n.id], undo: () => put(was)});"),  # running 2
         ("questions.js", "c.toast('Note moved', {going: [id, 'n:' + id, 'reo:' + id], undo: () => put(from, false)});"),  # running 3
         ("running.js", "CTX.toast('Comment removed', {going: k, undo:"),  # running 5

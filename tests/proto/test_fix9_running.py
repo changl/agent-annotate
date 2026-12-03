@@ -34,7 +34,8 @@ def test_reloaded_note_keeps_its_line():
     assert "doc:kept-([^~]+)~p~(.+)$" in LINKS and "atLine(d, m[2])" in LINKS  # by its anchor, a table row too (r12 fix18, fix25)
 
 
-def test_phone_terminal_opens_the_worker_recap():
-    """Finding 6: on a phone the terminal icon opens the worker's last report with Bring it forward on the Mac."""
-    assert "if (innerWidth < 900) { S.peek = ds.term; return draw(); }" in RUN
-    assert "Bring it forward on the Mac" in RUN and "${termSheet(ws)}" in RUN
+def test_no_fake_terminal_or_rerun_and_a_job_links_to_windmill():
+    """P6, decision 3: Open terminal, Bring it forward and Rerun reached nothing; they are gone. A job links to its runs in Windmill."""
+    for gone in ("data-term", "termSheet", "Bring it forward on the Mac", "data-rerun", "S.peek"):
+        assert gone not in RUN, gone
+    assert '${j.url ? `<a class="ib" href="${esc(j.url)}" target="_blank" rel="noopener"' in RUN

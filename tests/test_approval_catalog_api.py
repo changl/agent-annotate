@@ -11,6 +11,20 @@ from test_decision_api import server as server
 
 from agent_annotate.approval_catalog import item_id
 
+UI = {}  # the page's view flag in every meta these tests write
+
+
+@pytest.fixture(autouse=True, params=["classic", "next"])
+def page_ui(request, monkeypatch):
+    """P6 (risk 6): every test here runs on a classic page and on a page flagged for the new view (ui: next), whose
+    approvals must be sealed and filed the same way."""
+    if request.param == "next":
+        monkeypatch.setitem(globals(), "UI", {"ui": "next"})
+        if "server" in request.fixturenames:
+            meta = request.getfixturevalue("server")[1] / "current.meta.json"
+            meta.write_text(json.dumps({**json.loads(meta.read_text()), **UI}))
+    return request.param
+
 
 @pytest.fixture
 def image_seal(tmp_path):
@@ -121,7 +135,7 @@ def seed(server, text="First design", version="v1", **extra):
     status, comment = _call(httpd, "POST", "/api/comments/batch", {"idempotency": "anchor", "items": [
         {**_card("d:q1", **{"evidence": [{"anchor": "s:design"}], "catalog": True, **extra}), "version": version}]})
     assert status == 200
-    (directory / "current.meta.json").write_text(json.dumps({"current": version, "history": [{"version": version}]}))
+    (directory / "current.meta.json").write_text(json.dumps({"current": version, "history": [{"version": version}], **UI}))
     return _store(directory)["anchors"]["d:q1"][-1]
 
 
@@ -556,7 +570,17 @@ def test_unnumbered_reask_does_not_merge_ambiguous_shared_anchor_cards(server):
     status, _ = _call(httpd, "POST", "/api/comments/batch", {"idempotency": "anchor", "items": [
         {**_card("s:shared", prompt="Another?"), "version": "v2"}]})
     assert status == 200
-    (directory / "current.meta.json").write_text(json.dumps({"current": "v2", "history": [{"version": "v1"}, {"version": "v2"}]}))
+    (directory / "current.meta.json").write_text(json.dumps({"current": "v2", "history": [{"version": "v1"}, {"version": "v2"}], **UI}))
     comments = _call(httpd, "GET", "/api/comments")[1]
     third = next(c for c in comments if c["text"] == "Another?")
     assert item_id(third) not in {item_id(first), item_id(second)}
+
+
+def test_the_flagged_run_is_a_page_in_the_new_view(server, page_ui):
+    """The ui: next run is real: its page serves the new view's shell, and a sealed vote files as on classic."""
+    httpd = server[0]
+    comment = seed(server)
+    status, body = _call(httpd, "GET", "/", author="chang@example.com")
+    assert (b"proto/" in body) == (page_ui == "next") and (status == 200 or page_ui == "classic")  # classic's shell needs a build here
+    vote(httpd, comment, token(httpd, comment))
+    assert len(plans(httpd)) == 1

@@ -1,4 +1,4 @@
-/* Prototype frame, from round9/final/mock.html: base, top bar, menus, settings, tabs, Home, the phone's menu, toast, inert marker. */
+/* Prototype frame, from round9/final/mock.html: base, top bar, menus, settings, tabs, Home, the phone's menu, toast. */
 *{box-sizing:border-box}
 html,body{margin:0}
 html{font-size:calc(14px * var(--fs,1))}
@@ -139,12 +139,7 @@ a.btn{color:inherit;font-weight:400}
 .keys{list-style:none;margin:0;padding:0}
 .keys li{display:grid;grid-template-columns:90px 1fr;gap:10px;align-items:baseline;padding:5px 0;border-top:1px solid var(--line)}
 .keys kbd{justify-self:start}
-.prow{display:grid;grid-template-columns:32px minmax(0,1fr) auto 32px;gap:6px 10px;align-items:center;padding:8px 0;border-top:1px solid color-mix(in oklab,var(--line) 60%,transparent)}
-.prow .av{width:30px;height:30px}
-.prow .sub{font-size:.79rem;color:var(--muted)}
-.roleseg .ri8{white-space:nowrap}
 .okline{color:var(--ok-text)}
-.gate .gacts{justify-content:center}
 .addrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 4px}
 .addrow input[type=email]{flex:1 1 220px;width:auto}
 
@@ -231,14 +226,6 @@ a.btn{color:inherit;font-weight:400}
 /* another project's tab, until the copy carries its material */
 .p-other{max-width:860px}.p-other .acts{display:flex;gap:8px;flex-wrap:wrap}
 
-/* signed out: the sign-in screen covers the page (mock: .gate) */
-body.p-gated :is(#p-top,#p-tabs,#p-main,#p-layer,#p-fab,.skip){display:none!important}
-.gate{max-width:460px;margin:12vh auto;background:var(--color-base-100);border:1px solid var(--line);border-radius:var(--radius-box);padding:24px;text-align:center}
-.gate .btn{margin:6px 0}.gate .ph{justify-content:center;text-align:center}
-
-/* inert actions: "prototype: not sent" */
-.p-inert{display:inline-block;font-size:var(--fs-xs);font-weight:600;color:var(--warn-text);border:1px dashed color-mix(in oklab,var(--color-warning) 60%,transparent);border-radius:8px;padding:0 6px;white-space:nowrap}
-
 /* toast */
 /* centred between 12 px margins, not from left:50%, so a long message gets the screen's width instead of half of it (fix3) */
 .p-toastwrap{position:fixed;left:12px;right:12px;bottom:18px;width:fit-content;margin:0 auto;z-index:40;pointer-events:none}  /* only a notice's own box (.p-toast) takes the pointer: beside and between notices reach the page (r12 audit46 running 1) */
@@ -247,7 +234,6 @@ body:has(.qsend.sending [data-sendundo]) .p-toastwrap{display:none}  /* an earli
 .p-toast{display:flex;flex-wrap:wrap;align-items:center;gap:12px;row-gap:4px;background:var(--color-base-content);color:var(--color-base-100);border-radius:var(--radius-field);padding:8px 14px;pointer-events:auto}
 .p-toast+.p-toast{margin-top:6px}  /* a plain notice above a pending Undo (r12 audit44 reference 2) */
 .p-toast .lk{color:var(--color-base-100);text-decoration:underline;white-space:nowrap}  /* the mock's: on a phone the links wrap as whole links */
-.p-toast .p-inert{color:inherit;border-color:currentColor}  /* the toast is inverted: the marker takes its text colour */
 
 /* desk only: the phone's menu button, title, menu and floating Send */
 .mbtn,.ptitle,.pmenu,.fab,.ph-only{display:none}
@@ -305,9 +291,6 @@ a.mi{text-decoration:none}
   body:has(.qsend.sending) .p-toastwrap{bottom:132px}  /* and above the Sending bar (bottom 70 px) while a round is going (r12 fix37) */
   .sheet{padding:12px 8px}
   .sheet .box{max-height:calc(100vh - 24px);padding:14px}
-  .prow{grid-template-columns:32px minmax(0,1fr) 32px}
-  .prow .roleseg{grid-column:2/4;justify-self:start}
-  .prow>:last-child{grid-row:1;grid-column:3}  /* the mock: Remove (or the owner's spacer) beside the name, the role on its own line */
   /* Home on the phone: three short lines per project */
   .htiles{gap:6px}.htile{padding:6px 8px}.htile b{font-size:1.3rem}
   .htab{display:block}

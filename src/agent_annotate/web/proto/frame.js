@@ -61,7 +61,7 @@
     }
     const hold = write && !own && sendP && sendP.hold ? sendP.hold(path) : null;
     if (hold) await hold;
-    if (COPY && write && P.copyWrite) { wroteAt = Date.now(); const r = P.copyWrite(path, body, method); wrote(path, own); return r; }  // a read-only copy writes nothing: questions.js answers it in memory
+    if (COPY && write && P.copyWrite) { const r = P.copyWrite(path, body, method); wrote(path, own); return r; }  // a read-only copy writes nothing: questions.js answers it in memory
     const opts = !write ? {cache: 'no-store'}
       : {method: method || 'POST', headers: {'Content-Type': 'application/json'}, body: body === undefined ? undefined : JSON.stringify(body), keepalive: method === 'DELETE'};  // a removal finishing as the page closes still lands
     const go = fetch(base + path.replace(/^\//, ''), opts).then(async r => {
@@ -229,24 +229,22 @@
     prefs.set('folds', f);
   }
 
-  let toastTimer, wroteAt = 0, heldTo = 0;
+  let toastTimer, heldTo = 0;
   function toast(msg, opts = {}) {
     // a Send receipt (hold) stays readable: any toast after it, a held Save landing with its own Undo too, shows once it has (r12 audit31 running 6, audit32 running 3)
     const wait = heldTo - Date.now();
     if (!opts.hold && wait > 0) { setTimeout(() => toast(msg, opts), wait); return; }
     if (opts.hold) heldTo = Date.now() + opts.hold;
     const el = document.getElementById('p-toast');
-    // On a copy every simulated write says so, whichever tab drew it: an undoable change, or a toast just after a write
-    const mark = opts.inert || (COPY && (opts.undo || Date.now() - wroteAt < 3000));
     // a plain notice never takes a pending Undo away: it shows above it for its 5 s, and the Undo stays until used or timed out (r12 audit44 reference 2)
     if (!opts.undo && !opts.hold && el.querySelector('[data-undo]')) {
       const x = document.createElement('div'); x.className = 'p-toast'; x.setAttribute('role', 'status');
-      x.innerHTML = `<span>${esc(msg)}</span>${mark ? P.inertMark() : ''}`; el.prepend(x); setTimeout(() => { x.remove(); clearUnder(); }, 5000);
+      x.innerHTML = `<span>${esc(msg)}</span>`; el.prepend(x); setTimeout(() => { x.remove(); clearUnder(); }, 5000);
       setTimeout(clearUnder); return;  // after the caller's redraw
     }
     clearTimeout(toastTimer);
     if (S.sentPaint) { S.sentPaint = false; drawTop(); drawFab(); if (S.menu === 'nav') drawLayer(); }  // the last-Send chip changes with the receipt (r12 fix10 frame 4)
-    el.innerHTML = `<div class="p-toast" role="status"><span>${esc(msg)}</span>${mark ? P.inertMark() : ''}${opts.undo ? '<button class="lk" data-undo>Undo</button>' : ''}</div>`;
+    el.innerHTML = `<div class="p-toast" role="status"><span>${esc(msg)}</span>${opts.undo ? '<button class="lk" data-undo>Undo</button>' : ''}</div>`;
     const undo = el.querySelector('[data-undo]');
     // the one toast Undo gate (r12 audit35 running 1-6): past the round check an Undo of a row the round carries (opts.going: its
     // keys or note ids) is refused and leaves everything as it is; an Undo naming no row is refused while the round is held.
@@ -284,16 +282,13 @@
   // the main page's rule (shell.js boardIssueUrl); no board, no pills. The server picks the ids (proto_data/bead_links.py)
   P.beadPills = (ids, url) => !url || !ids || !ids.length ? '' : `<span class="bpills">${ids.map(id =>
     `<a class="bpill" href="${esc(url + (url.includes('?') ? '&' : '?') + 'bead=' + encodeURIComponent(id))}" target="_blank" rel="noopener noreferrer" title="Open ${esc(id)} on the bead board">${esc(id)}</a>`).join('')}</span>`;
-  P.inertMark = () => '<span class="p-inert" title="This prototype never reaches an agent, Orca, Windmill or the board">prototype: not sent</span>';
-  // An action that would reach a real agent or system: look done, say so, offer Undo, reach nothing.
-  const inert = (msg, undo, going) => toast(msg, {inert: true, undo: undo || (() => {}), going: undo ? going : false});
 
   const phoneQ = matchMedia('(max-width: 900px)');  // up to 900 the frame folds into its menu: the mock's desk header overflows below 1074 (#8)
   const S = {tab: 'questions', home: false, menu: '', sheet: '', meta: null, loadedV: '', newer: null, checked: '',
-    fd: null, who: null, board: null, boardUrl: '', sendN: 0, chips: {}, people: null, sent: prefs.get('lastSend', null),
+    fd: null, who: null, board: null, boardUrl: '', sendN: 0, chips: {}, sent: prefs.get('lastSend', null),
     countsIn: false, stall: new Map()};  // stall: the frame's first reads that failed, 'version' or 'counts' -> why
   const ctx = {
-    base, api, data, first, early, prefs, esc, toast, inert, remember,
+    base, api, data, first, early, prefs, esc, toast, remember,
     icon: (n, l) => P.icon(n, l),
     go(tab, anchor) { location.hash = tab + (anchor ? '/' + encodeURIComponent(anchor) : ''); },
     goTo: id => goTarget(id, () => true),
@@ -521,10 +516,10 @@
   const DELIV = {acknowledged: 'read by the agent', accepted: 'delivered', started: 'agent working on it', pending: 'saved, agent not told yet', queued: 'saved, agent not told yet', active_monitor: 'delivered', uncertain: 'not confirmed yet', superseded: 'not delivered: the page changed agents'};
   function lastSendChip(cls = 'hide-ph') {
     const r = S.fd && S.fd.lastSend, l = S.deliv, s = S.sent;
-    // a round sent in this visit outranks an older record: it is simulated here, so it never claims delivery (r12 fix7 frame 3)
+    // a round sent in this visit outranks an older record until the delivery record catches up; it claims no delivery (r12 fix7 frame 3)
     if (s && (COPY || !l || !(new Date(l.updated_at || l.created_at) >= new Date(s.ts) - 5000))) {
       const t = new Date(s.ts), at = t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      return `<span class="chip ${cls} sentchip" title="Your last Send, ${esc(t.toLocaleString())}: ${esc(pl(s.n, 'item', 'items'))}, simulated on this copy. Nothing reached an agent.">Sent ${esc(at)} · prototype: not sent</span>`;
+      return `<span class="chip ${cls} sentchip" title="Your last Send, ${esc(t.toLocaleString())}: ${esc(pl(s.n, 'item', 'items'))}${COPY ? ', simulated on this copy' : ''}">Sent ${esc(at)}</span>`;
     }
     if (!r && !l) return '';
     const iso = (l && (l.updated_at || l.created_at)) || r.ts, t = new Date(iso), st = (l && l.state) || r.delivery;
@@ -533,18 +528,15 @@
     const at = today ? t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : t.toLocaleDateString([], {day: 'numeric', month: 'short'});
     const word = l && l.delivered ? 'delivered' : DELIV[st] || 'saved';
     const tone = /^not delivered/.test(word) ? 'err' : /delivered|read|working/.test(word) ? 'ok' : '';
-    return `<span class="chip ${cls} sentchip ${tone}" title="Your last Send, ${esc(t.toLocaleString())}: ${esc(word)}. On this copy nothing reaches an agent.">Sent ${esc(at)} · ${esc(word)}</span>`;
+    return `<span class="chip ${cls} sentchip ${tone}" title="Your last Send, ${esc(t.toLocaleString())}: ${esc(word)}${COPY ? '. On this copy nothing reaches an agent' : ''}.">Sent ${esc(at)} · ${esc(word)}</span>`;
   }
   function settingsBody() {
     const fs = prefs.get('fs', 100), theme = themeMode(), rem = {...REM, ...prefs.get('rem', {})}, z = prefs.get('zoomDef', 50);
     const th = [['light', 'sun', 'Light'], ['dark', 'moon', 'Dark'], ['system', 'sys', 'System: follows your Mac, iPad or phone']];
     const tg = (attr, t, tip, on) => `<label class="tgl"${tip ? ` title="${esc(tip)}"` : ''}><span>${t}</span><input type="checkbox" role="switch" ${attr}${on ? ' checked' : ''}><i aria-hidden="true"></i></label>`;
-    const n = S.people ? S.people.length : 1;
     return `<div class="me-h"><span class="av big" aria-hidden="true">${esc(myName()[0])}</span><span class="grow"><b>${esc(myName())}</b><span class="small mut">${S.who && S.who.authenticated ? 'Signed in' : 'On this Mac'}</span></span><span class="me-ic">
       <button class="icb" data-sheet="keys" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">${I('keys')}</button>
-      ${S.home ? '' : `<button class="icb" data-sheet="people" title="People on ${esc(curName())}: ${pl(n, 'person', 'people')}" aria-label="People on ${esc(curName())}">${I('people')}</button>`}
-      <button class="icb" data-copylink title="Copy a link to this page" aria-label="Copy a link to this page">${I('link')}</button>
-      <button class="icb" data-signout title="Sign out" aria-label="Sign out">${I('out')}</button></span></div>
+      <button class="icb" data-copylink title="Copy a link to this page" aria-label="Copy a link to this page">${I('link')}</button></span></div>
     <div class="sep"></div>
     <div class="srow2"><span class="sl">Theme</span><span class="seg ic3" role="group" aria-label="Theme">${th.map(([t, i, l]) => `<button data-set-theme="${t}" aria-pressed="${theme === t}" title="${l}" aria-label="${l}">${I(i)}</button>`).join('')}</span></div>
     <div class="srow2"><span class="sl">Text size</span><span class="fsbox"><button data-fs="-10" title="Smaller text" aria-label="Smaller text">−</button><input type="text" data-fsin inputmode="numeric" value="${fs}%" aria-label="Text size: pick a step or type a percentage" title="Pick a step or type a percentage from 70 to 160"><span class="fslist" role="listbox" aria-label="Text size steps">${[80, 90, 100, 110, 125, 150].map(v => `<button data-fsset="${v}" role="option" aria-current="${v === fs}">${v}%</button>`).join('')}</span><button data-fs="10" title="Larger text" aria-label="Larger text">+</button></span></div>
@@ -552,7 +544,7 @@
     <div class="sep"></div>
     <div class="tgls">${tg('data-optsfirst', 'Options first', "Show each card's choices above its pictures and text", prefs.get('optsFirst', false))}</div>
     <h3>Remember after a reload</h3><div class="tgls">${tg('data-rem="folds"', 'Folded sections', '', rem.folds)}${tg('data-rem="tab"', 'Open tab', '', rem.tab)}${tg('data-rem="drafts"', 'Unsent answers and notes', '', rem.drafts)}</div>
-    ${S.home ? '' : `<div class="srow2 small me-ag">${I('agent')}<span class="sl">${ownerLine()}</span>${P.inertMark()}</div>`}`;
+    ${S.home ? '' : `<div class="srow2 small me-ag">${I('agent')}<span class="sl">${ownerLine()}</span></div>`}`;
   }
   // the agent session that owns the page, and its last sign of life (mock: "Your Send goes to <owner> · alive today")
   const AGENT = {claude: 'Claude', codex: 'Codex'};
@@ -595,7 +587,7 @@
     const brand = `<a class="brand" href="#home" title="Home: every project" aria-label="Home: every project"${S.home ? ' aria-current="page"' : ''}>${I('home')}<span class="full">Agent Annotate</span></a>`;
     const projMenu = S.menu === 'proj' ? `<div class="menu" role="menu" aria-label="Projects"><h3>Your projects</h3>${projRows()}<div class="sep"></div><button class="mi" data-home><span class="nm">All projects (home)</span></button></div>` : '';
     const me = S.menu === 'me' ? `<div class="menu right smenu" role="menu" aria-label="Settings">${settingsBody()}</div>` : '';
-    const who = `<div class="dd"><button class="btn ghost who" data-menu="me" aria-haspopup="menu" aria-expanded="${S.menu === 'me'}" title="Settings, people and sign out"><span class="av" aria-hidden="true">${esc(myName()[0])}</span><span class="hide-ph">${esc(myName())}</span> ▾</button>${me}</div>`;
+    const who = `<div class="dd"><button class="btn ghost who" data-menu="me" aria-haspopup="menu" aria-expanded="${S.menu === 'me'}" title="Settings"><span class="av" aria-hidden="true">${esc(myName()[0])}</span><span class="hide-ph">${esc(myName())}</span> ▾</button>${me}</div>`;
     const dd = `<div class="dd hide-ph"><button class="btn" data-menu="proj" aria-haspopup="menu" aria-expanded="${S.menu === 'proj'}"><b>${S.home ? 'All projects' : esc(curName())}</b>${!S.home && w ? `<span class="badge qw" title="${pl(w, 'question waits', 'questions wait')} for your answer on this project">${w.toLocaleString()} need you</span>` : ''} ▾</button>${projMenu}</div>`;
     if (S.home) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; return; }
     if (S.other) { top.innerHTML = `${mb}${brand}${pt}${dd}<span class="spacer"></span>${who}`; drawBar(); return; }
@@ -643,7 +635,6 @@
     let h = '';
     if (S.menu === 'nav') h += navMenu();
     if (S.sheet === 'keys') h += keysSheet();
-    if (S.sheet === 'people') h += peopleSheet();
     L.innerHTML = h;
     document.body.classList.toggle('p-locked', S.menu === 'nav' || !!S.sheet);
   }
@@ -754,22 +745,6 @@
     ['⌘↵', 'open the Send summary, from anywhere, even while typing an answer; in a note box it saves the note'], ['⌘↵ again', 'send, once the Send summary is open'],
     ['Esc', 'close a menu, sheet or picture'], ['J K', 'next or previous task, while a task is open'], ['?', 'this list']];
   const keysSheet = () => `<div class="sheet" data-scrim><div class="box" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts"><h2 class="ph">${I('keys')} Keyboard shortcuts</h2><ul class="keys">${KEYS.map(([k, t]) => `<li><kbd>${k}</kbd><span>${t}</span></li>`).join('')}</ul><div class="acts"><button class="btn" data-close>Close</button></div></div></div>`;
-  const ROLE = {owner: 'Owner', view: 'Can view', send: 'Can answer and send'}, ROLEIC = {owner: 'key', view: 'eye', send: 'edit'};
-  const ROLEHINT = {owner: 'Sees every project and is the only one who can change who has access', view: 'Reads the page, its questions, Reference and History; cannot answer, write notes or send', send: 'Also answers questions, writes notes and presses Send'};
-  function peopleSheet() {
-    S.people = S.people || [{n: myName(), role: 'owner'}];
-    const nr = S.newRole || 'view';
-    return `<div class="sheet" data-scrim><div class="box" role="dialog" aria-modal="true" aria-label="People on ${esc(curName())}">
-      <h2 class="ph ri8">${I('people')} People on ${esc(curName())} <span class="badge grey">${S.people.length}</span></h2>
-      <p class="small mut">Only you, the owner, can add or remove people and change what they can do. A change applies on their next click: the page checks this list on every visit.</p>
-      <div role="list">${S.people.map((x, i) => `<div class="prow" role="listitem"><span class="av" aria-hidden="true">${esc(x.n[0])}</span><div class="grow"><b>${esc(x.n)}</b>${x.role === 'owner' ? ' <span class="small mut">(you)</span>' : ''}<div class="sub">${x.role === 'owner' ? 'Google sign-in · sees every project' : 'Added · has not opened it yet'}</div></div>
-        ${x.role === 'owner' ? `<span class="roleseg"><span class="ri8 small" title="${esc(ROLEHINT.owner)}">${I(ROLEIC.owner)}${ROLE.owner}</span></span><span></span>` : `<span class="seg roleseg" role="group" aria-label="What ${esc(x.n)} can do">${['view', 'send'].map(r => `<button data-prole="${i}~${r}" aria-pressed="${x.role === r}" title="${esc(ROLEHINT[r])}">${I(ROLEIC[r])} ${ROLE[r]}</button>`).join('')}</span><button class="icb" data-prm="${i}" title="Remove ${esc(x.n)}" aria-label="Remove ${esc(x.n)}">${I('trash')}</button>`}</div>`).join('')}</div>
-      <div class="addrow"><input type="email" id="p-newperson" placeholder="Their Google email" aria-label="Their Google email"><span class="seg" role="group" aria-label="What they can do">${['view', 'send'].map(r => `<button data-pnewrole="${r}" aria-pressed="${nr === r}" title="${esc(ROLEHINT[r])}">${I(ROLEIC[r])} ${ROLE[r]}</button>`).join('')}</span><button class="btn pri sm" data-padd>Add</button>${P.inertMark()}</div>
-      ${S.pErr ? `<p class="small err-t" role="alert">${esc(S.pErr)}</p>` : ''}
-      <p class="small mut">${I('eye')} Can view: reads the page, its questions, Reference and History. ${I('edit')} Can answer and send: also answers, writes notes and presses Send.</p>
-      <div class="acts"><button class="btn" data-close>Done</button><button class="lk small" data-denied>See what someone without access sees</button></div></div></div>`;
-  }
-  const nameOf = v => { const l = v.split('@')[0].replace(/[._-]+/g, ' ').trim(); return l ? l[0].toUpperCase() + l.slice(1) : v; };  // a name, never an address
 
   /* ---------- Home: every project, read-only past this one ---------- */
   async function drawHome() {
@@ -922,7 +897,7 @@
   /* ---------- clicks and keys ---------- */
   function onClick(e) {
     // Only the frame's own controls: an area's buttons (its own data-send, data-close, ...) are never caught here.
-    const t = e.target.closest('#p-top button, #p-top a, #p-layer button, #p-layer a, #p-layer [data-scrim], #p-fab, #p-tabs button, .p-main.home button, .p-main.other button, #p-gate button, #p-stall button, #p-runtop button, a.skip');
+    const t = e.target.closest('#p-top button, #p-top a, #p-layer button, #p-layer a, #p-layer [data-scrim], #p-fab, #p-tabs button, .p-main.home button, .p-main.other button, #p-stall button, #p-runtop button, a.skip');
     if (!t) {
       if (S.menu && S.menu !== 'nav' && !e.target.closest('.menu')) { S.menu = ''; drawAll(); }
       return;
@@ -930,9 +905,6 @@
     const d = t.dataset;
     if (d.skip) { e.preventDefault(); skipTo(d.skip); return; }
     if (d.homerun !== undefined) { t.disabled = true; t.textContent = 'Reading…'; S.runErr = false; data('running', true).catch(() => {}); drawHome(); return; }
-    if (d.signin !== undefined) { signIn(d.signin === 'back'); return; }
-    if (d.denied !== undefined) { denied(false); return; }
-    if (d.gateask !== undefined) { denied(true); return; }
     if (d.scrim !== undefined) { if (t === e.target) { S.sheet = ''; drawLayer(); } return; }
     if (d.menu) { S.menu = S.menu === d.menu ? '' : d.menu; drawAll(); return; }
     if (t.matches('.brand') || d.home !== undefined) { e.preventDefault(); S.menu = ''; if (location.hash === '#home') route(); else location.hash = 'home'; return; }
@@ -966,28 +938,17 @@
       checkNewer().then(found => { drawTop(); if (!found) toast(S.copying ? copyingText() + ' Reload turns blue when it is ready.' : S.checked ? 'Up to date' : 'Could not check for a newer version just now'); });
       return;
     }
-    if (d.sheet) { S.sheet = d.sheet; S.menu = ''; S.pErr = ''; drawAll(); return; }
+    if (d.sheet) { S.sheet = d.sheet; S.menu = ''; drawAll(); return; }
     if (d.close !== undefined) { S.sheet = ''; drawLayer(); return; }
     if (d.copylink !== undefined) {
       const done = () => toast('Link copied');
       (navigator.clipboard ? navigator.clipboard.writeText(location.href) : Promise.reject()).then(done, () => toast('Copy did not work here: ' + location.href));
       return;
     }
-    if (d.signout !== undefined) { signOut(); return; }
     if (d.setTheme) { prefs.set('theme', d.setTheme); applyTheme(d.setTheme); drawAll(); return; }
     if (d.fs) { setFs(prefs.get('fs', 100) + +d.fs); drawAll(); return; }
     if (d.fsset) { setFs(d.fsset); drawAll(); return; }
     if (d.zdef) { prefs.set('zoomDef', +d.zdef); drawAll(); return; }
-    if (d.prole) { const [i, r] = d.prole.split('~'), x = S.people[+i], was = x.role; x.role = r; drawLayer(); inert(`${x.n}: ${ROLE[r].toLowerCase()}`, () => { x.role = was; drawLayer(); }); return; }
-    if (d.prm) { const i = +d.prm, x = S.people[i]; S.people.splice(i, 1); drawLayer(); inert(`${x.n} removed`, () => { S.people.splice(i, 0, x); drawLayer(); }); return; }
-    if (d.pnewrole) { S.newRole = d.pnewrole; drawLayer(); return; }
-    if (d.padd !== undefined) {
-      const v = (document.getElementById('p-newperson').value || '').trim();
-      S.pErr = /^[^@\s]+@[^@\s]+\.\w+$/.test(v) ? '' : 'Type their full Google email address.';
-      if (!S.pErr && S.people.some(x => x.n.toLowerCase() === nameOf(v).toLowerCase())) S.pErr = `${nameOf(v)} is already on the list.`;
-      if (!S.pErr) { const n = nameOf(v), role = S.newRole || 'view'; S.people.push({n, role}); inert(`${n} added: ${ROLE[role].toLowerCase()}`, () => { S.people = S.people.filter(x => x.n !== n); drawLayer(); }); }
-      drawLayer(); return;
-    }
   }
   const openSend = key => sendable() && Promise.resolve().then(() => sendP.open(ctx, key)).catch(err => toast('Send could not open: ' + err.message));
   function onChange(e) {
@@ -1023,14 +984,14 @@
       return;
     }
     // ⌘↵ from any other tab, even while typing: the Send summary opens over it and asks for a second press (r12 fix7 frame 1)
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !onQuestions() && !S.home && !S.other && !S.gated && sendable()) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !onQuestions() && !S.home && !S.other && sendable()) {
       e.preventDefault(); e.stopPropagation();  // Questions' own ⌘↵ listens on window: this press is handled once
       if (S.menu || S.sheet) { S.menu = ''; S.sheet = ''; drawAll(); }
       openSend(true);
       return;
     }
     if (e.key === 'Enter' && e.target.dataset && e.target.dataset.fsin !== undefined) { e.target.blur(); return; }
-    if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey || S.sheet || S.menu || S.gated || document.body.classList.contains('qsheet-open')) return;
+    if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey || S.sheet || S.menu || document.body.classList.contains('qsheet-open')) return;
     if (e.key === '?') { S.sheet = 'keys'; S.menu = ''; drawAll(); return; }
     // no ← → stepping between versions in History: the eye opens one, Close returns (#116 dropped the bar and its keys; r13 running 17)
     questionKey(e);
@@ -1063,33 +1024,6 @@
     return focus(card() || m);
   }
 
-  /* ---------- sign out (#8): the sign-in screen covers the page; signing in comes back to the same place ---------- */
-  function gate(html) {
-    S.gated = true; S.menu = ''; S.sheet = ''; drawAll();
-    document.body.classList.add('p-gated');
-    let g = document.getElementById('p-gate');
-    if (!g) { g = Object.assign(document.createElement('main'), {id: 'p-gate'}); document.body.appendChild(g); }
-    g.innerHTML = `<div class="gate">${html}<p class="small">${P.inertMark()}</p></div>`;
-    g.querySelector('.btn.pri, .lk').focus();
-  }
-  function signOut() {
-    gate(`<h2 class="ph">Agent Annotate</h2><p>Sign in to see your projects and answer what is waiting.</p><button class="btn pri" data-signin>Sign in with Google</button><p class="small mut">Only people on a project's People list can open its page.</p>`);
-  }
-  // People's "See what someone without access sees" (audit4 frame 2): the mock's sample denial screen, with a way back
-  function denied(asked) {
-    const own = myName().split(' ')[0];
-    gate(`<h2 class="ph">This page isn't shared with you yet</h2><p>You're signed in, but not on ${esc(curName())}'s People list.</p>${asked
-      ? `<p class="okline" role="status">${I('check')} Asked. ${esc(own)} sees your request under People; this link opens the page once ${esc(own)} adds you.</p>`
-      : `<div class="acts gacts"><button class="btn pri" data-gateask>Ask ${esc(own)} for access</button><button class="btn" data-signout>Use another Google account</button></div>`}
-      <p class="small mut"><button class="lk small" data-signin="back">Back to the page (you are the owner)</button></p>`);
-  }
-  function signIn(back) {
-    S.gated = false;
-    document.body.classList.remove('p-gated');
-    const g = document.getElementById('p-gate');
-    if (g) g.remove();
-    if (!back) toast('Signed in', {inert: true});
-  }
   // Phone: the top bar slides away as you scroll down and comes back as you scroll up.
   let lastY = 0;
   function onScroll() {
