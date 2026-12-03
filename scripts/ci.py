@@ -54,6 +54,7 @@ TESTS = (
     "tests/test_ci_route.py",
     "tests/test_windmill_profiles.py",
     "tests/test_browser_ports.py",
+    "tests/test_browser_opt_in.py",  # the default (no ANNOTATE_BROWSER_TESTS) skips every browser test
     "tests/test_updates.py",
     "tests/test_funnel.py",
     "tests/test_published_urls.py",
