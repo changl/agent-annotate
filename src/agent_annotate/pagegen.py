@@ -1381,7 +1381,10 @@ def _previous_sections(slug_dir: Path, version: str, title: str) -> tuple[str, d
     """
     if not _is_later_version(version):
         return None
-    prev = f"v{int(version[1:]) - 1}"
+    from .review_versions import last_shown
+    prev = last_shown(slug_dir, version)
+    if prev is None:
+        return None
     try:
         source = slug_dir / "source" / f"{prev}.md"
         prev_text = source.read_text(encoding="utf-8") if source.is_file() else None

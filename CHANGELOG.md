@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.40.3
+
+- Publish compares a new version with the last one the reviewer saw (agent-annotate-j1yf). It compared with the version numbered just before, which can be a draft whose publish failed: FLD's usage audit retried v149 as v150 and v151, every topic matched the failed draft and folded into Earlier updates, and the browser check found no anchors, so each retry said "the page does not render". On a copy of that page the next version now compares with v148 and keeps 36 anchors on view (was 0). The card-round check uses the same baseline, and the browser check counts anchors inside a folded Earlier updates bar.
+
 ## 2.40.2
 
 - Attach (2.39.0) and Milestones (2.40.0, 2.40.1) are taken back out (agent-annotate-q0x0, Chang's card #186); they were meant for the prototype only. Pages keep any milestone or attachment files already saved, and nothing reads them.

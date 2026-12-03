@@ -201,8 +201,9 @@ def _open_anchors(page_dir: Path, cards: list[dict]) -> set[str] | None:
 
 def _last_round(page_dir: Path, version: str) -> set:
     """Numbers and anchors of the cards the previous version asked; a draft's cards.json is not it."""
+    from .review_versions import last_shown
     try:
-        path = page_dir / "versions" / f"v{int(version[1:]) - 1}.cards.json"
+        path = page_dir / "versions" / f"{last_shown(page_dir, version)}.cards.json"
         cards = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()

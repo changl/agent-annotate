@@ -601,6 +601,20 @@ def test_v2_marks_only_the_sections_identical_to_v1(tmp_path):
     assert generate(v2, slug_dir)["unchanged_sections"] == ["s:scope", "s:columns"]
 
 
+def test_a_draft_that_never_went_live_is_not_the_previous_version(tmp_path):
+    # v2's publish failed, so the reviewer last saw v1; v3 repeats v2 and compares with v1.
+    v2_body = _V1_BODY.replace("dual writes", "dual reads")
+    slug_dir, v2 = _two_versions(tmp_path, v2_body)
+    generate(v2, slug_dir)
+    v3 = tmp_path / "v3.md"
+    v3.write_text(_doc(v2_body, version="v3", full_plan="true",
+                       other_files_required="none"), encoding="utf-8")
+    result = generate(v3, slug_dir)
+    assert result["unchanged_sections"] == ["s:scope", "s:columns", "s:links"]
+    assert _section_tag(result["html"].read_text(encoding="utf-8"), "s:scope") == (
+        '<section data-anchor-id="s:scope" data-unchanged-since="v1">')
+
+
 def test_v1_never_marks_a_section(tmp_path):
     src = tmp_path / "page.md"
     src.write_text(_doc(_V1_BODY), encoding="utf-8")
