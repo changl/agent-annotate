@@ -47,6 +47,7 @@ T += 9000; meterAt('c1', {{pick: 'a'}}); const first = prefs.get('q:meter').c1;
 on.click(ev(c1)); T += 1000; meterAt('c1', {{pick: 'b'}}); const changed = prefs.get('q:meter').c1;
 root.isConnected = false; on.click(ev(c1));  // another tab: not counted
 meterAt('c1', {{pick: null, words: '  '}});  // the answer cleared (Send, Remove, Discard): its meter goes
+meterAt('c2', {{pick: 'a'}});  // a card never seen here (an Undo from Send's sheet on another tab): no meter, not a 0 s one
 console.log(JSON.stringify({{first, changed, gone: prefs.get('q:meter'), of: meterOf('c1') || null}}));
 """)
     assert got["first"] == {"opened_at": "2026-12-03T10:00:00.000Z", "answered_at": "2026-12-03T10:00:12.000Z", "clicks": 2, "keys": 2}

@@ -37,8 +37,9 @@
   const MT = {};  // card id -> {o: first in view (ms), c: clicks, k: keys}
   const meterOf = id => ctx.prefs.get('q:meter', {})[id];
   function meterAt(id, d) {  // his answer changed: what it took up to now, held until Send
-    const all = ctx.prefs.get('q:meter', {}), now = Date.now(), t = MT[id] || (MT[id] = {o: now, c: 0, k: 0});
-    if (d && (d.pick || (d.words || '').trim())) all[id] = {opened_at: new Date(t.o).toISOString(), answered_at: new Date(now).toISOString(), clicks: t.c, keys: t.k};
+    const all = ctx.prefs.get('q:meter', {}), t = MT[id];
+    // a card never seen in this page view (an Undo from Send's sheet on another tab) has no meter, never a 0 s one
+    if (t && d && (d.pick || (d.words || '').trim())) all[id] = {opened_at: new Date(t.o).toISOString(), answered_at: new Date(Date.now()).toISOString(), clicks: t.c, keys: t.k};
     else delete all[id];
     ctx.prefs.set('q:meter', all);
   }
