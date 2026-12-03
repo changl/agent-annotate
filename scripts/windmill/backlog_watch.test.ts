@@ -1,6 +1,7 @@
 // bun test scripts/windmill
 import { expect, test } from "bun:test";
-import { decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
+import { breakerProblems, decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
+import { decide as breakerDecide } from "./run_breaker";
 
 const now = Date.parse("2026-11-26T07:30:00Z");
 const ago = (min: number) => new Date(now - min * 60000).toISOString();
@@ -115,4 +116,15 @@ test("a failure mail leads with the error's first line and carries any backlog m
   expect(m.body).toContain("u/chang/mac_daily_update failed: " + notice);
   expect(m.body).toContain("http://w/run/r4?workspace=chang");
   expect(m.body).toContain("Work is piling up: 1 problem\n- f/a");
+});
+
+test("names the run breaker's trips and over-limit paths from its saved state", () => {
+  const loop = Array.from({ length: 12 }, (_, i) => ({ script_path: "f/uat/on_merge", created_at: ago(5 * i) }));
+  const { next } = breakerDecide(loop, [], {}, now, false);
+  const out = breakerProblems(JSON.stringify({ ...next, over: { ...next.over, "f/x": { count: 9, limit: 8 } } }));
+  expect(Object.keys(out).sort()).toEqual(["breaker:f/uat/on_merge", "over:f/x"]);
+  expect(out["breaker:f/uat/on_merge"]).toContain("dry run, would have blocked new runs via variable f/ops/run_breaker_off");
+  expect(out["over:f/x"]).toBe("f/x ran 9 times in the last hour (run breaker limit 8)");
+  expect(breakerProblems(null)).toEqual({});
+  expect(breakerProblems("not json")).toEqual({});
 });
