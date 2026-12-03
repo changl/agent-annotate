@@ -2174,7 +2174,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if snapshot is None or snapshot[0] != signature:
                 # Unreadable (not missing) raises for readers too: a 500 caches nothing, so no empty
                 # projection or ETag outlives the fault, and the next request reads again.
-                store = attach(self.artifact_dir, _load_v2_store(self._store_path()))
+                store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
                 snapshot = (self._store_signature(), store)
                 cls._store_snapshot = snapshot
             elif not isinstance(snapshot[1], Hot):

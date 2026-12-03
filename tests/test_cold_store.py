@@ -1058,3 +1058,7 @@ def test_ifyt_first_open_after_a_restart_reads_the_open_record_not_the_generatio
     assert index.record and cold._read_record(root_a, index.gen, cold._stat(_cold_path(root_a).stat()), index.digest)
     whole = cold.load_index(root_a, index.gen, index.digest, fresh=True)
     assert all(index.stamp(*key) == whole.stamp(*key) for key in cold.live_keys(cold.attach(root_a, _raw(root_a))))
+    # Whole-store readers (hooks, the CLI) parse the generation alone, never the record too.
+    cold._FILES.clear()
+    monkeypatch.setattr(cold, "_read_record", lambda *args: pytest.fail("record read"))
+    assert json.dumps(store.read_comments(root_a)) == json.dumps(store.read_comments(root_b))

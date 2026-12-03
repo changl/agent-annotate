@@ -227,8 +227,9 @@ def stamp(slug_dir) -> tuple:
     return tuple((n, *_stat(st)) for n, st in sorted(_numbers(slug_dir).items()))
 
 
-def load_index(slug_dir, gen, digest, *, fresh=False) -> Index:
-    """Generation `gen`, its digest checked on first read. `fresh`: parsed anew, objects nobody else holds."""
+def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False) -> Index:
+    """Generation `gen`, its digest checked on first read. `fresh`: parsed anew, objects nobody else holds.
+    `lazy` (the server's store): from its open record when that is valid, else parsed and the record saved."""
     if type(gen) is not int or gen < 1 or not isinstance(digest, str):
         raise Unreadable(slug_dir, f"comments.json names no valid cold generation ({gen!r})")
     path, key = Path(slug_dir) / DIR / f"{gen}.json", (str(Path(slug_dir)), gen)
@@ -238,8 +239,10 @@ def load_index(slug_dir, gen, digest, *, fresh=False) -> Index:
             with _FILES_LOCK:
                 hit = _FILES.get(key)
             if not fresh and hit and hit[:2] == (stat, digest):
+                if lazy and hit[2].record is None:  # parsed by a whole-store reader in this process
+                    _save_record(hit[2], stat)
                 return hit[2]
-            record = None if fresh else _read_record(slug_dir, gen, stat, digest)
+            record = _read_record(slug_dir, gen, stat, digest) if lazy and not fresh else None
             if record is not None:
                 index = Index(None, gen, digest, slug_dir=slug_dir, record=record)
                 _remember(key, (stat, digest, index))
@@ -252,7 +255,8 @@ def load_index(slug_dir, gen, digest, *, fresh=False) -> Index:
     index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
     if not fresh:
         _remember(key, (stat, digest, index))
-        _save_record(index, stat)
+        if lazy:
+            _save_record(index, stat)
     return index
 
 
@@ -411,14 +415,14 @@ def _check(slug_dir, hot: Hot) -> None:
                     raise Unreadable(slug_dir, f"{DIR}/{index.gen}.json lacks {area}/{aid} items {t}")
 
 
-def attach(slug_dir, raw: dict, *, fresh=False) -> Hot:
-    """comments.json's parsed content as a Hot store with its verified cold generation."""
+def attach(slug_dir, raw: dict, *, fresh=False, lazy=False) -> Hot:
+    """comments.json's parsed content as a Hot store with its verified cold generation (`lazy`: see load_index)."""
     hot = raw if isinstance(raw, Hot) else Hot(raw)
     summary = hot.get(KEY)
     if summary is not None:
         if not isinstance(summary, dict):
             raise Unreadable(slug_dir, "comments.json has a malformed cold summary")
-        hot.index = load_index(slug_dir, summary.get("gen"), summary.get("digest"), fresh=fresh)
+        hot.index = load_index(slug_dir, summary.get("gen"), summary.get("digest"), fresh=fresh, lazy=lazy)
         _check(slug_dir, hot)
     return hot
 
