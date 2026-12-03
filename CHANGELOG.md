@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.40.4
+
+- Board discovery finds pages owned from Orca worktrees (agent-annotate-98lb, PR 232). It ran `bd -C <worktree>`, which in a worktree with no `.beads` of its own reads `~/.beads`, so every such page failed "invalid board prefix" and the agent-annotate board's home fell to an old ponytail page. Every `bd` call in board checks now runs from inside the repository, as `bd where` does. The other four boards resolve exactly as before.
+
 ## 2.40.3
 
 - Publish compares a new version with the last one the reviewer saw (agent-annotate-j1yf). It compared with the version numbered just before, which can be a draft whose publish failed: FLD's usage audit retried v149 as v150 and v151, every topic matched the failed draft and folded into Earlier updates, and the browser check found no anchors, so each retry said "the page does not render". On a copy of that page the next version now compares with v148 and keeps 36 anchors on view (was 0). The card-round check uses the same baseline, and the browser check counts anchors inside a folded Earlier updates bar.
