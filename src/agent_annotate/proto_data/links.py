@@ -207,6 +207,14 @@ def build(page_dir: Path) -> dict:
     return hit[2]
 
 
+def size_of(x) -> str:
+    """A long page's size line, as classic's archivePagesHtml: "3 sections · 4 screenshots"; '' when not recorded."""
+    n, shots = (x or {}).get("sections"), (x or {}).get("screenshots")
+    if not isinstance(n, int):
+        return ""
+    return f"{n} section{'' if n == 1 else 's'}" + (f" · {shots} screenshot{'' if shots == 1 else 's'}" if shots else "")
+
+
 def _build(page_dir: Path) -> dict:
     meta = _json(page_dir / "current.meta.json")
     archived = []
@@ -215,7 +223,7 @@ def _build(page_dir: Path) -> dict:
         hist = [h for h in pm.get("history") or [] if isinstance(h, dict) and h.get("version")]
         if hist and (m.parent / "versions" / f"{hist[-1]['version']}.html").exists():
             archived.append({"id": m.parent.name, "v": hist[-1]["version"], "t": _plain(pm.get("title") or m.parent.name, 90),
-                             "when": str(hist[-1].get("ts") or "")[:10]})
+                             "when": str(hist[-1].get("ts") or "")[:10], "size": size_of(pm.get("archive"))})
 
     people = {}
     for c in _comments(page_dir):
@@ -253,7 +261,7 @@ def _build(page_dir: Path) -> dict:
     was = {d["id"]: d.pop("was") for d in kd if "was" in d}
     return {"name": _plain(meta.get("name") or "This page", 80), "current": meta.get("current") or "",
             "current_t": str((hist[-1] if hist else {}).get("ts") or "")[:16].replace("T", " "),
-            "versions": len(hist), "pages": _pages(root, source, page_dir, {f for _, _, f in project.linked(page_dir)[1]}),
+            "versions": len(hist), "size": size_of(next((h for h in hist if h.get("version") == meta.get("current")), None)), "pages": _pages(root, source, page_dir, {f for _, _, f in project.linked(page_dir)[1]}),
             "archived": archived, "folders": folders, "links": links, "people": list(people.values()),
             # kept documents: the pages project.json links to and its load tests; the folder index: its documents folder
             "kept": kd, "docs": documents(page_dir), "notes": _kept_notes(page_dir, was)}

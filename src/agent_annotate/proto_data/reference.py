@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..categories import is_archive_plan, list_plans
 from ..plan_topics import file_plans
-from . import bead_links, project
+from . import bead_links, project, scrub
 from .questions import _mine, note_thread, was_sent
 
 
@@ -65,11 +65,21 @@ def _board_read(where: Path) -> dict:
     return c["beads"]
 
 
-def state_of(plan: dict) -> str:
-    """Proposed waits on him, Approved was decided, the rest stand for reference."""
+def state_of(plan: dict, waiting: set = frozenset()) -> str:
+    """Proposed waits on him, Approved was decided, the rest stand for reference. waiting: the plan docs ("plan:<id>")
+    holding a card that needs him, by classic's own rule (categories.comment_needs_reviewer, its Plans count)."""
     if plan.get("section") == "approved":
         return "ok"
+    if f"plan:{plan.get('id')}" in waiting:
+        return "prop"
     return "prop" if re.search(r"\b(draft|proposal|proposed)\b", plan.get("title") or "", re.I) else "ref"
+
+
+def waiting_plans(store: dict) -> set:
+    """The plan docs with a card that waits on him, as classic counts Plans' needs-you."""
+    from ..categories import comment_category, comment_needs_reviewer
+    return {c.get("doc") for items in (store.get("anchors") or {}).values() for c in items
+            if comment_category(c) == "plans" and comment_needs_reviewer(c)}
 
 
 def checklist(page_dir: Path, rx=None) -> dict | None:
@@ -419,7 +429,8 @@ def stage_store(copy_dir: Path) -> int:
     def read(rel: str) -> str:
         t = (site / rel).read_text(errors="ignore") if (site / rel).is_file() else ""
         t = re.sub(r"<link[^>]+fonts\.googleapis\.com[^>]*>", "", t)
-        return re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/"))
+        # masked here: these pages are served as files, and only a copy's JSON replies are masked on the way out
+        return scrub(re.sub(r"https?://[^\s\"'<>)]+", "#", t.replace("https://rebexcutlery.com/cdn/shop/", "cdn/")))
 
     logo = site / "img" / "logo-mono.png"
     css = read("css/site.css").replace("../img/logo-mono.png", "data:image/png;base64," + base64.b64encode(logo.read_bytes()).decode() if logo.is_file() else "")
@@ -921,6 +932,8 @@ def _build(page_dir: Path) -> dict:
     out, ids = [], set()
     bd = bead_links.board(page_dir)
     rx = bead_links.pattern(bd["prefix"]) if bd else None  # no board: no ids, no titles
+    store = whole_store(page_dir)
+    waiting = waiting_plans(store)
     for p in plans:
         if p.get("section") == "hidden" or is_archive_plan(p):
             continue
@@ -932,7 +945,7 @@ def _build(page_dir: Path) -> dict:
             f = page_dir / "plans" / p["id"] / "versions" / f"{h['version']}.html"
             if f.is_file() and rx:
                 ids.update(rx.findall(f.read_text(errors="ignore")))
-        out.append({"id": p["id"], "t": title, "topic": p.get("topic") or "Unsorted", "st": state_of(p),
+        out.append({"id": p["id"], "t": title, "topic": p.get("topic") or "Unsorted", "st": state_of(p, waiting),
                     "kind": "check" if re.search(r"checklist", title, re.I) else "plan", "current": p.get("current") or hist[-1]["version"],
                     "revs": [[h["version"], (h.get("ts") or "")[:16], plain(h.get("label") or "", 120)] for h in hist]})
     cl = checklist(page_dir, rx)
@@ -945,20 +958,24 @@ def _build(page_dir: Path) -> dict:
         meta = {}
     return {"plans": out, "topics": topics, "checklist": cl, "flows": flows(page_dir),
             "extras": sources(page_dir) + copied(page_dir, meta) + findings(meta, page_dir),
-            "beads": {i: beads[i] for i in sorted(ids) if i in beads}, "notes": notes(page_dir)}
+            "beads": {i: beads[i] for i in sorted(ids) if i in beads}, "notes": notes(page_dir, store)}
 
 
 NOTE_ANCHORS = ("ref:", "doc:", "chk:")
 
 
-def notes(page_dir: Path) -> list:
-    """The notes written in Reference (anchors ref:, doc:, chk:), oldest first, so each shows at its line."""
+def whole_store(page_dir: Path) -> dict:
+    """The whole store (closed notes may have gone cold; read only, so the worker's one cached parse of it, as History's)."""
     from ..cold import merged
     from .links import _json
+    return merged(page_dir, _json(Path(page_dir) / "comments.json"))
+
+
+def notes(page_dir: Path, store: dict | None = None) -> list:
+    """The notes written in Reference (anchors ref:, doc:, chk:), oldest first, so each shows at its line."""
     from .published import KEY, merge
-    # the whole store (closed notes may have gone cold; read only, so the worker's one cached parse of it, as History's),
     # with the published pages' own notes, 2.32.8's included
-    out, store = [], merge(page_dir, merged(page_dir, _json(Path(page_dir) / "comments.json")))
+    out, store = [], merge(page_dir, whole_store(page_dir) if store is None else store)
     cur = (store.get(KEY) or {}).get("cur") or {}  # each release note's publication's current version
     pub = (store.get(KEY) or {}).get("pub") or {}  # read-only overlay (P1): commented on its own page, never here
     # Close (today's archive) moves a note into "archived": it stays at its line, closed, with Re-open (r12 fix17)

@@ -699,7 +699,8 @@
   // his answer pending in the store is answered too, and any pending row is To send: the groups read Send's one pending list (r12 audit37 questions 5)
   const isDone = q => q.closed || q.sent || q.later || isDraft(q) || isClosing(q) || !!pendA(q);
   const pending = q => !!pendA(q) || pendR(q).length > 0;
-  const isWaiting = q => !isDone(q) && !q.held && !q.decided;  // held or decided without him: a Running line, not waiting (r16)
+  const isWaiting = q => !P.readOnly && !isDone(q) && !q.held && !q.decided;  // held or decided without him: a Running line, not waiting (r16); an archived page waits on no one
+  const RO = '<span class="saved p-ro-chip">Archived · read-only</span>';  // classic's badge on an archived page's question
   const cardOpen = q => isDone(q) ? S.open.has(q.id) : !S.shut.has(q.id);
   const waitingCount = () => (D ? D.questions.filter(isWaiting).length : 0);
   // what the other tabs queued for the next Send (frame's P.queue): tasks, replies, Reference changes, their notes
@@ -756,6 +757,7 @@
   const sendCount = () => sendItems().filter(x => !x[4]).length + (genOn() ? 1 : 0);
 
   function stateOf(q) {
+    if (P.readOnly) return RO;
     const d = draft(q.id), w = (d.words || '').trim();
     if (d.pick) return `<span class="saved">${ic('tick')} ${esc(cut(optLabel(q, d.pick), 40))}${w ? ' + your words' : ''} · goes with Send</span><button class="lk small" data-undo="${q.id}">Undo</button>`;
     if (w) return `<span class="saved">${ic('tick')} Answered in words · goes with Send</span><button class="lk small" data-undo="${q.id}">Undo</button>`;
@@ -841,11 +843,11 @@
     const thread = th.length || typing ? `<div class="small"><b>Thread with the agent</b>${th.length > 2 ? ` · <button class="lk small" data-fold="th${q.id}" aria-expanded="${tOpen}">${tOpen ? 'Hide earlier replies' : pl(th.length - 2, 'earlier reply', 'earlier replies')}</button>` : ''}</div><ul class="qthread">${(tOpen ? th : th.slice(-2)).map(r => `<li class="${r.you ? 'you' : 'agent'}"><span class="who">${r.you ? 'You' : 'Agent'} · ${esc(fmt(r.ts))}${r.you && !r.sent ? ' · not sent' : ''}</span> ${esc(r.text)}</li>`).join('')}${typing}</ul>` : '';
     const bead = beadOf(q), hso = S.open.has('hs' + q.id), plan = planOf(q);
     const asked = (d.reply || '').trim() === ASKFILE;
-    const ask = asked ? `<span class="saved">${ic('tick')} Asked to file one · goes with Send</span> <button class="lk small" data-askfile="${q.id}" data-going="r:${q.id}">Undo</button>`
+    const ask = P.readOnly ? '' : asked ? `<span class="saved">${ic('tick')} Asked to file one · goes with Send</span> <button class="lk small" data-askfile="${q.id}" data-going="r:${q.id}">Undo</button>`
       : `<button class="lk small" data-askfile="${q.id}" title="A reply to the agent, sent with your next Send">Ask the agent to file one</button>`;
     const meta = `<div class="qmeta">${bead ? `<span>${ic('task')} ${taskChip(bead)}</span>` : `<span>${ic('task')} No task on the board yet · <button class="lk small" data-board title="Open the bead board under Running">Open the board</button> · ${ask}</span>`}${plan ? `<span>Plan: <button class="lk small" data-plan="${esc(plan.id)}">${esc(cut(plan.t, 40))}</button> · ${esc(PLANST[plan.st] || 'For reference')}</span>` : ''}<button class="dfold" data-fold="hs${q.id}" aria-expanded="${hso}" title="Your earlier answers on the same topic">${ic('hist')} Decided before · ${q.earlier.length}</button>${q.evidence.length && !inList ? `<button class="lk small" data-ev="${esc(q.evidence[0].anchor)}" data-evq="${q.id}">${ic('place')} ${esc(cut(q.evidence[0].label || 'Its evidence', 40))}</button>` : ''}</div>${hso ? `<ul class="qhist">${q.earlier.length ? q.earlier.map(h => h.own ? `<li><span class="mut">${esc(h.t)} · version ${esc(String(h.v).slice(1))}</span> — <b>Your earlier pick on this card:</b> ${esc(cut(h.a, 160))} <span class="small mut">· changed since</span></li>` : `<li><span class="mut">${esc(h.t)} · version ${esc(String(h.v).slice(1))}</span> — ${esc(cut(h.q, 140))} → <b>${esc(cut(h.a, 160))}</b></li>`).join('') : '<li class="mut">Nothing decided on this before.</li>'}</ul>` : ''}`;
     const norec = !q.rec ? `<p class="small mut">The agent gave no recommendation${q.options.length ? '' : ' and no choices'}.</p>` : '';
-    const an = `${norec}<div class="qopts">${q.options.map((o, i) => `<button class="qopt${o.id === q.rec ? ' rec' : ''}" data-pick="${q.id}" data-opt="${esc(o.id)}" aria-pressed="${d.pick === o.id}">${o.id === q.rec ? '<span class="rl">Recommended</span>' : ''}<b>${i + 1}. ${esc(o.label)}</b>${o.c ? `<span>${esc(o.c)}</span>` : ''}</button>`).join('')}</div>
+    const an = P.readOnly ? '' : `${norec}<div class="qopts">${q.options.map((o, i) => `<button class="qopt${o.id === q.rec ? ' rec' : ''}" data-pick="${q.id}" data-opt="${esc(o.id)}" aria-pressed="${d.pick === o.id}">${o.id === q.rec ? '<span class="rl">Recommended</span>' : ''}<b>${i + 1}. ${esc(o.label)}</b>${o.c ? `<span>${esc(o.c)}</span>` : ''}</button>`).join('')}</div>
       <textarea class="qwords" data-words="${q.id}" aria-label="Answer in words" placeholder="${q.options.length ? 'Answer in words. With no choice picked, this is your answer; with one, it goes with it.' : 'Your answer: there are no choices'}">${esc(d.words || '')}</textarea>
       <p class="hint">Saved as you type · <kbd>⌘↵</kbd> opens Send</p>
       ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Saved as you type; goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}`;
@@ -949,20 +951,21 @@
     // his #178: every card takes his own words; with a choice picked they go with it, as one answer
     const ph = c.ask || (q.options.length ? 'Or answer in your words. With a choice picked, your words go with it.' : 'Your answer');
     const more = `<details class="nmore"><summary class="btn ghost sm" title="More" aria-label="More: open in the document, copy a link, reply, not needed">${ic('more')}</summary><div class="nmenu">${P.watchItem ? P.watchItem(q) : ''}${q.evidence.length ? `<button class="lk" data-indoc="${q.id}">${ic('place')} Open in the document</button>` : ''}<button class="lk" data-link="${q.id}">${ic('link')} ${S.copied === q.id ? 'Link copied' : 'Copy a link'}</button><button class="lk" data-reply="${q.id}" aria-pressed="${!!rp}">${ic('reply')} Reply without answering</button><button class="lk" data-close="${q.id}">${ic('archive')} Not needed</button></div></details>`;
-    const acts = `<div class="nc-acts">${pendR(q).length ? '' : `<button class="btn ghost sm" data-later="${q.id}" title="Set it aside: it waits under Held for you, in Running">${ic('later')}<span class="tl">Set aside</span></button>`}${more}</div>`;
+    const acts = P.readOnly ? '' : `<div class="nc-acts">${pendR(q).length ? '' : `<button class="btn ghost sm" data-later="${q.id}" title="Set it aside: it waits under Held for you, in Running">${ic('later')}<span class="tl">Set aside</span></button>`}${more}</div>`;
     return `<article class="nc${k === 'fact' ? ' short' : ''}${S.hl === q.id ? ' hl' : ''}" id="q-${q.id}" data-q="${q.id}" data-kind="${k}">
       <div class="nc-h"><div class="q">${k ? `<div class="tag">${ASK[k]}</div>` : ''}<h3>${esc(q.prompt)}</h3>${lead}${pills(q)}</div>${acts}</div>
       ${q.card ? nyBody(q, k) : evPics(q)}
-      <div class="ans">${opts}<div class="sayw" data-attbox="${q.id}"><textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea>${AT.ui(q.id)}</div></div>
+      ${P.readOnly ? `<p class="nsv">${RO}</p>` : `<div class="ans">${opts}<div class="sayw" data-attbox="${q.id}"><textarea class="say" data-words="${q.id}" rows="1" aria-label="Your answer in your own words" placeholder="${esc(ph)}">${esc(d.words || '')}</textarea>${AT.ui(q.id)}</div></div>
       <p class="nsv" data-nsv="${q.id}" aria-live="polite">${saveLine(q)}</p>
-      ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}
+      ${rp ? `<label class="small"><b>Reply to the agent</b></label><textarea class="qwords" data-replytext="${q.id}" placeholder="Ask or tell the agent something about this question">${esc(d.reply || '')}</textarea><p class="hint">Goes with your next Send. <button class="lk small" data-unreply="${q.id}">Remove</button></p>` : ''}`}
     </article>`;
   }
   function nyView() {
     if (!DOC) loadDoc(D.version).then(h => { if (DOC) return; DOC = document.createElement('div'); DOC.innerHTML = h; if (S.view === 'ny') draw(true); });
-    const list = D.questions.filter(asks).sort((a, b) => (a.n || 0) - (b.n || 0)), plain = nyPlain();
+    // an archived page: every question as it was, read-only (classic's Archived section)
+    const list = D.questions.filter(q => P.readOnly || asks(q)).sort((a, b) => (a.n || 0) - (b.n || 0)), plain = nyPlain();
     // only questions here: Keeping an eye on sits at the top of Running (r18, his #182)
-    const head = `<div class="nyhead"><p class="order">${plain ? 'Oldest first.' : 'Oldest first; questions about the same work sit together.'}</p><label class="nyset small" title="Group the questions by the work they are about, or one list"><input type="checkbox" data-nyplain${plain ? ' checked' : ''}> Plain list</label></div>`;
+    const head = `<div class="nyhead"><p class="order">${P.readOnly ? 'This page is archived: its questions as they were; it takes no answers. ' : ''}${plain ? 'Oldest first.' : 'Oldest first; questions about the same work sit together.'}</p><label class="nyset small" title="Group the questions by the work they are about, or one list"><input type="checkbox" data-nyplain${plain ? ' checked' : ''}> Plain list</label></div>`;
     if (!list.length) return `<div class="ny">${head}<p class="mut">Nothing waits on you.</p></div>`;
     if (plain) return `<div class="ny">${head}${list.map(nyCard).join('')}</div>`;
     const groups = new Map();  // the list is oldest first, so each group sits where its oldest question does

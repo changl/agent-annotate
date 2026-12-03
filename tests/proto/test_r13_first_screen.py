@@ -16,6 +16,9 @@ class _H:
     def _project_payload(self):
         return {"name": "Page"}
 
+    def _moved(self):  # not archived (P8a: head.json says read_only on an archived page)
+        return None
+
 
 def _page(tmp_path, n):
     d = tmp_path / f"p{n}"

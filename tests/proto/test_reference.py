@@ -86,6 +86,21 @@ def test_notes_carry_a_sent_flag(tmp_path):
 def test_state():
     assert reference.state_of({"section": "approved", "title": "Draft"}) == "ok"
     assert reference.state_of({"title": "Old notes"}) == "ref"
+    assert reference.state_of({"id": "x", "section": "approved"}, {"plan:x"}) == "ok"
+
+
+def test_a_plan_with_a_card_waiting_on_him_is_proposed(page):
+    """P8a (D2): Proposed is classic's needs-you on that plan, not only a title word; once answered it stands for reference."""
+    store = json.loads((page / "comments.json").read_text())
+    card = {"id": "d1", "category": "plans", "doc": "plan:go-live-checklist", "status": "open", "created_at": "2026-11-20T10:00:00",
+            "decision_request": {"prompt": "Ship it?", "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "Not yet"}]}}
+    store["anchors"]["plan-card"] = [card]
+    (page / "comments.json").write_text(json.dumps(store))
+    st = lambda: {p["id"]: p["st"] for p in reference.build(page)["plans"]}  # noqa: E731
+    assert st() == {"uat-plan": "prop", "go-live-checklist": "prop"}
+    card["decision"] = {"verdict": "select", "option_id": "yes"}
+    (page / "comments.json").write_text(json.dumps(store))
+    assert st() == {"uat-plan": "prop", "go-live-checklist": "ref"}
 
 
 def test_task_titles_come_from_the_pages_own_board(page, monkeypatch):
@@ -137,7 +152,7 @@ def test_finding_status_follows_the_live_findings_view():
 
 def test_preview_store_is_staged_working(tmp_path):
     """Audit4 finding 1: the store runs (Shop Damascus opens, Quick add fills the demo cart) with this Mac's pictures."""
-    Image = pytest.importorskip("PIL.Image")  # Pillow is not a dependency of the package or its CI
+    from PIL import Image  # a dev dependency, so CI runs this too (agent-annotate-46ea)
     proj, page = tmp_path / "rebex", tmp_path / "proto-rebex"
     site = proj / "prototype" / "site"
     (site / "js").mkdir(parents=True)

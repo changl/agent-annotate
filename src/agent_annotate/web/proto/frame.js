@@ -32,6 +32,8 @@
   let sendP = null;
   P.send = spec => { sendP = spec; if (started) refreshTop(); };
   const sendable = () => !!sendP;  // a read-only copy's Send is simulated by Questions: it writes nothing
+  // an archived or consolidated page (head.json read_only; not a sandbox copy): no Send and no Note, as classic's page-read-only
+  const archChip = () => '<span class="chip p-ro-chip" title="This page is archived: it takes no answers, notes or Send">Archived · read-only</span>';
   // The one Send queue (r12 fix6): what any tab says "goes with your next Send". An area registers a source,
   // P.queue({items: ctx => [{key, group, html, go(), remove() -> undo or null, note?: comment id}], sent: ctx => {}});
   // Questions lists the items in its Send under their group, counts them, and calls sent() on every source after a Send.
@@ -410,7 +412,7 @@
   const curName = () => S.other ? S.other.name : projName();
   const myName = () => (S.who && S.who.name) || 'You';
   // One waiting count: the Questions tab's, with his unsent answers; the server's same rule until it loads.
-  const waitingHere = () => S.qWait != null ? S.qWait : (S.fd && S.fd.waiting) || 0;
+  const waitingHere = () => P.readOnly ? 0 : S.qWait != null ? S.qWait : (S.fd && S.fd.waiting) || 0;  // an archived page waits on no one
   const projs = () => ((S.fd && S.fd.projects) || []).map(x => x.this ? {...x, waiting: waitingHere()} : x);
   // One ready count: Running's, read from the board with `bd ready`.
   const readyHere = () => S.ready != null ? S.ready : null;
@@ -572,6 +574,7 @@
     drawFab();
   }
   function sendBtn(cls) {
+    if (P.readOnly) return archChip();
     // until the counts are in, Send never looks empty: it reads "…", or "?" once the read gave no answer (r12 audit10 frame 1); pressed, it opens with what was saved
     const st = sendSt();
     if (st) return `<button class="btn ${cls || ''}" data-send${st === '…' ? ' aria-busy="true"' : ''} aria-label="Send: ${esc(SENDTIP[st])}" title="${esc(SENDTIP[st])}">${I('send')}<span class="bl">Send</span> ${st}</button>`;
@@ -595,7 +598,7 @@
     const ver = S.meta && S.loadedV ? `<span class="chip hide-ph verchip" title="The version on screen">Version ${esc(String(S.meta.current || '').replace(/^v/, ''))}${/^v\d+$/.test(hv) && hv !== S.meta.current ? ` · viewing ${esc(hv.slice(1))} (older)` : ''}</span>` : '';
     // the top bar keeps only what is about him: the board and the workers sit at the top of Running (r15, his #172)
     // Note: General feedback, a word to the agent not about one question (r16 fix, round15's "Where everything else lives")
-    const nt = sendable() && sendP.note ? `<button class="btn ghost" data-gnote title="A note for the agent that isn't about one question; goes first in your next Send" aria-label="Note: general feedback for the agent${sendP.noted() ? ', written' : ''}">${I(sendP.noted() ? 'tick' : 'pen')}<span class="bl">Note</span></button>` : '';
+    const nt = sendable() && sendP.note && !P.readOnly ?`<button class="btn ghost" data-gnote title="A note for the agent that isn't about one question; goes first in your next Send" aria-label="Note: general feedback for the agent${sendP.noted() ? ', written' : ''}">${I(sendP.noted() ? 'tick' : 'pen')}<span class="bl">Note</span></button>` : '';
     top.innerHTML = `${mb}${brand}${pt}${dd}${ver}<span class="spacer"></span>${lastSendChip()}${reloadBtn()}${nt}${sendBtn('hide-ph')}${who}`;
     drawBar();
     keepPaint();
@@ -624,7 +627,7 @@
     const st = sendSt(), n = sendNum();
     // Send follows the page on screen: never another project's (RR1); a copy floats its simulated Send too.
     // It floats once something is ready, never while the first read is in ("…", r13 frame 14); a failed read ("?") still floats so it can be opened
-    f.hidden = !(((n && !st) || st === '?') && !S.home && !S.other && S.menu !== 'nav');
+    f.hidden = P.readOnly || !(((n && !st) || st === '?') && !S.home && !S.other && S.menu !== 'nav');
     f.innerHTML = `${I('send')}Send ${st || n || ''}`;
     f.classList.toggle('unk', !!st);  // not purple until the count is known
     f.setAttribute('aria-label', st ? 'Send: ' + SENDTIP[st] : `Send: ${pl(n, 'thing is', 'things are')} ready`);
@@ -950,7 +953,7 @@
     if (d.fsset) { setFs(d.fsset); drawAll(); return; }
     if (d.zdef) { prefs.set('zoomDef', +d.zdef); drawAll(); return; }
   }
-  const openSend = key => sendable() && Promise.resolve().then(() => sendP.open(ctx, key)).catch(err => toast('Send could not open: ' + err.message));
+  const openSend = key => sendable() && !P.readOnly && Promise.resolve().then(() => sendP.open(ctx, key)).catch(err => toast('Send could not open: ' + err.message));
   function onChange(e) {
     const t = e.target, d = t.dataset;
     if (d.fsin !== undefined) { setFs(parseInt(t.value, 10)); drawAll(); return; }
@@ -1108,6 +1111,7 @@
     // the version waits for its counts however slow the read: never Version with Send 0 before the restored count (r12 fix11 frame)
     // a failed read resolves at once, and no read waits past 20 s (r12 audit9 frame 2, fix10 slowread)
     S.meta = meta; S.settling = true;
+    P.readOnly = !!(meta && meta.read_only); document.body.classList.toggle('p-ro', P.readOnly);  // before the first tab draws
     // the last reading of this same version paints at once, all three together, while Questions' read finishes (r12 fix12 perf)
     const was = remember('drafts') && meta && prefs.get('firstPaint', null);
     if (was && was.v === meta.current) { S.sendN = was.n; S.qWait = was.w; S.chips.questions = was.chip; S.loadedV = was.v; S.warm = was.n > 0; }  // a remembered 0 may predate a draft: Send reads "…" (r12 fix12 frame 1)

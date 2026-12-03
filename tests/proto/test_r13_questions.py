@@ -11,6 +11,7 @@ def test_03_sent_line_is_short_with_read_state(tmp_path):
     js = grab(Q, "  const sentAt = ", "; };") + "\n" + grab(Q, "  function stateOf(q) {", "\n  }\n")
     node(tmp_path, "const assert = require('assert');\n" + BASE + """
 const draft = () => ({}), isClosing = () => false, pendA = () => null, pendW = () => '', optLabel = () => 'Yes, ship it';
+const P = {}, RO = 'Archived · read-only';
 """ + js + """
 const now = new Date(); now.setHours(9, 3, 0, 0);
 const q = {id: 'q1', sent: true, read: true, decision: {option_id: 'a', ts: now.toISOString()}};
@@ -20,6 +21,7 @@ assert(/title="Your answer: Yes, ship it"/.test(h) && !/>[^<]*Yes, ship it/.test
 assert(/data-change="q1"/.test(h), 'Change stays (catalog 52)');
 h = stateOf({...q, read: false, decision: {option_id: 'a', ts: '2026-11-20T15:00:00'}});
 assert(/>Sent Nov 20 15:00 · not read yet</.test(h), h);
+P.readOnly = true; assert.strictEqual(stateOf(q), RO);  // P8a: an archived page's question is read-only, with no Change
 """)
 
 

@@ -312,3 +312,5 @@ a.mi{text-decoration:none}
 .bpill{font-size:var(--fs-xs);font-weight:600;line-height:1.6;padding:0 8px;border-radius:999px;border:1px solid var(--line);background:var(--excerpt-bg);color:color-mix(in oklab,var(--color-primary) 55%,var(--color-base-content));text-decoration:none;white-space:nowrap;font-variant-numeric:tabular-nums}
 .bpill:hover{text-decoration:underline}
 .bpill:focus-visible{outline:2px solid var(--color-primary);outline-offset:1px}
+/* P8a: an archived page (head.json read_only) takes no answers: a card in the document or Cards only shows no actions */
+body.p-ro .qcard .eacts{display:none}

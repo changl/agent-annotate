@@ -149,14 +149,14 @@
     const copyBtn = (key, name) => `<button class="ib" data-copylink="${esc(key)}" data-name="${esc(name)}" title="Copy link to ${esc(name)}" aria-label="Copy link to ${esc(name)}">${icon(S.copied === key ? 'copied' : 'link')}</button>`;
     const pageRow = (name, sub, key, open) => `<div class="l-line">${icon('doc')}<span class="l-grow">${open}<span class="small mut l-sub">${sub}</span></span>${copyBtn(key, name)}</div>`;
     // each page says why it is its own page, so he can choose between them (#81); counts follow
-    const me = pageRow(D.name, `the review page you answer on today; its rounds are the versions in History · this prototype copy, ${pl(D.versions, 'version', 'versions')}`, ctx.base,
+    const me = pageRow(D.name, `the review page you answer on today; its rounds are the versions in History · this prototype copy, ${pl(D.versions, 'version', 'versions')}${D.size ? ` · Now · ${esc(D.size)}` : ''}`, ctx.base,
       `<button class="lk" data-goq>${esc(D.name)}</button>`);
     const others = D.pages.map(p => pageRow(p.name, `${esc(p.why || 'its own page')}${p.versions != null ? ` · ${pl(p.versions, 'version', 'versions')}` : ''}${p.last ? ` · last ${esc(dm(p.last))}` : ''}`, p.ref ? `#reference/${encodeURIComponent(p.ref)}` : p.url,
       p.ref ? `<button class="lk" data-goref="${esc(p.ref)}">${esc(p.name)}</button>` : `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)} ${icon('ext')}</a>`)).join('');
     const ppl = 1 + ctx.prefs.get('people', []).length;
     const arch = S.arch ? D.archived.map(a => a.url ? `<div class="l-line l-subrow">${icon('archive')}<span class="l-grow"><a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.t)} ${icon('ext')}</a>
         <span class="small mut l-sub">${esc(a.why)}${a.when ? ` · last ${esc(dm(a.when))}` : ''}</span></span>${copyBtn(a.url, a.t)}</div>` : `<div class="l-line l-subrow">${icon('archive')}<span class="l-grow"><button class="lk l-left" data-arch="${esc(a.id)}" aria-expanded="${S.view === a.id}">${esc(a.t)}</button>
-        <span class="small mut l-sub">${esc(a.when)} · read-only, takes no answers</span></span>${copyBtn(`plans/${a.id}/${a.v}.html`, a.t)}</div>${S.view === a.id ? '<div class="l-view" data-view></div>' : ''}`).join('') : '';
+        <span class="small mut l-sub">${a.size ? `Finished · ${esc(a.size)} · ` : ''}${esc(a.when)} · read-only, takes no answers</span></span>${copyBtn(`plans/${a.id}/${a.v}.html`, a.t)}</div>${S.view === a.id ? '<div class="l-view" data-view></div>' : ''}`).join('') : '';
     w.innerHTML = `<div class="l-cols"><section><h2 class="l-ph">${icon('pages')} Pages of this project <span class="badge grey">${1 + D.pages.length}</span></h2>${me}${others}
         <div class="l-line">${icon('people')}<span class="l-grow"><button class="lk" data-people>People</button><span class="small mut l-sub">who can open this page · ${pl(ppl, 'person', 'people')}</span></span>${icon('chev')}</div>
         <div class="l-grp"><button class="l-fold" data-archall aria-expanded="${S.arch}">${icon('chev')}<b>Archived pages</b> <span class="small mut">${D.archived.length ? D.archived.some(a => a.url) ? pl(D.archived.length, 'page', 'pages') : pl(D.archived.length, 'snapshot', 'snapshots') : 'none'}</span></button>${arch}</div>
