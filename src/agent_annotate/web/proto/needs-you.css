@@ -1,0 +1,119 @@
+/* r16 Needs you: one card per kind of ask (round15/needs-you/mock/nyou.css), scoped to the view; the log lines also sit in Running. */
+.ny{max-width:1100px}
+.ny .nyhead{display:flex;align-items:baseline;gap:12px;margin:4px 0 10px}  /* Plain list stays on the order line's row, small, on a phone too (r16 fix) */
+.ny .order{margin:0;font-size:var(--fs-md);color:var(--muted);flex:1;min-width:0}
+.ny .nyset{display:flex;gap:6px;align-items:center;color:var(--muted);cursor:pointer;white-space:nowrap}
+.ny .grp{margin:18px 0 6px;font-size:var(--fs-md);font-weight:600;color:var(--muted)}
+.ny .nyhead+.grp{margin-top:0}
+/* r18 (his #177): one quiet mark that tells each card from the next, a grey bar down its left edge, the same on every card:
+   the old Questions card had a 4px bar coloured by state; this keeps the bar and drops the colour (over 3:1 on the card, light and dark) */
+.nc{--nc-bar:color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100));background:var(--color-base-100);border:1px solid var(--line);border-left:4px solid var(--nc-bar);border-radius:10px;padding:14px 18px 16px 16px;margin:0 0 14px;max-width:1040px;min-width:0}
+.nc .bpills,.runlog .bpills{display:flex;margin-top:6px}
+.nc.hl{outline:2px solid var(--color-primary);outline-offset:1px}
+.nc-h{display:flex;align-items:flex-start;gap:10px}
+.nc-h .q{flex:1;min-width:0}
+/* the kind of ask is quiet: small grey sentence case, no colour, no icon */
+.nc .tag{display:block;font-size:var(--fs-xs);font-weight:500;color:var(--muted);margin-bottom:2px}
+.nc h3{margin:0;font-size:var(--fs-xl);line-height:1.3;font-weight:700;overflow-wrap:anywhere}
+.nc-acts{display:flex;gap:2px;flex:none;align-items:flex-start}
+.nc-acts .btn{font-size:var(--fs-sm);color:var(--muted)}
+.nc .lead{margin:6px 0 0;color:var(--muted);font-size:var(--fs-md)}
+.nmore{position:relative}
+.nmore>summary{list-style:none;cursor:pointer}
+.nmore>summary::-webkit-details-marker{display:none}
+.nmenu{position:absolute;right:0;top:100%;z-index:5;background:var(--color-base-100);border:1px solid var(--line);border-radius:8px;padding:6px;display:flex;flex-direction:column;gap:2px;min-width:220px;box-shadow:0 6px 20px rgb(0 0 0 / .15)}
+.nmenu .lk{display:flex;gap:6px;align-items:center;padding:6px 8px;text-align:left;border-radius:6px}
+.nmenu .lk:hover{background:var(--excerpt-bg)}
+.nc .row2{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}
+.nc .fig{margin:0;display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%}
+.nc .fig img{display:block;max-width:100%;height:auto;border-radius:6px;border:1px solid var(--line)}
+.nc .fig figcaption{font-size:var(--fs-sm);color:var(--muted);max-width:260px}
+.nc .fig figcaption b{color:var(--color-base-content)}
+.nc .fig.ring img,.nc .fig.ring .ph{outline:3px solid var(--color-success);outline-offset:1px}
+.nc .ph{max-width:100%;border:1px dashed var(--line);border-radius:6px;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--muted);font-size:var(--fs-sm);padding:10px;background:var(--color-base-200)}
+.nc .kv{display:grid;grid-template-columns:150px minmax(0,1fr);gap:6px 14px;margin:12px 0 0;font-size:var(--fs-md)}
+.nc .kv dt{color:var(--muted);font-weight:600;margin:0}
+.nc .kv dd{margin:0}
+.nc .warn{color:var(--warn-text);font-weight:600}.nc .bad{color:var(--err-text);font-weight:600}.nc .good{color:var(--ok-text);font-weight:600}.nc .kv .neutral{color:inherit;font-weight:400}
+.nc .checks{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 24px;font-size:var(--fs-md)}
+.nc .checks .ck{display:flex;gap:7px;align-items:baseline}
+.nc .checks .ck i{font-style:normal;font-weight:800;width:14px;flex:none}
+.nc .checks .ck.ok i{color:var(--ok-text)}.nc .checks .ck.no i{color:var(--err-text)}
+.nc .nums{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.nc .num{border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:180px;flex:1}
+.nc .num .k,.nc .num .n{font-size:var(--fs-sm);color:var(--muted)}
+.nc .num .v{font-size:1.45rem;font-weight:700;line-height:1.25;white-space:nowrap}
+.nc .num .v s{color:var(--muted);font-weight:500;text-decoration:none}
+.nc .num .v .ar{color:var(--muted);font-weight:400;margin:0 4px}
+.nc .scn{display:flex;margin-top:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden;flex-wrap:wrap}
+.nc .scn>div{flex:1;min-width:160px;padding:8px 12px;border-right:1px solid var(--line)}
+.nc .scn>div:last-child{border-right:0}
+.nc .scn .k{font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.03em;color:var(--muted);font-weight:700}
+.nc .rules{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;font-size:var(--fs-sm);align-items:center}
+.nc .rules .chip{background:var(--excerpt-bg);white-space:normal;max-width:100%}
+.nc .rules .chip.bad{background:color-mix(in oklab,var(--color-error) 16%,var(--color-base-100))}
+.nc .tvp{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.nc .tvp>div{border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:var(--fs-md)}
+.nc .tvp h4{margin:0 0 4px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.03em;color:var(--muted)}
+.nc .tvp .prop{border-color:var(--rec-line)}
+.nc .steps{margin-top:12px;display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap}
+.nc .steps svg{flex:none;color:var(--color-base-content);max-width:100%;height:auto}
+.nc .steps svg text{fill:currentColor;font-size:11px}
+.nc .steps svg .mut{fill:var(--muted)}
+.nc .steps .cap{font-size:var(--fs-md);max-width:420px}
+.nc .checked{list-style:none;margin:8px 0 0;padding:0;font-size:var(--fs-md)}
+.nc .checked li{display:grid;grid-template-columns:18px minmax(0,1fr);gap:4px}
+.nc .checked li::before{content:"✓";color:var(--muted);font-weight:700}
+.nc .checked .r{color:var(--muted)}
+.nc .ba{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 20px minmax(0,1fr);gap:4px 10px;font-size:var(--fs-md);flex:1;min-width:300px;align-items:baseline}
+.nc .ba .w,.nc .ba .ar{color:var(--muted)}.nc .ba .ar{text-align:center}
+.nc .ba .af{font-weight:600}
+.nc .ba .note{grid-column:1/-1;color:var(--muted);font-size:var(--fs-sm);margin-top:2px}
+.nc .row2.side{flex-wrap:nowrap}
+.nc .row2.side>.fig{flex:none}
+.nc .row2.side>div{flex:1;min-width:0}
+/* the answer: one click, and his own words on every card (his #178) */
+.nc .ans{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:stretch}
+.nc .ans .btn{padding:8px 14px;font-size:var(--fs-base);flex-direction:column;align-items:flex-start;gap:1px;white-space:normal;text-align:left;max-width:340px;height:auto}
+.nc .ans .btn small{font-size:var(--fs-sm);color:var(--muted);font-weight:400}
+.nc .ans .btn.rec{font-weight:700}
+.nc .ans .btn.rec small{color:var(--ok-text)}
+.nc .ans .btn[aria-pressed=true]{background:var(--rec-bg);border-color:var(--rec-line);box-shadow:inset 0 0 0 1px var(--rec-line)}
+.nc .ans .say{flex:1 1 220px;min-width:0;min-height:44px;field-sizing:content;max-height:240px;resize:vertical;border:1px solid var(--line);border-radius:var(--radius-field,8px);padding:9px 12px;background:var(--color-base-100);color:inherit;font:inherit;font-size:var(--fs-base)}
+.nc .nsv{margin:6px 0 0;font-size:var(--fs-sm);min-height:1.3em;color:var(--muted)}
+.nc .nsv .nok{color:var(--ok-text);font-weight:600}
+.nc .nsv .nwarn{color:var(--warn-text);font-weight:600}
+.nc .nsv b{color:var(--color-base-content)}
+.nc .qwords{width:100%;box-sizing:border-box;margin-top:4px}
+.nc.short{padding-bottom:12px}
+/* Running's log: held, decided without him, set aside; each line has its one step-in button */
+.runlog{background:var(--color-base-100);border:1px solid var(--line);border-radius:10px;padding:10px 14px;max-width:1040px;margin:0 0 12px}
+.runlog h4{margin:0 0 6px;font-size:var(--fs-sm);color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
+.runlog .ln{display:grid;grid-template-columns:90px minmax(0,1fr);gap:10px;padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-md)}
+.runlog h4+.ln{border-top:0}
+.runlog .ln .t{color:var(--muted);font-variant-numeric:tabular-nums}
+.runlog .ln .go{margin-top:6px}
+.runlog .ln .btn{font-size:var(--fs-sm);padding:4px 10px}
+.runlog blockquote{margin:0 0 6px;padding:6px 10px;border-left:3px solid var(--line);color:var(--muted);font-size:var(--fs-md)}
+@media (max-width:700px){
+  .nc{padding:12px 12px 14px}
+  .nc h3{font-size:var(--fs-lg)}
+  /* Set aside keeps its label on a phone: the actions sit under the question */
+  .nc-h{flex-wrap:wrap}
+  .nc-h .q{flex:1 1 100%}
+  .nc-acts{margin-left:-8px}
+  .nmenu{left:0;right:auto}
+  .nc .row2.side{flex-wrap:wrap}
+  .nc .row2.side>.fig{flex:1 1 100%}
+  .nc .scn>div{flex:1 1 100%;border-right:0;border-bottom:1px solid var(--line)}
+  .nc .scn>div:last-child{border-bottom:0}
+  .nc .kv{grid-template-columns:1fr;gap:0}
+  .nc .kv dd{margin-bottom:6px}
+  .nc .checks,.nc .tvp{grid-template-columns:1fr}
+  .nc .num{min-width:0;flex:1 1 100%}
+  .nc .ans .btn{max-width:none;flex:1 1 100%}
+  .nc .ba{grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr);min-width:0;flex:1 1 100%}
+  .nc .ba .w{grid-column:1/-1;margin-top:4px}
+  .nc .ba .bh{display:none}
+  .runlog .ln{grid-template-columns:1fr;gap:2px}
+}

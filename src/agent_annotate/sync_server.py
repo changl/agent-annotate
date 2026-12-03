@@ -212,6 +212,8 @@ _WEB_ASSETS = frozenset({"shell.js", "shell.css", "content.css", "daisyui.css", 
 _ASSET_PATH_RE = re.compile(r"^/assets/(\d+)/(" + "|".join(re.escape(name) for name in sorted(_WEB_ASSETS)) + r")$")
 _COMPRESSIBLE = frozenset({"text/javascript", "application/javascript", "text/css", "text/html",
                            "application/json", "image/svg+xml"})
+# A page's meta "ui" values that serve the new view (web/proto, proto_data); "proto" is the sandbox's old name.
+UI_NEXT = ("next", "proto")
 
 
 def _accepts_gzip(value: str) -> bool:
@@ -1619,6 +1621,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if not email and self.local_author and self._is_direct_loopback_request():
             email = self.local_author
             name = self.local_author_name or name
+        if self._is_proto():
+            # Prototype page: no real address is stored, logged or returned.
+            from .proto_data import published, scrub
+            self.proto_viewer = published.viewer(email)  # release notes' ownership is decided on the real address, before it is masked
+            email, name = (scrub(email) if email else email), (scrub(name) if name else name)
         return {
             "email": email or None,
             "name": name or None,
@@ -1915,6 +1922,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._respond(404, b"Not found")
         if route_path == "/content":
             return self._v2_serve_content(parsed)
+        # The new view: only a page whose meta says "ui": "next" (or "proto", the sandbox's old name).
+        if (route_path in ("", "/") or route_path.startswith("/proto/")) and self._is_proto():
+            from .proto_data import serve
+            return serve(self, route_path)
         if route_path == "/" or route_path == "":
             with _locked_store(self.artifact_dir, write=False):
                 response = self._v2_root_response(parsed)
@@ -1949,6 +1960,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_post_comments(parsed)
         if route_path == "/api/plan-topics":
             return self._post_plan_topics()
+        if route_path == "/proto/drafts" and self._is_proto():  # the prototype's unsent answers, kept as he types (r16)
+            from .proto_data import drafts
+            return drafts.post(self)
+        if route_path == "/proto/watch" and self._is_proto():  # his Keeping an eye on marks (r16 track)
+            from .proto_data import watch
+            return watch.post(self)
+        if route_path in ("/proto/attach", "/proto/attach/sent") and self._is_proto():  # files on his unsent answers (r16 attach)
+            from .proto_data import attach
+            return attach.handle(self, route_path, parsed.query)
         if route_path == "/api/comments/batch":
             return self._v2_post_comments_batch(parsed)
         if route_path == "/api/rounds/submit":
@@ -2014,6 +2034,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_reply_note(route_path, "DELETE")
         if route_path.startswith("/api/comments/"):
             return self._v2_delete_comment(route_path[len("/api/comments/"):])
+        if route_path == "/proto/attach" and self._is_proto():  # a file off his unsent answer (r16 attach)
+            from .proto_data import attach
+            return attach.handle(self, route_path, parsed.query)
         self._respond(404, b'{"error":"Not found"}')
 
     def _v2_reply_note(self, route_path: str, method: str):
@@ -2826,7 +2849,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         # Both injected refs carry content hashes for immutable caching.
         base = self.public_base_path or ""
         evidence_tokens = {}
-        if plan_id is None and not self._moved():
+        # the prototype never reads the evidence tokens (its Questions drops the document's scripts) and answers without one; sealing
+        # hashed every card's pictures, ~1 s of CPU per read under the GIL every other read waits on (r13 speed)
+        if plan_id is None and not self._moved() and not self._is_proto():
             from .approval_catalog import seal_review
             with _locked_store(self.artifact_dir, write=False):
                 html, evidence_tokens = seal_review(self.artifact_dir, html, v, self._v2_load(read_only=True, merged=True), base)
@@ -4577,6 +4602,23 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _version_order(self) -> dict:
         return {h.get("version"): i for i, h in enumerate(self._read_meta().get("history") or []) if isinstance(h, dict)}
 
+    def _is_proto(self) -> bool:
+        """A new-view page (meta "ui": "next", or "proto"); re-read only when the meta file changes."""
+        try:
+            stamp = self._meta_path().stat().st_mtime_ns
+        except OSError:
+            return False
+        cached = type(self).__dict__.get("_proto_stamp")
+        if not cached or cached[0] != stamp:
+            try:
+                meta = json.loads(self._meta_path().read_text(encoding="utf-8"))
+                flag = isinstance(meta, dict) and meta.get("ui") in UI_NEXT  # any non-object: classic
+            except (OSError, ValueError):
+                flag = False
+            cached = (stamp, flag)
+            type(self)._proto_stamp = cached
+        return cached[1]
+
     def _read_meta(self) -> dict:
         p = self._meta_path()
         if p.exists():
@@ -5273,6 +5315,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             extra_headers = {**(extra_headers or {}), "Vary": ", ".join(filter(None, [
                 (extra_headers or {}).get("Vary"), "Cookie", *self._PROXY_MARKERS, "X-Annotate-Agent"]))}
         compressible = content_type.split(";", 1)[0] in _COMPRESSIBLE
+        if content_type.startswith("application/json") and self._is_proto():
+            # New view (sandbox, until P2): mask addresses and review keys in every JSON reply.
+            # Masked and gzipped once per body (proto_data.packed), not per request.
+            from .proto_data import packed as _masked
+            raw, raw_gz = representation if representation is not None else (body, False)
+            representation = _masked(raw, raw_gz, compressible and _accepts_gzip(self.headers.get("Accept-Encoding", "")))
         compressed = False
         if representation is not None:
             body, compressed = representation
@@ -5542,6 +5590,12 @@ def main():
     VERSION_GUARD_PAGE = (_monitor_project(bus_dir), slug)
     threading.Thread(target=warn_at_start, args=VERSION_GUARD_PAGE, daemon=True).start()
     threading.Thread(target=_load_signin, daemon=True).start()
+    try:  # a new-view page: what its first open reads is built behind the start, never on that request (r13 speed)
+        if json.loads((slug_dir / "current.meta.json").read_text(encoding="utf-8")).get("ui") in UI_NEXT:
+            from .proto_data import warm
+            warm(slug_dir)
+    except (OSError, ValueError, AttributeError):
+        pass
 
     try:
         def delivery_loop():

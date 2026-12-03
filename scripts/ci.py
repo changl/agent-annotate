@@ -48,6 +48,8 @@ TESTS = (
     "tests/test_explicit_send.py",
     "tests/test_attach.py",
     "tests/test_milestones.py",
+    "tests/proto",  # the new view (ui: next), its four Chrome runs included
+    "tests/test_proto_load.py",
     "tests/test_ci_runner.py",
     "tests/test_ci_route.py",
     "tests/test_windmill_profiles.py",
@@ -172,7 +174,7 @@ def run_full(workers, junit, root=ROOT):
               ("js", ["node", "--check"])]
     for name, command in checks:
         suite = ET.SubElement(suites, "testsuite", name=name)
-        commands = [command] if name == "ruff" else [command + [str(path)] for path in sorted((root / "src/agent_annotate/web").glob("*.js"))]
+        commands = [command] if name == "ruff" else [command + [str(path)] for path in sorted((root / "src/agent_annotate/web").rglob("*.js"))]
         with (junit.parent / f"{name}.log").open("w") as log:
             for argv in commands:
                 case = ET.SubElement(suite, "testcase", name=str(argv[-1]) if name == "js" else "check", classname=name)
@@ -233,7 +235,7 @@ def main(argv=None):
     if args.full:
         return run_full(args.workers, args.junitxml)
     subprocess.run([sys.executable, "-m", "ruff", "check", "src", "tests", "scripts/ci.py", "scripts/release.py"], check=True)
-    for script in sorted((Path(__file__).resolve().parents[1] / "src/agent_annotate/web").glob("*.js")):
+    for script in sorted((Path(__file__).resolve().parents[1] / "src/agent_annotate/web").rglob("*.js")):
         subprocess.run(["node", "--check", str(script)], check=True)
     subprocess.run([sys.executable, "-m", "pytest", "-q", *TESTS], check=True)
 
