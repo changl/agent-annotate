@@ -872,9 +872,18 @@
     S.checked = ''; paintReload();
     return checkLast = checkOnce(my).finally(paintReload);
   }
+  // P7: the minute check asks api/poll whether the metadata moved (270 KB on FastLane Drive) and reads it only when it did
+  let metaTag = null, metaLast = null;
+  async function metaRead() {
+    const u = './current.meta.json', tag = await api('api/poll?u=' + encodeURIComponent(u)).then(d => (d.etags || {})[u] || null, () => null);
+    if (tag && tag === metaTag && metaLast) return metaLast;
+    const m = await api.meta();
+    metaTag = tag; metaLast = m;
+    return m;
+  }
   async function checkOnce(my) {
     // a copy whose real page moved on copies the newer version in the background: it says so, never "Up to date" (r12 fix10 slowread)
-    let [m, cp] = await Promise.all([api.meta().catch(() => null), COPY ? api('proto/data/copies.json').catch(() => null) : null]);
+    let [m, cp] = await Promise.all([metaRead().catch(() => null), COPY ? api('proto/data/copies.json').catch(() => null) : null]);
     if (my !== checkSeq) return checkLast;
     // a copy swapped in between the two reads leaves the metadata a version behind the copy: read it again (r12 audit12 frame 2)
     const ahead = () => !!(m && cp && cp.current && cp.current !== m.current && !(m.history || []).some(h => h.version === cp.current));

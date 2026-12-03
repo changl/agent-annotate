@@ -194,7 +194,7 @@ def pages(page_dir) -> list[Path]:
     return out
 
 
-def warm(dirs, areas, build) -> None:
+def warm(dirs, areas, build) -> threading.Thread:
     """Each area of each page, for each reader a build was kept for (or nobody's), one at a time behind the server."""
     def run():
         for d in dirs:
@@ -204,4 +204,6 @@ def warm(dirs, areas, build) -> None:
                         _start((area, str(d), viewer), build).result(timeout=300)
                     except Exception as exc:  # a page that cannot build now is built on its first read, as before
                         print(f"proto {area} of {Path(d).name} not built ahead: {exc}", file=sys.stderr, flush=True)
-    threading.Thread(target=run, daemon=True).start()
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
