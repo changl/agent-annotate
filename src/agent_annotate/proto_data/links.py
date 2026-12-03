@@ -264,7 +264,7 @@ def _build(page_dir: Path) -> dict:
             "versions": len(hist), "size": size_of(next((h for h in hist if h.get("version") == meta.get("current")), None)), "pages": _pages(root, source, page_dir, {f for _, _, f in project.linked(page_dir)[1]}),
             "archived": archived, "folders": folders, "links": links, "people": list(people.values()),
             # kept documents: the pages project.json links to and its load tests; the folder index: its documents folder
-            "kept": kd, "docs": documents(page_dir), "notes": _kept_notes(page_dir, was)}
+            "kept": kd, "docs": documents(page_dir, text=False), "notes": _kept_notes(page_dir, was)}
 
 
 def moved(a, was: dict):

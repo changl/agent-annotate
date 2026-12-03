@@ -244,7 +244,8 @@ def build(page_dir: Path) -> dict:
     for p in projects:
         p["lastAgoH"] = _ago(p.pop("last"), now)
     return {"days": DAYS, "asOf": time.strftime("%-d %b %H:%M", time.localtime(hit[0])), "copyOf": meta.get("proto_copy_of"),
-            "waiting": this["waiting"], "projects": projects, "lastSend": _last_send(page_dir)}
+            "waiting": this["waiting"], "projects": projects, "lastSend": _last_send(page_dir),
+            "answers": _rounds(page_dir)[2]}  # History's chip, without its whole read on every reload (P7b: 985 KB on the biggest page)
 
 
 _OTHER = re.compile(r"/proto/p/([a-z0-9][a-z0-9-]{0,40})(/.*)?")
@@ -283,7 +284,7 @@ def serve_other(handler, route_path: str):
         handler.__class__, handler.path = base, path
 
 
-_sends: dict = {}  # rounds.ndjson -> (its stamp, (each Send's time, the newest Send)): 3 MB on FLD, read once per Send (P7b)
+_sends: dict = {}  # rounds.ndjson -> (its stamp, (each Send's time, the newest Send, answers sent)): 3 MB on the biggest page, read once per Send (P7b)
 
 
 def _rounds(d: Path) -> tuple:
@@ -295,20 +296,22 @@ def _rounds(d: Path) -> tuple:
             return hit[1]
         lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return [], None
-    ats, last = [], None
+        return [], None, 0
+    ats, last, n = [], None, 0
     for line in lines:
         try:
             r = json.loads(line)
-            ts = _ts(r["ts"])
-        except (ValueError, KeyError, TypeError):
+        except ValueError:
             continue
-        if ts:
-            ats.append(ts)
-        if isinstance(r, dict) and r.get("ts"):
+        if not isinstance(r, dict):
+            continue
+        n += sum(isinstance(a, dict) for a in r.get("answers") or [])  # History's count: every answer every Send took
+        if r.get("ts"):
+            if ts := _ts(r["ts"]):
+                ats.append(ts)
             last = {"ts": r["ts"], "delivery": r.get("delivery") or "", "n": len(r.get("answers") or [])}
-    _sends[str(f)] = (key, (ats, last))
-    return ats, last
+    _sends[str(f)] = (key, (ats, last, n))
+    return ats, last, n
 
 
 def _last_send(d: Path) -> dict | None:

@@ -21,6 +21,8 @@ from pathlib import Path
 # the page's own files a pooled build reads (reference._own, links._stamps, history.build), plus its database when it has one
 OWN = ("current.meta.json", "comments.json", "project.json", "copy.json", "rounds.ndjson", "seen.json", "page.db", "page.db-wal")
 _sums: dict = {}  # (file, size, mtime) -> its digest: a copy's fresh clone has new times but often the same bytes
+# P7b: every note rewrites page.db (71 MB on the biggest page); hashing it cost each pooled read 55 ms idle, several times that on a busy host
+BIG = 16 << 20
 _runs: dict = {}  # (area, page dir, reader) -> its build in flight
 _last: dict = {}  # the same key -> (source, body) of the newest build this server got
 _kept: dict = {}  # the same key -> its record on disk, read once
@@ -34,6 +36,8 @@ def _sum(f: Path) -> str | None:
     except OSError:
         return None
     k = (str(f), st.st_size, st.st_mtime_ns)
+    if st.st_size > BIG:  # shortcut: by size and time, not bytes; a fresh clone of an unchanged page.db then builds once more
+        return f"{st.st_size}:{st.st_mtime_ns}"
     if k not in _sums:
         h = hashlib.blake2b(digest_size=16)
         try:

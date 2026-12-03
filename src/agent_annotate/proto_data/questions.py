@@ -5,6 +5,7 @@ Reads the page dir only, plus its own bead board (project.board) read-only. Savi
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -231,8 +232,9 @@ def waiting(page_dir: Path) -> int:
 STOP = set("the a an to of and or for on in is be it this that with as at by from what who how should do does run".split())
 
 
-def _words(s) -> set:
-    return {w for w in re.findall(r"[a-z]{3,}", str(s or "").lower()) if w not in STOP}
+@functools.lru_cache(maxsize=1 << 14)  # every earlier answer's prompt, on every rebuild (P7b)
+def _words(s) -> frozenset:
+    return frozenset(w for w in re.findall(r"[a-z]{3,}", str(s or "").lower()) if w not in STOP)
 
 
 TAG = re.compile(r"<[^>]+>")
@@ -306,11 +308,12 @@ def build(page_dir: Path) -> dict:
     past: dict[str, list] = {}
     rows: list = []
     for c in allc:
-        dr, d = c.get("decision_request"), _decision(c.get("decision"))
-        if not dr or not d or c.get("version") == v or d.get("round_pending"):
+        if not (dr := c.get("decision_request")) or c.get("version") == v:
+            continue
+        if not (d := _decision(c.get("decision"))) or d.get("round_pending"):
             continue
         row = {"v": c.get("version"), "t": (d.get("ts") or "")[:10], "q": dr.get("prompt", ""), "a": (d.get("text") or "").split("\n\n")[0]}
-        rows.append((row, _words(dr.get("prompt"))))
+        rows.append((row, _words(str(dr.get("prompt") or ""))))
         for key in {"p:" + dr.get("prompt", ""), "o:" + str(c.get("origin_item_id") or "")} - {"o:"}:
             past.setdefault(key, []).append(row)
     page = _page_text(page_dir, v)
@@ -345,7 +348,7 @@ def build(page_dir: Path) -> dict:
                     "sent": not _reply_unsent(c, r)} for r in c.get("replies") or [] if isinstance(r, dict)]
         sent = f["sent"]
         seen, earlier = set(), []
-        w = _words(dr.get("prompt"))
+        w = _words(str(dr.get("prompt") or ""))
         # the same topic: three words in common (two for a short question), closest first, four at most
         hits = [(len(rw & w), r["t"], i) for i, (r, rw) in enumerate(rows) if len(rw & w) >= min(3, max(2, len(w) // 2))]
         topic = [rows[i][0] for _, _, i in sorted(hits, reverse=True)[:4]]

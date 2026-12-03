@@ -69,7 +69,8 @@ def test_a_copy_stands_in_for_its_registered_page_with_its_owner(tmp_path, regis
     register(rebex, "rebex")
     big = register(src, "reviews", "big-page", public_url="https://h.test/annotate/reviews/big-page/")
     this = _proto(tmp_path / "reviews" / "big-proto", proto_source=str(src))
-    (this / "rounds.ndjson").write_text('{"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "answers": [1, 2]}\nnot json\n')
+    (this / "rounds.ndjson").write_text('{"ts": "2026-11-19T09:00:00Z", "answers": [{"text": "a"}, {"text": "b"}, 3]}\n'
+                                        '{"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "answers": [1, 2]}\nnot json\n')
     reb = _proto(tmp_path / "reviews" / "proto-rebex", name="Rebex", proto_copy_of="rebex", proto_source=str(rebex))
     (reb / "project.json").write_text(json.dumps({"title": "Rebex"}))
     _proto(tmp_path / "reviews" / "misnamed", name="X", proto_copy_of="leadory")  # serve_other could never find it
@@ -85,6 +86,8 @@ def test_a_copy_stands_in_for_its_registered_page_with_its_owner(tmp_path, regis
     assert by["rebex"]["href"] == "proto/p/rebex/" and by["rebex"]["name"] == "Rebex" and by["rebex"]["code"] == "rebex-one"
     assert by["rebex"]["owner"] == {"agent": "claude", "at": "2026-11-20T08:00:00Z", "alive": True}
     assert data["lastSend"] == {"ts": "2026-11-20T09:00:00Z", "delivery": "acknowledged", "n": 2}
+    from agent_annotate.proto_data import history
+    assert data["answers"] == history.build(this)["count"] == 2  # P7b: History's chip reads it here
 
 
 def test_serve_other_reads_the_copy_and_nothing_writes_to_it(tmp_path):

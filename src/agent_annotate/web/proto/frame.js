@@ -700,18 +700,22 @@
       c && readCounts(true).then(putCounts),
     ]).finally(() => { retrying = null; drawStall(); drawTop(); drawFab(); if (S.menu === 'nav') drawLayer(); });
   }
-  let topTimer;
+  let topTimer, topRead = 0;
   function refreshTop() {
     if (started) paintSend();  // a draft added or removed on any tab: Send follows its sheet in the same paint
     clearTimeout(topTimer);
     topTimer = setTimeout(async () => {
       await firstShown;  // its reads (the board, Send's record) never race the first screen: a tab's early draft change waited too (r13 speed)
       if (S.settling) return;  // a newer version is loading: its counts paint with it
+      // a feed landing or a redraw just after the last refresh repaints the counts; the frame and the last Send it read under 5 s
+      // ago stand (P7b: each tab's first read set off a second pair of reads, half a second after the first)
+      const top = Date.now() - topRead > 5000;
+      if (top) topRead = Date.now();
       await Promise.all([
         readCounts().then(c => { if (S.settling) return; putCounts(c); if (c) { paintChip('questions'); drawTop(); drawFab(); } }),
         readRun(),
-        data('frame', true).then(d => { S.fd = d; }).catch(() => {}),
-        api.delivery().then(d => { S.deliv = d && d.latest; }).catch(() => {}),
+        top && data('frame', true).then(d => { S.fd = d; }).catch(() => {}),
+        top && api.delivery().then(d => { S.deliv = d && d.latest; }).catch(() => {}),
       ]);
       if (S.settling) return;
       drawTop(); drawFab(); if (S.menu === 'nav') drawLayer();

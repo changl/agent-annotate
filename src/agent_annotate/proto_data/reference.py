@@ -286,9 +286,10 @@ def doc_pictures(text: str, md: Path, page_dir: Path, root: Path) -> str:
     return _TABLE_LINE.sub(lambda t: _PIC_CELL.sub(one, t[0]), _PIC_LINE.sub(one, text))
 
 
-def documents(page_dir: Path) -> dict:
+def documents(page_dir: Path, text: bool = True) -> dict:
     """The project's own document files: the files at the top of the folder its project.json documents names and in the
-    subfolders it lists, two folders deep. Markdown carries its text so it opens in place. None named: none listed."""
+    subfolders it lists, two folders deep. Markdown carries its text so it opens in place. None named: none listed.
+    text=False: Markdown carries md 1 instead, and its text comes from the docs area when a file is opened (P7b: 2.1 MB on the biggest page)."""
     root, folders, _ = project.documents(page_dir)
     files = []
     if root is None or not root.is_dir():
@@ -310,7 +311,7 @@ def documents(page_dir: Path) -> dict:
             row = {"n": name, "g": top, "sub": "/".join(rel.parts[1:]), "k": kind,
                    "kb": max(1, round(st.st_size / 1024)), "d": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")}
             if kind == "md" and st.st_size <= MD_INLINE:
-                row["md"] = doc_pictures(p.read_text(errors="ignore"), p, page_dir, root)
+                row["md"] = doc_pictures(p.read_text(errors="ignore"), p, page_dir, root) if text else 1
             files.append(row)
     groups = {g: g.replace("-", " ").capitalize() if g else "Project folder" for g in {f["g"] for f in files}}
     return {"files": files, "groups": groups}
