@@ -203,9 +203,11 @@ def _retire(pool) -> bool:
             return False
         _pool = None
     pool.shutdown(wait=True)  # drops the pool's semaphores, so the tracker has nothing left to clean up
+    import multiprocessing
     from multiprocessing import resource_tracker
     with _pool_lock:
-        if _pool is None:
+        # a live child holds the tracker's pipe too: stopping it then would wait forever, with this lock held
+        if _pool is None and not multiprocessing.active_children():
             getattr(resource_tracker._resource_tracker, "_stop", lambda: None)()  # private (3.12+); without it the tracker stays
     return True
 

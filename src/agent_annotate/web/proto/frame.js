@@ -875,6 +875,7 @@
   // P7: the minute check asks api/poll whether the metadata moved (270 KB on FastLane Drive) and reads it only when it did
   let metaTag = null, metaLast = null;
   async function metaRead() {
+    if (COPY) return api.meta();  // a read-only copy has no api/poll
     const u = './current.meta.json', tag = await api('api/poll?u=' + encodeURIComponent(u)).then(d => (d.etags || {})[u] || null, () => null);
     if (tag && tag === metaTag && metaLast) return metaLast;
     const m = await api.meta();
