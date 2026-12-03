@@ -69,11 +69,8 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                                "verdicts"}
       GET  /api/board                       → {"board","ready","counts","checked_at"}: the
                                               project's board link and its cached
-                                              ready count (board.py; never waits on bd),
-                                              and "milestones" when the page tracks any
-      POST /api/milestones                  → {"ops":[...]}: the reviewer's marks, stops and
-                                              opened rows (milestones.py)
-      POST /api/comments/batch            → {"items":[...], "idempotency":"anchor"|null}
+                                              ready count (board.py; never waits on bd)
+      POST /api/comments/batch             → {"items":[...], "idempotency":"anchor"|null}
                                               creates/updates many decision cards at once
       POST /api/rounds/submit               → close a review round: clears
                                               decision.round_pending on every deferred
@@ -1787,19 +1784,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._respond(200, body, "application/json", cache_control="no-store")
         elif route_path == "/api/board":
-            from .board import bead_progress, board_status
-            from .milestones import payload as milestones
+            from .board import board_status
             from .project_state import load_project
             try:
-                board = load_project(self.artifact_dir).get("board")
-                status = board_status(board)
-                # Milestones ride on this poll: their progress is read from the same board, cached.
-                tracked = milestones(self.artifact_dir, None)
-                if tracked and board:
-                    beads = [r["bead"] for r in tracked["rows"] + tracked["done"] + tracked["history"]]
-                    tracked = milestones(self.artifact_dir, bead_progress(board, beads) if beads else None)
-                if tracked:
-                    status["milestones"] = tracked
+                status = board_status(load_project(self.artifact_dir).get("board"))
             except (OSError, ValueError) as exc:
                 self._respond(500, json.dumps({"error": str(exc)}).encode(), "application/json")
             else:
@@ -1935,8 +1923,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._reviewer_session()
         if route_path in ("/api/attach", "/api/attach/sent", "/api/attach/sweep"):
             return self._attach(route_path, parsed.query)
-        if route_path == "/api/milestones":
-            return self._post_milestones()
         if route_path.startswith("/api/copy/"):
             match = re.fullmatch(r"/api/copy/([^/]+)/(proposal|revisions|restore|approve)", route_path)
             if match:
@@ -4881,28 +4867,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return say(400, str(exc))
         except OSError:
             return say(500, "not saved on the server; try again")
-
-    def _post_milestones(self):
-        """The reviewer's marks, stops and opened rows (milestones.review); agents use the CLI."""
-        from . import milestones
-        def say(code, msg):
-            return self._respond(code, json.dumps({"error": msg}).encode(), cache_control="no-store")
-        if self._agent_reader() or not self._identity()["email"]:
-            return say(403, "the reviewer's milestones only")
-        body = self._bounded_json_body()
-        if body is None:
-            return None
-        try:
-            milestones.review(self.artifact_dir, body.get("ops") if isinstance(body, dict) else None)
-        except OverflowError as exc:
-            return say(409, str(exc))
-        except LookupError as exc:
-            return say(404, str(exc))
-        except ValueError as exc:
-            return say(400, str(exc))
-        except OSError:
-            return say(500, "not saved on the server; try again")
-        return self._respond(200, b'{"ok":true}', "application/json", cache_control="no-store")
 
     def _post_finding_reopen(self, comment_id):
         from .categories import reopen_finding

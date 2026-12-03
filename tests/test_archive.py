@@ -141,24 +141,6 @@ def test_archived_url_stays_readable_but_all_writes_are_refused(page, capsys):
         server.server_close()
 
 
-def test_archive_keeps_milestones_read_only_and_unarchive_reopens_them(page, capsys):
-    from agent_annotate import milestones
-    directory, _, _ = page
-    milestones.track(directory, "FLD-1", title="Android", status="Moving", update="Built")
-    kept = (directory / milestones.FILE).read_bytes()
-    assert run() == 0
-    capsys.readouterr()
-    assert milestones.payload(directory, None)["rows"][0]["bead"] == "FLD-1"
-    for write in (lambda: milestones.track(directory, "FLD-1", status="Blocked"),
-                  lambda: milestones.review(directory, [{"op": "seen", "bead": "FLD-1"}]),
-                  lambda: milestones.stop(directory, "FLD-1")):
-        with pytest.raises(PermissionError, match="read-only"):
-            write()
-    assert (directory / milestones.FILE).read_bytes() == kept
-    assert run("unarchive") == 0
-    assert milestones.track(directory, "FLD-1", status="Blocked")["status"] == "Blocked"
-
-
 def test_old_server_refused_and_reason_required(page, capsys, monkeypatch):
     directory, _, _ = page
     monkeypatch.setattr(cli, "_running_servers", lambda **kw: {str(directory): [{"pid": 1, "port": 8984}]})

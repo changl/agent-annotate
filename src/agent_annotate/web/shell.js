@@ -1408,10 +1408,8 @@ async function loadBoard() {
     const got = await pollJson('./api/board', true);
     if (!got.ok) return;
     const data = got.data;
-    const ms = data.milestones || null;
-    // The server's first count (or a milestone's progress) is still running: ask again soon, a few times.
-    if ((!data.checked_at || (ms && ms.rows.some(r => !r.progress))) && boardFirstTries < 8) { boardFirstTries++; setTimeout(loadBoard, 1500); }
-    if (window.AA && window.AA.milestones && !got.same) window.AA.milestones.set(ms);
+    // The server's first count is still running: ask again soon, a few times.
+    if (!data.checked_at && boardFirstTries < 8) { boardFirstTries++; setTimeout(loadBoard, 1500); }
     const ready = typeof data.ready === 'number' ? data.ready : null;
     const counts = data.counts && typeof data.counts === 'object' ? data.counts : null;
     if (ready !== BOARD_READY || JSON.stringify(counts) !== JSON.stringify(BOARD_COUNTS)) {
@@ -2910,10 +2908,6 @@ function cardMenuItems(c, cls) {
     if (c.status === 'resolved_in_version' && c.resolved_in_version && c.resolution_anchor_id) {
       items.push(`<li><button type="button" data-action="resolution" data-id="${id}">View resolution in ${esc(c.resolved_in_version)}</button></li>`);
     }
-    // r20 Milestones: he marks what to follow through; the agent tracks its bead.
-    if (window.AA && AA.milestones && AA.milestones.can() && !pageReadOnly()) {
-      items.push(`<li><button type="button" data-action="milestone" data-id="${id}">${AA.milestones.marked(c.id) ? 'Stop tracking as a milestone' : 'Track as a milestone'}</button></li>`);
-    }
   } else {
     items.push(`<li><button type="button" data-action="restore" data-id="${id}">Restore</button></li>`);
   }
@@ -3496,11 +3490,6 @@ function wireCardActions(root, scope = root) {
   root.querySelectorAll('[data-action="repin"]').forEach(btn => btn.addEventListener('click', closeMenuThen(async (b) => {
     renderDrawer();
     startRepin(b.dataset.id);
-  })));
-  root.querySelectorAll('[data-action="milestone"]').forEach(btn => btn.addEventListener('click', closeMenuThen(async (b) => {
-    const c = findCommentById(b.dataset.id);
-    renderDrawer();
-    if (c) await AA.milestones.mark({ id: c.id, n: NUM_MAP[c.id], title: hasDecisionRequest(c) ? displayPrompt(c) : firstLine(c.text) });
   })));
   root.querySelectorAll('[data-action="edit"]').forEach(btn => btn.addEventListener('click', closeMenuThen(async (b) => {
     editingComment[b.dataset.id] = true;
@@ -4282,21 +4271,6 @@ function renderGeneralFeedback() {
     list.innerHTML = attChips(o);
     box.querySelector('[data-attno]').innerHTML = attNo(o);
   }
-}
-// r20 Milestones: his marks and stops reach the agent as lines of General
-// feedback on the document on screen, which the next Send carries.
-function gfHas(line) {
-  return (typedDrafts('gf').gf || '').split('\n').some(l => l.trim() === line);
-}
-function gfLine(line, on) {
-  const lines = (typedDrafts('gf').gf || '').split('\n').filter(l => l.trim() !== line);
-  if (on) lines.push(line);
-  const text = lines.join('\n').trim();
-  typeDraft('gf', text);
-  const ta = document.getElementById('gf-ta');
-  if (ta) ta.value = text;
-  renderGeneralFeedback();
-  updateSendState();
 }
 function setGeneralFeedbackOpen(open) {
   gfOpen = !!open;
@@ -5810,9 +5784,6 @@ window.AnnotateDocs = {
   // The page's shared state and helpers for Library and Findings.
   categories: () => CATEGORIES,
   board: boardLink,
-  issueUrl,
-  gfHas,
-  gfLine,
   plans: () => PLANS,
   planId: () => PLAN_ID,
   selectPlan,

@@ -291,31 +291,6 @@ def test_every_page_writer_refuses_a_frozen_page(estate, capsys):
     assert _tree(directory) == before
 
 
-def test_milestones_of_every_page_carry_to_the_target(estate, capsys):
-    from agent_annotate import milestones
-    review, plan = estate["pages"]["shop-decisions"], estate["pages"]["shop-plan"]
-    milestones.track(review, "FLD-1", title="Android", status="Moving", update="Built")
-    milestones.review(review, [{"op": "seen", "bead": "FLD-1"}])
-    milestones.track(plan, "FLD-2", title="iPhone", status="Blocked")
-    milestones.review(plan, [{"op": "mark", "card": "plan1", "n": 1, "title": "Question 1?"}])
-    assert _run(estate) == 0
-    capsys.readouterr()
-    kept = milestones._read(estate["target"])
-    assert [r["bead"] for r in kept["rows"]] == ["FLD-1", "FLD-2"]
-    assert kept["seen"] == milestones._read(review)["seen"] and kept["marks"][0]["card"] == "plan1"
-    with pytest.raises(PermissionError):  # the frozen source takes no milestone writes
-        milestones.track(plan, "FLD-2", status="Moving")
-
-
-def test_a_bead_tracked_on_two_pages_is_refused(estate, capsys):
-    from agent_annotate import milestones
-    for name in ("shop-decisions", "shop-plan"):
-        milestones.track(estate["pages"][name], "FLD-1", title="Android", status="Moving")
-    assert _run(estate) == 2
-    assert "tracked on two pages" in capsys.readouterr().err
-    assert not estate["target"].exists()
-
-
 def _serve(directory, base, slug):
     handler = sync_server.make_handler(artifact_dir=directory, public_base_path=base, slug=slug,
                                        bus_dir=directory.parent, skill_dir=sync_server.WEB_DIR,

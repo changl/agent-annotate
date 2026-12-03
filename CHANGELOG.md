@@ -1,12 +1,7 @@
 # agent-annotate — changelog
 
-## 2.40.1
-
-- The Milestones box fades its bottom edge while more is below it (agent-annotate-it4o, PR #213). Mac hides scrollbars, so an opened milestone, or five rows on a laptop screen, used to stop partway through a row with no sign there was more. Scrolling to the end removes the fade; the closed list keeps its height cap.
-
 ## 2.40.0
 
-- Milestones at the top of Review (agent-annotate-wg0u, Chang's card #184). At most five tracked beads, each one row: title and bead pill, progress counted from the bead's children on the board (one segment a task up to 12, one bar above; read with `bd` in the background and cached, so the page never waits), a target only when real (amber within 3 days, red past), the status word (Moving, Waiting on you or on someone, At risk, Blocked, No one on it, Done), the update while it is New, and "No change in N weeks". Opening a row shows done when, next, earlier updates, a burn-up for 10 or more tasks, the unfinished beads, "N done ›", the board and Stop tracking. Done shows one line once, then sits in History. A tracked bead whose parent epic is tracked sits under it. The reviewer marks a card from its ⋯ menu; a sixth asks which one to stop; marks and stops go to the agent in General feedback with the next Send. Agents add and update with `annotate milestone SLUG ID --status … --update … --next …` (`--card N` for a mark, `--stop`; no ID lists them). The annotate guide gains one line (31 words) and stays within its 700-token session-start budget. While a milestone has an update not yet opened, the Review tab carries a small New. `annotate consolidate` carries every source page's milestones to the new page (a bead tracked on two pages is refused), and an archived or consolidated page keeps its milestones read-only.
 - `annotate board SLUG` lists only the follow-ups its own page holds (agent-annotate-l54v, PR #210). When several pages shared one board, it showed the page board discovery picked, so one page listed another's items with settle hints pointing there. It now keeps the page you asked for; the board check still saves to the picked page.
 
 ## 2.39.0
