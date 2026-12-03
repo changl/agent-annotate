@@ -31,3 +31,5 @@ jobs:
           cache-dependency-glob: uv.lock
       - run: uv sync --frozen --python 3.12 --extra dev --extra mcp
       - run: .venv/bin/python scripts/ci.py
+        env:
+          ANNOTATE_BROWSER_TESTS: "1"  # browser tests are opt-in; the runner has Google Chrome and node

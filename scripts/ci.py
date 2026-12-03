@@ -215,9 +215,12 @@ def run_full(workers, junit, root=ROOT):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Browser tests (Chrome, Chromium, Playwright, WebKit) skip unless ANNOTATE_BROWSER_TESTS=1; CI and the "
+        "wm-test executor set it. Never run them on the M5 Max. On the M1 Max 16: ssh m1max16, then "
+        "ANNOTATE_BROWSER_TESTS=1 python scripts/ci.py --full --local in a synced checkout."))
     parser.add_argument("--full", action="store_true",
-                        help="Run every test, including browser coverage: through the configured wm-test route, "
+                        help="Run every test (browser tests only with ANNOTATE_BROWSER_TESTS=1): through the configured wm-test route, "
                              "or here when none is configured")
     parser.add_argument("--local", action="store_true",
                         help="with --full, run here even when a wm-test route is configured (no receipt)")
@@ -228,6 +231,8 @@ def main(argv=None):
                         default=Path(os.environ.get("WM_TEST_ARTIFACTS", ".ci-results")) / "junit.xml",
                         help="merged full-suite JUnit report; chunk XML and logs are saved beside it")
     args = parser.parse_args(argv)
+    if os.environ.get("WM_TEST_ARTIFACTS"):  # the routed executor (M1 Max 16, M1 backup), never the M5 Max
+        os.environ.setdefault("ANNOTATE_BROWSER_TESTS", "1")
     route = full_route() if args.full and not args.local else None
     if route:
         work_item = ["--work-item", args.work_item] if args.work_item else []
