@@ -1087,11 +1087,6 @@
   const askBox = () => !ask ? '' : `<div class="msask" role="group" aria-label="Which milestone to stop"><p><b>You track ${MAX()} already.</b> Which one should stop, to make room for “${esc(ask.title)}”?</p>`
     + `<div class="msask-b">${tracked().map(t => `<button type="button" class="btn btn-sm" data-ms-drop="${esc(t.key)}">${esc(t.title)}</button>`).join('')}<button type="button" class="btn btn-ghost btn-sm" data-ms-cancel>Keep them all</button></div></div>`;
 
-  // The box scrolls on its own and Mac hides its scrollbar: .more fades the bottom while rows sit below.
-  const edge = () => el.classList.toggle('more', el.scrollHeight - el.scrollTop - el.clientHeight > 2);
-  el.addEventListener('scroll', edge, { passive: true });
-  window.addEventListener('resize', edge);
-
   function render() {
     const done = [...kept.values()].filter(r => !rows().some(x => x.bead === r.bead));
     const html = (rows().length || marks().length || done.length || ask)
@@ -1102,7 +1097,6 @@
       el.hidden = !html;
       if (focused) { const b = el.querySelector(`[data-ms-open="${CSS.escape(focused)}"]`); if (b) b.focus(); }
     }
-    edge();
     const h = data ? data.history.concat([...kept.values()]) : [];
     hist.hidden = !h.length;
     hist.innerHTML = h.length ? '<h3 class="hist-lbl">Milestones done</h3>' + h.map(r => `<p class="ms-hist"><b>${esc(r.title)}</b> ${pill(r.bead)} <span class="mut">${esc(day(r.done_at))}</span>${r.update ? ' ' + esc(r.update.text) : ''}</p>`).join('') : '';
