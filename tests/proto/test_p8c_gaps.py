@@ -7,10 +7,9 @@ import json
 import re
 import uuid
 
-from test_p8b_gaps import SRC, WEB, _find, _node  # first: it puts tests/ on the path, for test_decision_api
-
-from test_decision_api import _call  # noqa: E402
-from test_decision_api import server as server  # noqa: E402,F401
+from test_decision_api import _call
+from test_decision_api import server as server  # noqa: F401
+from test_p8b_gaps import SRC, WEB, _find, _node
 
 from agent_annotate.copy_state import save_copy
 from agent_annotate.proto_data import reference
