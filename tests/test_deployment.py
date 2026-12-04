@@ -67,6 +67,7 @@ def estate(tmp_path, monkeypatch):
     def spawn(argv, **kwargs):
         assert kwargs["start_new_session"]
         assert "PYTHONPATH" not in kwargs["env"] and "PYTHONHOME" not in kwargs["env"]
+        assert kwargs["env"]["MallocLargeCache"] == "0"  # 3ifq: test_server_memory.py
         counter[0] += 1
         pid = counter[0]
         spawns.append(argv)
