@@ -1,4 +1,5 @@
 """2p1s: the first open after a restart finds the archive parsed; slow requests leave one log line."""
+import errno
 import json
 import os
 import socket
@@ -71,14 +72,16 @@ def test_the_start_up_parse_writes_nothing_and_the_first_open_parses_nothing(tmp
     assert record["version"] != "0.0.1"
 
 
-def test_the_first_html_and_content_never_wait_on_the_start_up_parse(tmp_path, sandbox, monkeypatch):
-    root, _, saved = _split_page(tmp_path, sandbox)
+def test_an_open_during_the_start_up_parse_waits_for_it_and_parses_nothing(tmp_path, sandbox, monkeypatch):
+    root, before_restart, saved = _split_page(tmp_path, sandbox)
+    tab = json.loads(request(before_restart, "/comments.json?view=page")[2])
     _older_release(root, saved)
     cold._FILES.clear()
     httpd, _ = sandbox(root, "proj")
-    parsing, release, real = threading.Event(), threading.Event(), cold._parse
+    parsing, release, real, parses = threading.Event(), threading.Event(), cold._parse, []
 
     def held(*args):
+        parses.append(threading.current_thread().name)
         if threading.current_thread().name == "start-up":
             parsing.set()
             assert release.wait(10)
@@ -86,22 +89,70 @@ def test_the_first_html_and_content_never_wait_on_the_start_up_parse(tmp_path, s
     monkeypatch.setattr(cold, "_parse", held)
     warm = threading.Thread(name="start-up", target=sync_server._warm_start, args=(root, 0))
     warm.start()
+    opened = []
     try:
         assert parsing.wait(5)
-        for path in ("/", "/content", "/comments.json?view=page"):  # restart verification, then an open
-            started = time.monotonic()
-            assert request(httpd, path)[0] == 200
-            assert time.monotonic() - started < 2 and warm.is_alive()  # answered while the parse is held
+        started = time.monotonic()
+        assert request(httpd, "/")[0] == 200  # the page's HTML needs no archive: answered while the parse is held
+        assert time.monotonic() - started < 2 and warm.is_alive()
+        viewer = threading.Thread(target=lambda: opened.extend(request(httpd, path) for path in (
+            "/content", "/comments.json?view=page")))  # the open's archive readers
+        viewer.start()
+        viewer.join(.5)
+        assert viewer.is_alive() and parses == ["start-up"]  # the open waits for the parse under way
     finally:
         release.set()
         warm.join(5)
+    viewer.join(10)
+    assert opened[0][0] == opened[1][0] == 200 and json.loads(opened[1][2]) == tab
+    assert parses == ["start-up"]  # one parse for both
     key = (str(root), _raw(root)[cold.KEY]["gen"])
-    assert cold._FILES[key][2].record is not None  # the open's own parse stays: the start-up one is dropped
+    assert cold._FILES[key][2].record is not None  # the open saved this release's record from the shared parse
+    assert json.loads(saved.read_bytes())["version"] != "0.0.1"
+
+
+def test_a_failed_start_up_parse_leaves_the_open_to_read_as_ever(tmp_path, sandbox, monkeypatch, capsys):
+    root, before_restart, saved = _split_page(tmp_path, sandbox)
+    tab = json.loads(request(before_restart, "/comments.json?view=page")[2])
+    _older_release(root, saved)
+    errors, real = [], cold._parse
+
+    def broken(*args):
+        if threading.current_thread().name == "start-up":
+            raise RuntimeError("scratch")
+        return real(*args)
+    monkeypatch.setattr(threading, "excepthook", lambda event: errors.append(event.exc_value))
+    monkeypatch.setattr(cold, "_parse", broken)
+    cold._FILES.clear()
+    warm = threading.Thread(name="start-up", target=sync_server._warm_start, args=(root, 0))
+    warm.start()
+    warm.join(5)
+    assert not errors and "start-up parse skipped: RuntimeError" in capsys.readouterr().out
+    httpd, _ = sandbox(root, "proj")
+    status, _, body = request(httpd, "/comments.json?view=page")
+    assert status == 200 and json.loads(body) == tab
+
+
+def test_the_start_up_parse_reads_the_generation_the_store_names(tmp_path, sandbox, monkeypatch):
+    root, _, saved = _split_page(tmp_path, sandbox)
+    _older_release(root, saved)
+    gen = _raw(root)[cold.KEY]["gen"]
+    _cold_path(root, gen + 1).write_text('{"anchors": {"d:scratch": [null]}}')  # unreferenced and malformed
+    errors, parsed, real = [], [], cold._parse
+    monkeypatch.setattr(threading, "excepthook", lambda event: errors.append(event.exc_value))
+    monkeypatch.setattr(cold, "_parse", lambda *a: parsed.append(a[1]) or real(*a))
+    cold._FILES.clear()
+    worker = threading.Thread(target=sync_server._warm_start, args=(root, 0))
+    worker.start()
+    worker.join(5)
+    assert not errors and parsed == [gen]
+    httpd, _ = sandbox(root, "proj")
+    assert request(httpd, "/comments.json?view=page")[0] == 200 and parsed == [gen]
 
 
 def test_the_start_up_parse_lets_requests_go_first(monkeypatch):
     ran = []
-    monkeypatch.setattr(cold, "preload", lambda root: ran.append(time.perf_counter()))
+    monkeypatch.setattr(cold, "preload", lambda root, idle: ran.append(time.perf_counter()))
     monkeypatch.setattr(sync_server.AnnotateHandler, "_last_request", time.perf_counter())
     began = sync_server.AnnotateHandler._last_request
     sync_server._warm_start(Path("unused"), .3)
@@ -211,6 +262,32 @@ def test_a_request_the_parser_rejects_still_logs_and_never_raises(tmp_path, sand
     assert "PATCH other " in captured.out and "other /api/capabilities " in captured.out
     assert "private" not in captured.out.lower()
     assert "Traceback" not in captured.err and "ValueError" not in captured.err
+
+
+@pytest.mark.parametrize("fails", ["write", "flush"])
+def test_a_slow_line_the_log_cannot_take_never_reaches_the_handler(tmp_path, sandbox, monkeypatch, fails):
+    httpd, _ = sandbox(_page(tmp_path / "p"), "proj")
+    errors, real = [], sys.stdout
+
+    class FullLog:  # the disk is full for slow lines only
+        def write(self, line):
+            if fails == "write" and line.startswith("  slow "):
+                raise OSError(errno.ENOSPC, "scratch log is full")
+            self.pending = line.startswith("  slow ")
+            return real.write(line)
+
+        def flush(self):
+            if fails == "flush" and getattr(self, "pending", False):
+                raise OSError(errno.ENOSPC, "scratch log is full")
+            real.flush()
+    monkeypatch.setattr(httpd, "handle_error", lambda *a: errors.append(sys.exc_info()[1]))
+    monkeypatch.setattr(sync_server.AnnotateHandler, "_slow_logged", 0)
+    monkeypatch.setattr(sync_server, "SLOW_REQUEST_SECONDS", 0)
+    monkeypatch.setattr(sys, "stdout", FullLog())
+    assert request(httpd, "/api/capabilities")[0] == 200
+    assert request(httpd, "/api/capabilities")[0] == 200  # the server still answers
+    time.sleep(.25)  # handle_error runs after the response, when the handler returns
+    assert not errors, errors
 
 
 def test_slow_lines_stop_at_the_per_process_cap(tmp_path, sandbox, monkeypatch, capsys):

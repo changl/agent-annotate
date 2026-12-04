@@ -112,7 +112,7 @@ import types
 import urllib.error
 import urllib.parse
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1443,8 +1443,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
         if count == SLOW_REQUEST_LINES:
             line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError):  # a full disk or closed log: the request it describes is already answered
+            pass
 
     protocol_version = "HTTP/1.1"
     timeout = 15  # Bound idle keep-alive sockets, including abandoned browser connections.
@@ -5426,11 +5429,16 @@ WARM_START_QUIET = 1.0  # seconds with no request before the start-up parse: res
 def _warm_start(slug_dir: Path, quiet: float = WARM_START_QUIET) -> None:
     """2p1s: after a restart or release, parse the page's cold generation in memory (cold.preload) once
     the server has had no request for `quiet` s, so the first open skips the parse. It takes no store lock
-    and writes nothing; a request that comes first parses as it always did, and the preload then finds it done."""
+    and writes nothing; a request that comes first parses as it always did, and the preload then finds it done.
+    An open that comes during it waits for its parse and reuses it; any request stops its stamping."""
     from .cold import preload
-    while (wait := AnnotateHandler._last_request + quiet - time.perf_counter()) > 0:
+    while (wait := (mark := AnnotateHandler._last_request) + quiet - time.perf_counter()) > 0:
         time.sleep(wait)
-    preload(slug_dir)
+    try:
+        preload(slug_dir, lambda: AnnotateHandler._last_request == mark)
+    except Exception as exc:  # noqa: BLE001  best effort: the reader validates the generation itself
+        with suppress(Exception):  # the log too: nothing leaves this thread
+            print(f"  cold: start-up parse skipped: {type(exc).__name__}: {exc}", flush=True)
 
 
 def _load_signin() -> None:

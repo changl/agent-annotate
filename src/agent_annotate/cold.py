@@ -54,6 +54,7 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import nullcontext
 from pathlib import Path
 
 from .store import Unreadable as _Unreadable
@@ -198,6 +199,7 @@ class Index:
 # ── generations ──────────────────────────────────────────────────────────
 _FILES: dict[tuple, tuple] = {}  # (page dir, gen) -> (file stat, digest, Index); the newest two per page
 _FILES_LOCK = threading.Lock()
+_PARSING: dict[tuple, threading.Lock] = {}  # (page dir, gen) -> its parse lock (_parsing)
 
 
 def _digest(body: bytes) -> str:
@@ -237,63 +239,69 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=Tru
     if type(gen) is not int or gen < 1 or not isinstance(digest, str):
         raise Unreadable(slug_dir, f"comments.json names no valid cold generation ({gen!r})")
     path, key = Path(slug_dir) / DIR / f"{gen}.json", (str(Path(slug_dir)), gen)
+    with nullcontext() if fresh else _parsing(key):  # a parse under way (preload) is waited for and reused
+        try:
+            with open(path, "rb") as stream:
+                stat = _stat(os.fstat(stream.fileno()))
+                with _FILES_LOCK:
+                    hit = _FILES.get(key)
+                if not fresh and hit and hit[:2] == (stat, digest) and (use_record or hit[2]._lists is not None):
+                    if lazy and hit[2].record is None:  # parsed by a whole-store reader or preload in this process
+                        _save_record(hit[2], stat)
+                    return hit[2]
+                record = _read_record(slug_dir, gen, stat, digest) if lazy and use_record and not fresh else None
+                if record is not None:
+                    index = Index(None, gen, digest, slug_dir=slug_dir, record=record, fd=os.dup(stream.fileno()))
+                    _remember(key, (stat, digest, index))
+                    return index
+                body = stream.read()
+        except FileNotFoundError:
+            raise Unreadable(slug_dir, f"{DIR}/{gen}.json is missing") from None
+        except OSError as exc:
+            raise Unreadable(slug_dir, f"{DIR}/{gen}.json: {exc}") from None
+        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
+        if not fresh:
+            _remember(key, (stat, digest, index))
+            if lazy:
+                _save_record(index, stat)
+        return index
+
+
+def _parsing(key) -> threading.Lock:
+    """Held while one thread reads generation `key` into the cache: another reader waits, then finds it there."""
+    with _FILES_LOCK:
+        return _PARSING.setdefault(key, threading.Lock())
+
+
+def preload(slug_dir, idle) -> None:
+    """At server start (sync_server._warm_start): parse the generation comments.json names into this
+    process's cache when no open record from this release will do, so the first open skips the parse (FLD
+    ~0.35 s), and stamp its items (~0.7 s) while `idle()`: a request that begins meanwhile stops the stamping,
+    and the open stamps the rest. A reader of the same generation waits for this (`_parsing`) and reuses it.
+    Takes no store lock and writes nothing: the first lazy read saves the record, as it does without this.
+    Any error raises: the caller drops it, and the reader validates the generation on its own."""
     try:
-        with open(path, "rb") as stream:
-            stat = _stat(os.fstat(stream.fileno()))
-            with _FILES_LOCK:
-                hit = _FILES.get(key)
-            if not fresh and hit and hit[:2] == (stat, digest) and (use_record or hit[2]._lists is not None):
-                if lazy and hit[2].record is None:  # parsed by a whole-store reader in this process
-                    _save_record(hit[2], stat)
-                return hit[2]
-            record = _read_record(slug_dir, gen, stat, digest) if lazy and use_record and not fresh else None
-            if record is not None:
-                index = Index(None, gen, digest, slug_dir=slug_dir, record=record, fd=os.dup(stream.fileno()))
-                _remember(key, (stat, digest, index))
-                return index
-            body = stream.read()
-    except FileNotFoundError:
-        raise Unreadable(slug_dir, f"{DIR}/{gen}.json is missing") from None
-    except OSError as exc:
-        raise Unreadable(slug_dir, f"{DIR}/{gen}.json: {exc}") from None
-    index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
-    if not fresh:
-        _remember(key, (stat, digest, index))
-        if lazy:
-            _save_record(index, stat)
-    return index
-
-
-def preload(slug_dir) -> None:
-    """At server start (sync_server._warm_start): parse the newest generation into this process's cache when
-    no open record from this release will do, with every item's stamp, so the first open skips the parse
-    (FLD ~0.8 s of CPU). Takes no store lock and writes nothing: the first lazy read (load_index) saves the
-    record, as it does without this. Best effort; the cache keys on the file's stat and digest as ever."""
-    numbers = _numbers(slug_dir)
-    if not numbers:
+        summary = json.loads((Path(slug_dir) / "comments.json").read_bytes()).get(KEY)
+    except FileNotFoundError:  # a new page: nothing to parse
         return
-    gen = max(numbers)  # the one comments.json names unless a split is under way; any other just goes unused
+    if not isinstance(summary, dict) or type(summary.get("gen")) is not int or not isinstance(summary.get("digest"), str):
+        return
+    gen, digest = summary["gen"], summary["digest"]
     key = (str(Path(slug_dir)), gen)
-    try:
+    with _parsing(key):
         with open(Path(slug_dir) / DIR / f"{gen}.json", "rb") as stream:
             stat = _stat(os.fstat(stream.fileno()))
             with _FILES_LOCK:
-                if key in _FILES:
-                    return
+                hit = _FILES.get(key)
+            if (hit and hit[:2] == (stat, digest)) or _read_record(slug_dir, gen, stat, digest) is not None:
+                return
             body = stream.read()
-        digest = _digest(body)
-        if _read_record(slug_dir, gen, stat, digest) is not None:
-            return
         index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
-        for area in AREAS:
-            for aid, items in index.lists[area].items():
-                for i in range(len(items)):
-                    index.stamp(area, aid, i)
-        index.plan_docs()
-    except (OSError, ValueError) as exc:  # Unreadable is a ValueError: the reader reports it
-        print(f"  cold: start-up parse of {DIR}/{gen}.json skipped: {exc}", flush=True)
-        return
-    _remember(key, (stat, digest, index), replace=False)  # a reader's own parse meanwhile stays
+        for area, aid, i in ((a, d, i) for a in AREAS for d, items in index.lists[a].items() for i in range(len(items))):
+            if not idle():
+                break
+            index.stamp(area, aid, i)
+        _remember(key, (stat, digest, index))
 
 
 def _parse(slug_dir, gen, digest, body: bytes) -> dict:
@@ -368,11 +376,10 @@ def _write_record(slug_dir, gen, record) -> None:
         print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
 
 
-def _remember(key, entry, replace=True) -> None:
+def _remember(key, entry) -> None:
     """Cache one generation's parse, keeping a page's newest two (a reader may still name the older)."""
     with _FILES_LOCK:
-        if replace or key not in _FILES:
-            _FILES[key] = entry
+        _FILES[key] = entry
         for old in sorted(k for k in _FILES if k[0] == key[0])[:-2]:
             del _FILES[old]
 
@@ -439,6 +446,7 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             removed.append(n)
             with _FILES_LOCK:
                 _FILES.pop((str(Path(slug_dir)), n), None)
+                _PARSING.pop((str(Path(slug_dir)), n), None)
         else:
             records[str(n)] = since if isinstance(since, (int, float)) else now
     if records != retired:
