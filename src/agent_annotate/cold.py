@@ -99,6 +99,7 @@ class Index:
         # A lazy index reads the file its record was checked against, never whatever has its name now.
         self._fd, self._close = fd, (weakref.finalize(self, os.close, fd) if fd is not None else None)
         self._lock = threading.Lock()
+        self._record_lock = threading.Lock()
         self._ids = None
         self._stamps = None
         self._derived: dict = {}
@@ -132,9 +133,10 @@ class Index:
         if saved and saved[0] == key:
             return saved[1]
         value = compute()
-        if self.record is not None:
-            self.record = {**self.record, name: [key, value]}
-            _write_record(self._slug_dir, self.gen, self.record)
+        with self._record_lock:  # two builds' memos (page rows, category tallies) both kept
+            if self.record is not None:
+                self.record = {**self.record, name: [key, value]}
+                _write_record(self._slug_dir, self.gen, self.record)
         return value
 
     def size(self) -> int:
@@ -143,11 +145,12 @@ class Index:
     def ids(self) -> dict:
         """{id: [(area, anchor, i), ...]}: a moved-back item can sit in the file twice (see rebalance)."""
         if self._ids is None:
-            self._ids = {}
+            ids = {}  # set when whole: builds on other threads (sync_server, 8khz) never see it half made
             for area in AREAS:
                 for aid, items in self.lists[area].items():
                     for i, c in enumerate(items):
-                        self._ids.setdefault(c["id"], []).append((area, aid, i))
+                        ids.setdefault(c["id"], []).append((area, aid, i))
+            self._ids = ids
         return self._ids
 
     def stamp(self, area, aid, i):
