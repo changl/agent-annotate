@@ -281,11 +281,19 @@ def preload(slug_dir, idle) -> None:
     Takes no store lock and writes nothing: the first lazy read saves the record, as it does without this.
     Any error raises: the caller drops it, and the reader validates the generation on its own."""
     try:
-        summary = json.loads((Path(slug_dir) / "comments.json").read_bytes()).get(KEY)
+        text = (Path(slug_dir) / "comments.json").read_bytes()
     except FileNotFoundError:  # a new page: nothing to parse
         return
+    # Only the summary is decoded: the whole store decoded here, before the archive, left ~4 MiB more resident
+    # after the open on FLD (as did keeping it for the open). JSON escapes every quote inside a string, so a
+    # match is an object key; with two, one is nested, and the reader decides alone.
+    keys = list(re.finditer(rb'"%s"\s*:' % KEY.encode(), text))
+    if len(keys) != 1:
+        return
+    summary = json.JSONDecoder().raw_decode(text[keys[0].end():].decode().lstrip())[0]
+    del text
     gen, digest = (summary.get("gen"), summary.get("digest")) if isinstance(summary, dict) else (None, None)
-    del summary  # freed before the archive parse, so none of the store stays interleaved with it in memory
+    del summary
     if type(gen) is not int or not isinstance(digest, str):
         return
     key = (str(Path(slug_dir)), gen)

@@ -133,6 +133,32 @@ def test_a_failed_start_up_parse_leaves_the_open_to_read_as_ever(tmp_path, sandb
     assert status == 200 and json.loads(body) == tab
 
 
+def test_the_start_up_parse_reads_only_the_store_s_own_summary(tmp_path, sandbox, monkeypatch):
+    root, before_restart, saved = _split_page(tmp_path, sandbox)
+    tab = json.loads(request(before_restart, "/comments.json?view=page")[2])
+    _older_release(root, saved)
+    gen, parsed, real = _raw(root)[cold.KEY]["gen"], [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *a: parsed.append(threading.current_thread().name) or real(*a))
+    hot = _raw(root)
+    item = next(items[0] for items in hot["anchors"].values() if items)
+    item["text"] = f'quoted: "cold": {{"gen": {gen + 1}, "digest": "x"}}'  # in a string: escaped, no key
+    (root / "comments.json").write_text(json.dumps(hot))
+    cold._FILES.clear()
+    warm = threading.Thread(name="start-up", target=sync_server._warm_start, args=(root, 0))
+    warm.start()
+    warm.join(5)
+    assert parsed == ["start-up"]
+    item["cold"] = {"gen": gen, "digest": hot[cold.KEY]["digest"]}  # a nested key too: the reader decides alone
+    (root / "comments.json").write_text(json.dumps(hot))
+    parsed.clear()
+    cold._FILES.clear()
+    sync_server._warm_start(root, 0)
+    assert parsed == []
+    httpd, _ = sandbox(root, "proj")
+    status, _, body = request(httpd, "/comments.json?view=page")
+    assert status == 200 and json.loads(body)["number_max"] == tab["number_max"] and len(parsed) == 1
+
+
 def test_the_start_up_parse_reads_the_generation_the_store_names(tmp_path, sandbox, monkeypatch):
     root, _, saved = _split_page(tmp_path, sandbox)
     _older_release(root, saved)
