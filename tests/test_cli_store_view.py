@@ -8,6 +8,8 @@ what they did with the deep-copied view (main before 94wz), and leave the store 
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from agent_annotate import categories, cli, submitted
 
 REVIEWER = "reviewer@example.test"
@@ -216,3 +218,21 @@ def test_read_commands_do_not_deep_copy_or_change_the_store(tmp_path, monkeypatc
     assert len(loaded) >= 10
     for store, before in loaded:
         assert json.dumps(store, sort_keys=True) == before  # nothing wrote into the shared view
+
+
+def test_a_snapshot_with_scalar_replies_loads_as_on_main():
+    """A v2 store admits an archived snapshot whose replies is 1. Main reads it lazily: with no agent
+    reply to merge, the view is the snapshot as stored; with one, `in` raises TypeError."""
+    old = {"id": "old", "anchor_id": "d:q2", "author": "agent:test", "status": "archived",
+           "decision_request": {"prompt": "Old?"}}
+    archived = {**old, "replies": [], "agent_snapshot": {**old, "replies": 1}}
+    store = {"schema_version": 2, "anchors": {}, "archived": {"d:q2": [archived]}}
+    before = json.dumps(store, sort_keys=True)
+    for shared in (False, True):
+        view = submitted.store_view(store, shared)
+        assert view == {**store, "archived": {"d:q2": [{**old, "replies": 1}]}}  # main's result
+        assert json.dumps(store, sort_keys=True) == before
+    archived["replies"] = [AGENT_REPLY]
+    for shared in (False, True):
+        with pytest.raises(TypeError):
+            submitted.store_view(store, shared)

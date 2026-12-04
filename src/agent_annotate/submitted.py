@@ -31,9 +31,12 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
             for key in ("fixed", "fixed_history", "status"):
                 if key in comment:
                     snapshot[key] = copy(comment[key])
-        replies = list(snapshot.get("replies") or [])
+        replies = snapshot.get("replies") or []
+        own = not shared  # a shared view's reply list is still the comment's own
         for reply in comment.get("replies") or []:
             if isinstance(reply, dict) and not human(reply.get("author")) and reply not in replies:
+                if not own:
+                    replies, own = replies[:], True  # copy before the first append; non-lists fail as on main
                 replies.append(copy(reply))
                 snapshot["replies"] = replies
         return snapshot
