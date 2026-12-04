@@ -2338,15 +2338,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         changed = [cid for cid, (_, changed_at) in cards.items() if changed_at > base]
         return {"changed_after": changed} if changed else {}
 
-    def _store_base(self, view, agent, meta, signature, hot, *, split=True):
+    def _store_base(self, view, agent, meta, signature, hot, docs, *, split=True):
         """The store response before any tab's mark: (store, marks or None); None when the page
-        view first needs a new cold split (cold.py) and `split` allows one. `hot`: the read-only
-        snapshot taken with `meta` and `signature`."""
+        view first needs a new cold split (cold.py) and `split` allows one. `hot`, `docs`: the
+        read-only snapshot and the page view's documents, taken with `meta` and `signature`."""
         from .cold import KEY, live_keys, ordered, phantoms
         from .review_versions import visible_store
         fast = False
         if view == "page":
-            docs = self._cold_docs(hot, meta)
             sig = _docs_sig(docs)
             if split and not agent and self._split_due(hot, sig):
                 return None
@@ -2403,7 +2402,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             self._respond(*args, **kwargs)
 
     def _store_taken(self, view) -> tuple:
-        """(meta, state, read-only hot snapshot), taken together under the store lock. `state`:
+        """(meta, state, read-only hot snapshot, page view documents or None), taken together under the
+        store lock: all a build reads but the cold generations, which never change. `state`:
         (signature, projection), what names a store response."""
         with _locked_store(self.artifact_dir, write=False):
             meta = self._read_meta()
@@ -2421,16 +2421,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     body_stamp = None
                 projection = (body_stamp, _plan_stamps(self.artifact_dir))
-            return meta, (signature, projection), self._v2_load(read_only=True)
+            hot = self._v2_load(read_only=True)
+            return meta, (signature, projection), hot, self._cold_docs(hot, meta) if view == "page" else None
 
-    def _store_built(self, view, agent, since, compressed, meta, state, hot, *, split):
+    def _store_built(self, view, agent, since, compressed, meta, state, hot, docs, *, split):
         """(projected page store entry, representation) for this state; None when the page view
         first needs a new cold split."""
         signature, _ = state
         # A tab's new mark alone reuses the projected page store (uzd.9).
         base = type(self)._store_responses.get(("page", agent)) if view == "page" else None
         if base is None or base[0] != state:
-            built = self._store_base(view, agent, meta, signature, hot, split=split)
+            built = self._store_base(view, agent, meta, signature, hot, docs, split=split)
             if built is None:
                 return None
             base = (state, built)
@@ -2451,33 +2452,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         cache = cls._store_responses
         # Keep one marked variant per view and encoding, even when tabs sent different marks.
         key = (view if poll else None, compressed, agent) + (("marked",) if since else ())
-        meta, state, hot = self._store_taken(view)
+        taken = self._store_taken(view)
         cached = cache.get(key)  # each entry names its state: a hit is that state's answer
-        if cached is None or cached[0] != (state, since):
+        if cached is None or cached[0] != (taken[1], since):
             # 8khz: the store lock only names the state. The build, JSON and gzip run after it, so other
             # reads and agent writes never wait for them; same-state readers wait here for one build.
             with cls._store_build_locks.setdefault((key[0], agent), threading.Lock()):  # setdefault: atomic
                 split = True
-                for attempt in itertools.count():
+                while True:
                     cached = cache.get(key)
-                    if cached is not None and cached[0] == (state, since):
+                    if cached is not None and cached[0] == (taken[1], since):
                         break
-                    held = attempt >= 3  # still changing after three builds: build under the lock, as before
+                    # With nothing published, visible_store lists .review-drafts: built under the lock, as before.
+                    signature = taken[1][0]
+                    held = not (signature[1] or signature[2])
                     with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
                         if held:
-                            meta, state, hot = self._store_taken(view)
-                        built = self._store_built(view, agent, since, compressed, meta, state, hot, split=split)
-                        if built is None:
-                            split = False
-                            try:
-                                self._split_store()
-                            except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
-                                print(f"  cold split failed: {exc}", flush=True)
-                        # What the build read (meta, version bodies, plans, drafts) must still be as named.
-                        taken = (meta, state, hot) if held and built else self._store_taken(view)
-                    if built is None or taken[1] != state:
-                        meta, state, hot = taken
+                            taken = self._store_taken(view)
+                        built = self._store_built(view, agent, since, compressed, *taken, split=split)
+                    if built is None:
+                        split = False
+                        try:
+                            self._split_store()
+                        except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
+                            print(f"  cold split failed: {exc}", flush=True)
+                        taken = self._store_taken(view)
                         continue
+                    state = taken[1]
                     if cache.get("signature") != state[0]:  # one state's entries at a time
                         cache.clear()
                         cache["signature"] = state[0]

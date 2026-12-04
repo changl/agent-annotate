@@ -91,8 +91,10 @@ def test_reads_and_agent_writes_never_wait_for_a_store_build(server, monkeypatch
     reader.join(20)
     status, body = page["answer"]
     assert status == 200
-    # Built before the reply, it was named by the state before it: read again, so the answer has the reply.
-    assert any(r.get("text") == "From the agent" for r in json.loads(body)["anchors"]["s:test"][0]["replies"])
+    # It serves the state it took, before the reply (as main, where the reply waited for it); the next read has it.
+    assert json.loads(body)["anchors"]["s:test"][0]["replies"] == []
+    status, body = request(server, "/comments.json?view=page")
+    assert [r["text"] for r in json.loads(body)["anchors"]["s:test"][0]["replies"]] == ["From the agent"]
     assert not changed
 
 
