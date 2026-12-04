@@ -1353,6 +1353,7 @@ _LOG_ROUTES = frozenset({
     "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history",
     "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/push-session"})
 _LOG_PREFIXES = ("/api/comments/", "/api/plans/", "/api/copy/", "/plans/", "/__review_preview/", "/assets/")
+_LOG_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 _LOG_ACTIONS = frozenset({"reopen", "reply", "archive", "answer-later", "accept", "restore", "push", "decision"})
 
 
@@ -1437,7 +1438,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         route = _route_label(self._strip_base(path))
         view = next((f" view={v}" for v in _STORE_VIEWS if f"view={v}" in query.split("&")), "")
         view += " (warm-up)" if getattr(self, "headers", None) is not None and self._warm_request() else ""
-        line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {self.command or '-'} {route}{view}"
+        method = self.command if self.command in _LOG_METHODS else "other"  # a rejected request's is any text
+        line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {method} {route}{view}"
                 f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
         if count == SLOW_REQUEST_LINES:
             line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"

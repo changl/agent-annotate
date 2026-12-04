@@ -203,9 +203,13 @@ def test_a_request_the_parser_rejects_still_logs_and_never_raises(tmp_path, sand
     with socket.create_connection(httpd.server_address, timeout=5) as raw:  # an unsupported method, bad target
         raw.sendall(b"PATCH http://[private HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert b" 501 " in raw.recv(4096)
+    with socket.create_connection(httpd.server_address, timeout=5) as raw:  # a method that is any text
+        raw.sendall(b"PRIVATE-WORDS /api/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert b" 501 " in raw.recv(4096)
     assert request(httpd, "/api/capabilities")[0] == 200
     captured = capsys.readouterr()
-    assert "PATCH other " in captured.out and "private" not in captured.out
+    assert "PATCH other " in captured.out and "other /api/capabilities " in captured.out
+    assert "private" not in captured.out.lower()
     assert "Traceback" not in captured.err and "ValueError" not in captured.err
 
 
