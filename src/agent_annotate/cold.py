@@ -414,6 +414,13 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
     for orphan in base.glob("*.open"):
         if not orphan.with_suffix(".json").exists():
             orphan.unlink(missing_ok=True)
+    # A record write that died before its rename leaves its temporary; GRACE outlasts any writer in flight.
+    for temporary in base.glob(".open-*"):
+        try:
+            if now - temporary.stat().st_mtime > GRACE:
+                temporary.unlink(missing_ok=True)
+        except FileNotFoundError:  # its writer renamed it meanwhile
+            pass
     return removed
 
 

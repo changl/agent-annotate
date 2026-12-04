@@ -7,6 +7,7 @@ import json
 import os
 import runpy
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -1162,3 +1163,20 @@ def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, inte
         (root / ".cold" / f"{first}.json").unlink()
     cold.cleanup(root, now=100 + cold.GRACE + 2)
     assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.json", f"{newest}.open", cold.RETIRED]
+
+
+def test_ifyt_a_record_write_killed_before_its_rename_is_reaped_after_grace(tmp_path):
+    root = _page(tmp_path / "a")
+    (root / ".cold").mkdir()
+    gen = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    kill = ("import os, sys\nfrom agent_annotate import cold\nos.replace = lambda *a: os._exit(71)\n"
+            "cold._write_record(sys.argv[1], int(sys.argv[2]), {'version': 'x'})\n")
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(Path(cold.__file__).parents[1])}
+    assert subprocess.run([sys.executable, "-c", kill, str(root), str(gen)], env=env).returncode == 71
+    left = list((root / ".cold").glob(".open-*"))
+    assert len(left) == 1
+    written = left[0].stat().st_mtime
+    cold.cleanup(root, keep=gen, now=written + cold.GRACE - 1)
+    assert left[0].exists()  # a writer may still be in flight
+    cold.cleanup(root, keep=gen, now=written + cold.GRACE + 1)
+    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{gen}.json", f"{gen}.open"]
