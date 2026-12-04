@@ -96,7 +96,6 @@ import hashlib
 import hmac
 import http.server
 import ipaddress
-import itertools
 import json
 import os
 import re
@@ -112,6 +111,7 @@ import types
 import urllib.error
 import urllib.parse
 import uuid
+import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -266,6 +266,7 @@ def _file_key(path: Path):
 
 
 _STAMPS = threading.local()
+_HOLD = object()  # the memo's key for (the store lock hold it last stamped in, that hold's lock files' stat)
 
 
 @contextmanager
@@ -279,10 +280,18 @@ def _stamps_once():
 
 
 def _once(key, take):
-    """take(), or inside _stamps_once() the first answer it gave for `key`."""
+    """take(), or inside _stamps_once() the first answer it gave for `key` while no store write has ended. Each
+    read of a poll takes the store lock apart; a write transaction touches the lock file as it ends
+    (store.transaction), so one stat per hold tells whether a write came between two of them (8khz)."""
     memo = getattr(_STAMPS, "memo", None)
     if memo is None:
         return take()
+    held = getattr(_STORE_LOCAL, "held", {})
+    hold = tuple(held.values())
+    seen = memo.get(_HOLD)
+    if seen is None or seen[0] != hold:
+        seen = memo[_HOLD] = (hold, tuple(_file_key(path) for path in held))
+    key = (seen[1], key)
     if key not in memo:
         memo[key] = take()
     return memo[key]
@@ -1339,16 +1348,21 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
     }
 
 
+class _Superseded(Exception):
+    """A store build's state is older than one whose card marks are already out: read the store again."""
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Handler
 # ────────────────────────────────────────────────────────────────────────────
 class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_snapshot = None
     _store_merged = None  # (snapshot store, cold.merge of that snapshot)
-    # Taken before the store lock, never inside it: one build per store view (or of categories) at a time,
-    # after the lock; same-state readers wait here and take the cached answer. _marks_lock guards the card
-    # marks page and poll builds share. Set per server (make_handler).
-    _store_build_locks = _categories_build_lock = _marks_lock = None
+    # Build locks (_build_lock), taken after the store lock, never inside it: one per state being built, so
+    # same-state readers share one build and a newer state's never waits on an older one's. _marks_lock guards
+    # the card marks page and poll builds share; _store_seen: (store state signature, its commit order).
+    # Set per server (make_handler).
+    _build_locks = _build_locks_guard = _marks_lock = _store_seen = None
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
@@ -2289,17 +2303,20 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if KEY not in hot:
                 type(self)._cold_declined[str(self.artifact_dir)] = (sig, count_items(hot))
 
-    def _store_cards(self, signature, store: dict, cold=None) -> tuple:
-        """(mark, revision, {id: (stamp, revision changed)}) for this store revision.
-        `cold`: the cold.Hot `store` was projected from; its live cold items count too."""
+    def _store_cards(self, signature, seq, store: dict, cold=None) -> tuple:
+        """(mark, revision, {id: (stamp, revision changed)}) for this store revision; `seq`: its commit
+        order (_store_taken). `cold`: the cold.Hot `store` was projected from; its live cold items count too."""
         with type(self)._marks_lock:  # page and poll builds run side by side (8khz)
-            return self._take_store_cards(signature, store, cold)
+            return self._take_store_cards(signature, seq, store, cold)
 
-    def _take_store_cards(self, signature, store: dict, cold) -> tuple:
+    def _take_store_cards(self, signature, seq, store: dict, cold) -> tuple:
         from .cold import live_keys
         from .store import _mark
         cls = type(self)
         last = cls._store_revision
+        if last is not None and seq < last[4]:
+            # Revisions follow commit order: a build of a state a newer one has already stamped reads again.
+            raise _Superseded
         if last is None or last[0] != signature:
             previous = last[3] if last else {}
             revision = last[2] + 1 if last else 0
@@ -2323,8 +2340,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                             note(c["id"], stamp)
             for key in live_keys(cold) if cold is not None else ():
                 note(cold.index.brief(*key)["id"], cold.index.stamp(*key))
-            cls._store_revision = (signature, mark, revision, cards)
-        return cls._store_revision[1:]
+            last = (signature, mark, revision, cards)
+        cls._store_revision = (*last[:4], seq)
+        return last[1:4]
 
     def _since_fields(self, since: str, marks: tuple) -> dict:
         """What changed after the tab's mark `since`."""
@@ -2338,12 +2356,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         changed = [cid for cid, (_, changed_at) in cards.items() if changed_at > base]
         return {"changed_after": changed} if changed else {}
 
-    def _store_base(self, view, agent, meta, signature, hot, docs, *, split=True):
+    def _store_base(self, view, agent, meta, state, hot, docs, *, split=True):
         """The store response before any tab's mark: (store, marks or None); None when the page
         view first needs a new cold split (cold.py) and `split` allows one. `hot`, `docs`: the
-        read-only snapshot and the page view's documents, taken with `meta` and `signature`."""
+        read-only snapshot and the page view's documents, taken with `meta` and `state` (_store_taken)."""
         from .cold import KEY, live_keys, ordered, phantoms
         from .review_versions import visible_store
+        signature, _, seq = state
         fast = False
         if view == "page":
             sig = _docs_sig(docs)
@@ -2363,7 +2382,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                        for anchor, items in store.get(area, {}).items()}
                                  for area in ("anchors", "archived")}}
             if view == "page" and not agent:
-                marks = self._store_cards(signature, store, hot if fast else None)
+                marks = self._store_cards(signature, seq, store, hot if fast else None)
                 store["store_mark"] = marks[0]
                 cls = type(self)
                 with cls._marks_lock:
@@ -2404,7 +2423,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _store_taken(self, view) -> tuple:
         """(meta, state, read-only hot snapshot, page view documents or None), taken together under the
         store lock: all a build reads but the cold generations, which never change. `state`:
-        (signature, projection), what names a store response."""
+        (signature, projection, seq), what names a store response; `seq` orders signatures as committed."""
+        cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
             meta = self._read_meta()
             current_version = meta.get("current")
@@ -2414,6 +2434,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 draft_stamp = None
             published = tuple(h.get("version") for h in meta.get("history") or [] if isinstance(h, dict))
             signature = (self._store_signature(), current_version, published, draft_stamp)
+            seen = cls._store_seen
+            if seen is None or seen[0] != signature:  # under the store lock, so in commit order
+                seen = cls._store_seen = (signature, seen[1] + 1 if seen else 0)
             projection = None
             if view == "page":
                 try:  # The projected store includes question anchors from the current body.
@@ -2422,22 +2445,31 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     body_stamp = None
                 projection = (body_stamp, _plan_stamps(self.artifact_dir))
             hot = self._v2_load(read_only=True)
-            return meta, (signature, projection), hot, self._cold_docs(hot, meta) if view == "page" else None
+            docs = self._cold_docs(hot, meta) if view == "page" else None
+        if docs is not None:
+            projection += (_docs_sig(docs),)  # each Plan body's question anchors: a body restored alone changes them
+        return meta, (signature, projection, seen[1]), hot, docs
+
+    def _build_lock(self, key) -> threading.Lock:
+        """The lock of one state's build (`key` names it): its readers share the build, and a reader of
+        another state never waits on it. Kept while a reader holds or awaits it."""
+        cls = type(self)
+        with cls._build_locks_guard:
+            return cls._build_locks.setdefault(key, threading.Lock())
 
     def _store_built(self, view, agent, since, compressed, meta, state, hot, docs, *, split):
         """(projected page store entry, representation) for this state; None when the page view
         first needs a new cold split."""
-        signature, _ = state
         # A tab's new mark alone reuses the projected page store (uzd.9).
         base = type(self)._store_responses.get(("page", agent)) if view == "page" else None
         if base is None or base[0] != state:
-            built = self._store_base(view, agent, meta, signature, hot, docs, split=split)
+            built = self._store_base(view, agent, meta, state, hot, docs, split=split)
             if built is None:
                 return None
             base = (state, built)
         store, marks = base[1]
         if since:
-            store = {**store, **self._since_fields(since, marks or self._store_cards(signature, store))}
+            store = {**store, **self._since_fields(since, marks or self._store_cards(state[0], state[2], store))}
         body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
         packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
         return base, ((packed, compressed) if len(packed) < len(body) else (body, False))
@@ -2456,20 +2488,26 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         cached = cache.get(key)  # each entry names its state: a hit is that state's answer
         if cached is None or cached[0] != (taken[1], since):
             # 8khz: the store lock only names the state. The build, JSON and gzip run after it, so other
-            # reads and agent writes never wait for them; same-state readers wait here for one build.
-            with cls._store_build_locks.setdefault((key[0], agent), threading.Lock()):  # setdefault: atomic
-                split = True
+            # reads and agent writes never wait for them; readers of this state wait here for its one build.
+            with self._build_lock(("store", key[0], agent, taken[1])):
+                split, superseded = True, 0
                 while True:
                     cached = cache.get(key)
                     if cached is not None and cached[0] == (taken[1], since):
                         break
                     # With nothing published, visible_store lists .review-drafts: built under the lock, as before.
+                    # So is a build superseded twice: under the lock no newer state can be stamped first.
                     signature = taken[1][0]
-                    held = not (signature[1] or signature[2])
-                    with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
-                        if held:
-                            taken = self._store_taken(view)
-                        built = self._store_built(view, agent, since, compressed, *taken, split=split)
+                    held = not (signature[1] or signature[2]) or superseded >= 2
+                    try:
+                        with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
+                            if held:
+                                taken = self._store_taken(view)
+                            built = self._store_built(view, agent, since, compressed, *taken, split=split)
+                    except _Superseded:  # a newer state's marks are out: answer for the store as it is now
+                        superseded += 1
+                        taken = self._store_taken(view)
+                        continue
                     if built is None:
                         split = False
                         try:
@@ -2479,9 +2517,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         taken = self._store_taken(view)
                         continue
                     state = taken[1]
-                    if cache.get("signature") != state[0]:  # one state's entries at a time
+                    if cache.get("seq", -1) > state[2]:  # a newer state's entries stay: this answer is only served
+                        cached = ((state, since), built[1])
+                        break
+                    if cache.get("seq") != state[2]:  # one state's entries at a time
                         cache.clear()
-                        cache["signature"] = state[0]
+                        cache["seq"] = state[2]
                     if view == "page":
                         cache["page", agent] = built[0]
                     cached = cache[key] = ((state, since), built[1])
@@ -4750,10 +4791,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         return result
 
     def _categories_taken(self) -> tuple:
-        """(author, agent, read-only hot snapshot, answer key, plans key, drafts stamp, meta stamp),
-        taken together under the store lock: what names a categories answer."""
-        from .categories import safe_path
-        from .consolidate import ARCHIVE_MARKER, MARKER
+        """(author, answer key, read-only hot snapshot, answer or None, the build's inputs or None), all taken
+        under the store lock: every file an answer reads is read with the key naming it, so it is one
+        committed state's (8khz). A cached answer reads only the stamps."""
+        from .categories import _current_versions, list_plans, load_categories, safe_path
+        from .cold import ordered
+        from .consolidate import ARCHIVE_MARKER, MARKER, marker
+        from .copy_state import load_copy
+        from .plan_topics import file_plans
+        from .review_versions import visible_store
+        cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
             author = self._warm_author() or self._author()
             agent = self._agent_reader()
@@ -4768,39 +4815,47 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             answer_key = (self._store_signature(), plans_key, agent, author, _metadata_stamp(PROJECTS_TOML), drafts, meta_stamp,
                           *(_metadata_stamp(safe_path(self.artifact_dir, name)) for name in (
                               "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)))
-            return author, agent, raw, answer_key, plans_key, drafts, meta_stamp
+            answered = cls._categories_answers.get(author)
+            if answered and answered[0] == answer_key and answered[1] is raw:
+                return author, answer_key, raw, answered[2], None
+            # Read-state writes replace the file atomically and may need the store lock.
+            read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
+            meta = self._read_meta()
+            store = visible_store(self.artifact_dir, ordered(raw), meta)
+            cached = cls._plans_listed
+            if cached[0] == plans_key:
+                plans, topics = cached[1]  # read-only below
+            else:
+                plans = list_plans(self.artifact_dir, store=store)
+                topics = file_plans(self.artifact_dir, plans)
+                cls._plans_listed = (plans_key, (plans, topics))
+            try:
+                library = load_copy(self.artifact_dir)
+            except ValueError as exc:
+                # The other tabs still count; Library reports the problem.
+                library = {"blocks": [], "error": f"copy.json is invalid ({exc})"}
+            inputs = dict(author=author, agent=agent, drafts=drafts, meta_stamp=meta_stamp, read=read, meta=meta,
+                          store=store, plans=plans, topics=topics, versions=_current_versions(self.artifact_dir, plans),
+                          category_data=load_categories(self.artifact_dir), library=library,
+                          frozen=marker(self.artifact_dir) is not None)
+            published = {h.get("version") for h in meta.get("history") or [] if isinstance(h, dict)} | {meta.get("current")}
+            if not published - {None}:
+                # With nothing published, visible_store lists .review-drafts (cold items' too): built here, as before.
+                return author, answer_key, raw, self._categories_kept(answer_key, raw, inputs), None
+            return author, answer_key, raw, None, inputs
 
     def _get_categories(self):
         from .project_state import linked_pages
-        cls = type(self)
         try:
-            taken = self._categories_taken()
-            answered = cls._categories_answers.get(taken[0], (None, None, None))
-            if not (answered[0] == taken[3] and answered[1] is taken[2]):
-                # 8khz: the store lock only names the state; the counting runs after it, so other reads and agent
-                # writes never wait for it. Same-state readers wait here for one build.
-                with cls._categories_build_lock:
-                    for attempt in itertools.count():
-                        answered = cls._categories_answers.get(taken[0], (None, None, None))
-                        if answered[0] == taken[3] and answered[1] is taken[2]:
-                            break
-                        held = attempt >= 3  # still changing after three builds: build under the lock, as before
-                        with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
-                            if held:
-                                taken = self._categories_taken()
-                            result = self._categories_built(*taken)
-                            # What the build read (read state, meta, plans, sidecars) must still be as named.
-                            now = taken if held else self._categories_taken()
-                        if now[3] != taken[3] or now[2] is not taken[2]:
-                            taken = now
-                            continue
-                        # One slot per reader, the last 8; replaced whole, so readers on other threads never see it change.
-                        author = taken[0]
-                        answered = (taken[3], taken[2], result)  # read-only once stored
-                        kept = [(who, entry) for who, entry in cls._categories_answers.items() if who != author][-7:]
-                        cls._categories_answers = {**dict(kept), author: answered}
-                        break
-            result = dict(answered[2])
+            author, key, raw, answer, inputs = self._categories_taken()
+            if answer is None:
+                # 8khz: the counting runs after the store lock, on what it took, so other reads and agent writes
+                # never wait for it; readers of this state wait here for its one build.
+                with self._build_lock(("categories", key)):
+                    answered = type(self)._categories_answers.get(author)
+                    answer = (answered[2] if answered and answered[0] == key and answered[1] is raw
+                              else self._categories_kept(key, raw, inputs))
+            result = dict(answer)
             record = self._registered_record()
             links = linked_pages(record) if record else []
             if not self._identity()["authenticated"]:
@@ -4815,24 +4870,21 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._respond(400, json.dumps({"error": f"page data could not be read: {exc}"}).encode())
         return self._respond(200, body, cache_control="no-store", conditional=True)
 
-    def _categories_built(self, author, agent, raw, answer_key, plans_key, drafts, meta_stamp) -> dict:
-        """The categories answer for this state, but the linked pages (see _get_categories)."""
-        from .categories import (
-            CATEGORIES,
-            _current_versions,
-            category_counts,
-            list_plans,
-            load_categories,
-            tally,
-        )
-        from .cold import KEY, ordered
-        from .copy_state import load_copy
-        from .plan_topics import file_plans
-        from .review_versions import visible_store
-        # Read-state writes replace the file atomically and may need the store lock.
-        read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
-        meta = self._read_meta()
-        store = visible_store(self.artifact_dir, ordered(raw), meta)
+    def _categories_kept(self, answer_key, raw, inputs) -> dict:
+        """_categories_built, kept as its reader's answer: one slot per reader, the last 8, replaced whole so
+        readers on other threads never see it change. Read-only once stored."""
+        cls = type(self)
+        result, author = self._categories_built(raw, answer_key, **inputs), inputs["author"]
+        kept = [(who, entry) for who, entry in cls._categories_answers.items() if who != author][-7:]
+        cls._categories_answers = {**dict(kept), author: (answer_key, raw, result)}
+        return result
+
+    def _categories_built(self, raw, answer_key, *, author, agent, drafts, meta_stamp, read, meta, store, plans, topics,
+                          versions, category_data, library, frozen) -> dict:
+        """The categories answer for this state, but the linked pages (see _get_categories), from what
+        _categories_taken read: no file but the cold generations, which never change."""
+        from .categories import CATEGORIES, category_counts, tally
+        from .cold import KEY
         rows = None
         if agent:
             store = store_view(store)  # fresh comment objects: no memo by id
@@ -4843,14 +4895,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if memo[0] != signature or memo[1] is not raw:
                 memo = type(self)._count_rows = (signature, raw, {})
             rows = memo[2]
-        cached = type(self)._plans_listed
-        if cached[0] == plans_key:
-            plans, topics = cached[1]  # read-only below
-        else:
-            plans = list_plans(self.artifact_dir, store=store)
-            topics = file_plans(self.artifact_dir, plans)
-            type(self)._plans_listed = (plans_key, (plans, topics))
-        versions = _current_versions(self.artifact_dir, plans)
         tallies = [tally(store, versions, rows)]
         if KEY in raw:
             # uzd.10: a cold generation's items never change; only promoting one changes the summary's lists.
@@ -4863,13 +4907,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 type(self)._cold_tallies = {**type(self)._cold_tallies, agent: hit}
             tallies.append(hit[1])
         counts = category_counts(self.artifact_dir, author, read_state=read, submitted_only=agent,
-                                 tallies=tallies)
-        category_data = load_categories(self.artifact_dir)
-        try:
-            library = load_copy(self.artifact_dir)
-        except ValueError as exc:
-            # The other tabs still count; Library reports the problem.
-            library = {"blocks": [], "error": f"copy.json is invalid ({exc})"}
+                                 tallies=tallies, library=library, frozen=frozen)
         present = set().union(*(t[2] for t in tallies))
         available = {"review": True, "library": bool(library["blocks"]) or "library" in present,
                      "findings": bool(category_data["findings_sets"]) or "findings" in present,
@@ -5359,9 +5397,10 @@ def make_handler(
     BoundHandler._store_responses = {}
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
-    BoundHandler._store_build_locks = {}  # (view, agent reader?) -> its build lock
-    BoundHandler._categories_build_lock = threading.Lock()
+    BoundHandler._build_locks = weakref.WeakValueDictionary()  # state -> its build lock, while one is held or awaited
+    BoundHandler._build_locks_guard = threading.Lock()
     BoundHandler._marks_lock = threading.Lock()
+    BoundHandler._store_seen = None
     BoundHandler._cold_declined = {}
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}

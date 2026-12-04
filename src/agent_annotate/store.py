@@ -21,7 +21,7 @@ import marshal
 import os
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 RECORD_NAMES = frozenset({
@@ -400,6 +400,9 @@ def transaction(directory, *, write=True):
                     tx._commit()
                 finally:
                     _STORE_LOCAL.held = held
+                    if write:  # still locked: a reader's file stamps from before this write are stale (sync_server._once)
+                        with suppress(OSError):
+                            os.utime(lock.fileno())
 
 
 @contextmanager
