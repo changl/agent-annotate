@@ -334,3 +334,86 @@ def test_funnel_publish_with_vanished_browser_keeps_the_review_staged(published,
     assert not asked
     assert not cli._read_meta(published.slug_dir).get("current")
     assert published.saved["demo"]["verified"] is False
+
+
+@pytest.fixture
+def staged(tmp_path, monkeypatch):
+    """A serving, verified page with v1 staged and every probe recorded."""
+    import time
+
+    from agent_annotate import verify
+    from agent_annotate.review_versions import stage
+
+    slug_dir = tmp_path / "demo"
+    (slug_dir / "versions").mkdir(parents=True)
+    (slug_dir / "versions" / "v1.html").write_text("<p data-anchor-id='s:a'>a</p>")
+    stage(slug_dir, "v1", "", None, {})
+    record = {"slug_dir": str(slug_dir), "pid": 4242, "port": 18701, "url": PUBLIC_URL,
+              "transport": "cloudflare_tailscale", "public_base_path": "/demo",
+              "public_url": "https://public.example.com/demo/",
+              "transport_details": {"tailscale": {"hostname": "host.ts.net", "https_port": 8456}},
+              "verified": True}
+    record["verified_route"] = {"route": cli._route_key(record), "at": time.time() - 60}
+    calls = []
+
+    def http(name, url, **kw):
+        calls.append(name)
+        return StageResult(name, url, PASS, "ok")
+
+    def browser(name, url, **kw):
+        calls.append(name)
+        return StageResult(name, url, PASS, "rendered")
+
+    monkeypatch.setattr(verify, "probe_http", http)
+    monkeypatch.setattr(verify, "probe_browser", browser)
+    return SimpleNamespace(record=record, calls=calls, args=SimpleNamespace(candidate_version="v1", verify_timeout=1.0))
+
+
+def test_a_version_on_the_same_server_and_route_checks_only_loopback(staged, monkeypatch):
+    from agent_annotate import verify
+    from agent_annotate.review_versions import read_draft
+
+    def no_browser(*a, **k):
+        raise AssertionError("the public browser check ran")
+
+    monkeypatch.setattr(verify, "probe_browser", no_browser)
+    report = cli._run_gate(staged.record, staged.args)
+    assert staged.calls == ["origin"]
+    assert staged.record["verified"] is True
+    assert "1 min ago" in report.skipped
+    assert read_draft(staged.record["slug_dir"], "v1")["verified"] is True
+
+
+@pytest.mark.parametrize("change", ["first publish", "pid", "public_base_path", "transport", "url", "old check", "unverified"])
+def test_a_new_server_route_or_old_check_runs_every_stage(staged, change):
+    last = staged.record["verified_route"]
+    if change == "first publish":
+        del staged.record["verified_route"]
+    elif change == "old check":
+        last["at"] -= cli.FULL_CHECK_MAX_AGE_S
+    elif change == "unverified":
+        staged.record["verified"] = False
+    else:
+        last["route"][change] = "before"
+    report = cli._run_gate(staged.record, staged.args)
+    assert staged.calls == ["origin", "tailscale", "public"]
+    assert not report.skipped
+    assert staged.record["verified_route"]["route"] == cli._route_key(staged.record)
+
+
+def test_a_stuck_orca_eval_fails_within_the_call_limit(tmp_path, monkeypatch):
+    import time
+
+    from agent_annotate import verify
+
+    fake = tmp_path / "orca"
+    fake.write_text('#!/bin/sh\nif [ "$1" = eval ]; then exec sleep 30; fi\n'
+                    'echo \'{"result": {"browserPageId": "p1"}}\'\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(verify, "ORCA_CALL_TIMEOUT_S", 1.0)
+    started = time.monotonic()
+    stage = verify.probe_browser("public", "https://host.ts.net/demo/", timeout=45)
+    assert time.monotonic() - started < 5
+    assert stage.status == UNAVAILABLE
+    assert "`orca eval` did not answer within 1 s" in stage.detail

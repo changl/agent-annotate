@@ -1056,7 +1056,7 @@ def _stamp_owner_in_registry(project: str, slug: str, fields: dict) -> str | Non
 # Publish verification gate
 # ────────────────────────────────────────────────────────────────────────────
 def _verify_published(record: dict, transport_details: dict, base_path: str,
-                      timeout: float):
+                      timeout: float, origin_only: bool = False):
     """Walk origin → tailscale → public, stopping at the first broken hop.
 
     Continuing past a failure only buys another timeout and a second, noisier
@@ -1071,7 +1071,7 @@ def _verify_published(record: dict, transport_details: dict, base_path: str,
     report.stages.append(
         probe_http("origin", f"http://127.0.0.1:{record['port']}{base}/", timeout=hop_timeout)
     )
-    if report.failed:
+    if report.failed or origin_only:
         return report
 
     details = transport_details or {}
@@ -1121,6 +1121,20 @@ class _AlreadyRunning(Exception):
         self.record = record
 
 
+# How long a full check (origin, tailscale, public browser) vouches for a page's
+# route. Version publishes onto the same server and route inside this window
+# check only the loopback origin. One hour caps how long a route broken outside
+# annotate (a dropped Funnel mapping, a signed-out browser) goes unnoticed by
+# agent publishes, while a busy page publishing every few minutes still skips
+# the slow browser stage on almost every publish.
+FULL_CHECK_MAX_AGE_S = 3600
+
+
+def _route_key(record: dict) -> dict:
+    """What the last full check proved: this server, on this port, mount and route."""
+    return {k: record.get(k) for k in ("pid", "port", "public_base_path", "transport", "url")}
+
+
 def _run_gate(record: dict, args):
     """Verify `record` in place. Returns the report, or None when skipped."""
     if getattr(args, "no_verify", False):
@@ -1132,12 +1146,25 @@ def _run_gate(record: dict, args):
         draft = read_draft(Path(record["slug_dir"]), candidate)
         checked_fingerprint = fingerprint(Path(record["slug_dir"]), candidate)
         probe_record = {**record, "_review_preview": f"/__review_preview/{candidate}/{draft['preview']}"}
+    last_full = record.get("verified_route") or {}
+    age = time.time() - float(last_full.get("at") or 0)
+    # A first publish, restart, revive, remount, transport change or stale check
+    # all fail this match and get the full chain.
+    origin_only = bool(candidate and record.get("verified")
+                       and last_full.get("route") == _route_key(record)
+                       and 0 <= age < FULL_CHECK_MAX_AGE_S)
     report = _verify_published(
         probe_record,
         record.get("transport_details") or {},
         record.get("public_base_path") or "",
         timeout=getattr(args, "verify_timeout", 45.0),
+        origin_only=origin_only,
     )
+    if origin_only:
+        report.skipped = (f"tailscale and public checks: same server and route passed them "
+                          f"{int(age // 60)} min ago")
+    elif report.fully_verified:
+        record["verified_route"] = {"route": _route_key(record), "at": time.time()}
     if candidate and report.fully_verified:
         from .review_versions import draft_path, require_draft
         from .store import transaction as _locked_store
@@ -1256,6 +1283,8 @@ def _print_publish(project: str, slug: str, slug_dir: Path, record: dict,
         else:
             for line in format_report(report):
                 print(line)
+        if report.skipped:
+            print(f"  SKIP  {report.skipped}")
     print("  ─────────────────────────────────────────────")
     if record.get("owner_label"):
         print(f"  Owner:         {record['owner_label']}")
@@ -1365,6 +1394,7 @@ def _publish_already_running(project: str, slug: str, slug_dir: Path,
                     # rewritten this record while the gate was running.
                     state["slugs"][slug]["verified"] = record["verified"]
                     state["slugs"][slug]["verify_stages"] = record["verify_stages"]
+                    state["slugs"][slug]["verified_route"] = record.get("verified_route")
                     _save_state_for_project(project, state)
         except TimeoutError as e:
             print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
@@ -1683,6 +1713,7 @@ def _publish(args) -> int:
                 if slug in st.get("slugs", {}):
                     st["slugs"][slug]["verified"] = record["verified"]
                     st["slugs"][slug]["verify_stages"] = record["verify_stages"]
+                    st["slugs"][slug]["verified_route"] = record.get("verified_route")
                     _save_state_for_project(project, st)
         except TimeoutError as e:
             print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
@@ -2267,7 +2298,10 @@ def _commit_review(record, version, items, author, renumber=False, newest=False)
     try:
         draft = read_draft(Path(record["slug_dir"]), version)
         if not draft.get("verified"):
-            raise ValueError("server checks did not all pass · fix: rerun the publish")
+            unpassed = "; ".join(f"{s.get('name')} stage: {str(s.get('detail'))[:160]}"
+                                 for s in record.get("verify_stages") or [] if s.get("status") != "pass")
+            raise ValueError("server checks did not all pass" + (f" ({unpassed})" if unpassed else "")
+                             + " · fix: rerun the publish")
     except (OSError, ValueError) as exc:
         print(_with_fix(f"ERROR: cannot read the staged version: {exc}", "rerun the publish"), file=sys.stderr)
         return 2

@@ -81,6 +81,7 @@ class StageResult:
 @dataclass
 class VerifyReport:
     stages: list[StageResult] = field(default_factory=list)
+    skipped: str = ""  # stages deliberately not run, and why
 
     @property
     def failed(self) -> list[StageResult]:
@@ -204,8 +205,19 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
         time.sleep(poll_interval)
 
 
-def _orca(argv: list[str], timeout: float = 60.0) -> dict:
-    proc = subprocess.run(["orca", *argv], capture_output=True, text=True, timeout=timeout)
+# Per `orca` call. A healthy tab create or eval answers in a second or two; a
+# stuck Orca used to hold publish 60 s per call and then fail anyway.
+ORCA_CALL_TIMEOUT_S = 10.0
+
+
+def _orca(argv: list[str], timeout: float | None = None) -> dict:
+    timeout = timeout or ORCA_CALL_TIMEOUT_S
+    try:
+        proc = subprocess.run(["orca", *argv], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # The default message repeats the whole probe script; name the call instead.
+        call = " ".join(a for a in argv[:2] if not a.startswith("-"))
+        raise RuntimeError(f"`orca {call}` did not answer within {timeout:g} s") from None
     if proc.returncode != 0:
         raise RuntimeError(
             f"`orca {' '.join(argv)}` exited {proc.returncode}: "
@@ -282,7 +294,7 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
             time.sleep(poll_interval)
     finally:
         try:
-            _orca(["tab", "close", "--page", page_id, "--json"], timeout=20.0)
+            _orca(["tab", "close", "--page", page_id, "--json"])
         except Exception:
             pass
 
