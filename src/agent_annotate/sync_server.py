@@ -1630,12 +1630,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _author(self, parsed=None) -> str:
         return self._identity()["email"] or "anonymous"
 
-    def _warm_author(self) -> str | None:
-        """uzd: the reader whose categories the warm-up rebuilds; its token never leaves this process."""
+    def _warm_request(self) -> bool:
+        """uzd: this process's own warm-up asks; its token never leaves this process."""
         token = self.headers.get("X-Annotate-Warm") or ""
-        if self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode()):
-            return self.headers.get("X-Annotate-Warm-Author") or None
-        return None
+        return self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode())
+
+    def _warm_author(self) -> str | None:
+        """uzd: the reader whose categories the warm-up rebuilds."""
+        return (self.headers.get("X-Annotate-Warm-Author") or None) if self._warm_request() else None
 
     def _is_funnel_origin(self) -> bool:
         origin = self._origin("https://" + (self.headers.get("Host") or ""))
@@ -1842,6 +1844,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         self._respond(200, json.dumps({"etags": etags}).encode(), extra_headers={"Vary": "X-Annotate-Store-Mark"})
 
     def do_GET(self):
+        if not self._warm_request():
+            return self._do_get()
+        from .store import warming
+        with warming(self.artifact_dir) as free:
+            if free:
+                return self._do_get()
+        # A publish holds the page folder: this read would take the store lock its next step needs.
+        self._respond(423, b"")
+
+    def _do_get(self):
         self._promote_ids = ()  # a kept-alive connection's last write must not reach this request
         if self._signin_route() or not self._allow_request():
             return
@@ -5304,17 +5316,20 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
         waited = waited + 1 if stamp != warmed else 0
         settled, last = stamp == last, stamp
         if stamp != warmed and (settled or waited > 5) and not (page and publish_running(page)):
-            warmed, waited = stamp, 0
+            previous, warmed, waited = warmed, stamp, 0
             reads = [(route, {}) for route in _WARM_ROUTES] + [
-                ("/api/categories", {"X-Annotate-Warm": _WARM_TOKEN, "X-Annotate-Warm-Author": who}) for who in readers()]
+                ("/api/categories", {"X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
                 request = urllib.request.Request(f"http://127.0.0.1:{port}{base}{route}", headers={
-                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", **extra})
+                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", "X-Annotate-Warm": _WARM_TOKEN,
+                    **extra})
                 try:
                     with urllib.request.urlopen(request, timeout=120) as response:
                         response.read()
-                except (OSError, ValueError):
-                    pass  # The reviewer's own read reports any error.
+                except (OSError, ValueError) as exc:  # The reviewer's own read reports any other error.
+                    if getattr(exc, "code", None) == 423:  # a publish began since the check: warm once it ends
+                        warmed = previous
+                        break
         (stop or threading.Event()).wait(interval)
 
 

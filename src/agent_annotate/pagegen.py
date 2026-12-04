@@ -725,7 +725,6 @@ class ImageStore:
         self.cache: dict[str, tuple[str, tuple[int, int] | None]] = {}
         self.staged: dict[str, bytes] = {}
         self.warnings: list[str] = []
-        self.folders: dict[Path, Path] = {}
         self.root: str | None = None  # page_dir.resolve(), once per build
         self.sizes: dict | None = None  # page_dir/.image-sizes.json: {src: [ino, bytes, mtime, ctime, w, h]}
         self.sizes_changed = False
@@ -740,14 +739,15 @@ class ImageStore:
                 self.sizes = {}
         return self.sizes
 
-    def _real(self, path: Path) -> Path:
-        """path.resolve(), each folder resolved once: a file that is not a symlink is its real folder's file
-        (FLD resolved 886 images through every folder level, twice)."""
-        if path.name in ("", ".", "..") or path.is_symlink():
-            return path.resolve()
-        if path.parent not in self.folders:
-            self.folders[path.parent] = path.parent.resolve()
-        return self.folders[path.parent] / path.name
+    def save_notes(self) -> None:
+        """Note the sizes read, once the publish has succeeded, keeping only this build's page images."""
+        if self.page_dir is None or self.sizes is None:
+            return
+        shown = {src for src, _ in self.cache.values()}
+        sizes = {src: entry for src, entry in self.sizes.items() if src in shown}
+        if self.sizes_changed or len(sizes) != len(self.sizes):
+            from .long_pages import write_note
+            write_note(self.page_dir / IMAGE_SIZES, json.dumps(sizes, separators=(",", ":")))
 
     def resolve(self, ref: str) -> tuple[str, tuple[int, int] | None]:
         if ref in self.cache:
@@ -765,33 +765,34 @@ class ImageStore:
         found = next((c for c in candidates if c.is_file()), None)
         if found is None:
             raise PageGenError(f"image not found: {ref} · fix: use a path relative to the markdown file")
-        st = found.stat()
-        if st.st_size > MAX_IMAGE_BYTES:
-            raise PageGenError(f"image is over 10 MB: {ref} · fix: shrink it below 10 MB")
+        real = found.resolve()  # once: the link recorded, the stat and the read all name this one file
         src = None
         if self.page_dir:
             if self.root is None:
                 self.root = str(self.page_dir.resolve())
-            real, root = str(self._real(found)), self.root
-            prefix = root if root.endswith(os.sep) else root + os.sep
-            if real.startswith(prefix) and real[len(prefix):].split("/", 1)[0] in ("assets", "attachments"):
-                src = real[len(prefix):]
-        # A page's own image needs only its size: noted per file stat (any write moves its ctime), else read
-        # from the first bytes (FLD read 886 whole files per publish). A size found in the header is the whole
-        # file's; none found reads the whole file, as before.
-        stamp = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            prefix, rel = self.root if self.root.endswith(os.sep) else self.root + os.sep, str(real)
+            if rel.startswith(prefix) and rel[len(prefix):].split("/", 1)[0] in ("assets", "attachments"):
+                src = rel[len(prefix):]
+        st = real.stat()
+        if st.st_size > MAX_IMAGE_BYTES:
+            raise PageGenError(f"image is over 10 MB: {ref} · fix: shrink it below 10 MB")
+        # A page's own image needs only its size: noted per file stat, else read from the first bytes (FLD
+        # read 886 whole files per publish). A size found in the header is the whole file's; none found
+        # reads the whole file, as before.
+        from .long_pages import file_stamp
         known = self._sizes().get(src) if src is not None else None
-        if isinstance(known, list) and len(known) == 6 and known[:4] == stamp:
+        if isinstance(known, list) and len(known) == 6 and known[:4] == file_stamp(st):
             size = (known[4], known[5])
         else:
-            with found.open("rb") as fh:
+            with real.open("rb") as fh:
+                stamp = file_stamp(os.fstat(fh.fileno()))  # the note names the very bytes read
                 data = fh.read(4096 if src is not None else -1)
                 size = image_size(data)
                 if size is None and len(data) == 4096:
                     data += fh.read()
                     size = image_size(data)
-            if src is not None and size is not None:
-                self.sizes[src], self.sizes_changed = [*stamp, *size], True
+                if src is not None and size is not None:
+                    self.sizes[src], self.sizes_changed = [*stamp, *size], True
         if size is None:
             raise PageGenError(f"not a readable PNG, JPEG, GIF or WebP image: {ref} · fix: export it again as PNG or JPEG")
         if src is None:
@@ -809,14 +810,6 @@ class ImageStore:
                 tmp = target.with_name(target.name + ".tmp")
                 tmp.write_bytes(data)
                 os.replace(tmp, target)
-        if self.sizes_changed and page_dir == self.page_dir and page_dir.is_dir():
-            tmp = page_dir / f".{os.getpid()}{IMAGE_SIZES}"
-            try:
-                tmp.write_text(json.dumps(self.sizes, separators=(",", ":")), encoding="utf-8")
-                os.replace(tmp, page_dir / IMAGE_SIZES)
-                self.sizes_changed = False
-            except OSError:  # only a note: the next build reads the headers again
-                tmp.unlink(missing_ok=True)
 
 
 IMAGE_SIZES = ".image-sizes.json"
@@ -898,6 +891,7 @@ class Renderer:
         self.cards: list[dict] = []
         self.parts: list[str] = []
         self.used: set[str] = set()
+        self.free: dict[str, int] = {}        # base → k: base, base-2 … base-(k-1) are taken (used only grows)
         self.section: str | None = None       # anchor id of the open <section>
         self.section_slug = ""
         self.section_title = ""
@@ -910,11 +904,19 @@ class Renderer:
         self._log: list | None = None
 
     # ── anchors ────────────────────────────────────────────────────────────
+    def _free(self, base: str, k: int, used=()) -> tuple[str, int]:
+        """The first of base, base-2, base-3 … from the k-th on that neither self.used nor `used` holds."""
+        aid = base if k == 1 else f"{base}-{k}"
+        while aid in self.used or aid in used:
+            k += 1
+            aid = f"{base}-{k}"
+        return aid, k
+
     def _unique(self, base: str) -> str:
-        aid, k = base, 2
-        while aid in self.used:
-            aid, k = f"{base}-{k}", k + 1
+        # From where this base last stopped: 2,600 repeated headings walked every suffix again each time.
+        aid, k = self._free(base, self.free.get(base, 1))
         self.used.add(aid)
+        self.free[base] = k + 1
         if self._log is not None:
             self._log.append(("u", base, aid))
         return aid
@@ -953,13 +955,14 @@ class Renderer:
         if entry is None or entry[0] != self._state():
             return False
         _, log, parts, after = entry
-        used, counters = set(), {}
+        used, counters, free = set(), {}, {}
         for op, key, value in log:
-            if op == "u":  # `value` was free, and when it is base-k, base and base-2…base-(k-1) were taken
-                taken = [key, *(f"{key}-{j}" for j in range(2, int(value[len(key) + 1:])))] if value != key else []
-                if value in self.used or value in used or any(t not in self.used and t not in used for t in taken):
+            if op == "u":  # this pass's own answer for the base is the one the prepass got
+                aid, k = self._free(key, free.get(key) or self.free.get(key, 1), used)
+                if aid != value:
                     return False
-                used.add(value)
+                used.add(aid)
+                free[key] = k + 1
             elif op == "n":
                 if counters.get(key, self.counters.get(key, 0)) + 1 != value:
                     return False
@@ -967,6 +970,7 @@ class Renderer:
             elif op == "i" and self.images.resolve(key) != value:
                 return False
         self.used |= used
+        self.free.update(free)
         self.counters.update(counters)
         for op, key, value in log:
             if op == "r":
@@ -1692,10 +1696,11 @@ def generate(source: Path, slug_dir: Path, version: str | None = None,
     if previous:
         canvas, unchanged = mark_unchanged_sections(canvas, *previous)
     # Long pages: finished topics fold or move to an archive page; big screenshots get previews.
-    from .long_pages import arrange, light_images
+    from .long_pages import ImageNotes, arrange, light_images
     images.copy_into(slug_dir)
     canvas, cards, registry, layout = arrange(canvas, cards, registry, unchanged, slug_dir, meta, version)
-    canvas = light_images(canvas, slug_dir)
+    notes = ImageNotes(slug_dir)
+    canvas = light_images(canvas, slug_dir, notes)
     warnings_layout = layout.pop("warnings")
 
     banner = _scope_banner(meta, version)
@@ -1730,6 +1735,8 @@ def generate(source: Path, slug_dir: Path, version: str | None = None,
     if project_data is not None:
         from .project_state import save_project
         save_project(slug_dir, project_data)
+    images.save_notes()  # only now: a refused publish leaves the page's notes as they were
+    notes.save()
     return {
         "slug_dir": slug_dir,
         "slug": slug_dir.name,

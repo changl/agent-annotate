@@ -61,15 +61,30 @@ def _facts(data: bytes) -> list:
     return [hashlib.sha256(data).hexdigest(), list(size) if size else None, len(data), data[:4] == b"GIF8", alpha]
 
 
+def file_stamp(st: os.stat_result) -> list:
+    """The key of an image's notes: any write moves a file's ctime, as git's index also assumes."""
+    # shortcut: stat-keyed notes miss writes through an unflushed shared mmap; key on content if a tool ever writes images that way
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def write_note(path: Path, text: str) -> None:
+    """Replace a note whole (a temporary file, then a rename): racing publishes may lose an entry, never mix two."""
+    tmp = path.with_name(f".{os.getpid()}-{path.name}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:  # only a note: the next publish reads the images again
+        tmp.unlink(missing_ok=True)
+
+
 def _image_facts(page_dir: Path | None, src: str, notes: dict) -> list | None:
-    """_facts of a page image, from `notes` while its stat is unchanged (any write moves its ctime): FLD
-    read and hashed 156 whole screenshots every publish. None: not a page image, unreadable or empty."""
+    """_facts of a page image, from `notes` while its stat is unchanged: FLD read and hashed 156 whole
+    screenshots every publish. None: not a page image, unreadable or empty."""
     if not page_dir or not src.startswith(("assets/", "attachments/")) or ".." in src:
         return None
     try:
         with open(page_dir / src, "rb") as fh:
-            st = os.fstat(fh.fileno())
-            stamp = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            stamp = file_stamp(os.fstat(fh.fileno()))
             known = notes.get(src)
             if isinstance(known, list) and len(known) == 9 and known[:4] == stamp:
                 return known[4:]
@@ -90,14 +105,36 @@ def _read_notes(page_dir: Path | None) -> dict:
     return notes if isinstance(notes, dict) else {}
 
 
-def _write_notes(page_dir: Path, notes: dict) -> None:
-    # shortcut: entries of images since removed stay; prune them if the file ever grows large
-    tmp = page_dir / f".{os.getpid()}{IMAGE_FACTS}"
-    try:
-        tmp.write_text(json.dumps(notes, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, page_dir / IMAGE_FACTS)
-    except OSError:  # only a note: the next publish reads the images again
-        tmp.unlink(missing_ok=True)
+class ImageNotes:
+    """What light_images learnt of a page's images. save() writes it once the publish has succeeded, keeping
+    only the images this page shows, so a refused publish changes nothing and the notes never outgrow it."""
+
+    def __init__(self, page_dir: Path | None) -> None:
+        self.page_dir = page_dir
+        self.facts = _read_notes(page_dir)
+        self.read = dict(self.facts)
+        self.shown: set[str] = set()
+        self.previews: set[str] = set()  # .preview-larger/ names of the shown images
+        self.larger: dict[str, str] = {}  # name → the sips that gave no smaller copy of it
+
+    def save(self) -> None:
+        if not self.page_dir:
+            return
+        facts = {src: self.facts[src] for src in self.shown if src in self.facts}
+        if facts != self.read:
+            write_note(self.page_dir / IMAGE_FACTS, json.dumps(facts, separators=(",", ":")))
+        if not self.larger:
+            return
+        folder = self.page_dir / ".preview-larger"
+        try:
+            folder.mkdir(exist_ok=True)
+            for name, stamp in self.larger.items():
+                write_note(folder / name, stamp)
+            for old in folder.iterdir():  # another publish's temporary file too: it only loses that note
+                if old.name not in self.previews:
+                    old.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def image_ids(digests: dict[str, str | None]) -> dict[str, str]:
@@ -113,7 +150,7 @@ def image_ids(digests: dict[str, str | None]) -> dict[str, str]:
     return ids
 
 
-def _preview(page_dir: Path, src: str, facts: list | None) -> str | None:
+def _preview(page_dir: Path, src: str, facts: list | None, notes: ImageNotes) -> str | None:
     """assets/preview/<hash>.jpg for a large page image, made once; None keeps the original."""
     if facts is None or src.startswith("assets/preview/"):
         return None
@@ -122,6 +159,7 @@ def _preview(page_dir: Path, src: str, facts: list | None) -> str | None:
         return None
     name = f"assets/preview/{digest[:16]}.{'png' if alpha else 'jpg'}"
     target = page_dir / name
+    notes.previews.add(target.name)
     if target.is_file():
         return name
     sips = shutil.which("sips")
@@ -131,15 +169,14 @@ def _preview(page_dir: Path, src: str, facts: list | None) -> str | None:
     argv = [sips, "-Z", str(min(PREVIEW_EDGE, max(size))), "-s", "format", "png" if alpha else "jpeg", *options]
     # These bytes gave no smaller copy before; the same sips with the same options gives the same copy, so
     # skip it (FLD re-ran sips on 14 such screenshots every publish). A failed run is never recorded, and
-    # another annotate version or sips binary tries again.
+    # another annotate version or sips binary (any file change: a new inode or ctime) tries again.
     from . import __version__
     larger, stamp = page_dir / ".preview-larger" / target.name, None  # outside assets/: nothing served changes
     try:
-        binary = os.stat(sips)
-        stamp = json.dumps([__version__, *argv, binary.st_size, binary.st_mtime_ns])
+        stamp = json.dumps([__version__, *argv, *file_stamp(os.stat(sips))])
         if larger.read_text(encoding="utf-8") == stamp:
             return None
-    except OSError:
+    except (OSError, ValueError):  # no note, or one that cannot be read: run sips
         pass
     tmp = (page_dir / src).with_name(f".{os.getpid()}-{target.name}")
     try:
@@ -151,8 +188,7 @@ def _preview(page_dir: Path, src: str, facts: list | None) -> str | None:
             os.replace(tmp, target)
             return name
         if made and stamp:
-            larger.parent.mkdir(exist_ok=True)
-            larger.write_text(stamp, encoding="utf-8")
+            notes.larger[target.name] = stamp
     except (OSError, subprocess.SubprocessError):
         pass
     finally:
@@ -160,18 +196,17 @@ def _preview(page_dir: Path, src: str, facts: list | None) -> str | None:
     return None
 
 
-def light_images(markup: str, page_dir: Path | None) -> str:
-    """Lazy images with their IMG id; a large one shows its preview and links ⤢ Full size to the original."""
+def light_images(markup: str, page_dir: Path | None, notes: ImageNotes | None = None) -> str:
+    """Lazy images with their IMG id; a large one shows its preview and links ⤢ Full size to the original.
+    What it learns goes to `notes`, for the caller to save once its publish succeeds."""
     todo = {html.unescape(m.group(1)) for m in _IMG.finditer(markup)
             if "data-full=" not in m.group(2) and "loading=" not in m.group(2)}
-    notes = _read_notes(page_dir)
-    known = dict(notes)
-    facts = {raw: _image_facts(page_dir, raw, notes) for raw in todo}
-    if notes != known:
-        _write_notes(page_dir, notes)
+    notes = notes or ImageNotes(page_dir)
+    notes.shown |= todo
+    facts = {raw: _image_facts(page_dir, raw, notes.facts) for raw in todo}
     digests = {raw: f[0] if f else None for raw, f in facts.items()}
     ids = image_ids(digests)
-    previews = {raw: _preview(page_dir, raw, facts[raw]) if page_dir else None for raw in todo}
+    previews = {raw: _preview(page_dir, raw, facts[raw], notes) if page_dir else None for raw in todo}
 
     def swap(match: re.Match) -> str:
         src, rest = match.group(1), match.group(2)

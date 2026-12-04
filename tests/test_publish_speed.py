@@ -4,6 +4,7 @@ import json
 import os
 import struct
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -169,6 +170,8 @@ def test_a_page_image_size_is_noted_and_read_again_after_any_write(tmp_path, mon
     first = ImageStore(tmp_path / "src", page)
     assert first.resolve("assets/a.png") == ("assets/a.png", (1440, 900))
     first.copy_into(page)
+    assert not (page / pagegen.IMAGE_SIZES).exists()  # noted only once the publish succeeds
+    first.save_notes()
     assert (page / pagegen.IMAGE_SIZES).is_file() and not list(page.glob("assets/.*"))
     opened, real_open = [], Path.open
     monkeypatch.setattr(Path, "open", lambda self, *a, **k: opened.append(self.name) or real_open(self, *a, **k))
@@ -187,16 +190,22 @@ def test_light_images_notes_each_image_and_reads_it_again_after_any_write(tmp_pa
     markup = '<p><img src="assets/0a1b-small-a.png" alt="A"></p>'
     hashed, real = [], long_pages._facts
     monkeypatch.setattr(long_pages, "_facts", lambda data: hashed.append(len(data)) or real(data))
-    first = long_pages.light_images(markup, page)
+
+    def lighten():
+        notes = long_pages.ImageNotes(page)
+        out = long_pages.light_images(markup, page, notes)
+        notes.save()
+        return out
+    first = lighten()
     assert (page / long_pages.IMAGE_FACTS).is_file() and len(hashed) == 1 and 'class="aa-full"' in first
-    assert long_pages.light_images(markup, page) == first and len(hashed) == 1  # noted: not read again
+    assert lighten() == first and len(hashed) == 1  # noted: not read again
     before = os.stat(shot)
     shot.write_bytes(png(2400, 1600, (10, 20, 30)))
     os.utime(shot, ns=(before.st_atime_ns, before.st_mtime_ns))  # same mtime: the ctime still moves
-    again = long_pages.light_images(markup, page)
+    again = lighten()
     assert len(hashed) == 2 and again != first  # new bytes: a new IMG id and preview
     (page / long_pages.IMAGE_FACTS).rename(tmp_path / "notes")
-    assert long_pages.light_images(markup, page) == again  # the same as with no notes at all
+    assert lighten() == again  # the same as with no notes at all
 
 
 def test_a_truncated_page_image_is_refused_as_before(tmp_path):
@@ -206,14 +215,13 @@ def test_a_truncated_page_image_is_refused_as_before(tmp_path):
         ImageStore(tmp_path / "src", page).resolve("assets/cut.jpg")
 
 
-# ── a frozen page name is not rewritten, so the server's warm-up stays asleep mid-publish ──
-def test_a_frozen_name_leaves_the_meta_file_alone(tmp_path):
+# ── a frozen page name writes the meta file as before (review case 8: files and page.db rows as main) ──
+def test_a_frozen_name_writes_the_meta_file_as_before(tmp_path):
     meta = tmp_path / "current.meta.json"
-    meta.write_text('{"name": "Frozen"}')
-    before = os.stat(meta)
+    meta.write_text('{"name":"Frozen"}\n')
     assert page_names.set_page_name(tmp_path, initial_name="Other") == "Frozen"
-    after = os.stat(meta)
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert meta.read_text() == json.dumps({"name": "Frozen"}, indent=2)
+    assert (tmp_path / "current.meta.json.lock").exists()
     assert page_names.set_page_name(tmp_path, "Renamed") == "Renamed"  # an explicit title still writes
 
 
@@ -467,3 +475,151 @@ def test_render_reuses_the_prepass_only_where_it_matches_two_passes(tmp_path, mo
         assert got_images.warnings == want_images.warnings and got_images.warnings  # the broken cell warns twice
         assert sorted(got_images.staged) == sorted(want_images.staged)
     assert (True, True) in tried and (True, False) in tried  # reused where it matched, rendered where it did not
+
+
+# ── the PR #244 review's cases ──
+def test_repeated_headings_cost_each_anchor_one_step(monkeypatch):  # speed: 2,600 repeated headings
+    checks = []
+
+    class Counted(set):
+        def __contains__(self, item):
+            checks.append(1)
+            return super().__contains__(item)
+    init = pagegen.Renderer.__init__
+
+    def counted_init(self, *a, **k):
+        init(self, *a, **k)
+        self.used = Counted()
+    monkeypatch.setattr(pagegen.Renderer, "__init__", counted_init)
+    n = 2600
+    _, registry, _ = pagegen.render({"title": "R"}, pagegen.parse_blocks("## Repeat\n\n" * n))
+    assert list(registry) == ["s:repeat", *(f"s:repeat-{k}" for k in range(2, n + 1))]
+    assert len(checks) < 10 * n  # every suffix walked again per heading: millions
+
+
+def test_a_replaced_sips_of_the_same_size_and_mtime_tries_again(tmp_path, sips):  # stale_sips
+    shots(tmp_path)
+    slug = tmp_path / "slug"
+    build(slug, tmp_path, SECTIONS, "v1")
+    binary, before = sips["binary"], os.stat(sips["binary"])
+    copy = write(binary.with_name("next"), binary.read_bytes())
+    os.utime(copy, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(copy, binary)  # a new file: only its inode and ctime differ
+    build(slug, tmp_path, SECTIONS, "v2")
+    assert sips["calls"].count("wide.png") == 2
+
+
+def test_a_folder_link_repointed_mid_build_names_the_file_it_read(tmp_path):  # path_move
+    page = tmp_path / "page"
+    for folder, size in (("old", (80, 40)), ("new", (40, 80))):
+        for name in ("a.png", "b.png"):
+            write(page / "assets" / folder / name, png(*size))
+    (page / "assets" / "shots").symlink_to("old", target_is_directory=True)
+    images = ImageStore(tmp_path / "src", page)
+    assert images.resolve("assets/shots/a.png") == ("assets/old/a.png", (80, 40))
+    (page / "assets" / "next").symlink_to("new", target_is_directory=True)
+    os.replace(page / "assets" / "next", page / "assets" / "shots")
+    assert images.resolve("assets/shots/b.png") == ("assets/new/b.png", (40, 80))
+
+
+def test_a_warm_read_steps_aside_while_a_publish_runs(tmp_path):  # warm_lock
+    from agent_annotate.store import publishing
+    page = tmp_path / "page"
+    page.mkdir()
+    httpd = sync_server.ReviewHTTPServer(("127.0.0.1", 0), sync_server.make_handler(page))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def status(**headers):
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/capabilities", headers=headers)
+        try:
+            with opener.open(request, timeout=5) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return exc.code
+    warm = {"X-Annotate-Warm": sync_server._WARM_TOKEN}
+    try:
+        with publishing(page):
+            assert status(**warm) == 423 and status() == 200  # the warm-up waits; the reviewer's read does not
+        assert status(**warm) == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_the_warm_up_tries_again_when_a_publish_began_after_its_check(tmp_path, monkeypatch):  # warm_lock
+    import io
+    watched = tmp_path / "comments.json"
+    watched.write_text("0")
+    reads = []
+
+    def urlopen(request, timeout):
+        reads.append(request.headers.get("X-annotate-warm"))
+        if len(reads) == 1:
+            raise urllib.error.HTTPError(request.full_url, 423, "Locked", {}, None)
+        return io.BytesIO()
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    stop = threading.Event()
+    warm = threading.Thread(target=sync_server._warm_after_change, args=(1, "", [watched], .05, stop), daemon=True)
+    warm.start()
+    try:
+        stop.wait(.1)
+        watched.write_text("changed")
+        stop.wait(.6)
+        assert len(reads) == 1 + len(sync_server._WARM_ROUTES)  # refused once, then warmed in full
+        assert set(reads) == {sync_server._WARM_TOKEN}  # every warm read says so
+    finally:
+        stop.set()
+        warm.join(timeout=2)
+
+
+OWN = {"Board": "![Board](assets/0-wide.png)", "Map": "![Map](assets/0-small-map.png)"}  # the page's own
+
+
+def test_notes_are_replaced_whole_never_rewritten_in_place(tmp_path, sips):  # concurrent_notes, _preview
+    slug = tmp_path / "slug"
+    shots(slug / "assets")
+    for shot in (slug / "assets" / "shots").iterdir():
+        shot.rename(slug / "assets" / f"0-{shot.name}")
+    build(slug, tmp_path, OWN, "v1")
+    notes = [slug / pagegen.IMAGE_SIZES, slug / long_pages.IMAGE_FACTS, *(slug / ".preview-larger").iterdir()]
+    held = [(path.open("rb"), path.read_bytes()) for path in notes]
+    for shot in slug.glob("assets/0-*.png"):
+        shot.write_bytes(shot.read_bytes())  # new stamps: every note is written again
+    os.utime(sips["binary"], ns=(1, 1))
+    build(slug, tmp_path, OWN, "v2")
+    for (fh, before), path in zip(held, notes, strict=True):
+        with fh:
+            assert fh.read() == before  # a reader mid-way keeps the whole old note
+        assert path.read_bytes() != before
+        json.loads(path.read_bytes())
+
+
+def test_notes_keep_only_the_images_the_page_shows(tmp_path, sips):  # churn
+    slug = tmp_path / "slug"
+    for i in range(3):
+        shot = write(slug / "assets" / f"{i}-wide.png", png(2400, 1600, (i, i, i)))  # a new screenshot each round
+        build(slug, tmp_path, {"Board": f"![Board](assets/{shot.name})"}, f"v{i + 1}")
+        shot.rename(tmp_path / shot.name)  # and the last one gone
+        counts = [len(json.loads((slug / name).read_text())) for name in (pagegen.IMAGE_SIZES, long_pages.IMAGE_FACTS)]
+        assert counts + [len(list((slug / ".preview-larger").iterdir()))] == [1, 1, 1]
+
+
+def test_a_refused_publish_leaves_the_notes_alone(tmp_path, sips):  # frozen_and_refused
+    shots(tmp_path)
+    slug = tmp_path / "slug"
+    with pytest.raises(pagegen.PageGenError):
+        generate(source(tmp_path, SECTIONS, "v1"), slug, fixes="v0")
+    assert sips["calls"] and not [p for p in (pagegen.IMAGE_SIZES, long_pages.IMAGE_FACTS, ".preview-larger")
+                                  if (slug / p).exists()]
+
+
+def test_an_unreadable_note_is_a_miss(tmp_path, sips):  # damaged_note
+    shots(tmp_path)
+    slug = tmp_path / "slug"
+    build(slug, tmp_path, SECTIONS, "v1")
+    for note in [slug / pagegen.IMAGE_SIZES, slug / long_pages.IMAGE_FACTS, *(slug / ".preview-larger").iterdir()]:
+        note.write_bytes(b"\xff")
+    assert build(slug, tmp_path, SECTIONS, "v2").count('class="aa-full"') == 1
+    assert sips["calls"].count("wide.png") == 2

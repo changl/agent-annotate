@@ -88,10 +88,7 @@ def _page_name(record, fallback):
 
 def set_page_name(directory: Path, title: str | None = None, *, initial_name: str | None = None) -> str:
     """Freeze the initial name; only an explicit title can change it later."""
-    from .cli import _read_meta, _write_meta_locked
-    if title is None and _name(_read_meta(directory).get("name")):
-        # Already frozen: rewriting the same meta would only wake the server's warm-up mid-publish.
-        return page_name(directory)
+    from .cli import _write_meta_locked
     name = validate_name(title) if title is not None else initial_name or page_name(directory)
 
     def update(meta):
