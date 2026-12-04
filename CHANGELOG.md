@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.41.1
+
+- The first full Review open after a server restart no longer reads the whole cold archive when no archived item is on the requested version (agent-annotate-yj7w, PR 241). On a copy of FLD's page the Review is ready in 1.4 s (was 2.0 s); warm opens are unchanged.
+
 ## 2.41.0
 
 - The first page open after a server restart reads a small record kept beside each cold archive generation (`.cold/<n>.open`) instead of the whole archive (agent-annotate-ifyt, PR 240). On a fresh copy of FLD's page the first card shows in 2.2 s (was 7.5 s); later opens are unchanged.
