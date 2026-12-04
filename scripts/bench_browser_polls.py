@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
+from browser_pick import SYSTEM_CHROME, pick_browser  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 
@@ -80,8 +81,7 @@ ReviewHTTPServer(('127.0.0.1', port), handler).serve_forever()
                         raise RuntimeError((root / "server.log").read_text()[-2000:])
                     time.sleep(.05)
             with sync_playwright() as runner:
-                browser = runner.chromium.launch(
-                    executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless=True)
+                browser = runner.chromium.launch(executable_path=pick_browser() or SYSTEM_CHROME, headless=True)
                 context = browser.new_context(viewport={"width": 1440, "height": 960})
                 # The fixture can contain remote media. Deny every non-loopback
                 # URL; pollJson already bypasses browser caching itself.
