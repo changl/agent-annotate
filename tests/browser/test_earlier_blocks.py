@@ -36,6 +36,45 @@ LANDED = """async id => {
 TOP = """() => { const v = document.getElementById('drawer-body').getBoundingClientRect();
   const el = [...document.querySelectorAll('#comment-list .citem')].find(e => e.getBoundingClientRect().bottom > v.top + 1);
   return [el.dataset.commentId, Math.round(el.getBoundingClientRect().top - v.top)]; }"""
+# Keeps, for each Earlier block, the words it held until its cards were drawn and those cards.
+WATCH_WORDS = """() => {
+  window.blockWords = new Map();
+  window.blockWordsWatch?.disconnect();
+  window.blockWordsWatch = new MutationObserver(records => { for (const r of records) {
+    if (!r.target.classList?.contains('earlier-block')) continue;
+    const cards = [...r.addedNodes].filter(n => n.nodeType === 1 && n.classList.contains('citem'));
+    const words = [...r.removedNodes].filter(n => n.nodeType === 3).map(n => n.data).join('');
+    if (cards.length) blockWords.set(r.target, {words, cards});
+  } });
+  blockWordsWatch.observe(document.getElementById('comment-list'), {childList: true, subtree: true});
+}"""
+# Each drawn card's innerText, in order, against the words its block held before:
+# equal but for whitespace and case (find ignores both; text-transform changes case).
+# A "Show more" a measure revealed is left out: the clamp it answers is a measure of
+# the drawn card's layout, which the words of a block not laid out cannot have.
+WORDS_MATCH = """() => {
+  const flat = s => s.replace(/\\s+/g, '').toLowerCase();
+  const blocks = [...document.querySelectorAll('#comment-list .earlier-block')];
+  const clamps = [...document.querySelectorAll('#comment-list .earlier-block .decision-excerpt-more:not([hidden])')];
+  blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
+  clamps.forEach(b => { b.hidden = true; });
+  const out = {blocks: blocks.length, held: 0, cards: 0, clamps: clamps.length, bad: []};
+  for (const [block, {words, cards}] of blockWords) {
+    if (!block.isConnected) continue;
+    out.held++;
+    let rest = flat(words);
+    for (const card of cards) {
+      const shown = flat(card.innerText);
+      out.cards++;
+      if (!rest.startsWith(shown)) { out.bad.push({card: card.dataset.commentId, shown, held: rest.slice(0, shown.length + 60)}); rest = ''; break; }
+      rest = rest.slice(shown.length);
+    }
+    if (rest) out.bad.push({after: cards.at(-1).dataset.commentId, extra: rest.slice(0, 200)});
+  }
+  clamps.forEach(b => { b.hidden = false; });
+  blocks.forEach(b => { b.style.contentVisibility = ''; });
+  return out;
+}"""
 
 
 @pytest.mark.parametrize("ipad", [False, True], ids=["desktop-chrome", "ipad-webkit"])
@@ -159,3 +198,66 @@ def test_refresh_keeps_every_card_on_screen_in_place_on_every_frame(tmp_path):
         frames = frames["frames"]
         assert all(frames[0]), frames[0]
         assert all(f == frames[0] for f in frames), [f for f in frames if f != frames[0]][:3]
+
+
+def _varied_history(directory):
+    """Earlier cards in the states a card can show or hide words in."""
+    _long_history(directory, 120)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    card = {c["id"]: c for area in ("anchors", "archived") for cards in store[area].values() for c in cards}
+    agent = lambda text: {"author": "agent:old", "text": text, "ts": "2026-09-02T08:00:00Z"}  # noqa: E731
+    # One-line cards: a vote another decision in Plans replaced, other answers and none.
+    card["old-0"]["catalog_plan"] = "scratch-plan"
+    card["old-0"]["decision"] = {**card["old-0"]["decision"], "catalog_conflict": True}
+    card["old-2"]["decision"] = {"verdict": "select", "text": "Selected: The second way", "by": "reviewer@example.com", "at": "2026-09-01T10:00:00Z"}
+    card["old-4"]["decision"] = {"verdict": "comment", "text": "Keep both & say why", "by": "reviewer@example.com", "at": "2026-09-01T10:00:00Z"}
+    del card["old-6"]["decision"]
+    card["old-8"].update(status="resolved_in_version", resolved_in_version="v1")
+    del card["old-8"]["decision"]
+    # Archived cards: reply groups (one stays closed, one is opened), an answer to change, the agent's response.
+    card["old-1"]["replies"] = [agent("ClosedGroupReply one."), agent("ClosedGroupReply two."), agent("Last reply shown.")]
+    card["old-3"]["replies"] = [agent("OpenedGroupReply one."), agent("Last reply on the opened card.")]
+    card["old-5"].update(response_text="Agent response <in> words.", anchor_label="Section 5",
+                         target={"selected_quote": "the quoted phrase"})
+    card["old-7"]["decision"] = {"verdict": "changes", "text": "Change the title", "by": "reviewer@example.com", "at": "2026-09-01T10:00:00Z"}
+    # A plain comment long enough to be clamped, with a reply.
+    del card["old-9"]["decision_request"], card["old-9"]["decision"]
+    card["old-9"].update(text="A long note line.\n" * 30, replies=[agent("Reply to the long note.")])
+    path.write_text(json.dumps(store))
+
+
+def test_earlier_cards_not_drawn_hold_the_words_their_drawn_cards_show(tmp_path):
+    # PR #243 second review: the words a block held until drawn were written apart
+    # from the card markup, so find missed a one-line card's Plans message and
+    # matched replies in a closed group. Now they are the drawn cards' own words.
+    directory = _directory(tmp_path)
+    _varied_history(directory)
+    with _session(tmp_path, directory) as (page, _base, _):
+        toggle = page.locator('#comment-list [data-section-toggle="earlier"]')
+        page.evaluate(WATCH_WORDS)
+        toggle.click()
+        page.wait_for_function(ALL_DRAWN)
+        # The states are drawn as the fixture means them.
+        assert "A newer decision is current in Plans" in page.locator(f'{EARLIER} [data-comment-id="old-0"]').inner_text()
+        assert page.locator(f'{EARLIER} [data-comment-id="old-1"] .earlier-list[hidden]').text_content().count("ClosedGroupReply") == 2
+        assert page.locator(f'{EARLIER} [data-comment-id="old-3"] .earlier-list[hidden]').count() == 1
+        match = page.evaluate(WORDS_MATCH)
+        assert match["bad"] == [] and match["held"] == match["blocks"] == 5, match
+        assert match["cards"] == int(toggle.locator(".badge").inner_text()), match
+
+        # One reply group opened, then Earlier closed and opened again; find runs
+        # before any block is drawn again, as the review's search did.
+        page.locator(f'{EARLIER} [data-comment-id="old-3"] [data-action="earlier"]').click()
+        toggle.click()
+        page.evaluate(WATCH_WORDS)
+        found = page.evaluate("""() => {
+          document.querySelector('[data-section-toggle="earlier"]').click();
+          const find = w => { getSelection().removeAllRanges(); return window.find(w, true, false, true); };
+          return ['A newer decision is current in Plans', 'ClosedGroupReply', 'OpenedGroupReply one.', 'Agent response <in> words.'].map(find);
+        }""")
+        assert found == [True, False, True, True], found
+        page.wait_for_function(ALL_DRAWN)
+        match = page.evaluate(WORDS_MATCH)
+        assert match["bad"] == [] and match["held"] == match["blocks"] == 5, match
+        assert match["clamps"] == 1, match  # old-9's note, measured as cut

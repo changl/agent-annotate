@@ -1722,9 +1722,10 @@ function loadIframe(v) {
 
 // ── Drawer ───────────────────────────────────────────────────────
 function esc(s) {
-  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  s = String(s == null ? '' : s);
+  return /[&<>"]/.test(s) ? s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') : s;
 }
-function escAttr(s) { return esc(s).replace(/'/g, '&#39;'); }
+function escAttr(s) { s = esc(s); return s.indexOf("'") === -1 ? s : s.replace(/'/g, '&#39;'); }
 function safeHttpUrl(value) {
   try {
     const url = new URL(value);
@@ -1759,11 +1760,15 @@ function ticketsHTML(value) {
   }
   return html + esc(text.slice(offset));
 }
+// One formatter: toLocaleString with options builds one per call (40 µs).
+let tsFormat = null;
 function fmtTs(iso) {
   if (!iso) return '';
   try {
     const d = new Date(iso);
-    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    if (isNaN(d)) return 'Invalid Date'; // as toLocaleString says it
+    tsFormat = tsFormat || new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return tsFormat.format(d);
   } catch { return String(iso).slice(0, 16).replace('T', ' '); }
 }
 
@@ -2164,7 +2169,7 @@ function renderDrawerNow(id, previousId) {
     listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
       if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
       // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
-      b.textContent = groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(cardWords).join('\n');
+      b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
     });
   } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
@@ -3306,14 +3311,44 @@ function renderCItem(c) {
     ${replyFormHtml}
   </div>`;
 }
-// The words a card shows (renderCItem), without its buttons: an Earlier
-// feedback block not drawn yet holds these so find-in-page reaches its cards.
-function cardWords(c) {
-  let words = '#' + (NUM_MAP[c.id] || '') + '\n' + anchorLabel(c) + '\n' + authorLabel(c) + '\n' + displayPrompt(c) + '\n' + (c.text || '');
-  if (c.response_text) words += '\n' + c.response_text;
-  if (c.replies) for (const r of c.replies) words += '\n' + authorLabel(r) + ' ' + (r.text || '');
-  if (c.target && c.target.selected_quote) words += '\n' + c.target.selected_quote;
-  return c.decision_request ? words + '\n' + answerLabel(c).text : words;
+// The words cards' markup (renderCItem) shows, for an Earlier feedback block
+// not drawn yet, so find-in-page reaches its cards. Taken from the markup the
+// block will draw, it holds the words the drawn cards show and none they hide:
+// the tags go, and so does all an element marked hidden holds (a closed menu,
+// collapsed replies). Words in separate elements stay apart, except across
+// inline text markup.
+const VOID_TAG = new Set(['area', 'br', 'col', 'embed', 'hr', 'img', 'input', 'source', 'track', 'wbr']), SAME_TAG = {};
+// Parsing the words as HTML cost 20 ms on FLD; this decodes the few entities there
+// are (escaped text, and &rarr; and the like in the markup), each kind parsed once.
+const ENTITY = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+function entityText(entity) {
+  const name = entity.slice(1, -1);
+  if (!(name in ENTITY)) { const t = document.createElement('textarea'); t.innerHTML = entity; ENTITY[name] = t.value; }
+  return ENTITY[name];
+}
+function markupWords(html) {
+  let shown = '', from = 0;
+  for (let at = html.indexOf(' hidden'); at !== -1; at = html.indexOf(' hidden', Math.max(at + 7, from))) {
+    const open = html.lastIndexOf('<', at), close = html.indexOf('>', at);
+    if (open === -1 || close === -1 || html.lastIndexOf('>', at) > open) continue; // in words, not a tag
+    const head = html.slice(open, close + 1), tag = head.match(/^<([a-zA-Z][\w-]*)/);
+    if (!tag || !/\shidden(?=[\s=/>])/.test(head.replace(/"[^"]*"|'[^']*'/g, '""'))) continue; // in a value
+    const name = tag[1].toLowerCase();
+    let end = close + 1;
+    if (!VOID_TAG.has(name) && !head.endsWith('/>')) { // to its closing tag
+      const same = SAME_TAG[name] || (SAME_TAG[name] = new RegExp('<(/?)' + name + '[\\s/>]', 'gi'));
+      let depth = 1;
+      for (let m; depth && (same.lastIndex = end, m = same.exec(html));) {
+        depth += m[1] ? -1 : 1;
+        end = html.indexOf('>', m.index) + 1;
+      }
+      if (depth) end = html.length;
+    }
+    shown += html.slice(from, open);
+    from = end;
+  }
+  return (shown + html.slice(from)).replace(/<\/?(?:a|b|i|em|strong|code)\b[^>]*>/g, '').replace(/<[^>]*>/g, '\n')
+    .replace(/&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/gi, entityText);
 }
 // The card's own text is left out when it only repeats the question (the
 // body strip in adapter.js already does this).
