@@ -697,12 +697,6 @@ def _ensure_hook_installed(*, provider: str = "claude", create: bool = False) ->
 # ────────────────────────────────────────────────────────────────────────────
 # Server lifecycle
 # ────────────────────────────────────────────────────────────────────────────
-# 3ifq: macOS malloc keeps freed multi-MB blocks (whole-store JSON, its gzip, archive parses) resident, and a store
-# that grows by an item each write rarely fits the blocks it kept: FLD's server grew ~85 MiB per agent note, to ~1.9 GB.
-# Without that cache it stays near its live objects. Read once at process start; ignored elsewhere.
-SERVER_ENV = {"MallocLargeCache": "0"}
-
-
 def _start_server(slug_dir: Path, port: int, bus_dir: Path, public_base_path: str | None) -> int:
     """Spawn sync_server.py in v2 mode. Returns PID."""
     from .paths import PACKAGE_DIR
@@ -733,7 +727,7 @@ def _start_server(slug_dir: Path, port: int, bus_dir: Path, public_base_path: st
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"{slug_dir.name}.log"
     fh = open(log_path, "ab", buffering=0)
-    environment = {**SERVER_ENV, **os.environ}
+    environment = os.environ.copy()
     if isolated:
         environment.pop("PYTHONPATH", None)
         environment.pop("PYTHONHOME", None)

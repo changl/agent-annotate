@@ -4,6 +4,8 @@ macOS malloc kept every freed multi-MB block (whole-store JSON, its gzip) reside
 an item each write never fit the blocks it kept: FLD's server grew ~85 MiB per agent note."""
 
 import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -21,7 +23,55 @@ def _rss_mib(pid) -> float:
     return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout) / 1024
 
 
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.mark.parametrize("launch,caller", [("direct", None), ("direct", "1"), ("managed", None)])
+def test_every_start_sets_the_cache_for_the_server_only(tmp_path, monkeypatch, launch, caller):
+    """Every start (version_guard's printed repair runs the module directly) gets the default; programs the server
+    runs get the caller's environment; a caller's own value wins for both."""
+    from agent_annotate.paths import PACKAGE_DIR
+
+    if launch == "managed" and "site-packages" in PACKAGE_DIR.parts:
+        pytest.skip("an installed runtime starts its own package, not the copy")
+    root = tmp_path / "checkout"  # a source checkout without a build receipt: the server runs git at import
+    shutil.copytree(PACKAGE_DIR, root / "src" / "agent_annotate", ignore=shutil.ignore_patterns("_build.json"))
+    (root / ".git").mkdir()
+    (tmp_path / "bin").mkdir()
+    seen = tmp_path / "git-saw"
+    git = tmp_path / "bin" / "git"
+    git.write_text(f'#!/bin/sh\necho "child=${{MallocLargeCache-unset}} ${{AGENT_ANNOTATE_MALLOC_DEFAULT-}}" > {seen}.w\n'
+                   f'ps -E -o command= -p $PPID >> {seen}.w\nmv {seen}.w {seen}\necho 0123\n')
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.delenv("MallocLargeCache", raising=False)
+    if caller:
+        monkeypatch.setenv("MallocLargeCache", caller)
+    if launch == "direct":
+        subprocess.run([sys.executable, "-m", "agent_annotate.sync_server", "--help"], cwd=root / "src",
+                       check=True, capture_output=True)
+    else:
+        monkeypatch.setenv("PYTHONPATH", str(root / "src"))
+        monkeypatch.setattr(cli, "LOG_DIR", tmp_path / "logs")
+        (tmp_path / "page").mkdir()
+        pid = cli._start_server(tmp_path / "page", _free_port(), tmp_path / "bus", None)
+        try:
+            for _ in range(200):
+                if seen.exists():
+                    break
+                time.sleep(0.05)
+        finally:
+            cli._stop_server(pid)
+    child, server = seen.read_text().splitlines()
+    assert child == f"child={caller or 'unset'} "
+    assert f"MallocLargeCache={caller or '0'}" in server.split()
+
+
 def test_server_memory_stays_flat_over_agent_writes(tmp_path, monkeypatch):
+    monkeypatch.delenv("MallocLargeCache", raising=False)  # a caller's value would win over the default
     monkeypatch.setattr(cli, "LOG_DIR", tmp_path / "logs")
     page, bus = tmp_path / "page", tmp_path / "bus" / "reviews"
     page.mkdir()
@@ -31,9 +81,7 @@ def test_server_memory_stays_flat_over_agent_writes(tmp_path, monkeypatch):
     items = [{"id": f"c{i}", "anchor_id": "title", "text": f"{i} " + "x" * 4000, "author": "agent:seed",
               "created_at": "2026-12-01T00:00:00Z", "version": "v1", "status": "open", "replies": []} for i in range(2000)]
     (page / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"title": items}, "archived": {}}))
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port = _free_port()
     pid = cli._start_server(page, port, bus, None)
     base = f"http://127.0.0.1:{port}/"
 
