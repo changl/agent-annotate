@@ -2269,7 +2269,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         A writer's load (not read_only) owns the snapshot; the item its route targets, if cold,
         is moved back here, so promotion persists only with that transaction's save."""
-        from .cold import Hot, attach, merge, promote_id, take_hot
+        from .cold import Hot, attach, merge, promote_id
         cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
             signature = self._store_signature()
@@ -2278,9 +2278,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # Unreadable (not missing) raises for readers too: a 500 caches nothing, so no empty
                 # projection or ETag outlives the fault, and the next request reads again.
                 for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
-                    taken = take_hot(self.artifact_dir)  # the start-up parse's read of this same file, if unchanged
-                    raw = _validate_store(taken) if taken is not None else _load_v2_store(self._store_path())
-                    store = attach(self.artifact_dir, raw, lazy=True)
+                    store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
                     before, signature = signature, self._store_signature()
                     if signature == before:
                         break

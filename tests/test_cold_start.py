@@ -133,17 +133,6 @@ def test_a_failed_start_up_parse_leaves_the_open_to_read_as_ever(tmp_path, sandb
     assert status == 200 and json.loads(body) == tab
 
 
-def test_the_first_store_load_takes_the_start_up_read_once_and_only_while_unchanged(tmp_path, sandbox):
-    root, _, _ = _split_page(tmp_path, sandbox)
-    cold._FILES.clear()
-    sync_server._warm_start(root, 0)
-    assert cold.take_hot(root) == _raw(root) and cold.take_hot(root) is None  # handed over once
-    sync_server._warm_start(root, 0)
-    changed = {**_raw(root), "schema_version": 2}
-    (root / "comments.json").write_text(json.dumps(changed, indent=1))  # same name and inode, other bytes
-    assert cold.take_hot(root) is None
-
-
 def test_the_start_up_parse_reads_the_generation_the_store_names(tmp_path, sandbox, monkeypatch):
     root, _, saved = _split_page(tmp_path, sandbox)
     _older_release(root, saved)
