@@ -2538,10 +2538,20 @@ def _category_events(events: list[dict], store: dict, category: str) -> list[dic
 def _category_counts(record: dict, store: dict | None = None) -> dict | None:
     """The page's per-tab counts, as the server shows them (without a
     reviewer's unread), so the CLI and the UI agree. `store`: _load_store's, if the caller has it."""
-    from .categories import category_counts
+    from .categories import category_counts, tally
     try:
-        return category_counts(record["slug_dir"], store=_load_store(record) if store is None else store,
-                               submitted_only=True) if record.get("slug_dir") else None
+        store = _load_store(record) if store is None else store
+        tallies = None
+        if hasattr(store, "counted"):  # _load_store(hot=True): the cold items not in it count from their rows
+            counts, present = {}, set()
+            for key, (category, section, counted) in store.counted:
+                if key not in store.added:
+                    present.add(category)
+                    if section:
+                        counts.setdefault(counted, {})[section] = counts.get(counted, {}).get(section, 0) + 1
+            tallies = [tally(store, {}, unread=False), (counts, [], present)]
+        return category_counts(record["slug_dir"], store=store, submitted_only=True,
+                               tallies=tallies) if record.get("slug_dir") else None
     except (OSError, ValueError, LookupError, TypeError):
         return None
 
@@ -2612,7 +2622,8 @@ def cmd_inbox(args) -> int:
     events = [e for e in events if not draft_event(e)]
     shown = events if getattr(args, "all_events", False) else [
         e for e in events if _inbox_visible(e, session_id)]
-    store = _load_store(record)
+    store = _load_store(record, hot=True)
+    _add_cold(store, _event_ids(shown))  # their words, category and number
     if category:
         shown = _category_events(shown, store, category)
     texts = _comment_texts(store)
@@ -4817,11 +4828,13 @@ def cmd_resolve(args) -> int:
     if not resolved:
         return 2
     record = resolved[2]
-    store = _load_store(record)
+    handles = getattr(args, "comment_ids", None) or [args.comment_id]
+    store = _load_store(record, hot=True)
+    if _names_cold(store, handles):  # its matches and their order come from the whole store
+        store = _load_store(record)
     numbers = _item_numbers(store)
     comments = [c for _, c in _iter_comments(store)]
     targets = []
-    handles = getattr(args, "comment_ids", None) or [args.comment_id]
     for raw in handles:
         handle = str(raw).lstrip("#")
         matches = [c for c in comments if c.get("id") == handle or str(numbers.get(c.get("id"))) == handle]
@@ -5008,7 +5021,7 @@ def _resolve_scoped_slug(raw: str, project_hint: str | None = None):
 # ────────────────────────────────────────────────────────────────────────────
 # comments.json — the one place its shape is decoded
 # ────────────────────────────────────────────────────────────────────────────
-def _load_store(record: dict) -> dict:
+def _load_store(record: dict, *, hot: bool = False) -> dict:
     """Read a slug's comment store.
 
     The shape is {"schema_version":…, "anchors": {anchor_id: [comment, …]},
@@ -5017,6 +5030,10 @@ def _load_store(record: dict) -> dict:
 
     Read-only: its comments share nested values with the parsed file and the process's cold cache
     (store_view shared=True); a deep copy per comment cost FLD's commands 2-6 s.
+
+    `hot`, for agent commands: the hot items and the cold generation's live cards, without parsing the
+    generation (FLD: 24 MB, half of each inbox or resolve); cards, counts and numbers come out as from the
+    whole store. Other cold items are only named (_with_cold): a caller that needs one adds it (_add_cold).
     """
     from .consolidate import inactive
     if inactive(record):
@@ -5024,9 +5041,11 @@ def _load_store(record: dict) -> dict:
     slug_dir = record.get("slug_dir")
     if not slug_dir:
         return {"anchors": {}, "archived": []}
-    from .cold import Unreadable, merged
+    from .cold import KEY, Unreadable, attach, merge, ordered
     try:
-        data = merged(slug_dir, json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8")))
+        raw = json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8"))
+        split = attach(slug_dir, raw, lazy=hot) if isinstance(raw, dict) and KEY in raw else None
+        data = raw if split is None else ordered(split) if hot else merge(split)
     except Unreadable:
         raise  # never an empty page: main() says which page and why
     except Exception:
@@ -5038,8 +5057,124 @@ def _load_store(record: dict) -> dict:
         anchors = {}
     archived = data.get("archived")
     from .submitted import store_view
-    return store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
-                       "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
+    store = store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
+                        "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
+    return _with_cold(store, split) if hot and split is not None else store
+
+
+def _agent_record(index) -> dict:
+    """What agent commands read of each item of cold generation `index`, as the agent's view (store_view) has it;
+    kept in .cold/<n>.agent (cold.sidecar). {"table": [[category, section, counted category]], "items": {area:
+    {anchor: [per item: its table row, -1 when the view files it as archived (not counted), None when unseen]}},
+    "views": {area: {anchor: {i: [its brief where the view numbers it otherwise than the open record, else 0;
+    [anchor, view] when it is a live decision card, else 0]}}}}."""
+    from .categories import _count_row
+    from .cold import _BRIEF, AREAS
+    from .submitted import store_view
+    rows, items, views = {}, {}, {}
+    for area in AREAS:
+        for aid, raw in index.lists[area].items():
+            codes = items.setdefault(area, {})[aid] = []
+            for i, c in enumerate(raw):
+                view = store_view({area: {aid: [c]}}, shared=True)  # where the whole store's view files it
+                placed = [(bucket, key, v) for bucket in ("anchors", "archived")
+                          for key, seen in view[bucket].items() for v in seen]
+                if not placed:
+                    codes.append(None)
+                    continue
+                bucket, key, v = placed[0]
+                code = -1
+                if bucket == "anchors":
+                    counted = _count_row(v)
+                    code = rows.setdefault((_comment_category(v), *(counted[:2] if counted else (None, None))), len(rows))
+                codes.append(code)
+                brief = {k: v[k] for k in _BRIEF if k in v and k != "number"}
+                if _claimed_number(v):  # _item_numbers reads only the claim
+                    brief["number"] = _claimed_number(v)
+                brief = 0 if brief == {k: c[k] for k in _BRIEF if k in c} else brief
+                card = [key, v] if bucket == "anchors" and is_live_card(v) else 0
+                if brief or card:
+                    views.setdefault(area, {}).setdefault(aid, {})[str(i)] = [brief, card]
+    return {"table": [list(row) for row in rows], "items": items, "views": views}
+
+
+def _with_cold(store: dict, split) -> dict:
+    """`store` (the agent's view of the hot items of `split`, a cold.Hot) with what agent commands need of the live
+    cold items, from the generation's agent record (_agent_record) instead of the generation:
+    - the live decision cards, in their lists: cards, verdicts and undecided as from the whole store;
+    - `briefs`: items the agent's view numbers otherwise than the open record (cold.phantoms);
+    - `counted`: [((area, anchor, i), [category, section, counted category])] for _category_counts;
+    - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store, and the claimed
+      `cold_numbers` and `cold_versions` of all live items: a caller naming one adds it or loads the whole store."""
+    from .cold import KEY, Hot, live_keys, sidecar
+    seen = sidecar(split.index, "agent", _agent_record)
+    out = Hot(store, index=split.index)
+    out[KEY] = split[KEY]
+    out.briefs, out.counted, out.added = {}, [], set()
+    out.cold_ids, out.cold_numbers, out.cold_versions = {}, set(), set()
+    for key in live_keys(split):
+        area, aid, i = key
+        code = seen["items"][area][aid][i]
+        if code is None:
+            out.briefs[key] = None  # the agent never sees it
+            continue
+        brief, card = seen["views"].get(area, {}).get(aid, {}).get(str(i)) or (0, 0)
+        if brief:
+            out.briefs[key] = brief
+        brief = brief or split.index.brief(*key)
+        out.cold_numbers.add(brief.get("number"))
+        out.cold_versions.add(brief.get("version"))
+        if card:
+            out["anchors"].setdefault(card[0], []).append(card[1])
+            out.briefs[key] = None  # numbered as the store's own item, not again from its brief
+            continue  # tally counts it in the store
+        out.cold_ids.setdefault(brief.get("id"), []).append(key)
+        if code >= 0:
+            out.counted.append((key, seen["table"][code]))
+    return out
+
+
+def _add_cold(store: dict, ids) -> None:
+    """Add to a _load_store(hot=True) store the live cold items `ids` name (parsing the generation once)."""
+    keys = [key for cid in ids if isinstance(cid, str) for key in getattr(store, "cold_ids", {}).pop(cid, ())]
+    if not keys:
+        return
+    from .submitted import store_view
+    raw = {"anchors": {}, "archived": {}}
+    for area, aid, i in keys:
+        raw[area].setdefault(aid, []).append(store.index.lists[area][aid][i])
+    for area, groups in store_view(raw, shared=True).items():
+        for key, items in groups.items():
+            (store[area] if isinstance(store[area], list) else store[area].setdefault(key, [])).extend(items)
+    store.added.update(keys)
+    store.briefs.update(dict.fromkeys(keys))  # numbered as the store's own items now
+
+
+def _event_ids(events: list[dict]) -> set:
+    """Every comment id inbox events name, where _category_events and the inbox lines look them up."""
+    ids = []
+    for ev in events:
+        ids.append(ev.get("comment_id"))
+        for field in ("comment_ids", "undecided_ids"):
+            ids += ev[field] if isinstance(ev.get(field), list) else []
+        for field in ("answers", "edits", "comments"):
+            items = ev[field] if isinstance(ev.get(field), list) else []
+            ids += [item.get("comment_id") or item.get("id") for item in items if isinstance(item, dict)]
+    return {cid for cid in ids if isinstance(cid, str)}
+
+
+def _names_cold(store: dict, handles) -> bool:
+    """Could a resolve handle (an id, a number or an N·k label) be, or take along, a live cold item?"""
+    numbers = getattr(store, "cold_numbers", None)
+    if numbers is None:
+        return False
+    for raw in handles:
+        handle = str(raw).lstrip("#")
+        head = handle.split("·")[0]
+        # None: an item the agent's view leaves unnumbered takes the next free number, which may be the handle.
+        if handle in store.cold_ids or (head.isdigit() and (int(head) in numbers or None in numbers)):
+            return True
+    return False
 
 
 def _iter_comments(store: dict, *, include_archived=False):
@@ -5118,10 +5253,12 @@ def _item_numbers(store: dict, current_version: str | None = None, extra=None) -
 
 def _decision_cards(store: dict) -> list[dict]:
     """Every live decision card, flattened for printing (fields share `store`'s values: read only)."""
+    from .cold import phantoms
     from .submitted import store_view
+    extra = phantoms(store)  # the view below drops a _load_store(hot=True) store's cold part
     store = store_view(store, shared=True)
     comments = list(_iter_comments(store))
-    numbers = _item_numbers(store)
+    numbers = _item_numbers(store, extra=extra)
     cards = []
     for anchor_id, c in comments:
         dr = c.get("decision_request")
@@ -6155,7 +6292,9 @@ def _short_receipt(args, record: dict | None) -> str | None:
         line += f" · {section} replaced" + (f" on {base}" if base else "")
     if args.cmd == "ask" or (state and (staged or getattr(args, "version", None))):
         try:
-            store = _load_store(record)
+            store = _load_store(record, hot=True)
+            if version in getattr(store, "cold_versions", ()):  # its cold items list in the whole store's order
+                store = _load_store(record)
         except (OSError, ValueError):
             return line
         numbers = _item_numbers(store)

@@ -1147,6 +1147,8 @@ def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, inte
     (root / ".cold").mkdir()
     first = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
     newest = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    for gen in (first, newest):  # agent records (cli._with_cold) go with their generation too
+        cold._write_record(root, gen, {"value": {}}, "agent")
     cold.cleanup(root, now=100)
     if interrupt:  # the pass stops after its first removal
         unlink = Path.unlink
@@ -1162,7 +1164,8 @@ def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, inte
     else:  # an older release's cleanup removes the generation alone
         (root / ".cold" / f"{first}.json").unlink()
     cold.cleanup(root, now=100 + cold.GRACE + 2)
-    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.json", f"{newest}.open", cold.RETIRED]
+    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.agent", f"{newest}.json", f"{newest}.open",
+                                                                   cold.RETIRED]
 
 
 def test_ifyt_a_record_write_killed_before_its_rename_is_reaped_after_grace(tmp_path):
@@ -1220,3 +1223,41 @@ def test_yj7w_content_matches_the_whole_store_with_archived_items(tmp_path, sand
     whole = _content(b, sandbox, v)
     assert '"evidence": {}' not in whole  # every version here has a card to seal
     assert _content(a, sandbox, v) == whole
+
+
+def test_wk0i_agent_reads_take_cards_counts_and_numbers_from_the_hot_store(tmp_path, monkeypatch):
+    """inbox, resolve and the publish receipt read comments.json and the agent record, never the generation
+    (FLD: 24 MB, half of each command), and print what a whole-store read prints."""
+    from agent_annotate import cli
+    monkeypatch.setattr(cold, "MIN_ITEMS", 2)
+    root = _page(tmp_path / "p")
+    whole = _store()
+    whole["anchors"]["d:fresh"] = [_q("fresh", "d:fresh", "v3", "Fresh question?", None)]  # takes the next number
+    hot, _, _ = _split_hot(root, whole)
+    store.write_json(root / "comments.json", hot)
+    record = {"slug_dir": str(root)}
+    assert "gone" in hot.index.ids() and cold.live_id(hot, "gone")  # number 71, the highest, held only cold
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    cold._FILES.clear()  # a new CLI process
+    cli._load_store(record, hot=True)  # the first agent read of a generation writes its agent record
+    assert parsed and (root / ".cold" / f"{hot.index.gen}.agent").exists()
+    parsed.clear()
+    cold._FILES.clear()
+    light = cli._load_store(record, hot=True)
+    cards, counts, numbers = cli._decision_cards(light), cli._category_counts(record, light), cli._item_numbers(light)
+    assert parsed == []
+    # An event naming a cold item that is not a card: looked up by id, parsing the generation then.
+    assert "d:gone" not in light["archived"] and "old-note" not in light.cold_ids  # an unsent reviewer note: unseen
+    cli._add_cold(light, cli._event_ids([{"event": "comment_archived", "comment_id": "gone"}]))
+    assert parsed and "gone" in light["archived"]["d:gone"][0]["id"]
+    full = cli._load_store(record)
+    assert cards == cli._decision_cards(full) and counts == cli._category_counts(record, full)
+    assert numbers == {k: v for k, v in cli._item_numbers(full).items() if k in numbers}
+    assert numbers["fresh"] == 72  # never 71, which only a cold item holds
+    assert {"settled", "body-new"} <= {c["id"] for c in cards}  # cold, answered, still listed as cards
+    assert cli._comment_texts(light) == cli._comment_texts(full)
+    assert cli._item_numbers(light)["gone"] == cli._item_numbers(full)["gone"] == 71
+    assert cli._category_counts(record, light) == counts
+    assert cli._names_cold(light, ["#4"]) and cli._names_cold(light, ["71"])  # 4 is also a cold card's number
+    assert not cli._names_cold(light, ["1", "now", "fresh"])

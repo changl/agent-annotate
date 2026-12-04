@@ -14,7 +14,8 @@ read of a file checks the digest and every range, later reads trust it while its
 stat (inode, size, mtime_ns, ctime_ns) is unchanged, and every cache over merged
 data keys on that stat too (`stamp`). Each generation's open record (.cold/<n>.open, see
 _save_record) carries that trust across a restart: the page open reads it instead of parsing the
-generation. Any failure raises Unreadable: readers fail
+generation; its agent record (.cold/<n>.agent, `sidecar`) does the same for the agent commands
+(cli._with_cold). Any failure raises Unreadable: readers fail
 loudly, writers cannot load a store to persist. Once comments.json stops naming a
 generation, the next `cleanup` records it retired (RETIRED) and removes it GRACE
 seconds later; the newest file always stays, so numbers only grow.
@@ -50,6 +51,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -67,6 +69,7 @@ RETIRED = "retired"  # in DIR, JSON {n: when comments.json was first seen not na
 # Below this many cold items a page keeps one file.
 MIN_ITEMS = 200
 _NAME = re.compile(r"([1-9][0-9]{0,17})\.json")
+RECORDS = ("open", "agent")  # .cold/<n>.<suffix>: what readers keep of generation n; removed with it
 
 
 class Unreadable(_Unreadable):
@@ -84,6 +87,8 @@ class Hot(dict):
         super().__init__(*args)
         self.index = index
         self.checkouts = {}
+        # A reader's own view of live cold items {(area, anchor, i): brief, or None: unseen or in the store}; see phantoms.
+        self.briefs = None
 
 
 class Index:
@@ -290,20 +295,25 @@ _CHECK = b'{"check":"'
 _CHECKED = len(_CHECK) + 2 * 16 + 2  # through the digest's closing quote and comma
 
 
-def _record_path(slug_dir, gen) -> Path:
-    return Path(slug_dir) / DIR / f"{gen}.open"  # not *.json: no generation
+def _record_path(slug_dir, gen, suffix="open") -> Path:
+    return Path(slug_dir) / DIR / f"{gen}.{suffix}"  # not *.json: no generation
+
+
+def _read_checked(path):
+    """The object _write_checked wrote at `path`; None when it is missing or damaged."""
+    try:
+        raw = path.read_bytes()
+        body = b"{" + raw[_CHECKED:]
+        if raw[:_CHECKED] != _CHECK + _digest(body).encode() + b'",':
+            return None
+        return json.loads(body)
+    except (OSError, ValueError):
+        return None
 
 
 def _read_record(slug_dir, gen, stat, digest):
     from . import __version__
-    try:
-        raw = _record_path(slug_dir, gen).read_bytes()
-        body = b"{" + raw[_CHECKED:]
-        if raw[:_CHECKED] != _CHECK + _digest(body).encode() + b'",':
-            return None
-        record = json.loads(body)
-    except (OSError, ValueError):
-        return None
+    record = _read_checked(_record_path(slug_dir, gen))
     ok = (isinstance(record, dict) and record.get("version") == __version__ and record.get("digest") == digest
           and record.get("stat") == list(stat) and isinstance(record.get("plan_docs"), list)
           and isinstance(record.get("items"), dict) and all(isinstance(record["items"].get(a), dict) for a in AREAS))
@@ -321,7 +331,7 @@ def _save_record(index: Index, stat) -> None:
     _write_record(index._slug_dir, index.gen, index.record)
 
 
-def _write_record(slug_dir, gen, record) -> None:
+def _write_record(slug_dir, gen, record, suffix="open") -> None:
     """Best effort: without its record a generation is parsed at the next start, as before."""
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
@@ -329,11 +339,31 @@ def _write_record(slug_dir, gen, record) -> None:
             body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
                 output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
-            os.replace(temporary, _record_path(slug_dir, gen))
+            os.replace(temporary, _record_path(slug_dir, gen, suffix))
         finally:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError) as exc:
-        print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
+        # stderr: an agent command's stdout may be JSON.
+        print(f"  cold: {suffix} record for {DIR}/{gen}.json not saved: {exc}", file=sys.stderr, flush=True)
+
+
+def sidecar(index: Index, suffix: str, compute):
+    """compute(index) (JSON), kept in .cold/<gen>.<suffix> (one of RECORDS) for this release and generation file.
+    A generation never changes, so it is computed once per release; only its own reader writes the file
+    (the server rewrites the open record from memory, which would drop another reader's Index.memo).
+    Without an open record there is no checked stat to trust it by: computed each time."""
+    from . import __version__
+    stat = (index.record or {}).get("stat")
+    path = _record_path(index._slug_dir, index.gen, suffix)
+    saved = _read_checked(path) if stat else None
+    if (isinstance(saved, dict) and saved.get("version") == __version__ and saved.get("digest") == index.digest
+            and saved.get("stat") == stat and "value" in saved):
+        return saved["value"]
+    value = compute(index)
+    if stat:
+        _write_record(index._slug_dir, index.gen, {"version": __version__, "digest": index.digest, "stat": stat,
+                                                   "value": value}, suffix)
+    return value
 
 
 def _remember(key, entry) -> None:
@@ -401,7 +431,8 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             continue
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
-            _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
+            for suffix in RECORDS:  # first: an interrupted pass still finds n
+                _record_path(slug_dir, n, suffix).unlink(missing_ok=True)
             (base / f"{n}.json").unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
@@ -411,7 +442,7 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
     if records != retired:
         write_bytes(base / RETIRED, json.dumps(records).encode())
     # Records whose generation is gone (an older release's cleanup leaves them): nothing reads them.
-    for orphan in base.glob("*.open"):
+    for orphan in (path for suffix in RECORDS for path in base.glob(f"*.{suffix}")):
         if not orphan.with_suffix(".json").exists():
             orphan.unlink(missing_ok=True)
     # A record write that died before its rename leaves its temporary; GRACE outlasts any writer in flight.
@@ -682,18 +713,21 @@ def numbered(hot, number) -> list:
 
 def phantoms(hot, also=()) -> list:
     """The cold items cli._item_numbers needs to label every hot item as in the merged store:
-    those sharing a number a hot item claims, and the highest (Index.brief: read them, never mutate)."""
+    those sharing a number a hot item claims, and the highest (Index.brief: read them, never mutate).
+    A reader's `briefs` replace the open record's: those claiming no number are numbered in turn, so all count."""
     if not isinstance(hot, Hot) or hot.index is None or KEY not in hot:
         return []
     from .cli import _claimed_number, _iter_comments
     wanted = {_claimed_number(c) for _, c in _iter_comments(hot, include_archived=True)} | set(also)
-    out, top = [], None
+    out, top, briefs = [], None, hot.briefs or {}
     for key in live_keys(hot):
-        c = hot.index.brief(*key)
+        c = briefs[key] if key in briefs else hot.index.brief(*key)
+        if c is None:
+            continue
         n = c.get("number")
-        if n in wanted:
+        if n in wanted or n is None:
             out.append(c)
-        if top is None or n > top.get("number"):
+        if type(n) is int and (top is None or n > top.get("number")):
             top = c
     if top is not None and top.get("number") not in wanted:
         out.append(top)
