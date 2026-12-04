@@ -83,6 +83,7 @@ class StageResult:
 class VerifyReport:
     stages: list[StageResult] = field(default_factory=list)
     skipped: str = ""  # stages deliberately not run, and why
+    route_checked_at: str = ""  # with `skipped`: when those stages last passed (UTC, ISO 8601)
 
     @property
     def failed(self) -> list[StageResult]:
@@ -216,19 +217,13 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
         time.sleep(poll_interval)
 
 
-# The least any one `orca` call is given, even when the stage budget is spent,
-# so the tab opened for the check still gets closed.
-ORCA_CALL_FLOOR_S = 1.0
-
-
-def _orca(argv: list[str], timeout: float) -> dict:
+def _orca(argv: list[str], timeout: float = 60.0) -> dict:
     try:
         proc = subprocess.run(["orca", *argv], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         # The default message repeats the whole probe script; name the call instead.
         call = " ".join(a for a in argv[:2] if not a.startswith("-"))
-        raise RuntimeError(f"`orca {call}` did not answer within {timeout:.0f} s, "
-                           "the rest of the browser check's time") from None
+        raise RuntimeError(f"`orca {call}` did not answer within {timeout:.0f} s") from None
     if proc.returncode != 0:
         raise RuntimeError(
             f"`orca {' '.join(argv)}` exited {proc.returncode}: "
@@ -246,16 +241,10 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
 
     The iframe loads asynchronously; an immediate read returns 0 anchors on a
     perfectly healthy page, so this polls until the content is actually there.
-    `timeout` bounds the whole stage: every `orca` call gets what is left of it.
     """
-    deadline = time.monotonic() + timeout
-
-    def left() -> float:
-        return max(deadline - time.monotonic(), ORCA_CALL_FLOOR_S)
-
     page_id = None
     try:
-        created = _orca(["tab", "create", "--url", url, "--json"], left())
+        created = _orca(["tab", "create", "--url", url, "--json"])
         page_id = (created.get("result") or {}).get("browserPageId")
         if not page_id:
             return StageResult(name, url, UNAVAILABLE,
@@ -269,11 +258,12 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
                            f"could not open a browser tab: {e}", reason=NO_BROWSER)
 
     try:
+        deadline = time.monotonic() + timeout
         last = "page never reported content"
         while True:
             try:
                 res = _orca(["eval", "--page", page_id, "--expression",
-                             _BROWSER_PROBE_JS, "--json"], left())
+                             _BROWSER_PROBE_JS, "--json"])
                 payload = (res.get("result") or {}).get("result")
                 data = json.loads(payload) if isinstance(payload, str) else (payload or {})
                 if not isinstance(data, dict) or not {"anchors", "contentLen"} <= data.keys():
@@ -310,7 +300,7 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
             time.sleep(poll_interval)
     finally:
         try:
-            _orca(["tab", "close", "--page", page_id, "--json"], left())
+            _orca(["tab", "close", "--page", page_id, "--json"], timeout=20.0)
         except Exception:
             pass
 

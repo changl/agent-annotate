@@ -1142,57 +1142,95 @@ def _route_key(record: dict) -> dict:
     """What the last full check proved: this server, port and mount, and every URL the checks probe."""
     _, tailscale, public = _check_targets(record, record.get("transport_details") or {},
                                           record.get("public_base_path") or "")
-    return {**{k: record.get(k) for k in ("pid", "port", "public_base_path", "transport", "url")},
-            "tailscale": tailscale, "public": public}
+    # Redacted as the registry stores it, so a key computed in memory compares equal to a saved one.
+    return redact_share_links({**{k: record.get(k) for k in ("pid", "port", "public_base_path", "transport", "url")},
+                               "tailscale": tailscale, "public": public})
 
 
-def _proof_age(proof, route: dict) -> float | None:
-    """Seconds since the full check behind `proof`, or None when it cannot vouch for `route` now."""
+def _route_epoch_path(project: str, slug: str) -> Path:
+    return LOCK_DIR / f"{project}.{slug}.route-epoch"
+
+
+def _route_epoch(project: str, slug: str) -> int:
+    """How many times this page's route proof was voided. Proof stamped with any other count is void."""
     try:
-        wall = time.time() - float(proof["at"])
-        boot = time.monotonic() - float(proof["mono"])
-        fresh = (proof["route"] == route and isinstance(proof.get("instance"), str)
-                 and 0 <= wall < FULL_CHECK_MAX_AGE_S and 0 <= boot < FULL_CHECK_MAX_AGE_S
-                 and abs(wall - boot) < CLOCK_SLACK_S)
-    except (TypeError, ValueError, KeyError, AttributeError):
-        return None  # missing or malformed: run the full checks
-    return wall if fresh else None
+        return _route_epoch_path(project, slug).stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
-def _gate_view(record) -> tuple | None:
-    """The registry fields a loopback-only result relies on staying put."""
-    if not isinstance(record, dict):
+def _void_route_proof(project: str, slug: str) -> int:
+    """Void every route proof of this page; returns the new count.
+
+    One appended byte needs no lock, so a stuck registry lock cannot keep old
+    proof alive, and the count only grows, so void proof never comes back.
+    """
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_route_epoch_path(project, slug), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, b".")
+        return os.fstat(fd).st_size
+    finally:
+        os.close(fd)
+
+
+_PROOF_KEYS = {"route", "instance", "at", "mono", "epoch"}
+
+
+def _usable_proof(proof, route: dict, epoch: int) -> tuple[str, float, str] | None:
+    """(server instance, age in s, check time UTC) when `proof` vouches for `route` now, else None.
+
+    Anything but exactly the shape `_run_gate` writes is not proof, and every
+    value returned is checked here, so nothing that uses it later can raise.
+    """
+    if not (isinstance(proof, dict) and proof.keys() == _PROOF_KEYS and proof["route"] == route
+            and type(proof["epoch"]) is int and proof["epoch"] == epoch
+            and type(proof["instance"]) is str and proof["instance"]
+            and type(proof["at"]) is float and type(proof["mono"]) is float):
         return None
-    return (_route_key(record), record.get("verified"), record.get("verify_stages"),
-            record.get("verified_route"))
+    wall, boot = time.time() - proof["at"], time.monotonic() - proof["mono"]
+    # NaN fails every comparison and infinities fail the range, so only a finite recent time passes.
+    if not (0 <= wall < FULL_CHECK_MAX_AGE_S and 0 <= boot < FULL_CHECK_MAX_AGE_S
+            and abs(wall - boot) < CLOCK_SLACK_S):
+        return None
+    return proof["instance"], wall, datetime.fromtimestamp(proof["at"], UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _gate_unchanged(project: str, slug: str, seen: tuple | None) -> bool:
-    with _flock(_state_lock_path(project)):
-        return _gate_view(_load_state_for_project(project).get("slugs", {}).get(slug)) == seen
+def _save_gate(project: str, slug: str, record: dict, route: dict, epoch: int) -> None:
+    """Record a full check in the registry.
 
-
-def _save_gate(project: str, slug: str, fields: dict) -> None:
-    """Merge only the gate's own keys: a peer may have rewritten the record meanwhile."""
+    A pass lands only if the route it checked is still the page's and nothing
+    voided proof since it began. A failure always lands, and voids proof first,
+    without the registry lock.
+    """
+    passed = record["verified"] is True
+    if not passed:
+        _void_route_proof(project, slug)
     try:
         with _flock(_state_lock_path(project)):
             state = _load_state_for_project(project)
-            if slug in state.get("slugs", {}):
-                state["slugs"][slug].update(fields)
-                _save_state_for_project(project, state)
+            current = state.get("slugs", {}).get(slug)
+            if not isinstance(current, dict) or (passed and (
+                    _route_epoch(project, slug) != epoch or _route_key(current) != route)):
+                return  # gone, or a newer result or route stands
+            current.update({k: record[k] for k in ("verified", "verify_stages", "verified_route")})
+            _save_state_for_project(project, state)
     except TimeoutError as e:
         print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
 
 
-def _drop_route_proof(record: dict) -> None:
-    """The next publish of this page runs every check."""
-    record["verified_route"] = None
+def _restore_route_proof(project: str, slug: str, before: int, after: int) -> None:
+    """Re-stamp proof that was current when a commit voided it (count `before`) with the count after."""
     try:
-        project, slug = ((record["project"], record["slug"]) if record.get("project") and record.get("slug")
-                         else _slug_project(Path(record["slug_dir"]), record.get("project")))
-    except (KeyError, ValueError):
-        return
-    _save_gate(project, slug, {"verified_route": None})
+        with _flock(_state_lock_path(project)):
+            state = _load_state_for_project(project)
+            current = state.get("slugs", {}).get(slug)
+            proof = current.get("verified_route") if isinstance(current, dict) else None
+            if isinstance(proof, dict) and type(proof.get("epoch")) is int and proof["epoch"] == before:
+                proof["epoch"] = after
+                _save_state_for_project(project, state)
+    except TimeoutError:
+        pass  # the proof stays void: the next publish runs every check
 
 
 def _run_gate(record: dict, args):
@@ -1200,41 +1238,47 @@ def _run_gate(record: dict, args):
     if getattr(args, "no_verify", False):
         return None
     candidate = getattr(args, "candidate_version", None)
-    probe_record = record
     if candidate:
         from .review_versions import fingerprint, read_draft
         draft = read_draft(Path(record["slug_dir"]), candidate)
         checked_fingerprint = fingerprint(Path(record["slug_dir"]), candidate)
-        probe_record = {**record, "_review_preview": f"/__review_preview/{candidate}/{draft['preview']}"}
+
+    def check(trusted_instance=None):
+        probe_record = ({**record, "_review_preview": f"/__review_preview/{candidate}/{draft['preview']}"}
+                        if candidate else record)
+        return _verify_published(probe_record, record.get("transport_details") or {},
+                                 record.get("public_base_path") or "",
+                                 timeout=getattr(args, "verify_timeout", 45.0), trusted_instance=trusted_instance)
+
     project, slug = record.get("project"), record.get("slug")
-    proof = record.get("verified_route")
-    # A first publish, new server, remount, changed route, malformed or stale
-    # proof all come back None here and get the full chain.
-    age = _proof_age(proof, _route_key(record)) if candidate and record.get("verified") else None
-    seen = _gate_view(record)
-    check = functools.partial(_verify_published, probe_record, record.get("transport_details") or {},
-                              record.get("public_base_path") or "",
-                              timeout=getattr(args, "verify_timeout", 45.0))
-    report = check(trusted_instance=proof["instance"] if age is not None else None)
-    loopback_only = age is not None and len(report.stages) == 1 and report.fully_verified
-    if loopback_only and project and slug:
-        # A publish that recorded a failure while this one probed wins: check everything again.
-        try:
-            loopback_only = _gate_unchanged(project, slug, seen)
-        except TimeoutError:
+    page = (project, slug) if project and slug else None
+    epoch, route = (_route_epoch(*page) if page else None), _route_key(record)
+    # A first publish, new server, remount, changed route, malformed, stale or
+    # voided proof all come back None here and get the full chain.
+    proof = (_usable_proof(record.get("verified_route"), route, epoch)
+             if candidate and page and record.get("verified") is True else None)
+    report = check(proof[0] if proof else None)
+    loopback_only = proof is not None and len(report.stages) == 1 and report.fully_verified
+    if loopback_only:
+        current = _load_state_for_project(project).get("slugs", {}).get(slug)  # saves replace the file whole
+        if _route_epoch(*page) != epoch or not isinstance(current, dict) or _route_key(current) != route:
+            # Proof was voided or the route moved while this probed: check the route as it is now.
             loopback_only = False
-        if not loopback_only:
+            if isinstance(current, dict):
+                record.update(current)
+            epoch, route = _route_epoch(*page), _route_key(record)
             report = check()
     if loopback_only:
         report.skipped = (f"tailscale and public checks: not run; they last passed "
-                          f"{int(age // 60)} min ago on this same server and route")
+                          f"{int(proof[1] // 60)} min ago on this same server and route")
+        report.route_checked_at = proof[2]
     else:
         instance = report.stages[0].instance if report.stages else None
         # Proof of the whole route needs the browser to have rendered it, on a server that names itself.
-        full = (report.fully_verified and instance
+        full = (report.fully_verified and instance and page
                 and any(s.name == "public" for s in report.stages))
-        record["verified_route"] = ({"route": _route_key(record), "instance": instance,
-                                     "at": time.time(), "mono": time.monotonic()} if full else None)
+        record["verified_route"] = ({"route": route, "instance": instance, "at": time.time(),
+                                     "mono": time.monotonic(), "epoch": epoch} if full else None)
     if candidate and report.fully_verified:
         from .review_versions import draft_path, require_draft
         from .store import transaction as _locked_store
@@ -1254,9 +1298,9 @@ def _run_gate(record: dict, args):
          "detail": redact_share_links(s.detail)}
         for s in report.stages
     ]
-    if not loopback_only and project and slug:
+    if not loopback_only and page:
         # A loopback-only result changes nothing the full check recorded, so it writes nothing.
-        _save_gate(project, slug, {k: record[k] for k in ("verified", "verify_stages", "verified_route")})
+        _save_gate(project, slug, record, route, epoch)
     return report
 
 
@@ -1381,8 +1425,7 @@ def _print_publish(project: str, slug: str, slug_dir: Path, record: dict,
         "transport": record.get("transport"),
         "verified": bool(record.get("verified")) and not loopback_only,
         **({"checked": "loopback only",
-            "route_checked_at": datetime.fromtimestamp(record["verified_route"]["at"], UTC)
-                                        .strftime("%Y-%m-%dT%H:%M:%SZ")} if loopback_only else {}),
+            "route_checked_at": report.route_checked_at} if loopback_only else {}),
         "verify_stages": [
             {"name": s["name"], "status": s["status"]}
             for s in (record.get("verify_stages") or [])
@@ -2346,7 +2389,27 @@ VERSION_TAKEN = 10  # internal: another publish showed this or a later version f
 
 
 def _commit_review(record, version, items, author, renumber=False, newest=False):
-    """renumber: a card number taken first returns NUMBERS_TAKEN; newest: a version shown first returns VERSION_TAKEN."""
+    """renumber: a card number taken first returns NUMBERS_TAKEN; newest: a version shown first returns VERSION_TAKEN.
+
+    Route proof is void while this runs and comes back only when the version
+    went live, so every refusal, retry or crash sends the next publish through
+    every check.
+    """
+    try:
+        page = ((record["project"], record["slug"]) if record.get("project") and record.get("slug")
+                else _slug_project(Path(record["slug_dir"]), record.get("project")))
+    except (KeyError, ValueError):
+        page = None
+    if page:
+        before = _route_epoch(*page)
+        after = _void_route_proof(*page)
+    rc = _post_review(record, version, items, author, renumber, newest)
+    if rc == 0 and page and after == before + 1:  # anything else voided proof meanwhile: it stays void
+        _restore_route_proof(*page, before, after)
+    return rc
+
+
+def _post_review(record, version, items, author, renumber, newest):
     from .review_versions import read_draft
     current = _read_meta(Path(record["slug_dir"])).get("current") if newest else None
     if current and re.fullmatch(r"v\d+", current) and int(current[1:]) >= int(version[1:]):
@@ -2363,7 +2426,6 @@ def _commit_review(record, version, items, author, renumber=False, newest=False)
         return 2
     code, capabilities = _api(record, "GET", "/api/capabilities", None, author)
     if code != 200 or not isinstance(capabilities, dict) or capabilities.get("review_ready") is not True:
-        _drop_route_proof(record)
         print("ERROR: the page server is too old for complete Review publication; no cards were posted · fix: annotate update, then rerun", file=sys.stderr)
         return 2
     code, payload = _api(record, "POST", "/api/comments/batch", {
@@ -2374,7 +2436,6 @@ def _commit_review(record, version, items, author, renumber=False, newest=False)
     if newest and code == 409 and "already visible" in str(payload):
         return VERSION_TAKEN
     if code != 200:
-        _drop_route_proof(record)  # the retry runs every check
         err = payload.get("error") if isinstance(payload, dict) else payload
         print(_with_fix(f"ERROR: review publication failed (HTTP {code}): {err}", "rerun the same command; the previous version stays visible"), file=sys.stderr)
         return 2
