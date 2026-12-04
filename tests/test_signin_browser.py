@@ -10,8 +10,9 @@ the test servers: every connection goes through a local gate that lets through o
 page and the stand-in Google and refuses anything else, and the run fails on any refusal,
 on a page's request to one of the Google names that skip the gate (they fail to resolve
 instead), on a socket that skips the gate, or on a file left in that HOME. The whole group is killed
-at the deadline. These checks need Google Chrome (macOS app, or google-chrome on Linux, as
-on GitHub's Ubuntu runner) and node; without them they skip.
+at the deadline. These checks need Playwright's headless shell (tests/browser_pick.py), else
+Google Chrome (macOS app, or google-chrome on Linux, as on GitHub's Ubuntu runner), and node;
+without them they skip.
 """
 import json
 import os
@@ -28,6 +29,7 @@ import urllib.parse
 from pathlib import Path
 
 import pytest
+from browser_pick import SYSTEM_CHROME, pick_browser
 from review_fixtures import complete
 from test_signin import OWNER, _bind, _configure, world  # noqa: F401
 from test_signin_matrix import EDITOR, PRIVATE, STRANGER, _setup
@@ -35,8 +37,8 @@ from test_signin_matrix import EDITOR, PRIVATE, STRANGER, _setup
 from agent_annotate import signin
 from agent_annotate.pagegen import generate
 
-MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-CHROME = MAC_CHROME if Path(MAC_CHROME).exists() else shutil.which("google-chrome")
+SHELL = pick_browser()
+CHROME = str(SHELL) if SHELL else str(SYSTEM_CHROME) if SYSTEM_CHROME.exists() else shutil.which("google-chrome")
 SCRIPT = Path(__file__).with_name("signin_browser.mjs")
 DEADLINE = 120
 SECOND = "Second version, published after the card."
