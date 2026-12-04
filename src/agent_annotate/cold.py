@@ -200,6 +200,7 @@ class Index:
 _FILES: dict[tuple, tuple] = {}  # (page dir, gen) -> (file stat, digest, Index); the newest two per page
 _FILES_LOCK = threading.Lock()
 _PARSING: dict[tuple, threading.Lock] = {}  # (page dir, gen) -> its parse lock (_parsing)
+_HOT: dict[str, tuple] = {}  # page dir -> (comments.json stat, its decoded content): preload's read (take_hot)
 
 
 def _digest(body: bytes) -> str:
@@ -273,19 +274,35 @@ def _parsing(key) -> threading.Lock:
         return _PARSING.setdefault(key, threading.Lock())
 
 
+def take_hot(slug_dir):
+    """comments.json as preload decoded it, handed over once and only while the file is unchanged since (else
+    None: read it). A second decode of the same file in the same start left ~4 MiB more resident on FLD."""
+    with _FILES_LOCK:
+        entry = _HOT.pop(str(Path(slug_dir)), None)
+    try:
+        return entry[1] if entry and entry[0] == _stat(os.stat(Path(slug_dir) / "comments.json")) else None
+    except OSError:
+        return None
+
+
 def preload(slug_dir, idle) -> None:
     """At server start (sync_server._warm_start): parse the generation comments.json names into this
     process's cache when no open record from this release will do, so the first open skips the parse (FLD
     ~0.35 s), and stamp its items (~0.7 s) while `idle()`: a request that begins meanwhile stops the stamping,
     and the open stamps the rest. A reader of the same generation waits for this (`_parsing`) and reuses it.
     Takes no store lock and writes nothing: the first lazy read saves the record, as it does without this.
+    Its read of comments.json is the first store load's (take_hot), so neither file is decoded twice.
     Any error raises: the caller drops it, and the reader validates the generation on its own."""
     try:
-        summary = json.loads((Path(slug_dir) / "comments.json").read_bytes()).get(KEY)
+        with open(Path(slug_dir) / "comments.json", "rb") as stream:
+            hot_stat, raw = _stat(os.fstat(stream.fileno())), json.loads(stream.read())
     except FileNotFoundError:  # a new page: nothing to parse
         return
+    summary = raw.get(KEY) if isinstance(raw, dict) else None
     gen, digest = (summary.get("gen"), summary.get("digest")) if isinstance(summary, dict) else (None, None)
-    del summary  # freed before the archive parse, so none of the store stays interleaved with it in memory
+    with _FILES_LOCK:  # handed over only now: a writer that takes it may change it
+        _HOT[str(Path(slug_dir))] = (hot_stat, raw)
+    del raw, summary
     if type(gen) is not int or not isinstance(digest, str):
         return
     key = (str(Path(slug_dir)), gen)
