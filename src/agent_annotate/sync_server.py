@@ -1344,6 +1344,7 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_snapshot = None
     _store_merged = None  # (snapshot signature, cold.merge of that snapshot)
+    _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
     _store_revision = None
@@ -2817,8 +2818,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         evidence_tokens = {}
         if plan_id is None and not self._moved():
             from .approval_catalog import seal_review
+            from .cold import live_keys, ordered
             with _locked_store(self.artifact_dir, write=False):
-                html, evidence_tokens = seal_review(self.artifact_dir, html, v, self._v2_load(read_only=True, merged=True), base)
+                hot, cls = self._v2_load(read_only=True), type(self)
+                # Cards are anchors items on version v: when the open record shows no cold one, the hot
+                # store yields the same cards and the archive stays unparsed.
+                cached = cls._cold_versions
+                if cached is None or cached[0] is not hot:
+                    briefs = [hot.index.brief(*key) for key in live_keys(hot) if key[0] == "anchors"]
+                    cached = cls._cold_versions = (hot, {b.get("version") for b in briefs if isinstance(b.get("version"), str)})
+                store = self._v2_load(read_only=True, merged=True) if v in cached[1] else ordered(hot)
+                html, evidence_tokens = seal_review(self.artifact_dir, html, v, store, base)
         if plan_id is not None:
             # A plan version has the same page-local asset root as Review.
             html = re.sub(r"<base\b[^>]*>", "", html, flags=re.IGNORECASE)
