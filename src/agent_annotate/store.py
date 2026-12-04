@@ -414,35 +414,37 @@ def page_lock(page_dir, lock_path):
             yield
 
 
-PUBLISHING = ".publishing.lock"
-
-
 @contextmanager
 def publishing(page_dir):
-    """Held (shared: publishes never wait for each other) for a whole publish. The page server's warm-up
-    waits while any publish holds it: a rebuild mid-publish took the store lock the publish needed next."""
+    """A shared lock on the page folder itself (no file: a refused publish leaves the page as it was), held
+    for a whole publish; publishes never wait for each other. The page server's warm-up waits while any
+    publish holds it: a rebuild mid-publish took the store lock the publish needed next."""
     try:
-        lock = (Path(page_dir) / PUBLISHING).open("a") if page_dir else None
+        fd = os.open(page_dir, os.O_RDONLY | os.O_DIRECTORY) if page_dir else None
     except OSError:  # a new page has no folder yet, so no server reads it
-        lock = None
-    if lock is None:
+        fd = None
+    if fd is None:
         yield
         return
-    with lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
         yield
+    finally:
+        os.close(fd)
 
 
 def publish_running(page_dir) -> bool:
     try:
-        with (Path(page_dir) / PUBLISHING).open() as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            return False  # closing the file releases the lock
+        fd = os.open(page_dir, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)  # closing releases a lock taken here
+    return False
 
 
 def put_items(tx: Tx, items) -> None:

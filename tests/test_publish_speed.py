@@ -304,12 +304,12 @@ def test_publish_takes_the_lock_on_a_live_page_only(tmp_path, monkeypatch):
     page = tmp_path / "page"
     page.mkdir()
     pagegen.cmd_new(SimpleNamespace(slug_dir=str(page), example=False))
-    assert seen == [True] and not store.publish_running(page)
+    assert seen == [True] and not store.publish_running(page) and not list(page.iterdir())  # no lock file
     frozen = tmp_path / "frozen"
     frozen.mkdir()
     (frozen / consolidate.ARCHIVE_MARKER).write_text("{}")
     pagegen.cmd_new(SimpleNamespace(slug_dir=str(frozen), example=False))
-    assert seen == [True, False] and not (frozen / store.PUBLISHING).exists()
+    assert seen == [True, False]
     pagegen.cmd_new(SimpleNamespace(slug_dir=str(tmp_path / "new"), example=False))  # no folder yet: no lock
     assert seen == [True, False, False]
 
