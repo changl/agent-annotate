@@ -106,6 +106,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 import urllib.error
@@ -1338,6 +1339,14 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
     }
 
 
+# A reviewer notices a 1 s stall; warm reads and agent writes take 10-300 ms on FLD (perf-next), and a cold
+# open on main 1-1.5 s. So a healthy server logs nothing, and any stall worth explaining logs one line.
+SLOW_REQUEST_SECONDS = 1.0
+SLOW_REQUEST_LINES = 1000  # per server process (~100 B each): a server stuck slow cannot fill the disk
+_SLOW_LOG_LOCK = threading.Lock()
+_STORE_VIEWS = ("page", "poll")  # the only query value a slow line names
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Handler
 # ────────────────────────────────────────────────────────────────────────────
@@ -1356,9 +1365,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _cold_tallies = {}  # agent reader? -> (key, categories.tally of the cold generation's live items)
     _capture = None  # while /api/poll asks a read: the ETags its _respond would send
     _stamp_checked = {}
+    _slow_logged = 0  # slow-request lines this process wrote
 
     def handle_one_request(self):
         from .page_names import resolution_scope
+        self._started = None
         with resolution_scope():
             try:
                 return super().handle_one_request()
@@ -1367,6 +1378,49 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             except Unreadable as exc:  # raised by the store load, before any response: say so, never serve less
                 self.close_connection = True
                 self._respond(500, json.dumps({"error": str(exc)}).encode())
+            finally:
+                if self._started is not None:
+                    self._log_if_slow()
+
+    # ── Slow-request log (2p1s): one line per request slower than SLOW_REQUEST_SECONDS ──
+    def parse_request(self):
+        from .store import lock_waited
+        self._started, self._status, self._sent = time.perf_counter(), None, None  # after the request line: idle keep-alive is not counted
+        lock_waited()
+        return super().parse_request()
+
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        if keyword == "Content-Length":
+            self._sent = value
+        super().send_header(keyword, value)
+
+    def _log_if_slow(self) -> None:
+        from .store import lock_waited
+        wall, waited = time.perf_counter() - self._started, lock_waited()
+        if wall < SLOW_REQUEST_SECONDS:
+            return
+        cls = AnnotateHandler
+        with _SLOW_LOG_LOCK:
+            cls._slow_logged += 1
+            count = cls._slow_logged
+        if count > SLOW_REQUEST_LINES:
+            return
+        # Route path and view only: query values, headers and bodies can name people or carry text.
+        parsed = urllib.parse.urlsplit(getattr(self, "path", None) or "")  # unset when the request line was bad
+        route = "".join(ch if " " < ch < "\x7f" else "?" for ch in self._strip_base(parsed.path)[:120])
+        view = (urllib.parse.parse_qs(parsed.query).get("view") or [""])[0]
+        view = f" view={view}" if view in _STORE_VIEWS else ""
+        view += " (warm-up)" if getattr(self, "headers", None) is not None and self._warm_request() else ""
+        line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {self.command or '-'} {route}{view}"
+                f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
+        if count == SLOW_REQUEST_LINES:
+            line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
     protocol_version = "HTTP/1.1"
     timeout = 15  # Bound idle keep-alive sockets, including abandoned browser connections.
@@ -2319,6 +2373,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         changed = [cid for cid, (_, changed_at) in cards.items() if changed_at > base]
         return {"changed_after": changed} if changed else {}
 
+    def _take_mark(self, cache, view, agent) -> None:
+        """A page view served registers its mark (see _since_fields). The start-up warm read does not:
+        marks tabs took before a restart must expire (_warm_after_change)."""
+        if view != "page" or agent or (self._warm_request() and self.headers.get("X-Annotate-Warm-Start")):
+            return
+        mark, revision, _ = cache["page", agent][1][1]
+        marks = type(self)._page_marks
+        marks[mark] = revision
+        if len(marks) > 4096:
+            del marks[next(iter(marks))]
+
     def _store_base(self, view, agent, meta, signature, *, split=True):
         """The store response before any tab's mark: (store, marks or None); None when the page
         view first needs a new cold split (cold.py) and `split` allows one."""
@@ -2347,10 +2412,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if view == "page" and not agent:
                 marks = self._store_cards(signature, store, hot if fast else None)
                 store["store_mark"] = marks[0]
-                cls = type(self)
-                cls._page_marks[marks[0]] = marks[1]
-                if len(cls._page_marks) > 4096:
-                    del cls._page_marks[next(iter(cls._page_marks))]
             # Label migration must not look like a content change to the shell.
             numbers = _pin_item_numbers(store, phantoms(hot) if fast else None)
             if view == "page":
@@ -2417,6 +2478,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
                     representation = cached[1]
+                    self._take_mark(cache, view, agent)
                     break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
                 base = cache.get(("page", agent)) if view == "page" else None
@@ -2433,6 +2495,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                     representation = (packed, compressed) if len(packed) < len(body) else (body, False)
                     cache[key] = (variant, representation)
+                    self._take_mark(cache, view, agent)
                     break
             try:
                 self._split_store()
@@ -5301,7 +5364,7 @@ _WARM_TOKEN = secrets.token_urlsafe(32)
 
 
 def _warm_after_change(port: int, base: str, watched: list[Path], interval: float = 1.0, stop=None,
-                       readers=lambda: (), page: Path | None = None) -> None:
+                       readers=lambda: (), page: Path | None = None, start: bool = False) -> None:
     """uzd: rebuild what an open reads once the page has changed, so the reviewer's next open finds it built.
 
     Agents add cards every few minutes (FLD ~16 an hour), and each change made
@@ -5309,13 +5372,18 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
     (FLD ~0.5 s at load 8, 2.7 s at load 25). A same-origin read is a browser
     read, so it fills the exact cache entries a reviewer's open asks for. Categories
     differ per reader (the reviewer reads as their tailnet or Funnel login, not as
-    this loopback read), so they are rebuilt for each recent reader too."""
+    this loopback read), so they are rebuilt for each recent reader too.
+
+    `start` (2p1s): one warm-up now too, so the first open after a restart or release finds the store,
+    the cold index and its open record (cold.py) built (FLD: 1.4 s of CPU under the store lock)."""
     import urllib.request
 
     from .store import publish_running
-    # Not at start: a page read then would re-register the marks open tabs took before a restart,
-    # and they must expire so those tabs adopt the full store.
+    # A page read at start would re-register the marks open tabs took before a restart, and they must
+    # expire so those tabs adopt the full store: the start-up read says X-Annotate-Warm-Start (_take_mark).
     warmed = last = tuple(_file_key(path) for path in watched)
+    if start:
+        warmed = None
     waited = 0
     while not (stop and stop.is_set()):
         stamp = tuple(_file_key(path) for path in watched)
@@ -5326,7 +5394,8 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
         settled, last = stamp == last, stamp
         if stamp != warmed and (settled or waited > 5) and not (page and publish_running(page)):
             previous, warmed, waited = warmed, stamp, 0
-            reads = [(route, {}) for route in _WARM_ROUTES] + [
+            first = {"X-Annotate-Warm-Start": "1"} if previous is None else {}
+            reads = [(route, first) for route in _WARM_ROUTES] + [
                 ("/api/categories", {"X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
                 request = urllib.request.Request(f"http://127.0.0.1:{port}{base}{route}", headers={
@@ -5496,7 +5565,7 @@ def main():
         watched = [slug_dir / "comments.json", slug_dir / "current.meta.json", bus_dir / f"{slug}.ndjson"]
         readers = lambda: [who for who in handler._categories_answers if not who.startswith("agent:")]  # noqa: E731
         threading.Thread(target=_warm_after_change, args=(port, public_base_path, watched),
-                         kwargs={"readers": readers, "page": slug_dir}, daemon=True).start()
+                         kwargs={"readers": readers, "page": slug_dir, "start": True}, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Server stopped.")

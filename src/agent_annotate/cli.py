@@ -697,6 +697,22 @@ def _ensure_hook_installed(*, provider: str = "claude", create: bool = False) ->
 # ────────────────────────────────────────────────────────────────────────────
 # Server lifecycle
 # ────────────────────────────────────────────────────────────────────────────
+SERVER_LOG_BYTES = 8 * 1024 * 1024  # FLD's log grew 2.7 MB in its first ten weeks
+
+
+def _server_log(name: str):
+    """A page server's log, opened to append. One past SERVER_LOG_BYTES moves to <name>.log.1 first
+    (replacing the one before), so a page keeps at most two plus what one server writes."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOG_DIR / f"{name}.log"
+    try:
+        if path.stat().st_size > SERVER_LOG_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except FileNotFoundError:
+        pass
+    return open(path, "ab", buffering=0)
+
+
 def _start_server(slug_dir: Path, port: int, bus_dir: Path, public_base_path: str | None) -> int:
     """Spawn sync_server.py in v2 mode. Returns PID."""
     from .paths import PACKAGE_DIR
@@ -724,9 +740,7 @@ def _start_server(slug_dir: Path, port: int, bus_dir: Path, public_base_path: st
             if key == "local_author_name" and not local.get("local_author"):
                 raise ValueError("project local_author_name requires local_author")
             cmd += ["--" + key.replace("_", "-"), value.strip()]
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"{slug_dir.name}.log"
-    fh = open(log_path, "ab", buffering=0)
+    fh = _server_log(slug_dir.name)
     environment = os.environ.copy()
     if isolated:
         environment.pop("PYTHONPATH", None)
