@@ -2198,6 +2198,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
             if not read_only:
+                # The snapshot and its merge go stale with this write: freed now, as before 8khz (a reader
+                # still building keeps its own reference). An aborted write: the next reader reads disk.
+                cls._store_snapshot = cls._store_merged = None
                 own = self._read_hot()[1]  # FLD ~4 ms
                 for cid in self._promote_ids:
                     promote_id(own, cid)
@@ -2205,6 +2208,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             signature = self._store_signature()
             snapshot = cls._store_snapshot
             if snapshot is None or snapshot[0] != signature:
+                cls._store_merged = None  # its snapshot is gone: never two merges alive
                 snapshot = cls._store_snapshot = self._read_hot(signature)
             elif not isinstance(snapshot[1], Hot):
                 # A save's bytes (_write_hot), parsed now: no object its handler still reads.
