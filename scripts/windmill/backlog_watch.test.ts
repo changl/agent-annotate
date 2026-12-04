@@ -37,6 +37,7 @@ test("mails once a problem lasts two checks, again only for something new, a rem
   r = decide(r.next, one, now + 300e3);
   expect(r.mail?.subject).toBe("Work is piling up: 1 problem");
   expect(r.mail?.body).toContain("- f/a: 3 waiting for a worker, the oldest 9 min (new)");
+  expect(r.mail?.body).toContain("for 60 min (its coordinator is reminded at 30)"); // FLD-yc3zl: matches host_backlog.py
   r = decide(r.next, one, now + 600e3);
   expect(r.mail).toBeNull(); // unchanged: no repeat
   const two = { ...one, "wait:f/x": "f/x: 1 waiting for a worker, the oldest 6 min" };
