@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.41.0
+
+- The first page open after a server restart reads a small record kept beside each cold archive generation (`.cold/<n>.open`) instead of the whole archive (agent-annotate-ifyt, PR 240). On a fresh copy of FLD's page the first card shows in 2.2 s (was 7.5 s); later opens are unchanged.
+
 ## 2.40.4
 
 - Board discovery finds pages owned from Orca worktrees (agent-annotate-98lb, PR 232). It ran `bd -C <worktree>`, which in a worktree with no `.beads` of its own reads `~/.beads`, so every such page failed "invalid board prefix" and the agent-annotate board's home fell to an old ponytail page. Every `bd` call in board checks now runs from inside the repository, as `bd where` does. The other four boards resolve exactly as before.
