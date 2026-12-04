@@ -39,7 +39,7 @@ TESTS = (
     "tests/test_review_access.py",
     "tests/test_signin.py",
     "tests/test_signin_matrix.py",
-    "tests/test_signin_browser.py",  # Google Chrome and node: the Ubuntu runner has both
+    "tests/test_signin_browser.py",  # node and a Chromium (google-chrome on the Ubuntu runner)
     "tests/test_reviewer_authoring_boundary.py",
     "tests/test_delivery.py",
     "tests/test_board_checks_rules.py",
@@ -50,6 +50,7 @@ TESTS = (
     "tests/test_ci_route.py",
     "tests/test_windmill_profiles.py",
     "tests/test_browser_ports.py",
+    "tests/test_browser_pick.py",
     "tests/test_updates.py",
     "tests/test_funnel.py",
     "tests/test_published_urls.py",

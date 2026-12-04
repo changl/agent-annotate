@@ -12,6 +12,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from browser_pick import pick_browser
 from review_fixtures import complete
 from test_categories_api import finding
 from test_copy_api import _seed
@@ -106,7 +107,7 @@ def test_be1_marker_script_does_not_run_when_opened(server):
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     seen = {}
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, executable_path=pick_browser())
         page = browser.new_page(accept_downloads=True)
         for kind, stored in names.items():
             page.goto(base + "/api/capabilities")
@@ -130,7 +131,7 @@ def test_be1_proof_images_still_render_in_img(server):
     names = [_plant(directory, "attachments", "3a-shot.png", PNG), _plant(directory, "attachments", "3b-shot.svg", svg)]
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, executable_path=pick_browser())
         page = browser.new_page()
         page.goto(base + "/api/capabilities")
         sizes = page.evaluate("""names => Promise.all(names.map(n => new Promise(done => {
