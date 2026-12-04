@@ -1345,9 +1345,10 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_snapshot = None
     _store_merged = None  # (snapshot store, cold.merge of that snapshot)
-    # Taken before the store lock, never inside it: one store (or categories) build at a time, after the
-    # lock; same-state readers wait here and take the cached answer. Set per server (build_server).
-    _store_build_lock = _categories_build_lock = None
+    # Taken before the store lock, never inside it: one build per store view (or of categories) at a time,
+    # after the lock; same-state readers wait here and take the cached answer. _marks_lock guards the card
+    # marks page and poll builds share. Set per server (make_handler).
+    _store_build_locks = _categories_build_lock = _marks_lock = None
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
@@ -2287,6 +2288,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _store_cards(self, signature, store: dict, cold=None) -> tuple:
         """(mark, revision, {id: (stamp, revision changed)}) for this store revision.
         `cold`: the cold.Hot `store` was projected from; its live cold items count too."""
+        with type(self)._marks_lock:  # page and poll builds run side by side (8khz)
+            return self._take_store_cards(signature, store, cold)
+
+    def _take_store_cards(self, signature, store: dict, cold) -> tuple:
         from .cold import live_keys
         from .store import _mark
         cls = type(self)
@@ -2358,9 +2363,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 marks = self._store_cards(signature, store, hot if fast else None)
                 store["store_mark"] = marks[0]
                 cls = type(self)
-                cls._page_marks[marks[0]] = marks[1]
-                if len(cls._page_marks) > 4096:
-                    del cls._page_marks[next(iter(cls._page_marks))]
+                with cls._marks_lock:
+                    cls._page_marks[marks[0]] = marks[1]
+                    if len(cls._page_marks) > 4096:
+                        del cls._page_marks[next(iter(cls._page_marks))]
             # Label migration must not look like a content change to the shell.
             numbers = _pin_item_numbers(store, phantoms(hot) if fast else None)
             if view == "page":
@@ -2446,7 +2452,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if cached is None or cached[0] != (state, since):
             # 8khz: the store lock only names the state. The build, JSON and gzip run after it, so other
             # reads and agent writes never wait for them; same-state readers wait here for one build.
-            with cls._store_build_lock:
+            with cls._store_build_locks.setdefault((key[0], agent), threading.Lock()):  # setdefault: atomic
                 split = True
                 for attempt in itertools.count():
                     cached = cache.get(key)
@@ -5348,8 +5354,9 @@ def make_handler(
     BoundHandler._store_responses = {}
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
-    BoundHandler._store_build_lock = threading.Lock()
+    BoundHandler._store_build_locks = {}  # (view, agent reader?) -> its build lock
     BoundHandler._categories_build_lock = threading.Lock()
+    BoundHandler._marks_lock = threading.Lock()
     BoundHandler._cold_declined = {}
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}
