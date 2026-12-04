@@ -87,20 +87,9 @@ USAGE (directory layout, version-pivot, comment lifecycle)
 
 """
 
-import os
-import sys
-
-# 3ifq: macOS malloc keeps freed multi-MB blocks (whole-store JSON, its gzip, archive parses) resident, and a store
-# that grows by an item each write rarely fits the blocks it kept: FLD's server grew ~85 MiB per agent note, to ~1.9 GB.
-# libmalloc reads MallocLargeCache only at exec, so every way this server starts re-execs itself once with the cache
-# off, then drops the setting so programs it runs (git, Orca, security, bd) get main's environment. A value the
-# caller sets wins and passes on as before.
-if __name__ == "__main__" and sys.platform == "darwin" and sys.executable:
-    if "MallocLargeCache" not in os.environ:
-        os.execve(sys.executable, sys.orig_argv,
-                  {**os.environ, "MallocLargeCache": "0", "AGENT_ANNOTATE_MALLOC_DEFAULT": "1"})
-    if os.environ.pop("AGENT_ANNOTATE_MALLOC_DEFAULT", None):
-        del os.environ["MallocLargeCache"]
+if __name__ == "__main__":  # 3ifq: ahead of the imports below, so the re-exec repeats as little as it can
+    from agent_annotate.server_malloc import use_server_allocator
+    use_server_allocator()
 
 import argparse
 import difflib
@@ -112,12 +101,14 @@ import hmac
 import http.server
 import ipaddress
 import json
+import os
 import re
 import secrets
 import signal
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import tomllib
 import types
