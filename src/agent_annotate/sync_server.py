@@ -2817,8 +2817,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         evidence_tokens = {}
         if plan_id is None and not self._moved():
             from .approval_catalog import seal_review
+            from .cold import live_keys, ordered
             with _locked_store(self.artifact_dir, write=False):
-                html, evidence_tokens = seal_review(self.artifact_dir, html, v, self._v2_load(read_only=True, merged=True), base)
+                hot = self._v2_load(read_only=True)
+                # Cards are anchors items on version v: when the open record shows no cold one, the hot
+                # store yields the same cards and the archive stays unparsed.
+                cold_v = any(area == "anchors" and hot.index.brief(area, aid, i).get("version") == v
+                             for area, aid, i in live_keys(hot))
+                store = self._v2_load(read_only=True, merged=True) if cold_v else ordered(hot)
+                html, evidence_tokens = seal_review(self.artifact_dir, html, v, store, base)
         if plan_id is not None:
             # A plan version has the same page-local asset root as Review.
             html = re.sub(r"<base\b[^>]*>", "", html, flags=re.IGNORECASE)

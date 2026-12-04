@@ -1180,3 +1180,43 @@ def test_ifyt_a_record_write_killed_before_its_rename_is_reaped_after_grace(tmp_
     assert left[0].exists()  # a writer may still be in flight
     cold.cleanup(root, keep=gen, now=written + cold.GRACE + 1)
     assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{gen}.json", f"{gen}.open"]
+
+
+def _restarted(tmp_path, sandbox, monkeypatch):
+    """A split page whose open record is primed, served again after a restart (a), the same page as
+    one file (b), and the generations parsed since the restart."""
+    root_a, root_b = _page(tmp_path / "a"), _page(tmp_path / "b")
+    a, _ = sandbox(root_a, "proj-a")
+    b, _ = sandbox(root_b, "proj-b", split=False)
+    for path in ("/comments.json?view=page", "/api/categories"):
+        request(a, path)
+    assert (root_a / ".cold" / f"{_raw(root_a)[cold.KEY]['gen']}.open").exists()
+    cold._FILES.clear()  # a server restart
+    a, _ = sandbox(root_a, "proj-a")
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    return a, b, parsed
+
+
+def _content(httpd, sandbox, v):
+    sandbox.reset_ids()  # evidence tokens name a fresh view id
+    status, _, body = request(httpd, f"/content?v={v}")
+    assert status == 200, body[:300]
+    return body.decode()
+
+
+def test_yj7w_content_for_the_current_version_reads_no_archive(tmp_path, sandbox, monkeypatch):
+    a, _, parsed = _restarted(tmp_path, sandbox, monkeypatch)
+    for path in ("/comments.json?view=page", "/api/categories"):  # the browser's open, then Review
+        request(a, path)
+    assert '"now"' in _content(a, sandbox, "v3") and parsed == []
+    _content(a, sandbox, "v2")  # an old version with an archived card reads the archive
+    assert parsed
+
+
+@pytest.mark.parametrize("v", ["v1", "v2", "v3"])
+def test_yj7w_content_matches_the_whole_store_with_archived_items(tmp_path, sandbox, monkeypatch, v):
+    a, b, _ = _restarted(tmp_path, sandbox, monkeypatch)
+    whole = _content(b, sandbox, v)
+    assert '"evidence": {}' not in whole  # every version here has a card to seal
+    assert _content(a, sandbox, v) == whole
