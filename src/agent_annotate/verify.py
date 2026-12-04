@@ -72,6 +72,7 @@ class StageResult:
     anchors: int | None = None
     content_len: int | None = None
     reason: str | None = None
+    instance: str | None = None  # the answering server's INSTANCE_HEADER, when it sent one
 
     @property
     def ok(self) -> bool:
@@ -132,10 +133,17 @@ def _diagnose_html(html: str) -> str | None:
     return None
 
 
-def _fetch(url: str, timeout: float) -> tuple[int, str]:
+# Sent by every annotate server process, fresh per process: a server restarted
+# outside annotate on a recycled pid and port still answers with a new one.
+INSTANCE_HEADER = "X-Annotate-Instance"
+
+
+def _fetch(url: str, timeout: float, seen: dict | None = None) -> tuple[int, str]:
     req = urllib.request.Request(url, headers={"User-Agent": "annotate-verify/1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if seen is not None:
+                seen["instance"] = resp.headers.get(INSTANCE_HEADER)
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         try:
@@ -157,9 +165,10 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
     base = base_url if base_url.endswith("/") else base_url + "/"
     deadline = time.monotonic() + timeout
     last = "no response"
+    seen: dict = {}
     while True:
         try:
-            code, html = _fetch(base, min(10.0, timeout))
+            code, html = _fetch(base, min(10.0, timeout), seen)
             if code >= 400:
                 last = f"HTTP {code} at {base}"
             else:
@@ -188,7 +197,8 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
                     else:
                         return StageResult(name, base, PASS,
                                            f"shell + {anchors} anchors in /content",
-                                           anchors=anchors, content_len=len(chtml))
+                                           anchors=anchors, content_len=len(chtml),
+                                           instance=seen.get("instance"))
                 else:
                     anchors = count_anchors(html)
                     if anchors == 0:
@@ -197,7 +207,8 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
                     else:
                         return StageResult(name, base, PASS,
                                            f"direct-serve document, {anchors} anchors",
-                                           anchors=anchors, content_len=len(html))
+                                           anchors=anchors, content_len=len(html),
+                                           instance=seen.get("instance"))
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             last = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
         if time.monotonic() >= deadline:
@@ -205,19 +216,19 @@ def probe_http(name: str, base_url: str, timeout: float = 20.0,
         time.sleep(poll_interval)
 
 
-# Per `orca` call. A healthy tab create or eval answers in a second or two; a
-# stuck Orca used to hold publish 60 s per call and then fail anyway.
-ORCA_CALL_TIMEOUT_S = 10.0
+# The least any one `orca` call is given, even when the stage budget is spent,
+# so the tab opened for the check still gets closed.
+ORCA_CALL_FLOOR_S = 1.0
 
 
-def _orca(argv: list[str], timeout: float | None = None) -> dict:
-    timeout = timeout or ORCA_CALL_TIMEOUT_S
+def _orca(argv: list[str], timeout: float) -> dict:
     try:
         proc = subprocess.run(["orca", *argv], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         # The default message repeats the whole probe script; name the call instead.
         call = " ".join(a for a in argv[:2] if not a.startswith("-"))
-        raise RuntimeError(f"`orca {call}` did not answer within {timeout:g} s") from None
+        raise RuntimeError(f"`orca {call}` did not answer within {timeout:.0f} s, "
+                           "the rest of the browser check's time") from None
     if proc.returncode != 0:
         raise RuntimeError(
             f"`orca {' '.join(argv)}` exited {proc.returncode}: "
@@ -235,10 +246,16 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
 
     The iframe loads asynchronously; an immediate read returns 0 anchors on a
     perfectly healthy page, so this polls until the content is actually there.
+    `timeout` bounds the whole stage: every `orca` call gets what is left of it.
     """
+    deadline = time.monotonic() + timeout
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), ORCA_CALL_FLOOR_S)
+
     page_id = None
     try:
-        created = _orca(["tab", "create", "--url", url, "--json"])
+        created = _orca(["tab", "create", "--url", url, "--json"], left())
         page_id = (created.get("result") or {}).get("browserPageId")
         if not page_id:
             return StageResult(name, url, UNAVAILABLE,
@@ -252,12 +269,11 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
                            f"could not open a browser tab: {e}", reason=NO_BROWSER)
 
     try:
-        deadline = time.monotonic() + timeout
         last = "page never reported content"
         while True:
             try:
                 res = _orca(["eval", "--page", page_id, "--expression",
-                             _BROWSER_PROBE_JS, "--json"])
+                             _BROWSER_PROBE_JS, "--json"], left())
                 payload = (res.get("result") or {}).get("result")
                 data = json.loads(payload) if isinstance(payload, str) else (payload or {})
                 if not isinstance(data, dict) or not {"anchors", "contentLen"} <= data.keys():
@@ -294,7 +310,7 @@ def probe_browser(name: str, url: str, timeout: float = 45.0,
             time.sleep(poll_interval)
     finally:
         try:
-            _orca(["tab", "close", "--page", page_id, "--json"])
+            _orca(["tab", "close", "--page", page_id, "--json"], left())
         except Exception:
             pass
 
