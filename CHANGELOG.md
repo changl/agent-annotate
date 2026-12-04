@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.41.2
+
+- Agent commands on large pages no longer copy every comment to build the agent's view, and `annotate inbox` reads the page once instead of three times (agent-annotate-94wz, PR 242). On a copy of FLD's page inbox takes 2.0 s (was 5.8 s) and resolve 3.3 s (was 4.8 s); output is unchanged.
+
 ## 2.41.1
 
 - The first full Review open after a server restart no longer reads the whole cold archive when no archived item is on the requested version (agent-annotate-yj7w, PR 241). On a copy of FLD's page the Review is ready in 1.4 s (was 2.0 s); warm opens are unchanged.

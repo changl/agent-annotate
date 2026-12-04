@@ -2535,12 +2535,13 @@ def _category_events(events: list[dict], store: dict, category: str) -> list[dic
     return result
 
 
-def _category_counts(record: dict) -> dict | None:
+def _category_counts(record: dict, store: dict | None = None) -> dict | None:
     """The page's per-tab counts, as the server shows them (without a
-    reviewer's unread), so the CLI and the UI agree."""
+    reviewer's unread), so the CLI and the UI agree. `store`: _load_store's, if the caller has it."""
     from .categories import category_counts
     try:
-        return category_counts(record["slug_dir"], store=_load_store(record), submitted_only=True) if record.get("slug_dir") else None
+        return category_counts(record["slug_dir"], store=_load_store(record) if store is None else store,
+                               submitted_only=True) if record.get("slug_dir") else None
     except (OSError, ValueError, LookupError, TypeError):
         return None
 
@@ -2639,7 +2640,7 @@ def cmd_inbox(args) -> int:
             "card_count": len(cards),
             "undecided": undecided,
             "unsent": [c["anchor_id"] or c["id"] for c in cards if c["pending"]],
-            "category_counts": _category_counts(record),
+            "category_counts": _category_counts(record, store),
             **({"category": category} if category else {}),
         }, ensure_ascii=False, indent=2))
     elif getattr(args, "verbose", False):
@@ -5013,6 +5014,9 @@ def _load_store(record: dict) -> dict:
     The shape is {"schema_version":…, "anchors": {anchor_id: [comment, …]},
     "archived": {anchor_id: [comment, …]} (or a legacy list)}. Every observed first-attempt parse reached for
     store["comments"], which does not exist and never has.
+
+    Read-only: its comments share nested values with the parsed file and the process's cold cache
+    (store_view shared=True); a deep copy per comment cost FLD's commands 2-6 s.
     """
     from .consolidate import inactive
     if inactive(record):
@@ -5035,7 +5039,7 @@ def _load_store(record: dict) -> dict:
     archived = data.get("archived")
     from .submitted import store_view
     return store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
-                       "current_version": _read_meta(Path(slug_dir)).get("current")})
+                       "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
 
 
 def _iter_comments(store: dict, *, include_archived=False):
@@ -5113,9 +5117,9 @@ def _item_numbers(store: dict, current_version: str | None = None, extra=None) -
 
 
 def _decision_cards(store: dict) -> list[dict]:
-    """Every live decision card, flattened for printing."""
+    """Every live decision card, flattened for printing (fields share `store`'s values: read only)."""
     from .submitted import store_view
-    store = store_view(store)
+    store = store_view(store, shared=True)
     comments = list(_iter_comments(store))
     numbers = _item_numbers(store)
     cards = []

@@ -13,27 +13,34 @@ def draft_event(event: dict) -> bool:
                 and (name.startswith("comment_") or name == "finding_reopened")))
 
 
-def comment_view(comment: dict) -> dict | None:
+def comment_view(comment: dict, shared: bool = False) -> dict | None:
+    """What the agent may see of `comment`. `shared`: only the view's own top level is new; its nested
+    values are `comment`'s (read them, never mutate), which spares the CLI a deep copy per comment."""
+    copy = (lambda value: value) if shared else deepcopy
     if "agent_snapshot" in comment:
-        snapshot = deepcopy(comment["agent_snapshot"])
+        snapshot = comment["agent_snapshot"]
         if not isinstance(snapshot, dict):
             return None
+        snapshot = dict(snapshot) if shared else deepcopy(snapshot)
         # Agent replies/proof may arrive while a reviewer is still drafting.
         for key in ("response_text", "resolved_in_version", "resolution_anchor_id"):
             if key in comment:
-                snapshot[key] = deepcopy(comment[key])
+                snapshot[key] = copy(comment[key])
         fixed = comment.get("fixed")
         if isinstance(fixed, dict) and fixed != snapshot.get("fixed") and str(fixed.get("by", "")).startswith("agent:"):
             for key in ("fixed", "fixed_history", "status"):
                 if key in comment:
-                    snapshot[key] = deepcopy(comment[key])
+                    snapshot[key] = copy(comment[key])
         replies = snapshot.get("replies") or []
+        own = not shared  # a shared view's reply list is still the comment's own
         for reply in comment.get("replies") or []:
             if isinstance(reply, dict) and not human(reply.get("author")) and reply not in replies:
-                replies.append(deepcopy(reply))
+                if not own:
+                    replies, own = replies[:], True  # copy before the first append; non-lists fail as on main
+                replies.append(copy(reply))
                 snapshot["replies"] = replies
         return snapshot
-    c = deepcopy(comment)
+    c = dict(comment) if shared else deepcopy(comment)
     decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
     pending = decision.get("round_pending") or decision.get("discarded")
     history = [d for d in c.get("decision_history") or []
@@ -80,14 +87,15 @@ def commit(comment: dict, delivery_id: str) -> None:
         comment["reopened"][-1]["delivery_id"] = delivery_id
 
 
-def store_view(store: dict) -> dict:
+def store_view(store: dict, shared: bool = False) -> dict:
+    """The agent's view of every comment (`shared`: see comment_view)."""
     result = {**store, "anchors": {}, "archived": [] if isinstance(store.get("archived"), list) else {}}
     for area in ("anchors", "archived"):
         groups = store.get(area) or {}
         for anchor, comments in (groups.items() if isinstance(groups, dict) else [("", groups)]):
             single = isinstance(comments, dict)
             for comment in ([comments] if single else comments if isinstance(comments, list) else []):
-                if isinstance(comment, dict) and (visible := comment_view(comment)) is not None:
+                if isinstance(comment, dict) and (visible := comment_view(comment, shared)) is not None:
                     bucket = ("archived" if visible.get("status") == "archived" else "anchors") if "agent_snapshot" in comment else area
                     if isinstance(result[bucket], list):
                         result[bucket].append(visible)
