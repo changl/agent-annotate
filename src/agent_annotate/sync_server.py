@@ -87,6 +87,10 @@ USAGE (directory layout, version-pivot, comment lifecycle)
 
 """
 
+if __name__ == "__main__":  # 3ifq: ahead of the imports below, so the re-exec repeats as little as it can
+    from agent_annotate.server_malloc import use_server_allocator
+    use_server_allocator()
+
 import argparse
 import difflib
 import faulthandler
