@@ -684,7 +684,7 @@ def test_session_start_count_skips_settled_items_with_the_same_result(tmp_path, 
 
     seen = []
     real_view = submitted.comment_view
-    monkeypatch.setattr(submitted, "comment_view", lambda c: seen.append(c["id"]) or real_view(c))
+    monkeypatch.setattr(submitted, "comment_view", lambda c, *shared: seen.append(c["id"]) or real_view(c, *shared))
     # now, open-old, mixed-open, snap-old, discard-old, aside-old, agent-last, lib-open, archive-snap, the copy block.
     assert session_start.waiting_count(root) == fast == reference == 10
     assert {"snap-old", "discard-old", "agent-last", "archive-snap"} <= set(seen)
