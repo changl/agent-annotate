@@ -365,7 +365,7 @@ def test_notice_cards_skip_bulk_and_settled_items_with_the_same_result(tmp_path,
 
     seen = []
     real_view = submitted.comment_view
-    monkeypatch.setattr(submitted, "comment_view", lambda c: seen.append(c) or real_view(c))
+    monkeypatch.setattr(submitted, "comment_view", lambda c, *shared: seen.append(c) or real_view(c, *shared))
     cards = hook._load_cards(str(tmp_path))
 
     assert cards == reference

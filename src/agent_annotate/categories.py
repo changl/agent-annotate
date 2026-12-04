@@ -548,9 +548,9 @@ def _count_row(comment: dict) -> list | None:
 _SECTIONS = ("needs_you", "later", "ready", "waiting", "done", "unread")
 
 
-def tally(store: dict, versions: dict, rows: dict | None = None) -> tuple[dict, list, set]:
+def tally(store: dict, versions: dict, rows: dict | None = None, unread: bool = True) -> tuple[dict, list, set]:
     """What category_counts takes from store's comments, the read state aside: (section counts,
-    [(category, id, sig)] of those that may be unread, the categories present).
+    [(category, id, sig)] of those that may be unread (none without `unread`), the categories present).
     `rows` memoizes _count_row by id(comment): pass one only while every comment object is unchanged and alive."""
     counts = {c: dict.fromkeys(_SECTIONS, 0) for c in CATEGORIES}
     maybe, present = [], set()
@@ -565,7 +565,7 @@ def tally(store: dict, versions: dict, rows: dict | None = None) -> tuple[dict, 
                 continue
             section, category, can_be_unread, doc, follows, sig = row
             counts[category][section] += 1
-            if not can_be_unread:
+            if not can_be_unread or not unread:
                 continue
             # Review and Plans: unread on the document's current version (the
             # rail's scope), plus cards that follow the viewer to it. Checked
@@ -597,7 +597,7 @@ def category_counts(page_dir: Path | str, author: str | None = None, *, read_sta
             from .cold import merge
             store = merge(_comments(page_dir))
         versions = _current_versions(page_dir, plans if plans is not None else list_plans(page_dir, store=store)) if author else {}
-        tallies = [tally(store, versions, rows)]
+        tallies = [tally(store, versions, rows, unread=bool(author))]  # no author: unread is never counted
     for sections, maybe, _ in tallies:
         for category, values in sections.items():
             for section, n in values.items():
