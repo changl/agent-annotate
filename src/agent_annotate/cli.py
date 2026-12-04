@@ -5050,7 +5050,7 @@ def _load_store(record: dict, *, hot: bool = False) -> dict:
     from .cold import KEY, Unreadable, attach, merge, ordered
     try:
         raw = json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8"))
-        split = attach(slug_dir, raw, lazy=hot) if isinstance(raw, dict) and KEY in raw else None
+        split = attach(slug_dir, raw, lazy=hot, persist=False) if isinstance(raw, dict) and KEY in raw else None
         data = raw if split is None else ordered(split) if hot else merge(split)
     except Unreadable:
         raise  # never an empty page: main() says which page and why
@@ -5065,7 +5065,7 @@ def _load_store(record: dict, *, hot: bool = False) -> dict:
     from .submitted import store_view
     store = store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
                         "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
-    return _with_cold(store, split) if hot and split is not None else store
+    return _with_cold(store, split) if hot and split is not None and split.index is not None else store
 
 
 def _agent_record(index) -> dict:
@@ -5110,14 +5110,15 @@ def _with_cold(store: dict, split) -> dict:
     - the live decision cards, in their lists: cards, verdicts and undecided as from the whole store;
     - `briefs`: items the agent's view numbers otherwise than the open record (cold.phantoms);
     - `counted`: [((area, anchor, i), [category, section, counted category])] for _category_counts;
-    - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store, and the claimed
-      `cold_numbers` and `cold_versions` of all live items: a caller naming one adds it or loads the whole store."""
+    - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store (`cold_listed`: the
+      ids of those the view lists under anchors), and the claimed `cold_numbers` and `cold_versions` of all live
+      items: a caller naming one adds it or loads the whole store."""
     from .cold import KEY, Hot, live_keys, sidecar
-    seen = sidecar(split.index, "agent", _agent_record)
+    seen = sidecar(split.index, "agent", _agent_record, lambda value: _fits(value, live_keys(split)))
     out = Hot(store, index=split.index)
     out[KEY] = split[KEY]
     out.briefs, out.counted, out.added = {}, [], set()
-    out.cold_ids, out.cold_numbers, out.cold_versions = {}, set(), set()
+    out.cold_ids, out.cold_listed, out.cold_numbers, out.cold_versions = {}, set(), set(), set()
     for key in live_keys(split):
         area, aid, i = key
         code = seen["items"][area][aid][i]
@@ -5137,7 +5138,29 @@ def _with_cold(store: dict, split) -> dict:
         out.cold_ids.setdefault(brief.get("id"), []).append(key)
         if code >= 0:
             out.counted.append((key, seen["table"][code]))
+            out.cold_listed.add(brief.get("id"))
     return out
+
+
+def _fits(seen, keys) -> bool:
+    """Does agent record `seen` hold, in the shape _with_cold reads, each of the cold items `keys`?
+    (A checksummed record of this release and generation can still be wrong: hand-edited or a bug's.)"""
+    try:
+        table, items, views = seen["table"], seen["items"], seen["views"]
+        for area, aid, i in keys:
+            code = items[area][aid][i]
+            if code is not None and not (type(code) is int and -1 <= code < len(table)
+                                         and (code < 0 or isinstance(table[code], list) and len(table[code]) == 3)):
+                return False
+            view = views.get(area, {}).get(aid, {}).get(str(i))
+            if view is not None:
+                brief, card = view
+                if not ((brief == 0 or isinstance(brief, dict)) and (card == 0 or len(card) == 2
+                        and isinstance(card[0], str) and isinstance(card[1], dict))):
+                    return False
+        return True
+    except (LookupError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _add_cold(store: dict, ids) -> None:
@@ -5177,8 +5200,10 @@ def _names_cold(store: dict, handles) -> bool:
     for raw in handles:
         handle = str(raw).lstrip("#")
         head = handle.split("·")[0]
+        # An id: only an item the view lists can match (an archived one is "not found" either way).
         # None: an item the agent's view leaves unnumbered takes the next free number, which may be the handle.
-        if handle in store.cold_ids or (head.isdigit() and (int(head) in numbers or None in numbers)):
+        if handle in store.cold_listed or (head.isascii() and head.isdigit()
+                                           and (int(head) in numbers or None in numbers)):
             return True
     return False
 
