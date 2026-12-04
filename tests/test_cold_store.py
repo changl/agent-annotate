@@ -1259,8 +1259,8 @@ def test_wk0i_agent_reads_take_cards_counts_and_numbers_from_the_hot_store(tmp_p
     assert cli._comment_texts(light) == cli._comment_texts(full)
     assert cli._item_numbers(light)["gone"] == cli._item_numbers(full)["gone"] == 71
     assert cli._category_counts(record, light) == counts
-    assert cli._names_cold(light, ["#4"]) and cli._names_cold(light, ["71"])  # 4 is also a cold card's number
-    assert not cli._names_cold(light, ["1", "now", "fresh"])
+    assert cli._names_cold(light, ["#4"])  # 4 is also a cold card's number
+    assert not cli._names_cold(light, ["1", "now", "fresh", "71"])  # 71: archived, never matched
 
 
 def _agent_page(tmp_path, monkeypatch):
@@ -1351,3 +1351,20 @@ def test_wk0i_review_7_resolving_an_archived_cold_id_reads_no_generation(tmp_pat
     monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
     assert _resolve(monkeypatch, record, "gone") == 2 and parsed == []
     assert "item gone not found" in capsys.readouterr().err
+
+
+def test_wk0i_review2_1_a_long_numeric_handle_is_not_found(tmp_path, monkeypatch, capsys):
+    """4,301 digits: past int()'s limit, which must not turn an unknown item into a traceback."""
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    handle = "7" * 4301
+    assert _resolve(monkeypatch, record, handle) == 2
+    assert capsys.readouterr().err == f"ERROR: item {handle} not found or number is ambiguous; use its comment id\n"
+
+
+def test_wk0i_review2_2_resolving_an_archived_cold_number_reads_no_generation(tmp_path, monkeypatch, capsys):
+    """71 is held only by an archived cold item: no listed item can match it, so the hot view answers."""
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    assert _resolve(monkeypatch, record, "71") == 2 and parsed == []
+    assert capsys.readouterr().err == "ERROR: item 71 not found or number is ambiguous; use its comment id\n"

@@ -5111,8 +5111,8 @@ def _with_cold(store: dict, split) -> dict:
     - `briefs`: items the agent's view numbers otherwise than the open record (cold.phantoms);
     - `counted`: [((area, anchor, i), [category, section, counted category])] for _category_counts;
     - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store (`cold_listed`: the
-      ids of those the view lists under anchors), and the claimed `cold_numbers` and `cold_versions` of all live
-      items: a caller naming one adds it or loads the whole store."""
+      ids of those the view lists under anchors), the claimed `cold_numbers` of those listed (resolve matches
+      no other) and the `cold_versions` of all live items: a caller naming one adds it or loads the whole store."""
     from .cold import KEY, Hot, live_keys, sidecar
     seen = sidecar(split.index, "agent", _agent_record, lambda value: _fits(value, live_keys(split)))
     out = Hot(store, index=split.index)
@@ -5129,7 +5129,8 @@ def _with_cold(store: dict, split) -> dict:
         if brief:
             out.briefs[key] = brief
         brief = brief or split.index.brief(*key)
-        out.cold_numbers.add(brief.get("number"))
+        if code >= 0:
+            out.cold_numbers.add(brief.get("number"))
         out.cold_versions.add(brief.get("version"))
         if card:
             out["anchors"].setdefault(card[0], []).append(card[1])
@@ -5200,10 +5201,11 @@ def _names_cold(store: dict, handles) -> bool:
     for raw in handles:
         handle = str(raw).lstrip("#")
         head = handle.split("·")[0]
-        # An id: only an item the view lists can match (an archived one is "not found" either way).
-        # None: an item the agent's view leaves unnumbered takes the next free number, which may be the handle.
+        # An id or a number: only an item the view lists can match (an archived one is "not found" either way).
+        # None: a listed item the agent's view leaves unnumbered takes the next free number, which may be the handle.
+        # Compared as text, as resolve matches: int() of a long handle would raise.
         if handle in store.cold_listed or (head.isascii() and head.isdigit()
-                                           and (int(head) in numbers or None in numbers)):
+                                           and (None in numbers or head in map(str, numbers))):
             return True
     return False
 
