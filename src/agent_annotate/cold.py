@@ -284,9 +284,10 @@ def preload(slug_dir, idle) -> None:
         summary = json.loads((Path(slug_dir) / "comments.json").read_bytes()).get(KEY)
     except FileNotFoundError:  # a new page: nothing to parse
         return
-    if not isinstance(summary, dict) or type(summary.get("gen")) is not int or not isinstance(summary.get("digest"), str):
+    gen, digest = (summary.get("gen"), summary.get("digest")) if isinstance(summary, dict) else (None, None)
+    del summary  # freed before the archive parse, so none of the store stays interleaved with it in memory
+    if type(gen) is not int or not isinstance(digest, str):
         return
-    gen, digest = summary["gen"], summary["digest"]
     key = (str(Path(slug_dir)), gen)
     with _parsing(key):
         with open(Path(slug_dir) / DIR / f"{gen}.json", "rb") as stream:
