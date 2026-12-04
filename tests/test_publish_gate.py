@@ -334,3 +334,4 @@ def test_funnel_publish_with_vanished_browser_keeps_the_review_staged(published,
     assert not asked
     assert not cli._read_meta(published.slug_dir).get("current")
     assert published.saved["demo"]["verified"] is False
+
