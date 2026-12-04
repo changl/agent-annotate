@@ -5280,8 +5280,8 @@ _WARM_TOKEN = secrets.token_urlsafe(32)
 
 
 def _warm_after_change(port: int, base: str, watched: list[Path], interval: float = 1.0, stop=None,
-                       readers=lambda: ()) -> None:
-    """uzd: rebuild what an open reads as soon as the page changes, so the reviewer's next open finds it built.
+                       readers=lambda: (), page: Path | None = None) -> None:
+    """uzd: rebuild what an open reads once the page has changed, so the reviewer's next open finds it built.
 
     Agents add cards every few minutes (FLD ~16 an hour), and each change made
     the next open rebuild the page store, categories and the last Send
@@ -5290,13 +5290,21 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
     differ per reader (the reviewer reads as their tailnet or Funnel login, not as
     this loopback read), so they are rebuilt for each recent reader too."""
     import urllib.request
+
+    from .store import publish_running
     # Not at start: a page read then would re-register the marks open tabs took before a restart,
     # and they must expire so those tabs adopt the full store.
-    warmed = tuple(_file_key(path) for path in watched)
+    warmed = last = tuple(_file_key(path) for path in watched)
+    waited = 0
     while not (stop and stop.is_set()):
         stamp = tuple(_file_key(path) for path in watched)
-        if stamp != warmed:
-            warmed = stamp
+        # Once the writer is done (unchanged for a whole interval, or after 5 intervals of steady writes) and
+        # no publish is running: mid-command, a rebuild holds the store lock the agent's next step needs
+        # (FLD publish waited 2-3 s behind one).
+        waited = waited + 1 if stamp != warmed else 0
+        settled, last = stamp == last, stamp
+        if stamp != warmed and (settled or waited > 5) and not (page and publish_running(page)):
+            warmed, waited = stamp, 0
             reads = [(route, {}) for route in _WARM_ROUTES] + [
                 ("/api/categories", {"X-Annotate-Warm": _WARM_TOKEN, "X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
@@ -5464,7 +5472,7 @@ def main():
         watched = [slug_dir / "comments.json", slug_dir / "current.meta.json", bus_dir / f"{slug}.ndjson"]
         readers = lambda: [who for who in handler._categories_answers if not who.startswith("agent:")]  # noqa: E731
         threading.Thread(target=_warm_after_change, args=(port, public_base_path, watched),
-                         kwargs={"readers": readers}, daemon=True).start()
+                         kwargs={"readers": readers, "page": slug_dir}, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Server stopped.")

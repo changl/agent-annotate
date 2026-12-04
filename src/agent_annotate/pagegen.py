@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import hashlib
 import html
 import json
@@ -95,6 +96,7 @@ _INLINE = re.compile(
 )
 
 
+@functools.lru_cache(maxsize=1 << 16)  # pure; render's two passes ask for the same texts (FLD: 14k each)
 def inline(text: str, _nested: bool = False) -> str:
     """Escape, then re-introduce exactly the five inline forms we support.
 
@@ -360,8 +362,35 @@ class VersionTaken(PageGenError):
     """The picked version was taken while a merged (`--section`) source was built on the version before it."""
 
 
+_LAST_TAKEN: tuple = (None, None)  # ((page, version, stamps of every file read), numbers)
+
+
+def _taken_stamps(slug_dir: Path, version: str) -> tuple | None:
+    """The stat of each file _taken_numbers reads (the cold generations are named, with their digest,
+    in comments.json); equal stamps, equal files: ctime moves on every write."""
+    from .cold import _stat, stamp
+    try:
+        drafts = tuple(sorted((p.name, *_stat(p.stat())) for p in (slug_dir / ".review-drafts").glob("v*.json")
+                              if p.stem != version))
+        return str(slug_dir), version, _stat((slug_dir / "comments.json").stat()), stamp(slug_dir), drafts
+    except OSError:
+        return None
+
+
 def _taken_numbers(slug_dir: Path, version: str) -> set[int]:
-    """Every number the page shows (archived and legacy included) or another draft reserved."""
+    """Every number the page shows (archived and legacy included) or another draft reserved.
+    Publish asks twice, before rendering and again under the store lock; unchanged files answer once."""
+    global _LAST_TAKEN
+    stamps, (seen, numbers) = _taken_stamps(slug_dir, version), _LAST_TAKEN
+    if stamps is not None and seen == stamps:
+        return set(numbers)
+    taken = _read_taken_numbers(slug_dir, version)
+    if stamps is not None and _taken_stamps(slug_dir, version) == stamps:  # nothing moved while reading
+        _LAST_TAKEN = (stamps, frozenset(taken))
+    return taken
+
+
+def _read_taken_numbers(slug_dir: Path, version: str) -> set[int]:
     from .cli import _item_numbers
     from .cold import merged
     try:
@@ -696,6 +725,29 @@ class ImageStore:
         self.cache: dict[str, tuple[str, tuple[int, int] | None]] = {}
         self.staged: dict[str, bytes] = {}
         self.warnings: list[str] = []
+        self.folders: dict[Path, Path] = {}
+        self.root: str | None = None  # page_dir.resolve(), once per build
+        self.sizes: dict | None = None  # page_dir/.image-sizes.json: {src: [ino, bytes, mtime, ctime, w, h]}
+        self.sizes_changed = False
+
+    def _sizes(self) -> dict:
+        if self.sizes is None:
+            try:
+                self.sizes = json.loads((self.page_dir / IMAGE_SIZES).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self.sizes = {}
+            if not isinstance(self.sizes, dict):
+                self.sizes = {}
+        return self.sizes
+
+    def _real(self, path: Path) -> Path:
+        """path.resolve(), each folder resolved once: a file that is not a symlink is its real folder's file
+        (FLD resolved 886 images through every folder level, twice)."""
+        if path.name in ("", ".", "..") or path.is_symlink():
+            return path.resolve()
+        if path.parent not in self.folders:
+            self.folders[path.parent] = path.parent.resolve()
+        return self.folders[path.parent] / path.name
 
     def resolve(self, ref: str) -> tuple[str, tuple[int, int] | None]:
         if ref in self.cache:
@@ -713,20 +765,35 @@ class ImageStore:
         found = next((c for c in candidates if c.is_file()), None)
         if found is None:
             raise PageGenError(f"image not found: {ref} · fix: use a path relative to the markdown file")
-        if found.stat().st_size > MAX_IMAGE_BYTES:
+        st = found.stat()
+        if st.st_size > MAX_IMAGE_BYTES:
             raise PageGenError(f"image is over 10 MB: {ref} · fix: shrink it below 10 MB")
-        data = found.read_bytes()
-        size = image_size(data)
-        if size is None:
-            raise PageGenError(f"not a readable PNG, JPEG, GIF or WebP image: {ref} · fix: export it again as PNG or JPEG")
         src = None
         if self.page_dir:
-            try:
-                rel = found.resolve().relative_to(self.page_dir.resolve()).as_posix()
-                if rel.split("/", 1)[0] in ("assets", "attachments"):
-                    src = rel
-            except ValueError:
-                pass
+            if self.root is None:
+                self.root = str(self.page_dir.resolve())
+            real, root = str(self._real(found)), self.root
+            prefix = root if root.endswith(os.sep) else root + os.sep
+            if real.startswith(prefix) and real[len(prefix):].split("/", 1)[0] in ("assets", "attachments"):
+                src = real[len(prefix):]
+        # A page's own image needs only its size: noted per file stat (any write moves its ctime), else read
+        # from the first bytes (FLD read 886 whole files per publish). A size found in the header is the whole
+        # file's; none found reads the whole file, as before.
+        stamp = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+        known = self._sizes().get(src) if src is not None else None
+        if isinstance(known, list) and len(known) == 6 and known[:4] == stamp:
+            size = (known[4], known[5])
+        else:
+            with found.open("rb") as fh:
+                data = fh.read(4096 if src is not None else -1)
+                size = image_size(data)
+                if size is None and len(data) == 4096:
+                    data += fh.read()
+                    size = image_size(data)
+            if src is not None and size is not None:
+                self.sizes[src], self.sizes_changed = [*stamp, *size], True
+        if size is None:
+            raise PageGenError(f"not a readable PNG, JPEG, GIF or WebP image: {ref} · fix: export it again as PNG or JPEG")
         if src is None:
             name = hashlib.sha256(data).hexdigest()[:12] + "-" + _asset_stem(found.name)
             self.staged[name] = data
@@ -742,6 +809,17 @@ class ImageStore:
                 tmp = target.with_name(target.name + ".tmp")
                 tmp.write_bytes(data)
                 os.replace(tmp, target)
+        if self.sizes_changed and page_dir == self.page_dir and page_dir.is_dir():
+            tmp = page_dir / f".{os.getpid()}{IMAGE_SIZES}"
+            try:
+                tmp.write_text(json.dumps(self.sizes, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp, page_dir / IMAGE_SIZES)
+                self.sizes_changed = False
+            except OSError:  # only a note: the next build reads the headers again
+                tmp.unlink(missing_ok=True)
+
+
+IMAGE_SIZES = ".image-sizes.json"
 
 
 def _asset_stem(name: str) -> str:
@@ -827,17 +905,19 @@ class Renderer:
         self.counters: dict[str, int] = {}
         self.card_n = 0
         self._open = False
+        self.tape: list | None = None    # the prepass records each block here (None: a card block or a warning)
+        self.replay: list | None = None  # …and the second pass reuses it
+        self._log: list | None = None
 
     # ── anchors ────────────────────────────────────────────────────────────
     def _unique(self, base: str) -> str:
-        if base not in self.used:
-            self.used.add(base)
-            return base
-        k = 2
-        while f"{base}-{k}" in self.used:
-            k += 1
-        self.used.add(f"{base}-{k}")
-        return f"{base}-{k}"
+        aid, k = base, 2
+        while aid in self.used:
+            aid, k = f"{base}-{k}", k + 1
+        self.used.add(aid)
+        if self._log is not None:
+            self._log.append(("u", base, aid))
+        return aid
 
     def reg(self, aid: str, name: str, kind: str, parent: str | None = None,
             grp: str | None = None) -> str:
@@ -847,11 +927,53 @@ class Renderer:
         if kind:
             entry["kind"] = kind
         self.registry[aid] = entry
+        if self._log is not None:
+            self._log.append(("r", aid, entry))
         return aid
 
     def _next(self, key: str) -> int:
         self.counters[key] = self.counters.get(key, 0) + 1
+        if self._log is not None:
+            self._log.append(("n", key, self.counters[key]))
         return self.counters[key]
+
+    def _image(self, ref: str) -> tuple[str, tuple[int, int] | None]:
+        found = self.images.resolve(ref)
+        if self._log is not None:
+            self._log.append(("i", ref, found))
+        return found
+
+    # ── the prepass's work, reused ─────────────────────────────────────────
+    def _state(self) -> tuple:
+        return self.title, self.section, self.section_slug, self.section_title, self.sub, self._open
+
+    def _replayed(self, entry) -> bool:
+        """Apply what the prepass did for this block when everything the block reads is the same here:
+        the open section, each counter, each anchor's free-or-taken answer and each image. Else run it."""
+        if entry is None or entry[0] != self._state():
+            return False
+        _, log, parts, after = entry
+        used, counters = set(), {}
+        for op, key, value in log:
+            if op == "u":  # `value` was free, and when it is base-k, base and base-2…base-(k-1) were taken
+                taken = [key, *(f"{key}-{j}" for j in range(2, int(value[len(key) + 1:])))] if value != key else []
+                if value in self.used or value in used or any(t not in self.used and t not in used for t in taken):
+                    return False
+                used.add(value)
+            elif op == "n":
+                if counters.get(key, self.counters.get(key, 0)) + 1 != value:
+                    return False
+                counters[key] = value
+            elif op == "i" and self.images.resolve(key) != value:
+                return False
+        self.used |= used
+        self.counters.update(counters)
+        for op, key, value in log:
+            if op == "r":
+                self.registry[key] = dict(value)
+        self.parts.extend(parts)
+        _, self.section, self.section_slug, self.section_title, self.sub, self._open = after
+        return True
 
     @property
     def parent(self) -> str:
@@ -926,7 +1048,7 @@ class Renderer:
         self.parts.append(self._figure_html(caption, ref, f' data-anchor-id="{aid}"'))
 
     def _figure_html(self, caption: str, ref: str, attrs: str = "") -> str:
-        src, size = self.images.resolve(ref)
+        src, size = self._image(ref)
         orient = "portrait" if size and size[1] > size[0] else "landscape"
         cap = f"<figcaption>{inline(caption)}</figcaption>" if caption else ""
         return (f'<figure class="aa-figure" data-orient="{orient}"{attrs}>'
@@ -952,7 +1074,7 @@ class Renderer:
     def compare(self, raw: str) -> None:
         self.ensure_section()
         title, pairs, layout = parse_compare(raw)
-        resolved = [tuple((*self.images.resolve(path), caption) for path, caption in pair) for pair in pairs]
+        resolved = [tuple((*self._image(path), caption) for path, caption in pair) for pair in pairs]
         layout = layout or layout_for([item[1] for pair in resolved for item in pair])
         aid = self._unique(f"cmp:{slugify(title, 40) if title else self.section_slug}")
         self.reg(aid, title or "Current vs proposed", "compare", parent=self.parent)
@@ -1133,8 +1255,19 @@ class Renderer:
         self.parts.append('<div class="aa">')
         if self.title:
             self.parts.append(f'<h1 class="aa-page-title">{E(self.title)}</h1>')
-        for block in blocks:
-            self.block(block)
+        for i, block in enumerate(blocks):
+            if self.replay is not None and self._replayed(self.replay[i]):
+                continue
+            if self.tape is None:
+                self.block(block)
+                continue
+            before, start, warned, self._log = self._state(), len(self.parts), len(self.images.warnings), []
+            try:
+                self.block(block)
+            finally:
+                log, self._log = self._log, None
+            kept = block["kind"] not in ("cards", "ask") and len(self.images.warnings) == warned
+            self.tape.append((before, log, self.parts[start:], self._state()) if kept else None)
         self.close_section()
         self.parts.append("</div>")
 
@@ -1186,8 +1319,11 @@ def render(meta: dict, blocks: list[dict],
     title = meta.get("title", "")
     images = images or ImageStore(None, None)
     prepass = Renderer(title, skip_cards=True, images=images)
+    prepass.tape = []
     prepass.run(blocks)
     renderer = Renderer(title, structural=set(prepass.used), images=images, ask_numbers=ask_numbers)
+    # Prose renders the same in both passes unless a card changed what it reads; reuse it when it did not.
+    renderer.replay = prepass.tape
     renderer.run(blocks)
     for card in renderer.cards:  # `see:` may name content further down; label it from the whole page
         if card.get("source_kind") == "ask":
@@ -1699,6 +1835,14 @@ Build passed. Preview is ready for review.
 '''
 
 def cmd_new(args) -> int:
+    from .consolidate import marker
+    from .store import publishing
+    page = Path(args.slug_dir).expanduser() if args.slug_dir and not getattr(args, "example", False) else None
+    with publishing(page if page and not marker(page) else None):  # a frozen page gets no lock file
+        return _cmd_new(args)
+
+
+def _cmd_new(args) -> int:
     from .cli import _inv
 
     if getattr(args, "example", False):

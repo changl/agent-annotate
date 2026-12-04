@@ -414,6 +414,37 @@ def page_lock(page_dir, lock_path):
             yield
 
 
+PUBLISHING = ".publishing.lock"
+
+
+@contextmanager
+def publishing(page_dir):
+    """Held (shared: publishes never wait for each other) for a whole publish. The page server's warm-up
+    waits while any publish holds it: a rebuild mid-publish took the store lock the publish needed next."""
+    try:
+        lock = (Path(page_dir) / PUBLISHING).open("a") if page_dir else None
+    except OSError:  # a new page has no folder yet, so no server reads it
+        lock = None
+    if lock is None:
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield
+
+
+def publish_running(page_dir) -> bool:
+    try:
+        with (Path(page_dir) / PUBLISHING).open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False  # closing the file releases the lock
+    except OSError:
+        return False
+
+
 def put_items(tx: Tx, items) -> None:
     """Replace stored comments by id (hot paths: batch resolve, decision clicks)."""
     by_id = {item["id"]: item for item in items}
