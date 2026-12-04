@@ -2157,10 +2157,15 @@ function renderDrawerNow(id, previousId) {
   const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
     : Array.from({ length: Math.ceil(groups[k].length / EARLIER_BLOCK) }, (_, b) => `<div class="earlier-block" data-block="${b}"></div>`).join('');
   if (!id) {
-    // Blocks off screen keep their last drawn height, so the rail keeps its place.
-    const heights = Array.from(listEl.getElementsByClassName('earlier-block'), b => b.getBoundingClientRect().height);
+    // The blocks themselves are kept, so each keeps its height to the fraction
+    // of a pixel and the rail its place (a measured copy drifted on FLD).
+    const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
     listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
-    listEl.querySelectorAll('.earlier-block').forEach((b, i) => { if (heights[i]) b.style.containIntrinsicSize = `auto ${heights[i]}px`; });
+    listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
+      if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
+      // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
+      b.textContent = groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(cardWords).join('\n');
+    });
   } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
     let patched = null;
@@ -2210,7 +2215,9 @@ function renderDrawerNow(id, previousId) {
     // Earlier feedback: the blocks on screen now, the rest in the background.
     const blocks = unfilledEarlierBlocks();
     const view = drawerBodyEl && drawerBodyEl.getBoundingClientRect();
-    if (view && view.height) fillEarlier(blocks.filter(b => { const r = b.getBoundingClientRect(); return r.bottom > view.top - view.height && r.top < view.bottom + view.height; }));
+    const near = view && view.height ? blocks.filter(b => { const r = b.getBoundingClientRect(); return r.bottom > view.top - view.height && r.top < view.bottom + view.height; }) : [];
+    fillEarlier(near);
+    holdDrawn(near);
     if (blocks.length) fillEarlierSoon();
   }
 }
@@ -2228,12 +2235,15 @@ function fillEarlier(blocks) {
   blocks = blocks.filter(b => 'block' in b.dataset);
   if (!blocks.length || !drawerGroups) return;
   const cards = drawerGroups.groups.earlier;
+  const draft = document.createElement('div');
   withIdIndex(() => {
     for (const b of blocks) {
       const i = Number(b.dataset.block);
       delete b.dataset.block;
-      b.innerHTML = cards.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join('');
-      wireRailCards(b, document.getElementById('comment-list'));
+      // Wired before it is in the page, so no layout per block: the clamps are measured once below.
+      draft.innerHTML = cards.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join('');
+      wireRailCards(draft, document.getElementById('comment-list'));
+      b.replaceChildren(...draft.childNodes);
     }
   });
   keepEarlierHeights(blocks);
@@ -2247,8 +2257,18 @@ function keepEarlierHeights(blocks) {
   const heights = blocks.map(b => b.getBoundingClientRect().height); // fractional: rounding adds up over blocks
   blocks.forEach((b, i) => {
     b.style.contentVisibility = '';
-    if (heights[i]) b.style.containIntrinsicSize = `auto ${heights[i]}px`;
+    // Far down the rail (FLD: 500k px) a measure is off by up to 1/16 px: a block
+    // drawn again unchanged keeps its height, or the rail creeps on each Refresh.
+    const was = parseFloat(b.style.containIntrinsicSize.replace('auto', ''));
+    if (heights[i] && !(Math.abs(heights[i] - was) < 0.5)) b.style.containIntrinsicSize = `auto ${heights[i]}px`;
   });
+}
+// Blocks drawn for the screen stay drawn for two frames: the browser judges a
+// block it has not drawn yet off screen for its first frame, so the cards on
+// screen would blink (Refresh, a jump).
+function holdDrawn(blocks) {
+  blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
+  requestAnimationFrame(() => requestAnimationFrame(() => blocks.forEach(b => { b.style.contentVisibility = ''; })));
 }
 let earlierFillTimer = 0;
 function fillEarlierSoon() {
@@ -2271,6 +2291,7 @@ function railCardEl(commentId) {
     const above = Array.from(document.getElementById('comment-list').getElementsByClassName('earlier-block')).slice(0, Math.floor(at / EARLIER_BLOCK) + 1);
     fillEarlier(above);
     keepEarlierHeights(above.filter(b => !b.style.containIntrinsicSize)); // filled while the rail was hidden
+    holdDrawn(above.slice(-1));
   }
   return document.querySelector('#comment-list [data-comment-id="' + cssEsc(commentId) + '"]');
 }
@@ -3285,6 +3306,15 @@ function renderCItem(c) {
     ${replyFormHtml}
   </div>`;
 }
+// The words a card shows (renderCItem), without its buttons: an Earlier
+// feedback block not drawn yet holds these so find-in-page reaches its cards.
+function cardWords(c) {
+  let words = '#' + (NUM_MAP[c.id] || '') + '\n' + anchorLabel(c) + '\n' + authorLabel(c) + '\n' + displayPrompt(c) + '\n' + (c.text || '');
+  if (c.response_text) words += '\n' + c.response_text;
+  if (c.replies) for (const r of c.replies) words += '\n' + authorLabel(r) + ' ' + (r.text || '');
+  if (c.target && c.target.selected_quote) words += '\n' + c.target.selected_quote;
+  return c.decision_request ? words + '\n' + answerLabel(c).text : words;
+}
 // The card's own text is left out when it only repeats the question (the
 // body strip in adapter.js already does this).
 function sameText(a, b) {
@@ -3715,7 +3745,7 @@ function wireDecisionActions(root, scope = root) {
     highlightedCommentId = btn.dataset.id;
     renderDrawer();
     updateSendState();
-    const ta = document.querySelector('#comment-list [data-comment-id="' + cssEsc(btn.dataset.id) + '"]');
+    const ta = railCardEl(btn.dataset.id);
     if (ta) ta.scrollIntoView({ block: 'nearest' });
   }));
   root.querySelectorAll('[data-decision-action="later"]').forEach(btn => btn.addEventListener('click', (e) => {
@@ -5180,11 +5210,11 @@ function handleShortcut(e) {
     sendCommentCountsToFrame();
     if (isGeneralAnchor(c.anchor_id)) renderDrawer();
     else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id);
-    const el = document.querySelector('#comment-list [data-comment-id="' + cssEsc(c.id) + '"]');
+    const el = railCardEl(c.id); // the redraw above left Earlier cards undrawn
     if (el) el.scrollIntoView({ block: 'nearest' });
     return;
   }
-  const card = highlightedCommentId && document.querySelector('#comment-list [data-comment-id="' + cssEsc(highlightedCommentId) + '"]');
+  const card = highlightedCommentId && railCardEl(highlightedCommentId);
   if (!card) return;
   if (/^[1-9]$/.test(e.key)) {
     const btn = card.querySelectorAll('.decision-btn')[Number(e.key) - 1];
@@ -5548,7 +5578,9 @@ async function init() {
   document.getElementById('comment-list').addEventListener('contentvisibilityautostatechange', (e) => {
     if (e.skipped) return;
     if ('block' in e.target.dataset) fillEarlier([e.target]);
-    else syncExcerptClamps(e.target);
+    // Handled late (a busy page), the block may be off screen again: unmeasured,
+    // a comment would show "Show more" for nothing; its next coming on screen measures it.
+    else if (e.target.checkVisibility({ contentVisibilityAuto: true })) syncExcerptClamps(e.target, true);
   }, true);
 
   wireHeader();
