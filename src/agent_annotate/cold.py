@@ -264,6 +264,38 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=Tru
     return index
 
 
+def preload(slug_dir) -> None:
+    """At server start (sync_server._warm_start): parse the newest generation into this process's cache when
+    no open record from this release will do, with every item's stamp, so the first open skips the parse
+    (FLD ~0.8 s of CPU). Takes no store lock and writes nothing: the first lazy read (load_index) saves the
+    record, as it does without this. Best effort; the cache keys on the file's stat and digest as ever."""
+    numbers = _numbers(slug_dir)
+    if not numbers:
+        return
+    gen = max(numbers)  # the one comments.json names unless a split is under way; any other just goes unused
+    key = (str(Path(slug_dir)), gen)
+    try:
+        with open(Path(slug_dir) / DIR / f"{gen}.json", "rb") as stream:
+            stat = _stat(os.fstat(stream.fileno()))
+            with _FILES_LOCK:
+                if key in _FILES:
+                    return
+            body = stream.read()
+        digest = _digest(body)
+        if _read_record(slug_dir, gen, stat, digest) is not None:
+            return
+        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
+        for area in AREAS:
+            for aid, items in index.lists[area].items():
+                for i in range(len(items)):
+                    index.stamp(area, aid, i)
+        index.plan_docs()
+    except (OSError, ValueError) as exc:  # Unreadable is a ValueError: the reader reports it
+        print(f"  cold: start-up parse of {DIR}/{gen}.json skipped: {exc}", flush=True)
+        return
+    _remember(key, (stat, digest, index), replace=False)  # a reader's own parse meanwhile stays
+
+
 def _parse(slug_dir, gen, digest, body: bytes) -> dict:
     if _digest(body) != digest:
         raise Unreadable(slug_dir, f"{DIR}/{gen}.json does not match its content")
@@ -336,10 +368,11 @@ def _write_record(slug_dir, gen, record) -> None:
         print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
 
 
-def _remember(key, entry) -> None:
+def _remember(key, entry, replace=True) -> None:
     """Cache one generation's parse, keeping a page's newest two (a reader may still name the older)."""
     with _FILES_LOCK:
-        _FILES[key] = entry
+        if replace or key not in _FILES:
+            _FILES[key] = entry
         for old in sorted(k for k in _FILES if k[0] == key[0])[:-2]:
             del _FILES[old]
 

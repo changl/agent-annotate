@@ -111,7 +111,8 @@ def _stop(record: dict, identity: dict, *, listening: bool = True) -> None:
 def _spawn(record: dict, argv: list[str]) -> int:
     if not cli._port_is_free(int(record["port"])):
         raise DeploymentError("page port remains occupied; no replacement started")
-    with cli._server_log(Path(record["slug_dir"]).name) as log:
+    cli.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (cli.LOG_DIR / f"{Path(record['slug_dir']).name}.log").open("ab", buffering=0) as log:
         return subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
                                 start_new_session=True, env=_environment(), cwd=Path.home()).pid
 
