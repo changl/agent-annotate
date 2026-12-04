@@ -548,6 +548,38 @@ def test_a_warm_read_steps_aside_while_a_publish_runs(tmp_path):  # warm_lock
         httpd.server_close()
 
 
+def test_a_publish_never_waits_for_a_warm_response(tmp_path):  # warm_lock, the other ordering
+    from agent_annotate.store import publish_running
+    page = tmp_path / "page"
+    page.mkdir()
+    held, paused, resume = [], threading.Event(), threading.Event()
+
+    class Handler(sync_server.make_handler(page)):
+        def _do_get(self):
+            held.append(publish_running(page))  # the warm work runs with the page folder taken
+            return super()._do_get()
+
+        def _respond(self, *args, **kwargs):
+            paused.set()
+            assert resume.wait(5)
+            return super()._respond(*args, **kwargs)
+    httpd = sync_server.ReviewHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/capabilities",
+                                     headers={"X-Annotate-Warm": sync_server._WARM_TOKEN})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    warm = threading.Thread(target=lambda: opener.open(request, timeout=10).read(), daemon=True)
+    try:
+        warm.start()
+        assert paused.wait(5)
+        assert held == [True] and not publish_running(page)  # free while the response waits
+    finally:
+        resume.set()
+        warm.join(10)
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_the_warm_up_tries_again_when_a_publish_began_after_its_check(tmp_path, monkeypatch):  # warm_lock
     import io
     watched = tmp_path / "comments.json"

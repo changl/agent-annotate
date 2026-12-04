@@ -1847,9 +1847,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         if not self._warm_request():
             return self._do_get()
         from .store import warming
-        with warming(self.artifact_dir) as free:
-            if free:
-                return self._do_get()
+        with warming(self.artifact_dir) as release:
+            if release:
+                respond = self._respond
+
+                def released(*args, **kwargs):  # the store work is done: a publish never waits for the response
+                    release()
+                    return respond(*args, **kwargs)
+                self._respond = released
+                try:
+                    return self._do_get()
+                finally:
+                    del self._respond  # a kept-alive connection's next request answers as usual
         # A publish holds the page folder: this read would take the store lock its next step needs.
         self._respond(423, b"")
 

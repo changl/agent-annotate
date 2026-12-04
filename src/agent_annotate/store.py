@@ -435,20 +435,21 @@ def publishing(page_dir):
 
 @contextmanager
 def warming(page_dir):
-    """True when no publish holds the page folder; then none can take it until the block ends, so warm-up
-    work inside never holds the store lock while a publish runs (False: skip the work, try again later)."""
+    """A release function when no publish holds the page folder; then none can take it until that is called
+    or the block ends, so warm-up work before it never holds the store lock while a publish runs (None: skip
+    the work, try again later)."""
     try:
         fd = os.open(page_dir, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
-        yield True
+        yield lambda: None
         return
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
+            yield None
         else:
-            yield True
+            yield lambda: fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)  # closing releases a lock taken here
 
