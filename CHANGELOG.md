@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.41.3
+
+- Publishing a new version of a large page does less work and no longer waits behind the server's background warm-up (agent-annotate-mac5, PR 244). On a copy of FLD's round-8 page with 4 question cards a publish takes 3.13 s (was 7.65 s); output is unchanged.
+
 ## 2.41.2
 
 - Agent commands on large pages no longer copy every comment to build the agent's view, and `annotate inbox` reads the page once instead of three times (agent-annotate-94wz, PR 242). On a copy of FLD's page inbox takes 2.0 s (was 5.8 s) and resolve 3.3 s (was 4.8 s); output is unchanged.
