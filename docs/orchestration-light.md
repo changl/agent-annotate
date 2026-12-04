@@ -1,4 +1,4 @@
-# Lighter coordination (Stage 2): opt-in tools and the 250k recycle
+# Lighter coordination (Stage 2): opt-in tools
 
 Stage 2 of [the simplification plan](validation/simplification-plan-20261104.md). Everything here is opt-in per Run. No other orchestrator changes until Chang approves the rollout.
 
@@ -6,7 +6,7 @@ Stage 2 of [the simplification plan](validation/simplification-plan-20261104.md)
 
 | Need | Command | Replaces |
 |---|---|---|
-| Wait for workers | `orca-quiet-wait-filter --run RUN` from the skills-org branch `changl/quiet-wait-peek` (not yet linked as `orca-quiet-wait`) | Waking for every status note |
+| Wait for workers | `orca-quiet-wait --run RUN` (`~/.local/bin`; source: skills-org `bin/orca-quiet-wait-filter`) | Waking for every status note |
 | Ports, CI slots, disk | `python3 scripts/lease.py take NAME --run RUN` · `release` · `list` | Status → "GO" reply round trips |
 | Where things stand | `python3 scripts/run_summary.py RUN` (40 lines or fewer) | `pending.txt`, long closing messages, re-reading history |
 | Worker brief | `python3 scripts/brief.py BEAD --run RUN --base B --branch X --delta "…"` | Re-typing the rules into every brief |
@@ -15,9 +15,9 @@ Stage 2 of [the simplification plan](validation/simplification-plan-20261104.md)
 
 **One-line outputs.** No wrapper was built. Orca 1.4.247 prints concise receipts by default; `--full` opts into the long record. A `worker-start --json` receipt in the agent-annotate coordinator transcript fell from about 2,550 characters (Oct 31 to Nov 2) to about 450 (Nov 4). Don't pass `--full`. `inbox` without `--full` already prints three lines per message.
 
-## Recycle at 250k
+## Handoff: only when Chang says so
 
-At each exit, quiet-wait reads the coordinator's own transcript. At 250k context or more it prints `Context NNNk >= 250k: recycle now`. Do it at the next quiet point, when no wake is unhandled:
+No orchestrator or team lead hands off, rotates or recycles because of context size (Chang, 2026-12-03; multimac-orch DECISIONS D63: no 250k window, sessions keep the full 1M context). quiet-wait no longer reads the transcript or prints a recycle line. When Chang or an external agent explicitly asks for a handoff, do it at the next quiet point, when no wake is unhandled:
 
 1. **State lives outside the session.** Make sure Beads match reality: claimed, closed with proof, blocked with a reason. Every open decision should be on the page or in a bead, not only in chat.
 2. **Digest.** Run `python3 scripts/run_summary.py RUN > ~/.local/state/orca-runs/RUN/digest.md`.
@@ -30,14 +30,12 @@ At each exit, quiet-wait reads the coordinator's own transcript. At 250k context
    - What was the last decision?
 5. **Cut over only after step 5 passes.** Then follow `orca-handoff` steps 6–7. Re-claim owned annotate pages from the new session (`annotate claim`).
 
-Rollback: `--recycle-at 0` turns the line off.
-
 ## Opting a Run in
 
-From the coordinator of RUN, start the helper in the background, instead of `orca-quiet-wait`:
+From the coordinator of RUN, start the helper in the background:
 
 ```
-/Users/changlee/orca/workspaces/skills-org-quiet-wait-peek/bin/orca-quiet-wait-filter --run RUN
+orca-quiet-wait --run RUN
 ```
 
 Generate worker briefs with `scripts/brief.py`, so workers lease instead of asking and send no progress notes. Measure before and after with `scripts/orch_cost.py` (Stage 0).
