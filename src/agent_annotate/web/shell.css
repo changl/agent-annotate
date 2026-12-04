@@ -139,6 +139,13 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .citem{position:relative;background:var(--color-base-100);border:1px solid var(--line);border-radius:var(--radius-box);padding:10px 10px 8px;margin-bottom:6px;cursor:pointer;transition:border-color .12s,background .12s}
 .citem:hover{border-color:color-mix(in oklab,var(--color-primary) 45%,transparent)}
 .citem.hl{border-color:var(--color-primary);box-shadow:0 0 0 1px var(--color-primary)}
+/* Earlier feedback can hold thousands of cards (FLD: 12k): only blocks near the
+   screen are laid out. A block with a card menu open is drawn whole so the menu
+   is not clipped. */
+.earlier-block{display:flow-root;content-visibility:auto;contain-intrinsic-size:auto 900px} /* flow-root: measured as drawn */
+.earlier-block:has(.citem-menu:not([hidden])){content-visibility:visible}
+.earlier-block[data-block]{contain:size} /* not drawn yet: keeps its height on screen too */
+.earlier-block:not([data-block]):empty{display:none}
 /* v9o: posted, not yet confirmed by the server */
 .citem.is-pending,.thread-reply.is-pending{opacity:.6}
 /* #172: Needs you cards keep the plain card background (the tint made the rail busy). */
