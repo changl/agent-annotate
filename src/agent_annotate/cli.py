@@ -2556,6 +2556,9 @@ def _category_counts(record: dict, store: dict | None = None) -> dict | None:
         return None
 
 
+_HOT_INBOX_EVENTS = 1000  # above this an inbox reads the whole store (see cmd_inbox)
+
+
 def cmd_inbox(args) -> int:
     try:
         category = _category(getattr(args, "category", None))
@@ -2622,8 +2625,11 @@ def cmd_inbox(args) -> int:
     events = [e for e in events if not draft_event(e)]
     shown = events if getattr(args, "all_events", False) else [
         e for e in events if _inbox_visible(e, session_id)]
-    store = _load_store(record, hot=True)
-    _add_cold(store, _event_ids(shown))  # their words, category and number
+    # A replay of the page's history (FLD's first read: 78,000 events) names most of the cold items: reading the
+    # whole store is cheaper than looking each up.
+    store = _load_store(record, hot=len(shown) <= _HOT_INBOX_EVENTS)
+    if hasattr(store, "cold_ids"):
+        _add_cold(store, _event_ids(shown))  # their words, category and number
     if category:
         shown = _category_events(shown, store, category)
     texts = _comment_texts(store)
