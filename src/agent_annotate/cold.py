@@ -134,9 +134,10 @@ class Index:
             return saved[1]
         value = compute()
         with self._record_lock:  # two builds' memos (page rows, category tallies) both kept
-            if self.record is not None:
-                self.record = {**self.record, name: [key, value]}
-                _write_record(self._slug_dir, self.gen, self.record)
+            if self.record is None:
+                return value
+            self.record = record = {**self.record, name: [key, value]}
+        _write_record(self._slug_dir, self.gen, record, lambda: self.record is record)  # the newest on disk
         return value
 
     def size(self) -> int:
@@ -324,15 +325,20 @@ def _save_record(index: Index, stat) -> None:
     _write_record(index._slug_dir, index.gen, index.record)
 
 
-def _write_record(slug_dir, gen, record) -> None:
-    """Best effort: without its record a generation is parsed at the next start, as before."""
+def _write_record(slug_dir, gen, record, current=lambda: True) -> None:
+    """Best effort: without its record a generation is parsed at the next start, as before. Named under the
+    store lock, which `cleanup` holds, and only while generation `gen` and `current()` (still the newest
+    record) hold: a page build after that lock (8khz) never brings back a removed generation's record."""
+    from .store import transaction
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
         try:
             body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
                 output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
-            os.replace(temporary, _record_path(slug_dir, gen))
+            with transaction(slug_dir, write=False):
+                if current() and (Path(slug_dir) / DIR / f"{gen}.json").exists():
+                    os.replace(temporary, _record_path(slug_dir, gen))
         finally:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError) as exc:

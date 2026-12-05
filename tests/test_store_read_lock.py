@@ -328,3 +328,231 @@ def test_a_plan_body_restored_alone_reaches_the_page_view(server):
     with store.transaction(root):  # the body alone: as a restore brings back a version with a question card
         store.write_bytes(root / "plans/test/versions/v2.html", b'<div class="card" data-anchor-id="s:plan"></div>')
     assert json.loads(request(server, "/comments.json?view=page")[1])["anchors"].get("s:plan")
+
+
+def test_a_categories_answer_is_one_state_of_sidecars_written_without_the_store_lock(server, monkeypatch):
+    """The Library (copy.json: the CLI import takes only its own lock) and then the Findings (categories.json: its
+    own file lock on JSON) change while an answer reads them: it has a pair that was on disk, never the Library
+    from before with the Findings from after (review 2, sidecar-torn)."""
+    from agent_annotate.copy_state import save_copy
+    root = server.RequestHandlerClass.artifact_dir
+
+    def library(label):
+        return {"blocks": [], "groups": [{"id": "test", "label": label}]}
+
+    save_copy(root, library("Before"))
+    save_findings_sets(root, [{"id": "test", "label": "Before"}])
+    entered, release = _gate(monkeypatch, categories, "load_categories", lambda *_: True)
+
+    def write():
+        save_copy(root, library("After"))
+        save_findings_sets(root, [{"id": "test", "label": "After"}])  # SQLite: waits for the read's store lock
+
+    reader, first = _in_background(server, "/api/categories")
+    writer = threading.Thread(target=write)
+    try:
+        assert entered.wait(5)
+        writer.start()
+        writer.join(.5)
+    finally:
+        release.set()
+        reader.join(20)
+    writer.join(20)
+    pairs = [(value["library"]["groups"][0]["label"], value["findings_sets"][0]["label"])
+             for value in (json.loads(first["answer"][1]), json.loads(request(server, "/api/categories")[1]))]
+    assert pairs[0] in {("Before", "Before"), ("After", "Before"), ("After", "After")}, pairs
+    assert pairs[1] == ("After", "After")
+
+
+def _finished_within(seconds, *args, **kwargs):
+    """request(*args) on a thread: (thread, answer, did it finish within `seconds`)."""
+    thread, answer = _in_background(*args, **kwargs)
+    thread.join(seconds)
+    return thread, answer, not thread.is_alive()
+
+
+def test_a_newer_page_read_never_waits_for_an_older_card_walk(server, monkeypatch):
+    """The card marks' walk runs outside their lock: a page read of a newer state finishes while an older read's
+    walk is stopped (review 2, marks-wait)."""
+    entered, release = _gate(monkeypatch, server.RequestHandlerClass, "_take_store_cards",
+                             lambda self: self.headers.get("X-Test-Gate"))
+    older, _ = _in_background(server, "/comments.json?view=page", headers={"X-Test-Gate": "1"})
+    try:
+        assert entered.wait(5)
+        _reply(server, "card", "From the agent")
+        newer, answer, finished = _finished_within(1, server, "/comments.json?view=page")
+    finally:
+        release.set()
+        older.join(20)
+    newer.join(20)
+    assert finished
+    status, body = answer["answer"]
+    assert status == 200 and [r["text"] for r in json.loads(body)["anchors"]["s:test"][0]["replies"]] == ["From the agent"]
+
+
+def test_a_newer_meta_read_never_waits_for_an_older_meta_build(server, monkeypatch):
+    """Each metadata build has its own lock, named by the bytes it read: a read of newer metadata finishes while
+    an older read's gzip is stopped (review 2, meta-wait)."""
+    handler = server.RequestHandlerClass
+    gated, entered, release = threading.local(), threading.Event(), threading.Event()
+    represent, compress = handler._v2_meta_representation, sync_server.gzip.compress
+
+    def representation(self, *args):
+        gated.on = bool(self.headers.get("X-Test-Gate"))
+        try:
+            return represent(self, *args)
+        finally:
+            gated.on = False
+
+    def slow(*args, **kwargs):
+        if getattr(gated, "on", False):
+            entered.set()
+            assert release.wait(10)
+        return compress(*args, **kwargs)
+
+    monkeypatch.setattr(handler, "_v2_meta_representation", representation)
+    monkeypatch.setattr(sync_server.gzip, "compress", slow)
+    zipped = {"Accept-Encoding": "gzip"}
+    older, _ = _in_background(server, "/current.meta.json", headers={**zipped, "X-Test-Gate": "1"})
+    try:
+        assert entered.wait(5)
+        store.update_meta(handler.artifact_dir, lambda meta: meta.update(scratch="After"))
+        newer, answer, finished = _finished_within(1, server, "/current.meta.json", headers=zipped)
+    finally:
+        release.set()
+        older.join(20)
+    newer.join(20)
+    assert finished and answer["answer"][0] == 200
+    assert json.loads(request(server, "/current.meta.json")[1])["scratch"] == "After"
+
+
+def test_an_older_build_never_moves_the_response_cache_back(server, monkeypatch):
+    """A build of an older state that publishes after a newer one leaves the newer entries: the cache's sequence
+    never falls behind the card marks' (review 2, cache-order)."""
+    handler = server.RequestHandlerClass
+    local, entered, release = threading.local(), threading.Event(), threading.Event()
+
+    class Gate(dict):  # stops the older build where it reads the cache's sequence to publish
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if key == "seq" and getattr(local, "older", False) and not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+            return value
+
+    built = handler._store_built
+
+    def marked(self, *args, **kwargs):
+        local.older = bool(self.headers.get("X-Test-Gate"))
+        return built(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler, "_store_responses", Gate())
+    monkeypatch.setattr(handler, "_store_built", marked)
+    assert request(server, "/comments.json?view=page")[0] == 200
+    _reply(server, "card", "first")
+    older, answer = _in_background(server, "/comments.json?view=page", headers={"X-Test-Gate": "1"})
+    newer = threading.Thread(target=lambda: (_reply(server, "other", "second"), request(server, "/comments.json?view=page")))
+    try:
+        assert entered.wait(5)
+        newer.start()
+        newer.join(1)
+    finally:
+        release.set()
+        older.join(20)
+    newer.join(20)
+    assert answer["answer"][0] == 200
+    assert handler._store_responses["seq"] == handler._store_revision[4]
+
+
+def test_an_agent_write_takes_over_the_snapshot_when_no_read_holds_it(server, monkeypatch):
+    """As on main, a write with no store or categories read in flight edits the read snapshot itself: no second
+    parse of comments.json (review 2: FLD 15 ms per agent write)."""
+    handler = server.RequestHandlerClass
+    assert request(server, "/comments.json?view=page")[0] == 200
+    assert request(server, "/api/categories")[0] == 200
+    parses, read_hot = [], handler._read_hot
+    monkeypatch.setattr(handler, "_read_hot", lambda self, *args: parses.append(1) or read_hot(self, *args))
+    _reply(server, "card", "From the agent")
+    assert parses == []
+    page = json.loads(request(server, "/comments.json?view=page")[1])
+    assert [r["text"] for r in page["anchors"]["s:test"][0]["replies"]] == ["From the agent"]
+
+
+# Routes that change items already in the store: (method, path, payload, as the agent).
+_ITEM_WRITES = {
+    "agent reply": ("POST", "/api/comments/card/reply", {"text": "From the agent"}, True),
+    "reviewer reply": ("POST", "/api/comments/card/reply", {"text": "Another note"}, False),
+    "decision": ("POST", "/api/comments/ask/decision", {"verdict": "accept"}, False),
+    "edit": ("PUT", "/api/comments/card", {"text": "Edited"}, True),
+    "resolve": ("PUT", "/api/comments/card", {"status": "addressed_by_agent"}, True),
+    "set aside": ("POST", "/api/comments/ask/answer-later", {"on": True}, False),
+    "archive": ("POST", "/api/comments/card/archive", {}, False),
+    "accept": ("POST", "/api/comments/card/accept", {}, False),
+    "restore": ("POST", "/api/comments/gone/restore", {}, False),
+    "delete": ("DELETE", "/api/comments/other", None, True),
+    "send": ("POST", "/api/rounds/submit", {}, False),
+    "push one": ("POST", "/api/comments/card/push", {}, False),
+    "discard": ("POST", "/api/rounds/discard", {}, False),
+    "plan topics": ("POST", "/api/plan-topics", {"move": "test", "topic": "Topic", "new": True}, False),
+}
+
+
+@pytest.mark.parametrize("route", sorted(_ITEM_WRITES))
+def test_a_write_never_changes_what_a_read_in_flight_builds_from(server, monkeypatch, route):
+    """With a page build and a categories build holding the read snapshot after the lock, a write that changes
+    items in place parses its own store: what they hold never changes, and they answer the state they took."""
+    method, path, payload, agent = _ITEM_WRITES[route]
+    handler = server.RequestHandlerClass
+    root = handler.artifact_dir
+    ask = {"id": "ask", "anchor_id": "s:test", "version": "v1", "number": 3, "author": "agent:test", "status": "open",
+           "text": "Pick", "replies": [], "decision_request": {"prompt": "Pick", "options": [{"id": "a", "label": "A"}]}}
+    gone = {"id": "gone", "anchor_id": "s:gone", "version": "v1", "number": 4, "author": "agent:test",
+            "status": "archived", "text": "Archived", "replies": []}
+    with store.transaction(root) as tx:
+        tx.comments["anchors"]["s:test"].append(ask)
+        tx.comments["archived"]["s:gone"] = [gone]
+    status, body = request(server, "/api/comments/card/reply", "POST", {"text": "Unsent note"})
+    assert status in (200, 201), body[:200]
+    if route == "discard":  # an unsent verdict for it to drop
+        status, body = request(server, "/api/comments/ask/decision", "POST", {"verdict": "changes", "text": "Note",
+                                                                             "defer_push": True})
+        assert status in (200, 201), body[:200]
+    urls =("/comments.json?view=page", "/api/categories")
+    before = [request(server, url) for url in urls]
+    with handler._store_responses_lock:
+        handler._store_responses.clear()  # so the stopped reads below build these answers again
+    monkeypatch.setattr(handler, "_categories_answers", {})
+    release, changed, entered = threading.Event(), [], {url: threading.Event() for url in urls}
+    base, counted = handler._store_base, handler._categories_built
+
+    def hold(self, url, held, build):
+        if not self.headers.get("X-Test-Gate"):
+            return build()
+        snapshot = json.dumps(held, sort_keys=True)
+        entered[url].set()
+        assert release.wait(10)
+        out = build()
+        if json.dumps(held, sort_keys=True) != snapshot:
+            changed.append(url)
+        return out
+
+    def page(self, view, agent_, meta, state, hot, docs, **kwargs):
+        return hold(self, urls[0], hot, lambda: base(self, view, agent_, meta, state, hot, docs, **kwargs))
+
+    def count(self, raw, answer_key, **inputs):
+        return hold(self, urls[1], [raw, inputs["store"]], lambda: counted(self, raw, answer_key, **inputs))
+
+    monkeypatch.setattr(handler, "_store_base", page)
+    monkeypatch.setattr(handler, "_categories_built", count)
+    reads = [_in_background(server, url, headers={"X-Test-Gate": "1"}) for url in urls]
+    try:
+        assert all(event.wait(5) for event in entered.values())
+        status, body = request(server, path, method, payload, AGENT if agent else None)
+        assert status < 400, (status, body[:300])
+    finally:
+        release.set()
+        for thread, _ in reads:
+            thread.join(20)
+    assert not changed
+    assert [answer["answer"] for _, answer in reads] == before  # the state they took
+    assert [request(server, url) for url in urls] != before  # the write landed
