@@ -257,9 +257,9 @@ def _asset_gzip(data: bytes) -> tuple[bytes, bool]:
 _FONTS = ("RobotoVariable.woff2", "RobotoVariable-Italic.woff2")
 
 
-def _file_key(path: Path):
+def _file_key(path):
     try:
-        s = path.stat()
+        s = os.stat(path)  # a path or str; os.stat over a str is ~3x cheaper than Path.stat (8khz: ~240 a read)
         return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     except OSError:
         return None
@@ -277,16 +277,6 @@ def _stamps_once():
         yield
     finally:
         _STAMPS.memo = None
-
-
-@contextmanager
-def _stamps_fresh():
-    """Stamps taken from the files now, never the poll's memo (_once)."""
-    memo, _STAMPS.memo = getattr(_STAMPS, "memo", None), None
-    try:
-        yield
-    finally:
-        _STAMPS.memo = memo
 
 
 def _once(key, take):
@@ -4869,15 +4859,34 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 *(_metadata_stamp(safe_path(self.artifact_dir, name)) for name in (
                     "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)))
 
+    def _categories_files(self) -> tuple:
+        """The stat of every file a categories answer reads but comments.json: what _categories_taken checks
+        is unchanged across its reads. FLD (230 Plans) ~0.8 ms, where hashing them again as the key does took 12-17."""
+        from .categories import safe_path
+        from .consolidate import ARCHIVE_MARKER, MARKER
+        try:
+            plans = safe_path(self.artifact_dir, "plans")
+            with os.scandir(plans) as entries:
+                metas = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+        except (OSError, ValueError):
+            plans, metas = None, []
+        return tuple(_file_key(path) if path else None for path in (
+            PROJECTS_TOML, self._meta_path(), self.artifact_dir / ".review-drafts", plans,
+            *(safe_path(self.artifact_dir, name) for name in (
+                "plan-topics.json", "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)),
+            *(f"{plans}/{name}/meta.json" for name in metas)))
+
     def _categories_taken(self) -> tuple:
         """(author, answer key, read-only hot snapshot, answer or None, the build's inputs or None), all taken
         under the store lock: every file an answer reads is read with the key naming it, so it is one
         committed state's (8khz). A cached answer reads only the stamps.
 
-        Sidecar writers (Findings, the Library import, read marks, metadata) may write without the store
-        lock, so the lock alone does not make the files one state: after reading them all the key is taken
-        again, from the files, and only an unchanged key keeps what was read. Every input had then the same
-        content from before its read to after the last one, so all were on disk together; else read again."""
+        Sidecar writers (Findings, the Library import, read marks, metadata, Plans files) may write without
+        the store lock, so the lock alone does not make the files one state: their stat is taken before the
+        reads and after the last one, and only an unchanged stat keeps what was read. No input was then
+        written while they were read, so all were on disk together; else read again. Every writer replaces
+        the file (a new inode); shortcut: a write through a shared mmap that keeps the stat is missed, as
+        by the stamps of long_pages; take content hashes again if a tool ever writes these files that way."""
         from .categories import _current_versions, list_plans, load_categories
         from .cold import ordered
         from .consolidate import marker
@@ -4889,14 +4898,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             author = self._warm_author() or self._author()
             agent = self._agent_reader()
             raw = self._v2_load(read_only=True)  # the hot store: cold items are counted once per generation
-            fresh = False
             while True:
-                with _stamps_fresh() if fresh else nullcontext():
-                    answer_key = self._categories_key(raw, agent, author)
+                answer_key = self._categories_key(raw, agent, author)
                 plans_key, drafts, meta_stamp = answer_key[1], answer_key[5], answer_key[6]
                 answered = cls._categories_answers.get(author)
                 if answered and answered[0] == answer_key and answered[1] is raw:
                     return author, answer_key, raw, answered[2], None
+                files = self._categories_files()
                 # Read-state writes replace the file atomically and may need the store lock.
                 read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
                 meta = self._read_meta()
@@ -4916,10 +4924,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                               store=store, plans=plans, topics=topics, versions=_current_versions(self.artifact_dir, plans),
                               category_data=load_categories(self.artifact_dir), library=library,
                               frozen=marker(self.artifact_dir) is not None)
-                with _stamps_fresh():
-                    if self._categories_key(raw, agent, author) == answer_key:
-                        break
-                fresh = True  # changed while read: the poll's memo may be older too
+                if self._categories_files() == files:
+                    break
             if listed[0] != plans_key:
                 cls._plans_listed = (plans_key, (plans, topics))
             published = {h.get("version") for h in meta.get("history") or [] if isinstance(h, dict)} | {meta.get("current")}
