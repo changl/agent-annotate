@@ -46,6 +46,7 @@ floor of 2.34.0 and never installs anything older.
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -54,6 +55,7 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 
 from .store import Unreadable as _Unreadable
@@ -325,18 +327,29 @@ def _save_record(index: Index, stat) -> None:
     _write_record(index._slug_dir, index.gen, index.record)
 
 
+@contextmanager
+def _naming(slug_dir):
+    """The lock on DIR itself (no file), held to name an open record and by `cleanup` to remove generations: a
+    page build after the store lock (8khz) never brings back a removed generation's record, and never waits
+    for the store lock, which a categories read may hold, to name one."""
+    fd = os.open(Path(slug_dir) / DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
 def _write_record(slug_dir, gen, record, current=lambda: True) -> None:
-    """Best effort: without its record a generation is parsed at the next start, as before. Named under the
-    store lock, which `cleanup` holds, and only while generation `gen` and `current()` (still the newest
-    record) hold: a page build after that lock (8khz) never brings back a removed generation's record."""
-    from .store import transaction
+    """Best effort: without its record a generation is parsed at the next start, as before. Named (_naming)
+    only while generation `gen` is there and `current()` holds (it is still the newest record)."""
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
         try:
             body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
                 output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
-            with transaction(slug_dir, write=False):
+            with _naming(slug_dir):
                 if current() and (Path(slug_dir) / DIR / f"{gen}.json").exists():
                     os.replace(temporary, _record_path(slug_dir, gen))
         finally:
@@ -410,8 +423,9 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             continue
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
-            _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
-            (base / f"{n}.json").unlink(missing_ok=True)
+            with _naming(slug_dir):  # no record is named meanwhile: none outlives n
+                _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
+                (base / f"{n}.json").unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
                 _FILES.pop((str(Path(slug_dir)), n), None)
