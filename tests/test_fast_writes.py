@@ -398,9 +398,10 @@ def test_encoded_store_cache_retains_only_current_representations(server):
                 assert request(httpd, route, headers={"Accept-Encoding": encoding})[0] == 200
         cache = httpd.RequestHandlerClass._store_responses
         # ("page", False): the projected page store, reused when a tab sends a new mark.
-        assert set(cache) == {"signature", ("page", False)} | {(view, zipped, False) for view in (None, "poll", "page")
-                                                               for zipped in (False, True)}
-        assert httpd.RequestHandlerClass._store_snapshot[0] == cache["signature"][0]
+        assert set(cache) == {"seq", ("page", False)} | {(view, zipped, False) for view in (None, "poll", "page")
+                                                         for zipped in (False, True)}
+        seen = httpd.RequestHandlerClass._store_seen  # (state signature, its commit order)
+        assert cache["seq"] == seen[1] and httpd.RequestHandlerClass._store_snapshot[0] == seen[0][0]
 
 
 def test_poll_validators_never_bypass_review_key_authentication(server, monkeypatch):

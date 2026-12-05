@@ -46,6 +46,7 @@ floor of 2.34.0 and never installs anything older.
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -54,6 +55,7 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 
 from .store import Unreadable as _Unreadable
@@ -99,6 +101,7 @@ class Index:
         # A lazy index reads the file its record was checked against, never whatever has its name now.
         self._fd, self._close = fd, (weakref.finalize(self, os.close, fd) if fd is not None else None)
         self._lock = threading.Lock()
+        self._record_lock = threading.Lock()
         self._ids = None
         self._stamps = None
         self._derived: dict = {}
@@ -132,9 +135,11 @@ class Index:
         if saved and saved[0] == key:
             return saved[1]
         value = compute()
-        if self.record is not None:
-            self.record = {**self.record, name: [key, value]}
-            _write_record(self._slug_dir, self.gen, self.record)
+        with self._record_lock:  # two builds' memos (page rows, category tallies) both kept
+            if self.record is None:
+                return value
+            self.record = record = {**self.record, name: [key, value]}
+        _write_record(self._slug_dir, self.gen, record, lambda: self.record is record)  # the newest on disk
         return value
 
     def size(self) -> int:
@@ -143,11 +148,12 @@ class Index:
     def ids(self) -> dict:
         """{id: [(area, anchor, i), ...]}: a moved-back item can sit in the file twice (see rebalance)."""
         if self._ids is None:
-            self._ids = {}
+            ids = {}  # set when whole: builds on other threads (sync_server, 8khz) never see it half made
             for area in AREAS:
                 for aid, items in self.lists[area].items():
                     for i, c in enumerate(items):
-                        self._ids.setdefault(c["id"], []).append((area, aid, i))
+                        ids.setdefault(c["id"], []).append((area, aid, i))
+            self._ids = ids
         return self._ids
 
     def stamp(self, area, aid, i):
@@ -321,15 +327,31 @@ def _save_record(index: Index, stat) -> None:
     _write_record(index._slug_dir, index.gen, index.record)
 
 
-def _write_record(slug_dir, gen, record) -> None:
-    """Best effort: without its record a generation is parsed at the next start, as before."""
+@contextmanager
+def _naming(slug_dir):
+    """The lock on DIR itself (no file), held to name an open record and by `cleanup` to remove generations: a
+    page build after the store lock (8khz) never brings back a removed generation's record, and never waits
+    for the store lock, which a categories read may hold, to name one."""
+    fd = os.open(Path(slug_dir) / DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def _write_record(slug_dir, gen, record, current=lambda: True) -> None:
+    """Best effort: without its record a generation is parsed at the next start, as before. Named (_naming)
+    only while generation `gen` is there and `current()` holds (it is still the newest record)."""
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
         try:
             body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
                 output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
-            os.replace(temporary, _record_path(slug_dir, gen))
+            with _naming(slug_dir):
+                if current() and (Path(slug_dir) / DIR / f"{gen}.json").exists():
+                    os.replace(temporary, _record_path(slug_dir, gen))
         finally:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError) as exc:
@@ -401,8 +423,9 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             continue
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
-            _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
-            (base / f"{n}.json").unlink(missing_ok=True)
+            with _naming(slug_dir):  # no record is named meanwhile: none outlives n
+                _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
+                (base / f"{n}.json").unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
                 _FILES.pop((str(Path(slug_dir)), n), None)

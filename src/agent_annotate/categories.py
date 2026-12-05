@@ -607,13 +607,15 @@ def tally(store: dict, versions: dict, rows: dict | None = None, unread: bool = 
 
 def category_counts(page_dir: Path | str, author: str | None = None, *, read_state: dict | None = None,
                     store: dict | None = None, plans: list | None = None, submitted_only: bool = False,
-                    rows: dict | None = None, tallies: list | None = None) -> dict:
+                    rows: dict | None = None, tallies: list | None = None, library: dict | None = None,
+                    frozen: bool | None = None) -> dict:
     """`rows`: see tally. `tallies`: tally results to count instead of `store`'s comments
-    (the server's, for a cold generation's items apart from the hot ones)."""
+    (the server's, for a cold generation's items apart from the hot ones). `library` (load_copy's answer)
+    and `frozen` (the page has a marker): read with the other inputs, else read here."""
     from .consolidate import marker
     from .sync_server import _author_key
     counts = {c: dict.fromkeys(_SECTIONS, 0) for c in CATEGORIES}
-    if marker(page_dir) is not None:
+    if (marker(page_dir) is not None) if frozen is None else frozen:
         return counts
     read = (read_state if read_state is not None else
             _json(safe_path(page_dir, "read-state.json"), {}).get(_author_key(author), {}) if author else {})
@@ -631,7 +633,7 @@ def category_counts(page_dir: Path | str, author: str | None = None, *, read_sta
             if read.get(cid, {}).get("sig") != sig:
                 counts[category]["unread"] += 1
     try:
-        blocks = load_copy(page_dir)["blocks"]
+        blocks = (load_copy(page_dir) if library is None else library)["blocks"]
     except ValueError:
         blocks = []  # an invalid copy.json is reported by /api/categories
     if submitted_only:
