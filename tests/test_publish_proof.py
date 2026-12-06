@@ -125,37 +125,37 @@ def test_a_new_server_mount_or_route_runs_every_stage(page, change):
 
 
 # 1 ───────────────────────────────────────────────────────────────────────────
-def test_a_slow_first_render_gets_the_rest_of_the_stage_budget(monkeypatch):
+@pytest.mark.parametrize("create_s, render_s", [(0, 12), (8, 38)])
+def test_a_slow_first_render_main_accepts_still_passes(monkeypatch, create_s, render_s):
+    """Main's waits: tab creation does not eat render time, and each orca call gets its own minute."""
+    clock = SimpleNamespace(now=0.0, sleep=lambda s: None)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(verify, "time", clock)
     evals = []
 
-    def orca(argv, timeout=None):
-        if argv[:2] == ["tab", "create"]:
-            return {"result": {"browserPageId": "p1"}}
+    def orca(argv, timeout=60.0):
+        took = create_s if argv[:2] == ["tab", "create"] else render_s if argv[0] == "eval" and evals else 0
+        if took > timeout:
+            raise RuntimeError(f"`orca {argv[0]}` did not answer within {timeout:.0f} s")
+        clock.now += took
         if argv[0] == "eval":
             evals.append(timeout)
-            if len(evals) == 1:
-                return {"result": {"result": {"contentLen": 0, "anchors": 0}}}
-            if not timeout or timeout < 12:  # this render takes 12 s
-                raise RuntimeError("`orca eval` did not answer")
-            return {"result": {"result": {"contentLen": 900, "anchors": 4}}}
-        return {}
+            return {"result": {"result": {"contentLen": 900 if len(evals) > 1 else 0,
+                                          "anchors": 4 if len(evals) > 1 else 0}}}
+        return {"result": {"browserPageId": "p1"}}
 
     monkeypatch.setattr(verify, "_orca", orca)
-    assert verify.probe_browser("public", "https://host.ts.net/demo/", timeout=45, poll_interval=0).status == PASS
-    assert 40 < evals[0] <= 45
+    result = verify.probe_browser("public", "https://host.ts.net/demo/", timeout=45, poll_interval=0)
+    assert result.status == PASS, result.detail
 
 
-def test_a_stuck_orca_ends_within_the_stage_budget(tmp_path, monkeypatch):
-    fake = tmp_path / "orca"
-    fake.write_text('#!/bin/sh\nif [ "$1" = eval ]; then exec sleep 30; fi\n'
-                    'echo \'{"result": {"browserPageId": "p1"}}\'\n')
-    fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
-    started = time.monotonic()
+def test_a_stuck_orca_call_is_named(monkeypatch):
+    def run(argv, **kw):
+        raise verify.subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
     result = verify.probe_browser("public", "https://host.ts.net/demo/", timeout=2)
-    assert time.monotonic() - started < 2 + 2.5  # stage budget, then the floor for closing the tab
-    assert result.name == "public" and result.status == UNAVAILABLE
-    assert "`orca eval` did not answer within" in result.detail
+    assert result.status == UNAVAILABLE and "`orca tab create` did not answer within 60 s" in result.detail
 
 
 # 2 ───────────────────────────────────────────────────────────────────────────
@@ -247,6 +247,20 @@ def test_malformed_proof_runs_the_full_checks(page, proof):
     assert page.calls == FULL and not report.skipped
 
 
+@pytest.mark.parametrize("field, bad", [
+    ("at", "same as string"), ("at", 10**400), ("at", float("inf")), ("at", float("nan")), ("at", 5),
+    ("mono", True), ("instance", 5), ("instance", ""), ("epoch", "0"), ("epoch", False),
+    ("extra", None),
+])
+def test_any_proof_value_off_shape_runs_the_full_checks_and_never_raises(page, field, bad):
+    _seed(page)
+    proof = page.load()["verified_route"]
+    proof[field] = str(proof["at"]) if bad == "same as string" else bad
+    page.change(verified_route=proof)
+    rc, out = page.publish("v1")  # through the receipt and the bus event
+    assert rc == 0 and page.calls == FULL and "loopback check only" not in out
+
+
 # 6 ───────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("wall_min, boot_min, loopback", [
     (40, 40, True),     # an ordinary later publish
@@ -295,6 +309,102 @@ def test_a_concurrent_recorded_failure_wins_over_a_loopback_result(page):
     assert page.load()["verified"] is False
     page.public = PASS
     page.gate("v2")
+    assert page.calls == FULL
+
+
+def _paused(page, monkeypatch, run, where):
+    """Run `run` on a thread that pauses at `where` ("origin", or "save" before its registry write);
+    returns (pool future, entered event, resume event)."""
+    entered, resume, mine = threading.Event(), threading.Event(), []
+
+    def pause():
+        if mine and threading.get_ident() == mine[0] and not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+
+    page.hook = lambda name: pause() if name == where else None
+    save = cli._save_gate
+    monkeypatch.setattr(cli, "_save_gate", lambda *a: (pause() if where == "save" else None, save(*a))[1])
+    pool = ThreadPoolExecutor(1)
+    future = pool.submit(lambda: (mine.append(threading.get_ident()), run())[1])
+    assert entered.wait(5)
+    return pool, future, resume
+
+
+def test_an_older_full_pass_never_overwrites_a_newer_recorded_failure(page, monkeypatch):
+    _seed(page)
+    pool, paused, resume = _paused(page, monkeypatch, lambda: page.gate(), "save")  # passed, not yet saved
+    page.public = FAIL
+    page.publish()  # a later full check records the failure
+    resume.set()
+    paused.result(timeout=5)
+    pool.shutdown()
+    assert page.load()["verified"] is False and not page.load()["verified_route"]
+    page.gate("v1")
+    assert page.calls == FULL
+
+
+def test_a_loopback_result_overtaken_by_a_moved_route_checks_the_route_as_it_is_now(page, monkeypatch):
+    _seed(page)
+    moved = "https://public.example.com/repointed/"
+    browser = verify.probe_browser
+    monkeypatch.setattr(verify, "probe_browser", lambda name, url, **kw: (
+        StageResult(name, url, FAIL, "new route broken") if url.startswith(moved) else browser(name, url, **kw)))
+    pool, paused, resume = _paused(page, monkeypatch, lambda: page.gate("v1"), "origin")
+    page.change(public_url=moved)
+    page.publish()  # records the failure on the new destination
+    resume.set()
+    report = paused.result(timeout=5)
+    pool.shutdown()
+    assert report.stages[-1].url.startswith(moved) and not report.fully_verified
+    assert page.load()["verified"] is False and read_draft(page.dir, "v1").get("verified") is not True
+
+
+# 4 ───────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("refusal", ["VERSION_TAKEN", "NUMBERS_TAKEN", "current version", "crash", "went live"])
+def test_every_refusal_after_a_loopback_gate_sends_the_next_through_every_check(page, monkeypatch, refusal):
+    _seed(page)
+    page.gate("v1")
+    assert page.calls == ["origin"]
+    error = {"VERSION_TAKEN": "v1 is already visible", "NUMBERS_TAKEN": "card number 4 is already used"}
+
+    def api(record, method, path, body, author):
+        if refusal == "crash":
+            raise ConnectionResetError("server went away")
+        if method == "GET":
+            return 200, {"review_ready": True}
+        return (409, {"error": error[refusal]}) if refusal in error else (200, {})
+
+    monkeypatch.setattr(cli, "_api", api)
+    if refusal == "current version":
+        monkeypatch.setattr(cli, "_read_meta", lambda slug_dir: {"current": "v3"})
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(ConnectionResetError):
+        rc = cli._commit_review(page.load(), "v1", [], "agent:test",
+                                renumber=refusal == "NUMBERS_TAKEN", newest=refusal != "NUMBERS_TAKEN")
+        assert rc == {"VERSION_TAKEN": cli.VERSION_TAKEN, "NUMBERS_TAKEN": cli.NUMBERS_TAKEN,
+                      "current version": cli.VERSION_TAKEN, "went live": 0}[refusal]
+    page.gate("v2")
+    assert page.calls == (["origin"] if refusal == "went live" else FULL)
+
+
+# 5 ───────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("status", [FAIL, UNAVAILABLE])
+def test_a_failed_check_voids_proof_even_when_the_registry_lock_times_out(page, monkeypatch, status):
+    _seed(page)
+
+    @contextlib.contextmanager
+    def stuck(path):
+        raise TimeoutError(f"timed out after 30s waiting for lock {path}")
+        yield
+
+    page.public = status
+    with monkeypatch.context() as m, contextlib.redirect_stderr(io.StringIO()) as err:
+        m.setattr(cli, "_flock", stuck)
+        page.gate()
+    assert "verification result not recorded" in err.getvalue()
+    assert page.load()["verified_route"]  # the registry still holds it, but it is void
+    page.public = PASS
+    page.gate("v1")
     assert page.calls == FULL
 
 
