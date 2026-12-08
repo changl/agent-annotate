@@ -4843,9 +4843,9 @@ async function submitPage(alsoPending, receipt) {
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
-  // On an older version, only what this summary listed goes (another tab's newer-version feedback waits for its own Send).
-  const confirmed = version && LIVE.current_version && LIVE.current_version !== version
-    ? lines.map(it => it.id).filter(Boolean) : null;
+  // On an older version, only what this summary listed goes (another tab's newer-version feedback waits
+  // for its own Send). Always named: a publication can land before the server reads this Send.
+  const confirmed = version ? lines.map(it => it.id).filter(Boolean) : null;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
@@ -4864,6 +4864,15 @@ async function submitPage(alsoPending, receipt) {
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
   if (wrote) await loadStore(); else applyLive();
+  if (confirmed) {
+    // The answers and notes on those cards (and their reissued copies) as read now; another tab's saved since stay.
+    const ids = new Set(confirmed);
+    const roots = new Set(flattenStore(false).filter(c => ids.has(c.id)).map(c => c.origin_id || c.id));
+    for (const c of flattenStore(false).filter(c => roots.has(c.origin_id || c.id))) {
+      if (c.decision?.round_pending && c.decision.id) confirmed.push(c.decision.id);
+      for (const r of c.replies || []) if (r.id && !r.sent_at) confirmed.push(r.id);
+    }
+  }
   const doRound = pageRoundPending() > 0 || alsoPending;
   // The round carries open comments with new activity (general feedback,
   // replies), so a Send wakes the owner once; push only when there is no round.

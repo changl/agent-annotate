@@ -563,3 +563,129 @@ def test_a_notes_only_send_does_not_read_history(tmp_path, monkeypatch):
         assert page.evaluate(post, ["./api/push-session", {"version": "v1"}])["flagged_count"] == 1
         wait_sends(sends, 2)
         assert reads == []
+
+
+# ── review-pr252-2: the second fix round ───────────────────────────────
+
+def test_a_send_built_before_a_publication_leaves_another_tabs_newer_answer(tmp_path, monkeypatch):
+    """The tab had not heard of v2 when it built its Send; v2 is up when the server reads it."""
+    own, theirs = "A confirmed only this old-note text.", "B saved these new-version words without Send."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        feedback(a)
+        a.locator(CARD).locator(".decision-btn").first.click()
+        a.wait_for_function("() => window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision?.round_pending")
+        type_gf(a, own)
+        take = held(a, "**/api/rounds/submit*")
+        send(a)
+        request = take()
+        assert request.request.post_data_json["version"] == "v1"
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)
+        b = second_tab(a)
+        feedback(b)
+        card = b.locator('#comment-list .citem[data-comment-id]:has(.decision-btn)').first
+        cid = card.get_attribute("data-comment-id")
+        assert cid != "question-11"
+        card.locator('[data-decision-say-ta]').fill(theirs)
+        card.locator('[data-note-action="add"]').click()
+        b.wait_for_function("id => window.AnnotateDocs.comments().find(c => c.id === id).decision?.round_pending", arg=cid)
+        request.continue_()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        wait_sends(sends, 1)
+        saved = rounds(directory)
+        assert [r["version"] for r in saved] == ["v1"]
+        assert own in json.dumps(saved) and theirs not in json.dumps(saved)
+        assert next(c for c in stored(directory) if c["id"] == cid)["decision"]["round_pending"]  # B's to send
+        b.context.close()  # its polls would reach the next test's server on this port
+
+
+def test_an_older_version_send_leaves_a_note_saved_on_its_reissued_card_on_the_way(tmp_path, monkeypatch):
+    own, theirs = "A confirms this saved text on v1.", "B saves a follow-up on the reissued v2 card."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        feedback(a)
+        a.locator(CARD).locator('[data-decision-say-ta]').fill(own)
+        a.locator(CARD).locator('[data-note-action="add"]').click()
+        a.wait_for_function("() => window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision?.round_pending")
+        take = held(a, "**/api/rounds/submit*")
+        send(a)
+        request = take()
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)  # moves A's answer to #11's new card
+        reissued = next(c for c in stored(directory) if c.get("origin_id") == "question-11")
+        assert reissued["decision"]["text"] == own
+        assert a.request.post(a.url.split("#")[0] + f"api/comments/{reissued['id']}/reply", data={"text": theirs}).ok
+        request.continue_()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        wait_sends(sends, 1)
+        saved = rounds(directory)
+        assert [r["version"] for r in saved] == ["v1"]
+        assert own in json.dumps(saved) and theirs not in json.dumps(saved)
+        note, = [r for c in stored(directory) for r in c.get("replies") or [] if r.get("text") == theirs]
+        assert note["sent_at"] is None  # it waits for its own Send
+
+
+@pytest.fixture
+def crash_after_history(monkeypatch):
+    """The server dies right after History holds the round, before the comment store is saved, and
+    refuses Sends until the test restarts it (Chrome re-sends a POST once when its connection drops)."""
+    from agent_annotate import sync_server
+    real_save, real_submit = review_history.save_round, sync_server.AnnotateHandler._v2_post_rounds_submit
+    state = {"down": True, "crashes": 0}
+
+    def save_round(*args, **kwargs):
+        real_save(*args, **kwargs)
+        if state["down"]:
+            state["crashes"] += 1
+            raise SystemExit("killed after History")
+
+    def submit(self, parsed):
+        if state["down"] and state["crashes"]:
+            raise SystemExit("still down")
+        return real_submit(self, parsed)
+    monkeypatch.setattr(review_history, "save_round", save_round)
+    monkeypatch.setattr(sync_server.AnnotateHandler, "_v2_post_rounds_submit", submit)
+    return state
+
+
+def test_a_retry_after_a_crash_after_history_and_a_reissue_is_the_same_send(tmp_path, monkeypatch, crash_after_history):
+    text = "Durable answer filed before the crash."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        feedback(page)
+        page.locator(CARD).locator('[data-decision-say-ta="question-11"]').fill(text)
+        send(page)
+        expect(page.locator("#round-confirm-sub")).to_contain_text("try again")
+        first, = delivery_ids(tmp_path)
+        assert [r["id"] for r in rounds(directory)] == [first]
+        crash_after_history["down"] = False  # restarted
+        page.locator("#round-cancel-btn").click()
+        publish_next(tmp_path, directory, page.url.split("#")[0], True)  # #11 asked again with the answer on it
+        show_newer(page)
+        refresh(page)
+        sent(page)
+        wait_sends(sends, 1)
+        assert delivery_ids(tmp_path) == {first} and delivered(tmp_path, text) == 1
+        assert [r["version"] for r in rounds(directory)] == ["v1"]
+        time.sleep(0.3)
+        assert len(sends) == 1
+
+
+def test_a_note_saved_on_the_reissued_card_after_a_crash_goes_as_its_own_send(tmp_path, monkeypatch, crash_before_history):
+    text, fresh = "Durable answer from before the crash.", "Fresh note saved after the restart."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        feedback(page)
+        page.locator(CARD).locator('[data-decision-say-ta="question-11"]').fill(text)
+        send(page)
+        expect(page.locator("#round-confirm-sub")).to_contain_text("try again")
+        first, = delivery_ids(tmp_path)
+        crash_before_history["down"] = False  # restarted
+        page.locator("#round-cancel-btn").click()
+        publish_next(tmp_path, directory, page.url.split("#")[0], True)
+        show_newer(page)
+        refresh(page)
+        reissued = next(c for c in stored(directory) if c.get("origin_id") == "question-11")
+        assert page.request.post(page.url.split("#")[0] + f"api/comments/{reissued['id']}/reply", data={"text": fresh}).ok
+        sent(page)
+        wait_sends(sends, 2)  # the first Send's own delivery, then the new note's
+        saved = rounds(directory)
+        assert [r["version"] for r in saved] == ["v1", "v2"] and saved[0]["id"] == first
+        answers = [json.dumps(r["answers"]) for r in saved]
+        assert fresh not in answers[0] and fresh in answers[1] and text not in answers[1]
+        assert delivered(tmp_path, text) == 1 and delivered(tmp_path, fresh) == 1
