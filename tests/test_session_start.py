@@ -206,6 +206,34 @@ def test_session_start_passes_the_payload_session_to_owner_refresh(estate, monke
     assert calls == [("resumed", {("project", "main"): estate.record}, "start")]
 
 
+def test_one_notice_per_real_start_and_an_unread_round_is_named(estate, monkeypatch):
+    from agent_annotate import delivery
+    monkeypatch.setattr(delivery, "STATE_DIR", estate.state)
+    monkeypatch.setattr(delivery, "refresh_session_owners", lambda *a, **kw: None)
+
+    def start(source):
+        out = io.StringIO()
+        monkeypatch.setattr(session_start.sys, "stdin", io.StringIO(json.dumps(
+            {"session_id": "s", "cwd": str(estate.repo), "source": source})))
+        monkeypatch.setattr(session_start.select, "select", lambda *args: ([session_start.sys.stdin], [], []))
+        monkeypatch.setattr(session_start.sys, "stdout", out)
+        assert session_start.main() == 0
+        return json.loads(out.getvalue())["systemMessage"] if out.getvalue() else None
+
+    assert start("startup").endswith(" · 2 waiting on you")
+    assert start("clear").endswith(" · 2 waiting on you")
+    assert start("compact") is None and start("resume") is None  # nothing new: quiet
+    journal = estate.state / "deliveries" / "project" / "main.json"
+    journal.parent.mkdir(parents=True)
+    rows = {"old": {"id": "old", "state": "acknowledged"}, "new": {"id": "new", "state": "accepted"}}
+    journal.write_text(json.dumps({"offset": 0, "deliveries": rows}))
+    unread = " · 2 waiting on you · a round is unread: annotate inbox project/main --unread"
+    assert start("compact").endswith(unread) and start("startup").endswith(unread)
+    rows["new"]["state"] = "acknowledged"
+    journal.write_text(json.dumps({"offset": 0, "deliveries": rows}))
+    assert start("resume") is None and start("startup").endswith(" · 2 waiting on you")
+
+
 def test_session_start_never_lists_board_items(estate):
     from test_board_followups import seed_items
 

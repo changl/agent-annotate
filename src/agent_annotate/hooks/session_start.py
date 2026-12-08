@@ -18,7 +18,18 @@ from agent_annotate.urls import page_url
 from agent_annotate.workspace import candidates, selected_page
 
 
-def notice(cwd: Path, session_id: str | None = None) -> str | None:
+_UNREAD = ("pending", "attempting", "accepted", "started", "uncertain")
+
+
+def unread_round(project: str, slug: str) -> bool:
+    """The page's latest Send has not reached its owner's context (no notice or inbox read acknowledged it)."""
+    from agent_annotate.delivery import _journal_rows
+    rows = _journal_rows(project, slug)
+    return bool(rows) and rows[-1].get("state") in _UNREAD
+
+
+def notice(cwd: Path, session_id: str | None = None, real_start: bool = True) -> str | None:
+    """The page line on a real start; after a compaction or resume only when a round sits unread."""
     entries = []
     for state_file in paths.STATE_DIR.glob("*.json"):
         try:
@@ -33,12 +44,14 @@ def notice(cwd: Path, session_id: str | None = None) -> str | None:
     selected = selected_page(candidates(cwd, entries=entries))
     if not selected:
         return None
-    record = selected[2]
+    project, slug, record = selected
+    unread = unread_round(project, slug)
     url = page_url(record)
-    if not url:
+    if not url or not (real_start or unread):
         return None
     waiting = waiting_count(Path(record["slug_dir"]))
-    return f"annotate: this project's page {page_name(record)} {url} · {waiting} waiting on you"
+    return (f"annotate: this project's page {page_name(record)} {url} · {waiting} waiting on you"
+            + (f" · a round is unread: annotate inbox {project}/{slug} --unread" if unread else ""))
 
 
 def _may_wait(c) -> bool:
@@ -99,9 +112,12 @@ def main() -> int:
         # Twenty sessions resuming at once after a reboot can be slower than 10 ms to write.
         if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 1)[0]:
             payload = json.load(sys.stdin)
-        cwd = payload.get("cwd") if isinstance(payload, dict) else None
+        payload = payload if isinstance(payload, dict) else {}
+        cwd = payload.get("cwd")
         from agent_annotate.hooks.check_comment_bus import _session_id
-        line = notice(Path(cwd) if cwd else Path.cwd(), session_id=_session_id(payload))
+        # A compaction or resume keeps the page in context: one notice per real start.
+        line = notice(Path(cwd) if cwd else Path.cwd(), session_id=_session_id(payload),
+                      real_start=payload.get("source") not in ("compact", "resume"))
         if line:
             print(json.dumps({"systemMessage": line, "hookSpecificOutput": {
                 "hookEventName": "SessionStart", "additionalContext": line}}, ensure_ascii=False))
