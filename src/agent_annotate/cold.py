@@ -54,7 +54,7 @@ import tempfile
 import threading
 import time
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .store import Unreadable as _Unreadable
@@ -239,7 +239,7 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=Tru
     if type(gen) is not int or gen < 1 or not isinstance(digest, str):
         raise Unreadable(slug_dir, f"comments.json names no valid cold generation ({gen!r})")
     path, key = Path(slug_dir) / DIR / f"{gen}.json", (str(Path(slug_dir)), gen)
-    with nullcontext() if fresh else _parsing(key):  # a parse under way (preload) is waited for and reused
+    with nullcontext() if fresh else _turn(key):  # a parse under way (preload) is waited for and reused
         try:
             with open(path, "rb") as stream:
                 stat = _stat(os.fstat(stream.fileno()))
@@ -273,11 +273,28 @@ def _parsing(key) -> threading.Lock:
         return _PARSING.setdefault(key, threading.Lock())
 
 
+PARSE_WAIT = 0.5  # seconds a reader waits for a parse under way before it reads on its own
+
+
+@contextmanager
+def _turn(key):
+    """A reader's wait for `_parsing(key)`, at most PARSE_WAIT: a stalled preload never holds an open (the handler
+    owns the store meanwhile). Past it the reader parses alone, a second copy of the generation until one goes."""
+    lock = _parsing(key)
+    held = lock.acquire(timeout=PARSE_WAIT)
+    try:
+        yield
+    finally:
+        if held:
+            lock.release()
+
+
 def preload(slug_dir, idle) -> None:
     """At server start (sync_server._warm_start): parse the generation comments.json names into this
     process's cache when no open record from this release will do, so the first open skips the parse (FLD
     ~0.35 s), and stamp its items (~0.7 s) while `idle()`: a request that begins meanwhile stops the stamping,
-    and the open stamps the rest. A reader of the same generation waits for this (`_parsing`) and reuses it.
+    and the open stamps the rest. A reader of the same generation waits for this (`_turn`, at most PARSE_WAIT) and
+    reuses it.
     Takes no store lock and writes nothing: the first lazy read saves the record, as it does without this.
     Any error raises: the caller drops it, and the reader validates the generation on its own."""
     try:
