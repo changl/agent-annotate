@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## Unreleased
+
+- Earlier feedback: a menu closed while a block was still drawing is no longer found by the browser's find, and times follow a time zone change without a reload (agent-annotate-7csf).
+
 ## 2.42.0
 
 - Earlier feedback opens at once: on FLD's page it opens in 0.4 s (was 2.6 s), and every card looks exactly as before in light and dark (agent-annotate-7csf, PR 243).
