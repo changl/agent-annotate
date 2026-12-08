@@ -561,4 +561,8 @@ body.has-summary #send-btn{visibility:hidden}
 /* Future card (round 23): a grey bar down each card's left edge (#177); the question, its context and his words at 16 px (#100). */
 .citem{border-left:4px solid color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100))}
 .decision-prompt,.decision-context,.decision-say-ta{font-size:calc(16px * var(--aa-text, 1))}
+.decision-pics{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}
+.decision-pic{margin:0;flex:1 1 180px;min-width:0}
+.decision-pic img{display:block;max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px;background:var(--color-base-200)}
+.decision-pic figcaption{font-size:calc(11px * var(--aa-text, 1));color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
 .who-theme{display:inline-flex;align-items:center;gap:6px;align-self:flex-start}

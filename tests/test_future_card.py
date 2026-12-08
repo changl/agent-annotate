@@ -28,6 +28,15 @@ def test_the_words_box_is_the_answer_with_no_separate_words_choice():
     assert 'data-note-action="add"' not in block
 
 
+def test_a_meter_is_kept_only_when_well_formed():
+    from agent_annotate.sync_server import _meter
+    good = {"opened_at": "2026-12-08T10:00:00.120Z", "answered_at": "2026-12-08T10:00:21Z", "clicks": 2, "keys": 14}
+    assert _meter(good) == good
+    for bad in (None, [], {**good, "extra": 1}, {**good, "clicks": -1}, {**good, "keys": 1.5}, {**good, "clicks": True},
+                {**good, "answered_at": "2026-12-08T09:59:59Z"}, {**good, "opened_at": "yesterday"}):
+        assert _meter(bad) is None, bad
+
+
 def test_cards_have_a_grey_bar_and_16px_main_text():
     shell, adapter, content = ((WEB / f).read_text() for f in ("shell.css", "adapter.js", "content.css"))
     assert re.search(r"\.citem\{border-left:4px solid", shell)
