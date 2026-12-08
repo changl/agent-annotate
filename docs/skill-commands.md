@@ -19,9 +19,10 @@ options:
 ## publish
 
 ```text
-usage: annotate publish [-h] [--from page.md] [--stage] [--version VERSION]
-                        [--fixes vN] [--label LABEL] [--section NAME]
-                        [--title TITLE] [--exception REASON] [--standalone]
+usage: annotate publish [-h] [--from page.md] [--resolves ITEM [ITEM ...]]
+                        [--stage] [--version VERSION] [--fixes vN]
+                        [--label LABEL] [--section NAME] [--title TITLE]
+                        [--exception REASON] [--standalone]
                         [--project PROJECT] [--port PORT]
                         [--transport {funnel,local,tailscale,cloudflare,cloudflare_tailscale}]
                         [--hostname HOSTNAME] [--public]
@@ -36,8 +37,11 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --from page.md        generate the next version from this markdown and make
-                        it live
+  --from page.md        generate the next version from this markdown (- reads
+                        it from stdin) and make it live
+  --resolves ITEM [ITEM ...]
+                        with --from: also close these answered items in the
+                        new version
   --stage               with --from: stage the version without showing it
   --version VERSION     with --from: the version to write; alone: show this
                         staged version

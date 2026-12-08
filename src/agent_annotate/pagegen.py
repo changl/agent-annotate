@@ -1860,9 +1860,14 @@ def _cmd_new(args) -> int:
               "(or --example on its own)", file=sys.stderr)
         return 2
 
-    source = Path(args.from_file).expanduser()
-    if not source.is_file():
+    piped = args.from_file == "-"  # page text inline: no draft file; images resolve from the working directory
+    source = Path.cwd() / "stdin.md" if piped else Path(args.from_file).expanduser()
+    if not piped and not source.is_file():
         print(f"ERROR: markdown {source} not found · fix: check the --from path", file=sys.stderr)
+        return 2
+    piped_text = sys.stdin.read() if piped else None
+    if piped and not piped_text.strip():
+        print("ERROR: --from - read no page text · fix: pipe the markdown in", file=sys.stderr)
         return 2
     slug_dir = Path(args.slug_dir).expanduser().resolve()
     from .cli import _moved_page, _slug_project
@@ -1883,10 +1888,10 @@ def _cmd_new(args) -> int:
     from .cli import NUMBERS_TAKEN, VERSION_TAKEN
     version, auto = args.version, None
     for _attempt in range(3):  # a number or version another publish took first regenerates the draft
-        text = None
+        text = piped_text
         if getattr(args, "section", None):  # (again) on the newest source: another publish may have landed
             try:
-                merged = section_source(slug_dir, source.read_text(encoding="utf-8"), args.section)
+                merged = section_source(slug_dir, piped_text or source.read_text(encoding="utf-8"), args.section)
             except PageGenError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)  # fix: passes through
                 return 1

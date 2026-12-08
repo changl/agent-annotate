@@ -143,6 +143,21 @@ def test_cards_imply_ask_on_publish(tmp_path, monkeypatch):
     assert calls == ["v1"]
 
 
+def test_page_text_inline_from_stdin_needs_no_draft_file(tmp_path, monkeypatch):
+    import io
+    monkeypatch.setattr(cli, "_slug_project", lambda *a: ("test", "review"))
+    monkeypatch.setattr("agent_annotate.workspace.duplicate_page", lambda *a: None)
+    monkeypatch.setattr(pagegen, "_call_publish", lambda *a: 0)
+    monkeypatch.setattr(pagegen, "_call_publish_version", lambda *a: 0)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO("## Results\n\nShipped the fix.\n"))
+    assert pagegen.cmd_new(_new_args(tmp_path, "-")) == 0
+    assert "Shipped the fix." in (tmp_path / "review" / "source" / "v1.md").read_text()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["review"]  # no draft file beside it
+    monkeypatch.setattr("sys.stdin", io.StringIO(" \n"))
+    assert pagegen.cmd_new(_new_args(tmp_path, "-")) == 2
+
+
 def test_publish_from_routes_through_new_and_finds_registered_pages(tmp_path, monkeypatch):
     page = tmp_path / "pages" / "review"
     seen = []
