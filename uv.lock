@@ -10,7 +10,7 @@ resolution-markers = [
 
 [[package]]
 name = "agent-annotate"
-version = "2.40.4"
+version = "2.41.3"
 source = { editable = "." }
 dependencies = [
     { name = "platformdirs" },
