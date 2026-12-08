@@ -3303,10 +3303,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 for it in items:
                     built.append(self._new_comment_from_payload(it, identity, meta, store, ready=bool(publication)))
                 if publication:
-                    from .decision_quality import card_refusal, page_anchors
-                    anchors = page_anchors(_version_file(self.artifact_dir, version).read_text())
+                    from .decision_quality import card_refusal, page_anchors, proof_anchors
+                    markup = _version_file(self.artifact_dir, version).read_text()
+                    anchors, proof = page_anchors(markup), proof_anchors(markup)
                     for fresh in built:
-                        refusal = card_refusal(fresh, anchors)
+                        refusal = card_refusal(fresh, anchors, proof)
                         if refusal:
                             raise DecisionRequestError(refusal)
                 now = _now_iso()

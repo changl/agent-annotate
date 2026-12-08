@@ -1680,10 +1680,10 @@ def generate(source: Path, slug_dir: Path, version: str | None = None,
     images = ImageStore(source.parent, slug_dir)
     reserved = _reserve_numbers(slug_dir, version, blocks)
     canvas, registry, cards = render(meta, blocks, images, reserved)
-    from .decision_quality import card_refusal, page_anchors
-    anchors = page_anchors(canvas)
+    from .decision_quality import card_refusal, page_anchors, proof_anchors
+    anchors, proof = page_anchors(canvas), proof_anchors(canvas)
     for card in cards:
-        refusal = card_refusal(card, anchors)
+        refusal = card_refusal(card, anchors, proof)
         if refusal:
             raise PageGenError(f'card "{first_sentence(card["text"])}" {refusal}')  # fix: passes through
     problems = lint(canvas, registry)

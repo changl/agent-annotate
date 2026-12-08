@@ -30,12 +30,12 @@ def test_new_cards_continue_after_archived_and_legacy_numbers(tmp_path):
     legacy = {"id": "b", "anchor_id": "s:old", "version": "v1", "status": "open",
               "decision_request": {"prompt": "Q45 Old question?"}}
     _store(directory, archived, legacy)
-    result = pagegen.generate(_source(tmp_path, "Ship it?", "Ship later?", "#45 Old question?"), directory)
+    result = pagegen.generate(_source(tmp_path, "Go live?", "Go live later?", "#45 Old question?"), directory)
     cards = json.loads(result["cards_json"].read_text())
     assert [(c["number"], c["anchor_id"]) for c in cards] == [(46, "d:q46"), (47, "d:q47"), (45, "d:q45")]
     assert read_draft(directory, "v2")["reserved"] == [46, 47]
     stored = result["source_copy"].read_text()
-    assert "#46 Ship it?" in stored and "#47 Ship later?" in stored and stored.count("#45 ") == 1
+    assert "#46 Go live?" in stored and "#47 Go live later?" in stored and stored.count("#45 ") == 1
 
 
 def test_two_drafts_reserve_different_numbers_and_a_regeneration_reuses_its_own(tmp_path):
@@ -94,7 +94,7 @@ def test_a_number_taken_before_commit_regenerates_silently(round_server, tmp_pat
             assert _http(httpd, "POST", "/api/comments", {"anchor_id": "s:old", "text": "Mine", "number": draft["reserved"][0]})[0] == 201
 
     attempts = _publish_flow(directory, httpd, monkeypatch, reviewer_takes)
-    args = argparse.Namespace(slug_dir=str(directory), from_file=str(_source(tmp_path, "Ship it?")), version=None,
+    args = argparse.Namespace(slug_dir=str(directory), from_file=str(_source(tmp_path, "Go live?")), version=None,
                               label=None, project="test", publish=True, ask=False)
     assert pagegen.cmd_new(args) == 0
     assert attempts == [[1], [2]]
@@ -111,7 +111,7 @@ def test_a_third_conflict_names_the_fix(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(pagegen, "_call_publish", lambda *a: 0)
     calls = []
     monkeypatch.setattr(pagegen, "_call_ask", lambda *a: calls.append(a[2]) or cli.NUMBERS_TAKEN)
-    args = argparse.Namespace(slug_dir=str(directory), from_file=str(_source(tmp_path, "Ship it?")), version=None,
+    args = argparse.Namespace(slug_dir=str(directory), from_file=str(_source(tmp_path, "Go live?")), version=None,
                               label=None, project="test", publish=True, ask=False)
     assert pagegen.cmd_new(args) == 2
     assert calls == ["v2", "v2", "v2"]
@@ -124,10 +124,10 @@ FULL = "---\ntitle: Round\nfull_plan: true\nother_files_required: none\n---\n\n#
 
 def test_ask_cards_skip_the_numbered_round_rules_and_json_cards_keep_them(tmp_path):
     directory = _page(tmp_path)
-    assert pagegen.generate(_source(tmp_path, "Ship it?", head=FULL), directory)["cards"] == 1
+    assert pagegen.generate(_source(tmp_path, "Go live?", head=FULL), directory)["cards"] == 1
     bad = tmp_path / "json.md"
     bad.write_text(FULL + "## Questions for reviewer\n\n```cards\n" + json.dumps([{"anchor_id": "d:x", "decision_request": {
-        "prompt": "Ship?", "options": ["yes", "no"], "evidence": [{"label": "E", "anchor": "s:evidence"}]}}]) + "\n```\n")
+        "prompt": "Go live?", "options": ["yes", "no"], "evidence": [{"label": "E", "anchor": "s:evidence"}]}}]) + "\n```\n")
     with pytest.raises(pagegen.PageGenError, match="has no `number`"):
         pagegen.generate(bad, directory, "v3")
 

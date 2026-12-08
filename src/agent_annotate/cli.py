@@ -2978,6 +2978,25 @@ def _ask_fallback(record: dict, slug: str, items: list, author: str) -> tuple[li
     return ids, created, updated
 
 
+def _earlier_answers(record: dict, items: list) -> list[str]:
+    """At most one line per new card: the reviewer's closest earlier answer on this page (part C step 6)."""
+    if not record.get("slug_dir"):
+        return []
+    from .decision_quality import closest_answer, earlier_line
+    from .review_history import _events
+    answers = [{**a, "ts": a.get("ts") or rnd.get("ts")}
+               for rnd in _events(Path(record["slug_dir"]) / "rounds.ndjson")
+               for a in rnd.get("answers") or [] if isinstance(a, dict) and not str(a.get("by") or "").startswith("agent:")]
+    lines = []
+    for item in items:
+        prompt = (item.get("decision_request") or {}).get("prompt")
+        found = closest_answer(prompt, answers) if prompt and answers else None
+        if found:
+            label = f"#{item['number']}" if isinstance(item.get("number"), int) else str(item.get("anchor_id"))
+            lines.append(earlier_line(label, found))
+    return lines
+
+
 def cmd_ask(args) -> int:
     """Post a whole round of decision cards from one cards.json."""
     resolved = _resolve_scoped_slug(args.slug, getattr(args, "project", None))
@@ -3097,9 +3116,9 @@ def cmd_ask(args) -> int:
                 warnings.append(f"WARN: {item['anchor_id']}: {warning}")
         items.append(item)
 
-    from .decision_quality import card_refusal, page_anchors
+    from .decision_quality import card_refusal, page_anchors, proof_anchors
     from .sync_server import _version_file
-    target_anchors = {}
+    target_anchors, target_proof = {}, {}
     for item in items:
         doc = item.get("doc")
         if doc is not None and not isinstance(doc, str):
@@ -3113,10 +3132,11 @@ def cmd_ask(args) -> int:
                     validate_plan_id(doc[5:])
                     directory = directory / "plans" / doc[5:]
                 target = _version_file(directory, version) if version else directory / "current.html"
-                target_anchors[doc] = page_anchors(target.read_text(encoding="utf-8"))
+                markup = target.read_text(encoding="utf-8")
+                target_anchors[doc], target_proof[doc] = page_anchors(markup), proof_anchors(markup)
             except (KeyError, OSError, ValueError):
-                target_anchors[doc] = set()
-        refusal = card_refusal(item, target_anchors[doc])
+                target_anchors[doc], target_proof[doc] = set(), set()
+        refusal = card_refusal(item, target_anchors[doc], target_proof[doc])
         if refusal:
             print(f"ERROR: card {item['anchor_id']!r} {refusal}", file=sys.stderr)  # fix: passes through
             return 2
@@ -3146,6 +3166,7 @@ def cmd_ask(args) -> int:
             print("ERROR: Review cards go live with their version · fix: put them in page.md and annotate publish PAGE --from page.md", file=sys.stderr)
             return 2
 
+    warnings += _earlier_answers(record, items)
     author = _resolve_author(getattr(args, "author", None))
     for warning in warnings:
         print(warning, file=sys.stderr)

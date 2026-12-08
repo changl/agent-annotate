@@ -41,7 +41,7 @@ def _directory(tmp_path):
         (shots / f"b{n}.png").write_bytes(png(390, 844, (20 * n, 230, 200)))
         blocks.append(f"## Screen {n}\n\n```compare\ncurrent: shots/a{n}.png | Today\nproposed: shots/b{n}.png | Proposed\n```\n")
     cards = [
-        {"number": 1, "anchor_id": "d:q1", "decision_request": {"prompt": "Approve the far screen?", "options": OPTIONS,
+        {"number": 1, "anchor_id": "d:q1", "decision_request": {"prompt": "Keep the far screen?", "options": OPTIONS,
                                                                   "evidence": [{"anchor": "s:far:p1", "label": "Far"}]}},
         {"number": 2, "anchor_id": "d:q2", "decision_request": {"prompt": "Set aside one?", "options": OPTIONS,
                                                                   "evidence": [{"anchor": "s:set-aside:p1", "label": "Aside"}]}},
