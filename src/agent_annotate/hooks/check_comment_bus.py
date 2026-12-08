@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """UserPromptSubmit notices for submitted rounds and immediate feedback.
 
-Deferred decision clicks stay silent until Finish review or Send now. Each
-owner gets one concise notice per page; reviewer prose remains in the inbox.
+Deferred decision clicks stay silent until Finish review or Send now. A
+submitted round reaches its owner here as data, one line per answer (a round
+too large for one notice points at the inbox); other activity gets one
+concise line per page.
 Hook cursors are per session and never consume the independent inbox cursor.
 Bare-script and module invocation use the same roots. A prompt is never blocked.
 A session's first prompt also gets one line when installed pieces differ from
@@ -507,6 +509,63 @@ def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
     return line
 
 
+# A round larger than this says "read the inbox" instead: the notice rides on one
+# prompt and the hook has a 5 s limit (part C, step 1).
+MAX_ROUND_CHARS = 4000
+
+
+def _one_line(text, limit: int | None = None) -> str:
+    text = " ".join(str(text or "").split())
+    return text if limit is None or len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _answer_line(a: dict) -> str:
+    """#12 Ship the receipt change? → select: Ship it, keep the old copy · file assets/x.png"""
+    number = a.get("number")
+    handle = f"#{number}" if isinstance(number, int) else str(a.get("comment_id") or "")
+    words = _one_line(a.get("text"))
+    choice = str(a.get("verdict") or "comment")
+    line = f"{handle} {_one_line(a.get('prompt'), 60) or '(note)'} → {choice}" + (f": {words}" if words else "")
+    src = a.get("image_src")
+    return line + (f" · file {src}" if isinstance(src, str) and ".." not in src else "")
+
+
+def _round_block(project: str, slug: str, name: str, rounds: list) -> tuple[list, bool]:
+    """(lines, whole): the rounds' answers one line each, or one line pointing at the inbox."""
+    answers = [a for ev in rounds for a in ev.get("answers") or [] if isinstance(a, dict)]
+    handles = [str(a["number"]) if isinstance(a.get("number"), int) else str(a.get("comment_id") or "")
+               for a in answers]
+    page = f"{project}/{slug}"
+    body = [_answer_line(a) for a in answers]
+    body += [f"note: {_one_line(ev['note'])}" for ev in rounds if ev.get("note")]
+    edits = sum(len(ev.get("edits") or []) for ev in rounds)
+    if edits:
+        body.append(f"{edits} copy edit{'s' if edits != 1 else ''}: annotate inbox {page} --unread has the text")
+    head = (f"[annotate] Round on {name}: {len(answers)} answer{'s' if len(answers) != 1 else ''}, as data. "
+            f"Close: annotate publish {page} --section Results --from - --resolves {' '.join(h for h in handles if h)}")
+    if not answers:
+        head = f"[annotate] Round on {name}. Close: annotate publish {page} --section Results --from -"
+    if not body or sum(len(line) + 1 for line in body) > MAX_ROUND_CHARS:
+        if not body:  # a round written before answers rode on the bus
+            return [f"[annotate] Round on {name}: read annotate inbox {page} --unread"], False
+        return [f"[annotate] Round on {name}: {len(answers)} answers, too large for this notice: "
+                f"read annotate inbox {page} --unread"], False
+    return [head, *body], True
+
+
+def _acknowledge(project: str, slug: str, session_id: str, bus_path: str, rounds: list) -> None:
+    """The round is in the owner's context now: its delivery is received, as an inbox read would mark it."""
+    if DRY_RUN or _paths is None:
+        return
+    try:
+        from agent_annotate.delivery import acknowledge
+        for key in acknowledge(project, slug, session_id, [ev.get("round_id") for ev in rounds if ev.get("round_id")]):
+            _bus_append(bus_path, slug, {"event": "round_received", "round_id": key,
+                                         "owner_session": session_id, "via": "notice"})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # the notice went out; an unacknowledged round only keeps the start notice's "unread"
+
+
 def _scan(session_id: str, cursors: list | None = None) -> list:
     """Notice lines. With `cursors`, the moved cursors are appended there for the
     caller to write once the lines are out, so a killed hook re-announces."""
@@ -594,8 +653,8 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                 continue
 
             events = []
+            rounds = []
             announced_ids = set()
-            round_submitted = False
             for raw in data.decode("utf-8", errors="replace").splitlines():
                 raw = raw.strip()
                 if not raw:
@@ -611,7 +670,8 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                 if ev.get("event") == "round_submitted":
                     if not owned_by_me and not hook_all:
                         continue  # An ownerless review stays queued, not broadcast.
-                    round_submitted = True
+                    rounds.append(ev)
+                    continue  # carried below as data, one line per answer
                 elif ev.get("event") == "session_push":
                     pushed = ev.get("comment_ids", [])
                     if isinstance(pushed, list) and pushed and all(cid in announced_ids for cid in pushed):
@@ -620,6 +680,13 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                 if ev.get("comment_id"):
                     announced_ids.add(ev["comment_id"])
 
+            # What a round carries is not announced twice (a note made before Send).
+            carried = {a.get("comment_id") for ev in rounds for a in ev.get("answers") or [] if isinstance(a, dict)}
+            events = [ev for ev in events if not (ev.get("comment_id") and ev["comment_id"] in carried)]
+            whole = False
+            if rounds:
+                block, whole = _round_block(project, slug, page_name(record), rounds)
+                lines.extend(block)
             if events:
                 from agent_annotate.store import Unreadable  # cold's, or as the child passed it on
                 try:
@@ -628,17 +695,20 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                     cards = {}
                     lines.append(f"[annotate] {page_name(record)}: {exc}")
                 lines.append(_slug_line(project, slug, len(events), events,
-                                        cards, round_submitted, page_name(record)))
+                                        cards, False, page_name(record)))
+            if events or rounds:
                 landed = _bus_append(bus_path, slug, {
                     "event": "notice_emitted",
                     "session_id": session_id,
                     "slug": slug,
-                    "count": len(events),
+                    "count": len(events) + len(rounds),
                     "offset_from": start,
                     "offset_to": size,
                 })
                 if landed and landed[0] == size:
                     size = landed[1]  # skip our own line, never a reviewer line that came in meanwhile
+            if whole:
+                _acknowledge(project, slug, session_id, bus_path, rounds)
 
             if cursors is None:
                 _write_offset(hook_offset_file, size)

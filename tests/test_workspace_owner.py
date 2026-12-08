@@ -169,7 +169,7 @@ def test_claim_inherits_effective_owner_reads_for_page_and_shared_tab(linked, mo
     capsys.readouterr()
     notices = hook._scan("new-session")
     assert len(notices) == 2
-    assert all("1 reviewer event(s)" in line and "ROUND SUBMITTED" in line for line in notices)
+    assert all(line.startswith("[annotate] Round on ") for line in notices)  # the one unread round each
     for name in ("main", "tab"):
         offset = cli._offset_file(name, name, "new-session")
         assert int(offset.read_text()) == positions[name]
