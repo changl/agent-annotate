@@ -1101,6 +1101,25 @@ def _decision_latency_s(comment: dict, now_iso: str) -> float | None:
     return round(max(0.0, _iso_timestamp(now_iso) - requested), 1)
 
 
+_METER_TS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z")
+
+
+def _meter(raw: Any) -> dict | None:
+    """The page's meter for one answer (round 23, as changl/next round 21): when the card first came into view, when
+    he answered it, and his clicks and keys in between. Kept only when well formed; stored on the decision and never
+    shown to an agent."""
+    if not isinstance(raw, dict) or set(raw) != {"opened_at", "answered_at", "clicks", "keys"}:
+        return None
+    opened, answered = raw["opened_at"], raw["answered_at"]
+    if not all(isinstance(t, str) and _METER_TS.fullmatch(t) for t in (opened, answered)):
+        return None
+    if _iso_timestamp(answered) < _iso_timestamp(opened):
+        return None
+    if not all(type(n) is int and 0 <= n <= 100_000 for n in (raw["clicks"], raw["keys"])):
+        return None
+    return {"opened_at": opened, "answered_at": answered, "clicks": raw["clicks"], "keys": raw["keys"]}
+
+
 def _validate_store(raw: Any) -> dict:
     if not isinstance(raw, dict) or raw.get("schema_version") != 2:
         raise ValueError("expected a schema_version 2 comment store")
@@ -4320,6 +4339,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 c["decision"]["option_id"] = payload["option_id"]
             if latency_s is not None:
                 c["decision"]["latency_s"] = latency_s
+            if meter := _meter(payload.get("meter")):
+                c["decision"]["meter"] = meter
             if defer_push:
                 c["decision"]["round_pending"] = True
             else:

@@ -944,6 +944,58 @@ async function apiRestore(id) {
   return null;
 }
 
+// ── Meters (round 23, breakdown row 40; as changl/next round 21) ──────
+// Per card: when it first came into view (rail or document) and when his answer
+// last changed, and his clicks and keys on the card in between. Held here until
+// the card's decision write carries it (decision.meter); nothing is drawn, and
+// the agent's routes never return it.
+// shortcut: held in this page view only, so a reload between opening and answering restarts a card's meter; keep it in DRAFTS if that skews the medians.
+const METER = {}, METER_AT = {}, METER_IO = new WeakMap();
+const METER_CARD = '.citem[data-comment-id], [data-strip-item]';
+const METER_MODS = new Set(['Shift', 'Meta', 'Control', 'Alt', 'CapsLock']);
+function meterWatch(root) {
+  const win = (root.ownerDocument || root).defaultView;
+  if (!win || !win.IntersectionObserver) return;
+  let w = METER_IO.get(win);
+  if (!w) {
+    w = { els: new Set() };
+    w.io = new win.IntersectionObserver(es => es.forEach(e => {
+      const k = e.target.dataset.meterId;
+      if (!e.isIntersecting) return;
+      if (k && !METER[k]) METER[k] = { o: Date.now(), c: 0, k: 0 };
+      w.io.unobserve(e.target); w.els.delete(e.target);
+    }));
+    METER_IO.set(win, w);
+  }
+  // cards redrawn since: their old boxes are let go, so the watch list stays the cards on screen
+  for (const old of w.els) if (!old.isConnected) { w.io.unobserve(old); w.els.delete(old); }
+  root.querySelectorAll('[data-options]').forEach(el => {
+    const id = el.querySelector('[data-id]')?.dataset.id;
+    if (!id || METER[id]) return;
+    el.dataset.meterId = id;
+    w.io.observe(el);
+    w.els.add(el);
+  });
+}
+function meterTick(e, f) {
+  if (!e.isTrusted || (f === 'k' && (METER_MODS.has(e.key) || e.repeat))) return;
+  const card = e.target && e.target.closest && e.target.closest(METER_CARD);
+  const id = card && (card.dataset.commentId || card.dataset.stripItem);
+  if (id && METER[id]) METER[id][f]++;
+}
+function meterListen(doc) {
+  if (!doc || doc.__annotateMeter) return;
+  doc.__annotateMeter = true;
+  doc.addEventListener('click', e => meterTick(e, 'c'), true);
+  doc.addEventListener('keydown', e => meterTick(e, 'k'), true);
+}
+// His answer to card `id` changed: what it took up to now. A card never seen has none, never a 0 s one.
+function meterAt(id) {
+  const m = METER[id];
+  if (m) METER_AT[id] = { opened_at: new Date(m.o).toISOString(), answered_at: new Date().toISOString(), clicks: m.c, keys: m.k };
+}
+meterListen(document);
+
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
 async function apiDecision(id, verdict, text, optionId, win = window) {
@@ -960,6 +1012,7 @@ async function apiDecision(id, verdict, text, optionId, win = window) {
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
         defer_push: true,
+        meter: METER_AT[id],
       }),
     });
     if (r.ok) return await r.json();
@@ -2563,6 +2616,32 @@ function renderDecisionExcerpt(c, dr) {
   if (own && own.text && !own.card) return renderExcerptBox(c.id + '|own', own.text, own.name, link);
   return '';
 }
+// Round 23 (breakdown row 37): the agent's picture drawn on the card. Pictures the
+// agent puts on the card (decision_request.card.pics: [{src, cap, w, h}], a file under
+// the page's assets/ or attachments/) show in the rail and the document; in the rail a
+// card with none shows the first two pictures of its evidence, which the document
+// already shows beside its own card.
+const PIC_SRC = /^(assets|attachments)\/(?!.*\.\.)[^?#:]+$/;
+function cardPics(c, dr) {
+  const own = (dr.card && Array.isArray(dr.card.pics) ? dr.card.pics : [])
+    .filter(p => p && typeof p.src === 'string' && PIC_SRC.test(p.src))
+    // resolved against the page, not the document frame (a plan's frame sits deeper)
+    .map(p => ({ src: new URL(p.src, location.href).href, alt: String(p.cap || p.alt || ''), w: +p.w || 0, h: +p.h || 0 }));
+  if (own.length || S.doc) return own.slice(0, 4);
+  const x = excerptsFor(c), out = [];
+  if (!x) return out;
+  for (const e of evidenceList(dr)) {
+    for (const p of (evidenceExcerpt(c, e.anchor, x) || {}).imgs || []) {
+      try { if (out.length < 2 && new URL(p.src, location.href).origin === location.origin) out.push(p); } catch {}
+    }
+  }
+  return out;
+}
+function renderDecisionPics(c, dr) {
+  const pics = cardPics(c, dr);
+  if (!pics.length) return '';
+  return `<div class="${k('decision-pics', 'annotate-decision-pics')}">${pics.map(p => `<figure class="${k('decision-pic', 'annotate-decision-pic')}"><a href="${escAttr(p.src)}" target="_blank" rel="noopener" title="Open the picture full size"><img src="${escAttr(p.src)}" alt="${escAttr(p.alt || 'Picture')}"${p.w && p.h ? ` width="${p.w}" height="${p.h}"` : ''}></a>${p.alt ? `<figcaption>${esc(p.alt)}</figcaption>` : ''}</figure>`).join('')}</div>`;
+}
 function renderDecisionMeta(dr) {
   let h = '';
   if (typeof dr.impact === 'string' && DECISION_IMPACTS.indexOf(dr.impact) !== -1) {
@@ -2748,6 +2827,7 @@ function renderDecisionBlock(c) {
     ${renderDecisionContext(dr)}
     ${renderDecisionReco(opts, dr)}
     ${renderDecisionExcerpt(c, dr)}
+    ${renderDecisionPics(c, dr)}
     <div class="${k('decision-btns', 'annotate-decision-btns')}${hasCons ? ' has-consequences' : ''}" data-options>${btns}</div>
     ${S.doc ? '' : '<div class="decision-later-row">'}${decisionAnswer(c) ? '' : `<button type="button" class="${k('btn btn-ghost btn-sm decision-later', 'annotate-decision-btn annotate-decision-later')}" data-decision-action="later" data-later="${isSetAside(c) ? '0' : '1'}" data-id="${id}">${isSetAside(c) ? 'Back to Needs you' : 'Answer later'}</button>`}
     ${renderDecisionEvidence(c, dr)}${S.doc ? '' : '</div>'}
@@ -3648,6 +3728,7 @@ function pickOption(root, btn) {
   const id = btn.dataset.id;
   const action = btn.dataset.decisionAction;
   const c = findCommentById(id);
+  meterAt(id);
   delete DOC_CARD.open[id]; // a choice folds the document's card again; editing a note does not
   // A new choice on an answered card keeps the note that went with the old
   // one (a word answer included); the add-note box is left as it is.
@@ -3691,6 +3772,8 @@ function pickOption(root, btn) {
 // `scope` is where the card's boxes and messages live: the rail list, or the
 // document the card is drawn in.
 function wireDecisionActions(root, scope = root) {
+  meterWatch(root);
+  meterListen(root.ownerDocument || root);
   root.querySelectorAll('[data-options] > [data-decision-action]').forEach(btn => btn.addEventListener('click', (e) => {
     e.stopPropagation();
     pickOption(scope, btn);
@@ -3743,6 +3826,7 @@ function wireDecisionActions(root, scope = root) {
   }));
   root.querySelectorAll('[data-decision-say-ta]').forEach(ta => ta.addEventListener('input', () => {
     typeDraft('say:' + ta.dataset.decisionSayTa, ta.value || '');
+    meterAt(ta.dataset.decisionSayTa);
     syncSayHint(ta);
     mirrorSay(ta.dataset.decisionSayTa, ta);
     updateSendState();
