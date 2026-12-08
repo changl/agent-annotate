@@ -261,7 +261,7 @@ Targets use the Stage 0 meter on real sessions, comparing three days before with
 
 1. **Mail that does not wake.** Workers send `status` only when the brief asks; anything needing an answer is a `question`. `orca-quiet-wait` absorbs `status` like heartbeats and appends it to `run/status.log`. It wakes on worker_done, question or escalation, or on a status marked `--needs-reply`. It wakes for a status digest at most once per 30 minutes. Apply this M1-first (quiet-wait is a shared tool; prove it in a live M1 run before any other Mac).
 2. **Leases instead of GO replies.** `lease take|release|list NAME` (a file under the run directory with owner and expiry). Workers take ports, CI slots and disk budget themselves; the coordinator is asked only on conflict.
-3. **Recycle at 250k.** State lives in Beads, the Orca run and `run-summary`. At 250k context, the coordinator hands off to a fresh session that reads the digest, using the existing handoff skill.
+3. **Recycle at 250k. Withdrawn (Chang, 2026-12-03; DECISIONS D63): no handoff, rotation or recycle by context size; the quiet-wait recycle line is deleted. The text and numbers below and in row 12 are the record of the 2026-11-04 plan only.** State lives in Beads, the Orca run and `run-summary`. At 250k context, the coordinator hands off to a fresh session that reads the digest, using the existing handoff skill.
 4. **One-line outputs.** `worker-start` prints `started ctx_… term_… name`; mail drain prints one line per message with the path to its full body; `run-summary` replaces long closing messages. The coordinator ends a wake with one line.
 5. **Brief template.** `brief.py BEAD` produces the standard brief; the coordinator adds only the task delta.
 
