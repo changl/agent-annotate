@@ -393,6 +393,17 @@ def test_batch_rejects_a_bad_item_with_its_index(server):
 
 # ── rounds ────────────────────────────────────────────────────────────────
 
+def test_a_round_answer_names_the_option_he_picked(server):
+    httpd, _, bus = server
+    _, batch = _call(httpd, "POST", "/api/comments/batch", {"items": [_card("s:a")], "idempotency": "anchor"})
+    _call(httpd, "POST", f"/api/comments/{batch['ids'][0]}/decision",
+          {"verdict": "select", "option_id": "reject", "text": "not this week", "defer_push": True},
+          author="reviewer@example.com")
+    _call(httpd, "POST", "/api/rounds/submit", {}, author="reviewer@example.com")
+    [answer] = _events(bus, "round_submitted")[0]["answers"]
+    assert (answer["choice"], answer["text"]) == ("No", "not this week")
+
+
 def test_deferred_verdicts_then_submit_emit_exactly_one_session_push(server):
     httpd, slug_dir, bus = server
     _, batch = _call(httpd, "POST", "/api/comments/batch",

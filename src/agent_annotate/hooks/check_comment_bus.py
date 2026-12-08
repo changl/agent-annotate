@@ -524,7 +524,8 @@ def _answer_line(a: dict) -> str:
     number = a.get("number")
     handle = f"#{number}" if isinstance(number, int) else str(a.get("comment_id") or "")
     words = _one_line(a.get("text"))
-    choice = str(a.get("verdict") or "comment")
+    choice = _one_line(a.get("choice")) or str(a.get("verdict") or "comment")
+    words = "" if words.rstrip(".").lower() == choice.lower() else words  # a bare pick repeats its label
     line = f"{handle} {_one_line(a.get('prompt'), 60) or '(note)'} → {choice}" + (f": {words}" if words else "")
     src = a.get("image_src")
     return line + (f" · file {src}" if isinstance(src, str) and ".." not in src else "")
