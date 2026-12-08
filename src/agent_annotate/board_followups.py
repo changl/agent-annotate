@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,12 +76,6 @@ def has_board(record: dict, project: str, slug: str) -> bool:
             except OSError:
                 continue
     return False
-
-
-def check_clause(record: dict, project: str, slug: str) -> str:
-    # Judgement stays out of the owner's context (card 243): the round only triggers a worker.
-    return (f"; board: have a separate worker (not this session) run annotate board {shlex.quote(project + '/' + slug)}, "
-            "settle each listed item and report one line") if has_board(record, project, slug) else ""
 
 
 def cmd_board(args) -> int:

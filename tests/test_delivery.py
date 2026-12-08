@@ -807,12 +807,10 @@ def test_reviewer_text_is_never_in_wakeup_prompt(estate):
     prompt = _sends(estate)[0][_sends(estate)[0].index("--text") + 1]
     assert injection not in prompt
     assert "Round submitted on Untitled page" in prompt
-    assert "annotate inbox proj/demo --unread" in prompt
-    assert "Act on every answer and note" in prompt
-    assert "show results on the page" in prompt
-    assert "withdraw questions" in prompt
+    assert "in the notice, else annotate inbox proj/demo --unread" in prompt
+    assert prompt.endswith("Act, then publish.")
     assert "annotate cards" not in prompt
-    assert "annotate inbox proj/demo --unread" in prompt
+    assert len(prompt) / 4 <= 45  # about 40 tokens
 
 
 def test_round_wakeup_uses_mounted_url_from_legacy_registry(estate):
@@ -821,7 +819,7 @@ def test_round_wakeup_uses_mounted_url_from_legacy_registry(estate):
     _append(estate, _round())
     _dispatch(estate)
     prompt = _sends(estate)[0][_sends(estate)[0].index("--text") + 1]
-    assert "Round submitted on Untitled page https://page.example:8447/demo/." in prompt
+    assert "Round submitted on Untitled page https://page.example:8447/demo/:" in prompt
 
 
 def test_delivery_cursor_does_not_consume_inbox_hook_or_monitor_cursors(estate):
@@ -914,15 +912,15 @@ def test_round_prompt_without_board_has_no_board_line(estate, tmp_path):
     _dispatch(estate)
     sent = next(args for args in estate["calls"] if args[:2] == ("terminal", "send"))
     prompt = sent[sent.index("--text") + 1]
-    assert prompt.endswith("reply in chat with one line and the URL.")
+    assert prompt.endswith("Act, then publish.")
 
 
 @pytest.mark.parametrize("count", [0, 1, 5])
-def test_round_prompts_worker_board_check_without_running_it(estate, tmp_path, monkeypatch, count):
+def test_round_prompt_with_board_adds_no_board_line(estate, tmp_path, monkeypatch, count):
+    # The owner runs the board when it needs to, never from the round prompt (part C step 4).
     from test_board_followups import seed_items
 
     from agent_annotate import board_checks
-    from agent_annotate.board_followups import check_clause
     page = tmp_path / "page"
     seed_items(page, count)
     (tmp_path / ".beads").mkdir()
@@ -933,6 +931,5 @@ def test_round_prompts_worker_board_check_without_running_it(estate, tmp_path, m
     _dispatch(estate)
     sent = next(args for args in estate["calls"] if args[:2] == ("terminal", "send"))
     prompt = sent[sent.index("--text") + 1]
-    assert prompt.endswith("reply in chat with one line and the URL." + check_clause(estate["record"], _PROJECT, _SLUG))
-    assert prompt.count("have a separate worker (not this session) run annotate board proj/demo") == 1
-    assert "--settle" not in prompt and "aa-0" not in prompt
+    assert prompt.endswith("Act, then publish.")
+    assert "board" not in prompt and "worker" not in prompt and "aa-0" not in prompt
