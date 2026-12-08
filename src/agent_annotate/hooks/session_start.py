@@ -19,6 +19,9 @@ from agent_annotate.workspace import candidates, selected_page
 
 
 def notice(cwd: Path, session_id: str | None = None) -> str | None:
+    from agent_annotate.workspace import dispatched_worker
+    if dispatched_worker():
+        return None  # helpers report through their brief, never the page
     entries = []
     for state_file in paths.STATE_DIR.glob("*.json"):
         try:
