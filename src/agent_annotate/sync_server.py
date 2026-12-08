@@ -1630,12 +1630,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _author(self, parsed=None) -> str:
         return self._identity()["email"] or "anonymous"
 
-    def _warm_author(self) -> str | None:
-        """uzd: the reader whose categories the warm-up rebuilds; its token never leaves this process."""
+    def _warm_request(self) -> bool:
+        """uzd: this process's own warm-up asks; its token never leaves this process."""
         token = self.headers.get("X-Annotate-Warm") or ""
-        if self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode()):
-            return self.headers.get("X-Annotate-Warm-Author") or None
-        return None
+        return self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode())
+
+    def _warm_author(self) -> str | None:
+        """uzd: the reader whose categories the warm-up rebuilds."""
+        return (self.headers.get("X-Annotate-Warm-Author") or None) if self._warm_request() else None
 
     def _is_funnel_origin(self) -> bool:
         origin = self._origin("https://" + (self.headers.get("Host") or ""))
@@ -1842,6 +1844,25 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         self._respond(200, json.dumps({"etags": etags}).encode(), extra_headers={"Vary": "X-Annotate-Store-Mark"})
 
     def do_GET(self):
+        if not self._warm_request():
+            return self._do_get()
+        from .store import warming
+        with warming(self.artifact_dir) as release:
+            if release:
+                respond = self._respond
+
+                def released(*args, **kwargs):  # the store work is done: a publish never waits for the response
+                    release()
+                    return respond(*args, **kwargs)
+                self._respond = released
+                try:
+                    return self._do_get()
+                finally:
+                    del self._respond  # a kept-alive connection's next request answers as usual
+        # A publish holds the page folder: this read would take the store lock its next step needs.
+        self._respond(423, b"")
+
+    def _do_get(self):
         self._promote_ids = ()  # a kept-alive connection's last write must not reach this request
         if self._signin_route() or not self._allow_request():
             return
@@ -5280,8 +5301,8 @@ _WARM_TOKEN = secrets.token_urlsafe(32)
 
 
 def _warm_after_change(port: int, base: str, watched: list[Path], interval: float = 1.0, stop=None,
-                       readers=lambda: ()) -> None:
-    """uzd: rebuild what an open reads as soon as the page changes, so the reviewer's next open finds it built.
+                       readers=lambda: (), page: Path | None = None) -> None:
+    """uzd: rebuild what an open reads once the page has changed, so the reviewer's next open finds it built.
 
     Agents add cards every few minutes (FLD ~16 an hour), and each change made
     the next open rebuild the page store, categories and the last Send
@@ -5290,23 +5311,34 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
     differ per reader (the reviewer reads as their tailnet or Funnel login, not as
     this loopback read), so they are rebuilt for each recent reader too."""
     import urllib.request
+
+    from .store import publish_running
     # Not at start: a page read then would re-register the marks open tabs took before a restart,
     # and they must expire so those tabs adopt the full store.
-    warmed = tuple(_file_key(path) for path in watched)
+    warmed = last = tuple(_file_key(path) for path in watched)
+    waited = 0
     while not (stop and stop.is_set()):
         stamp = tuple(_file_key(path) for path in watched)
-        if stamp != warmed:
-            warmed = stamp
+        # Once the writer is done (unchanged for a whole interval, or after 5 intervals of steady writes) and
+        # no publish is running: mid-command, a rebuild holds the store lock the agent's next step needs
+        # (FLD publish waited 2-3 s behind one).
+        waited = waited + 1 if stamp != warmed else 0
+        settled, last = stamp == last, stamp
+        if stamp != warmed and (settled or waited > 5) and not (page and publish_running(page)):
+            previous, warmed, waited = warmed, stamp, 0
             reads = [(route, {}) for route in _WARM_ROUTES] + [
-                ("/api/categories", {"X-Annotate-Warm": _WARM_TOKEN, "X-Annotate-Warm-Author": who}) for who in readers()]
+                ("/api/categories", {"X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
                 request = urllib.request.Request(f"http://127.0.0.1:{port}{base}{route}", headers={
-                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", **extra})
+                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", "X-Annotate-Warm": _WARM_TOKEN,
+                    **extra})
                 try:
                     with urllib.request.urlopen(request, timeout=120) as response:
                         response.read()
-                except (OSError, ValueError):
-                    pass  # The reviewer's own read reports any error.
+                except (OSError, ValueError) as exc:  # The reviewer's own read reports any other error.
+                    if getattr(exc, "code", None) == 423:  # a publish began since the check: warm once it ends
+                        warmed = previous
+                        break
         (stop or threading.Event()).wait(interval)
 
 
@@ -5464,7 +5496,7 @@ def main():
         watched = [slug_dir / "comments.json", slug_dir / "current.meta.json", bus_dir / f"{slug}.ndjson"]
         readers = lambda: [who for who in handler._categories_answers if not who.startswith("agent:")]  # noqa: E731
         threading.Thread(target=_warm_after_change, args=(port, public_base_path, watched),
-                         kwargs={"readers": readers}, daemon=True).start()
+                         kwargs={"readers": readers, "page": slug_dir}, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Server stopped.")
