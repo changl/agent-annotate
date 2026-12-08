@@ -96,6 +96,7 @@ import hashlib
 import hmac
 import http.server
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -106,11 +107,13 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 import urllib.error
 import urllib.parse
 import uuid
+import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -256,15 +259,16 @@ def _asset_gzip(data: bytes) -> tuple[bytes, bool]:
 _FONTS = ("RobotoVariable.woff2", "RobotoVariable-Italic.woff2")
 
 
-def _file_key(path: Path):
+def _file_key(path):
     try:
-        s = path.stat()
+        s = os.stat(path)  # a path or str; os.stat over a str is ~3x cheaper than Path.stat (8khz: ~240 a read)
         return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     except OSError:
         return None
 
 
 _STAMPS = threading.local()
+_HOLD = object()  # the memo's key for (the store lock hold it last stamped in, that hold's lock files' stat)
 
 
 @contextmanager
@@ -278,10 +282,18 @@ def _stamps_once():
 
 
 def _once(key, take):
-    """take(), or inside _stamps_once() the first answer it gave for `key`."""
+    """take(), or inside _stamps_once() the first answer it gave for `key` while no store write has ended. Each
+    read of a poll takes the store lock apart; a write transaction touches the lock file as it ends
+    (store.transaction), so one stat per hold tells whether a write came between two of them (8khz)."""
     memo = getattr(_STAMPS, "memo", None)
     if memo is None:
         return take()
+    held = getattr(_STORE_LOCAL, "held", {})
+    hold = tuple(held.values())
+    seen = memo.get(_HOLD)
+    if seen is None or seen[0] != hold:
+        seen = memo[_HOLD] = (hold, tuple(_file_key(path) for path in held))
+    key = (seen[1], key)
     if key not in memo:
         memo[key] = take()
     return memo[key]
@@ -302,6 +314,7 @@ def _projects_config() -> dict:
 
 
 _GZIPPED = {}  # sha256 of a body -> its gzip: an unchanged poll answer is not compressed again
+_CATEGORY_TRIES = 3  # categories reads whose inputs changed under them, read again before one is kept as read
 
 
 def _gzip(body: bytes) -> bytes:
@@ -1338,12 +1351,24 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
     }
 
 
+class _Superseded(Exception):
+    """A store build's state is older than one whose card marks are already out: read the store again."""
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Handler
 # ────────────────────────────────────────────────────────────────────────────
 class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_snapshot = None
-    _store_merged = None  # (snapshot signature, cold.merge of that snapshot)
+    _store_merged = None  # (snapshot store, cold.merge of that snapshot)
+    # Build locks (_build_lock), taken after the store lock, never inside it: one per state being built, so
+    # same-state readers share one build and a newer state's never waits on an older one's. _marks_lock guards
+    # the card marks page and poll builds share (held only to compare and publish); _store_responses_lock: the
+    # response cache's (publish and clear); _store_seen: (store state signature, its commit order); _reading:
+    # store and categories reads between taking the snapshot and publishing what they built. Set per server.
+    _build_locks = _build_locks_guard = _marks_lock = _store_responses_lock = _store_seen = None
+    _reading = 0
+    _orders = itertools.count()  # set per server: numbers each read's inputs in the order the store lock took them (8khz)
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
@@ -2186,43 +2211,83 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """comments.json as a cold.Hot: what writes and the page view use. `merged`: the whole
         store (cold items too, cold.merge), read-only, for readers that show or count everything.
 
-        A writer's load (not read_only) owns the snapshot; the item its route targets, if cold,
-        is moved back here, so promotion persists only with that transaction's save."""
-        from .cold import Hot, attach, merge, promote_id
+        A writer's load (not read_only) owns the snapshot, as before 8khz, unless a store or categories
+        read still holds it after the lock (_reading): then it parses its own, so nothing a reader
+        holds ever changes. The item its route targets, if cold, is moved back here, so promotion
+        persists only with that transaction's save."""
+        from .cold import Hot, promote_id
         cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
             signature = self._store_signature()
             snapshot = cls._store_snapshot
+            if not read_only:
+                # Readers take the snapshot under this lock, counted before (_read): none can take it now. Read
+                # caches over it share its objects: none outlives this write, and an aborted one leaves no
+                # mutated cache (the next reader reads disk). A durable save caches its bytes (_write_hot).
+                cls._store_snapshot = cls._store_merged = None
+                self._drop_responses()
+                if snapshot is None or snapshot[0] != signature or cls._reading:
+                    own = self._read_hot(signature)[1]
+                elif isinstance(snapshot[1], Hot):
+                    own = snapshot[1]
+                else:
+                    own = Hot(json.loads(snapshot[1][0]), index=snapshot[1][1])
+                for cid in self._promote_ids:
+                    promote_id(own, cid)
+                return own
             if snapshot is None or snapshot[0] != signature:
-                # Unreadable (not missing) raises for readers too: a 500 caches nothing, so no empty
-                # projection or ETag outlives the fault, and the next request reads again.
-                for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
-                    store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
-                    before, signature = signature, self._store_signature()
-                    if signature == before:
-                        break
-                snapshot = (before, store)  # still changing: the next request reads again
-                cls._store_snapshot = snapshot
+                cls._store_merged = None  # its snapshot is gone: never two merges alive
+                snapshot = cls._store_snapshot = self._read_hot(signature)
             elif not isinstance(snapshot[1], Hot):
                 # A save's bytes (_write_hot), parsed now: no object its handler still reads.
                 body, index = snapshot[1]
                 snapshot = (snapshot[0], Hot(json.loads(body), index=index))
                 cls._store_snapshot = snapshot
-            if merged:
-                if cls._store_merged is None or cls._store_merged[0] != snapshot[0]:
-                    cls._store_merged = (snapshot[0], merge(snapshot[1]))
-                return cls._store_merged[1]
-            if not read_only:
-                # Transfer ownership to this locked transaction. An aborted
-                # write leaves no mutated cache: the next reader reloads disk.
-                # A durable save returns the same snapshot to the cache.
-                cls._store_snapshot = None
-                # Read caches over this snapshot share its objects: none outlives a writer's edits.
-                cls._store_merged = None
-                cls._store_responses.clear()
-                for cid in self._promote_ids:
-                    promote_id(snapshot[1], cid)
-            return snapshot[1]
+            return self._merged_of(snapshot[1]) if merged else snapshot[1]
+
+    def _read_hot(self, signature=None) -> tuple:
+        """(signature, comments.json parsed anew as a cold.Hot)."""
+        from .cold import attach
+        signature = signature or self._store_signature()
+        # Unreadable (not missing) raises for readers too: a 500 caches nothing, so no empty
+        # projection or ETag outlives the fault, and the next request reads again.
+        for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
+            store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
+            before, signature = signature, self._store_signature()
+            if signature == before:
+                break
+        return before, store  # still changing: the next request reads again
+
+    @contextmanager
+    def _read(self):
+        """Count a read that holds the snapshot after the store lock, until it has published what it built:
+        meanwhile writers parse their own (_v2_load). Entered before the read takes the snapshot."""
+        cls = type(self)
+        with cls._build_locks_guard:
+            cls._reading += 1
+        try:
+            yield
+        finally:
+            with cls._build_locks_guard:
+                cls._reading -= 1
+
+    def _drop_responses(self) -> None:
+        """Empty the store response cache but its sequence, under the lock its publishers take: a build of an
+        older state never refills it (8khz)."""
+        cls = type(self)
+        with cls._store_responses_lock:
+            seq = cls._store_responses.get("seq", -1)
+            cls._store_responses.clear()
+            cls._store_responses["seq"] = seq
+
+    def _merged_of(self, hot) -> dict:
+        """cold.merge of this read-only snapshot, kept with it (one entry; read it, never mutate)."""
+        from .cold import merge
+        cls = type(self)
+        hit = cls._store_merged
+        if hit is None or hit[0] is not hot:
+            hit = cls._store_merged = (hot, merge(hot))
+        return hit[1]
 
     def _cold_docs(self, store, meta=None) -> dict:
         """The documents the page view shows (see _page_store) for this store."""
@@ -2242,7 +2307,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         # The cache keeps the bytes, never this writer's objects: its handler reads them after the lock
         # (receipt, bus event) while the next writer would own and change them.
         type(self)._store_snapshot = (self._store_signature(), (body, getattr(store, "index", None)))
-        type(self)._store_responses.clear()
+        self._drop_responses()
 
     def _split_due(self, store, sig) -> bool:
         """Does comments.json need a new split for the page view's documents (`sig`)?"""
@@ -2274,38 +2339,53 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if KEY not in hot:
                 type(self)._cold_declined[str(self.artifact_dir)] = (sig, count_items(hot))
 
-    def _store_cards(self, signature, store: dict, cold=None) -> tuple:
-        """(mark, revision, {id: (stamp, revision changed)}) for this store revision.
-        `cold`: the cold.Hot `store` was projected from; its live cold items count too."""
+    def _store_cards(self, signature, seq, store: dict, cold=None) -> tuple:
+        """(mark, revision, {id: (stamp, revision changed)}) for this store revision; `seq`: its commit
+        order (_store_taken). `cold`: the cold.Hot `store` was projected from; its live cold items count too.
+        Page and poll builds run side by side (8khz): each makes its revision outside _marks_lock, which is
+        held only to check the revision it read is still the one out and publish, so no build waits for a walk."""
+        cls = type(self)
+        last, stamps = cls._store_revision, None
+        while True:
+            if last is not None and seq < last[4]:
+                # Revisions follow commit order: a build of a state a newer one has already stamped reads again.
+                raise _Superseded
+            new = last
+            if last is None or last[0] != signature:
+                if stamps is None:
+                    stamps, memo = self._take_store_cards(store, cold)
+                previous, revision, cards = last[3] if last else {}, last[2] + 1 if last else 0, {}
+                for cid, stamp in stamps:
+                    old = previous.get(cid)
+                    cards[cid] = old if old and old[0] == stamp else (stamp, revision)
+                new = (signature, hashlib.blake2s(repr(signature).encode(), digest_size=12).hexdigest(), revision, cards)
+            with cls._marks_lock:
+                if cls._store_revision is not last:  # another build published meanwhile: compare with its revision
+                    last = cls._store_revision
+                    continue
+                if new is not last:
+                    cls._item_stamps = memo
+                cls._store_revision = (*new[:4], seq)
+            return new[1:4]
+
+    def _take_store_cards(self, store: dict, cold) -> tuple:
+        """([(id, stamp)] in store order, the stamp memo to keep): the walk, outside _marks_lock."""
         from .cold import live_keys
         from .store import _mark
-        cls = type(self)
-        last = cls._store_revision
-        if last is None or last[0] != signature:
-            previous = last[3] if last else {}
-            revision = last[2] + 1 if last else 0
-            mark = hashlib.blake2s(repr(signature).encode(), digest_size=12).hexdigest()
-            cards = {}
-            # An item whose exact content (its marshal bytes) and place are unchanged keeps its stamp.
-            stamped, cls._item_stamps = cls._item_stamps, {}
-
-            def note(cid, stamp):
-                old = previous.get(cid)
-                cards[cid] = old if old and old[0] == stamp else (stamp, revision)
-
-            for area in ("anchors", "archived"):
-                for anchor, items in store[area].items():
-                    for c in items:
-                        if "id" in c:
-                            key = (area, anchor, _mark(c))
-                            hit = stamped.get(c["id"])
-                            stamp = hit[1] if hit and key[2] is not None and hit[0] == key else _item_stamp(area, anchor, c)
-                            cls._item_stamps[c["id"]] = (key, stamp)
-                            note(c["id"], stamp)
-            for key in live_keys(cold) if cold is not None else ():
-                note(cold.index.brief(*key)["id"], cold.index.stamp(*key))
-            cls._store_revision = (signature, mark, revision, cards)
-        return cls._store_revision[1:]
+        # An item whose exact content (its marshal bytes) and place are unchanged keeps its stamp.
+        stamped, memo, stamps = type(self)._item_stamps, {}, []
+        for area in ("anchors", "archived"):
+            for anchor, items in store[area].items():
+                for c in items:
+                    if "id" in c:
+                        key = (area, anchor, _mark(c))
+                        hit = stamped.get(c["id"])
+                        stamp = hit[1] if hit and key[2] is not None and hit[0] == key else _item_stamp(area, anchor, c)
+                        memo[c["id"]] = (key, stamp)
+                        stamps.append((c["id"], stamp))
+        for key in live_keys(cold) if cold is not None else ():
+            stamps.append((cold.index.brief(*key)["id"], cold.index.stamp(*key)))
+        return stamps, memo
 
     def _since_fields(self, since: str, marks: tuple) -> dict:
         """What changed after the tab's mark `since`."""
@@ -2319,21 +2399,21 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         changed = [cid for cid, (_, changed_at) in cards.items() if changed_at > base]
         return {"changed_after": changed} if changed else {}
 
-    def _store_base(self, view, agent, meta, signature, *, split=True):
+    def _store_base(self, view, agent, meta, state, hot, docs, *, split=True):
         """The store response before any tab's mark: (store, marks or None); None when the page
-        view first needs a new cold split (cold.py) and `split` allows one."""
+        view first needs a new cold split (cold.py) and `split` allows one. `hot`, `docs`: the
+        read-only snapshot and the page view's documents, taken with `meta` and `state` (_store_taken)."""
         from .cold import KEY, live_keys, ordered, phantoms
         from .review_versions import visible_store
-        hot = self._v2_load(read_only=True)
+        signature, _, seq = state
         fast = False
         if view == "page":
-            docs = self._cold_docs(hot, meta)
             sig = _docs_sig(docs)
             if split and not agent and self._split_due(hot, sig):
                 return None
             # Cold items are what this view leaves out, so it reads comments.json alone.
             fast = not agent and KEY in hot and hot.index is not None and hot[KEY].get("docs") == sig
-        store = visible_store(self.artifact_dir, ordered(hot) if fast else self._v2_load(read_only=True, merged=True), meta)
+        store = visible_store(self.artifact_dir, ordered(hot) if fast else self._merged_of(hot), meta)
         if agent:
             store = store_view(store)
         marks = None
@@ -2345,12 +2425,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                        for anchor, items in store.get(area, {}).items()}
                                  for area in ("anchors", "archived")}}
             if view == "page" and not agent:
-                marks = self._store_cards(signature, store, hot if fast else None)
+                marks = self._store_cards(signature, seq, store, hot if fast else None)
                 store["store_mark"] = marks[0]
                 cls = type(self)
-                cls._page_marks[marks[0]] = marks[1]
-                if len(cls._page_marks) > 4096:
-                    del cls._page_marks[next(iter(cls._page_marks))]
+                with cls._marks_lock:
+                    cls._page_marks[marks[0]] = marks[1]
+                    if len(cls._page_marks) > 4096:
+                        del cls._page_marks[next(iter(cls._page_marks))]
             # Label migration must not look like a content change to the shell.
             numbers = _pin_item_numbers(store, phantoms(hot) if fast else None)
             if view == "page":
@@ -2382,71 +2463,137 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             args, kwargs = response
             self._respond(*args, **kwargs)
 
+    def _store_taken(self, view) -> tuple:
+        """(meta, state, read-only hot snapshot, page view documents or None, order), taken together under
+        the store lock: all a build reads but the cold generations, which never change. `state`:
+        (signature, projection, seq), what names a store response; `seq` orders signatures as committed,
+        `order` (_orders) every read, so a projection change that keeps the signature is ordered too."""
+        cls = type(self)
+        with _locked_store(self.artifact_dir, write=False):
+            order = next(cls._orders)
+            meta = self._read_meta()
+            current_version = meta.get("current")
+            try:
+                draft_stamp = (self.artifact_dir / ".review-drafts").stat().st_mtime_ns
+            except FileNotFoundError:
+                draft_stamp = None
+            published = tuple(h.get("version") for h in meta.get("history") or [] if isinstance(h, dict))
+            signature = (self._store_signature(), current_version, published, draft_stamp)
+            seen = cls._store_seen
+            if seen is None or seen[0] != signature:  # under the store lock, so in commit order
+                seen = cls._store_seen = (signature, seen[1] + 1 if seen else 0)
+            projection = None
+            if view == "page":
+                try:  # The projected store includes question anchors from the current body.
+                    body_stamp = _version_file(self.artifact_dir, current_version).stat().st_mtime_ns
+                except (OSError, ValueError):
+                    body_stamp = None
+                projection = (body_stamp, _plan_stamps(self.artifact_dir))
+            hot = self._v2_load(read_only=True)
+            docs = self._cold_docs(hot, meta) if view == "page" else None
+        if docs is not None:
+            projection += (_docs_sig(docs),)  # each Plan body's question anchors: a body restored alone changes them
+        return meta, (signature, projection, seen[1]), hot, docs, order
+
+    def _build_lock(self, key) -> threading.Lock:
+        """The lock of one state's build (`key` names it): its readers share the build, and a reader of
+        another state never waits on it. Kept while a reader holds or awaits it."""
+        cls = type(self)
+        with cls._build_locks_guard:
+            return cls._build_locks.setdefault(key, threading.Lock())
+
+    def _store_built(self, view, agent, since, compressed, meta, state, hot, docs, *, split):
+        """(projected page store entry, representation) for this state; None when the page view
+        first needs a new cold split."""
+        # A tab's new mark alone reuses the projected page store (uzd.9).
+        base = type(self)._store_responses.get(("page", agent)) if view == "page" else None
+        if base is None or base[0] != state:
+            built = self._store_base(view, agent, meta, state, hot, docs, split=split)
+            if built is None:
+                return None
+            base = (state, built)
+        store, marks = base[1]
+        if since:
+            store = {**store, **self._since_fields(since, marks or self._store_cards(state[0], state[2], store))}
+        body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
+        packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
+        return base, ((packed, compressed) if len(packed) < len(body) else (body, False))
+
+    def _store_answer(self, view, agent, since, compressed, key, taken) -> tuple:
+        """((state, since), representation) for cache entry `key`, built and published unless cached."""
+        cache = type(self)._store_responses
+        split, superseded = True, 0
+        while True:
+            cached = cache.get(key)
+            if cached is not None and cached[0] == (taken[1], since):
+                return cached
+            # With nothing published, visible_store lists .review-drafts: built under the lock, as before.
+            # So is a build superseded twice: under the lock no newer state can be stamped first.
+            signature = taken[1][0]
+            held = not (signature[1] or signature[2]) or superseded >= 2
+            try:
+                with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
+                    if held:
+                        taken = self._store_taken(view)
+                    built = self._store_built(view, agent, since, compressed, *taken[:4], split=split)
+            except _Superseded:  # a newer state's marks are out: answer for the store as it is now
+                superseded += 1
+                taken = self._store_taken(view)
+                continue
+            if built is None:
+                split = False
+                try:
+                    self._split_store()
+                except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
+                    print(f"  cold split failed: {exc}", flush=True)
+                taken = self._store_taken(view)
+                continue
+            state = taken[1]
+            cached = ((state, since), built[1])
+            with type(self)._store_responses_lock:  # compared and published at once: the cache only moves forward
+                seq = cache.get("seq", -1)
+                if seq <= state[2]:  # else a newer state's entries stay: this answer is only served
+                    if seq != state[2]:  # one state's entries at a time
+                        cache.clear()
+                        cache["seq"] = state[2]
+                    # A slot only moves forward: a read taken before the one that filled it never replaces it,
+                    # also when the state changed but its seq (a Plan body restored alone) (8khz).
+                    orders = type(self)._store_orders
+                    for slot, entry in ([(("page", agent), built[0])] if view == "page" else []) + [(key, cached)]:
+                        if orders.get(slot, -1) <= taken[4]:
+                            cache[slot], orders[slot] = entry, taken[4]
+            return cached
+
     def _v2_get_store(self, parsed=None):
         view = (urllib.parse.parse_qs(parsed.query).get("view") or [None])[0] if parsed else None
         poll = view in ("poll", "page")
         agent = self._agent_reader()
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
-        for attempt in range(2):
-            with _locked_store(self.artifact_dir, write=False):
-                meta = self._read_meta()
-                current_version = meta.get("current")
-                try:
-                    draft_stamp = (self.artifact_dir / ".review-drafts").stat().st_mtime_ns
-                except FileNotFoundError:
-                    draft_stamp = None
-                published = tuple(h.get("version") for h in meta.get("history") or [] if isinstance(h, dict))
-                signature = (self._store_signature(), current_version, published, draft_stamp)
-                projection = None
-                if view == "page":
-                    try:  # The projected store includes question anchors from the current body.
-                        body_stamp = _version_file(self.artifact_dir, current_version).stat().st_mtime_ns
-                    except (OSError, ValueError):
-                        body_stamp = None
-                    projection = (body_stamp, _plan_stamps(self.artifact_dir))
-                cache = type(self)._store_responses
-                if cache.get("signature") != signature:
-                    cache.clear()
-                    cache["signature"] = signature
-                # Keep one marked variant per view and encoding, even when tabs sent different marks.
-                key = (view if poll else None, compressed, agent)
-                if since:
-                    key += ("marked",)
-                variant = (projection, since)
-                cached = cache.get(key)
-                if cached is not None and cached[0] == variant:
-                    representation = cached[1]
-                    break
-                # A tab's new mark alone reuses the projected page store (uzd.9).
-                base = cache.get(("page", agent)) if view == "page" else None
-                if base is None or base[0] != projection:
-                    built = self._store_base(view, agent, meta, signature, split=attempt == 0)
-                    base = None if built is None else (projection, built)
-                    if base is not None and view == "page":
-                        cache["page", agent] = base
-                if base is not None:
-                    store, marks = base[1]
-                    if since:
-                        store = {**store, **self._since_fields(since, marks or self._store_cards(signature, store))}
-                    body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
-                    packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
-                    representation = (packed, compressed) if len(packed) < len(body) else (body, False)
-                    cache[key] = (variant, representation)
-                    break
-            try:
-                self._split_store()
-            except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
-                print(f"  cold split failed: {exc}", flush=True)
-        self._respond(200, b"", "application/json", conditional=True, representation=representation,
+        cls = type(self)
+        cache = cls._store_responses
+        # Keep one marked variant per view and encoding, even when tabs sent different marks.
+        key = (view if poll else None, compressed, agent) + (("marked",) if since else ())
+        with self._read():
+            taken = self._store_taken(view)
+            cached = cache.get(key)  # each entry names its state: a hit is that state's answer
+            if cached is None or cached[0] != (taken[1], since):
+                # 8khz: the store lock only names the state. The build, JSON and gzip run after it, so other
+                # reads and agent writes never wait for them; readers of this state wait here for its one build.
+                with self._build_lock(("store", key[0], agent, taken[1])):
+                    cached = self._store_answer(view, agent, since, compressed, key, taken)
+        self._respond(200, b"", "application/json", conditional=True, representation=cached[1],
                       extra_headers={"Vary": "X-Annotate-Store-Mark"} if poll else None)
 
     def _v2_get_meta(self):
+        # 8khz: the inputs under the store lock; parsing, JSON and gzip (FLD 340 KB) after it.
         with _locked_store(self.artifact_dir, write=False):
-            representation = self._v2_meta_representation()
-        self._respond(200, b"", representation=representation)
+            order = next(type(self)._orders)
+            inputs = self._v2_meta_inputs()
+        self._respond(200, b"", representation=self._v2_meta_representation(*inputs, order))
 
-    def _v2_meta_representation(self):
+    def _v2_meta_inputs(self) -> tuple:
+        """(current.meta.json bytes or None, injected fields, owner)."""
         from .delivery import delivery_status
         from .workspace import owner_data
 
@@ -2457,26 +2604,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             source = None
         except OSError:
             source = b""
-        # mmap writes can leave even nanosecond mtime/ctime unchanged. Hash the
-        # exact bytes parsed so stat races and same-size edits cannot hide changes.
-        signature = hashlib.sha256(source).digest() if source is not None else None
         try:
             project = self._project_payload()
         except (OSError, ValueError):
             project = {"name": page_name(self.artifact_dir), "modules": []}
         injected = {"name": project["name"], "project_info": project,
                     "delivery_status": delivery_status(_monitor_project(self.bus_dir), self.slug)}
-        owner = owner_data(self._registered_record() or {})
+        return source, injected, owner_data(self._registered_record() or {})
+
+    def _v2_meta_representation(self, source, injected, owner, order):
+        # mmap writes can leave even nanosecond mtime/ctime unchanged. Hash the
+        # exact bytes parsed so stat races and same-size edits cannot hide changes.
+        signature = hashlib.sha256(source).digest() if source is not None else None
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         key = (signature, json.dumps((injected, owner), sort_keys=True), compressed)
         # Two encodings for each of at most two injected/auth contexts. Never
         # cache a validator alone: injection changes must change the actual body.
-        with type(self)._meta_response_lock:
-            cache = type(self)._meta_responses
-            representation = cache.get(key)
+        cls = type(self)
+        representation = cls._meta_responses.get(key)
+        if representation is not None:
+            return representation
+        # 8khz: one build per captured input, so a newer meta never waits for an older one's JSON or gzip;
+        # _meta_response_lock is held only to publish.
+        with self._build_lock(("meta", key)):
+            representation = cls._meta_responses.get(key)
             if representation is None:
+                snapshot = cls._meta_snapshot
                 try:
-                    snapshot = type(self)._meta_snapshot
                     if snapshot is None or snapshot[0] != signature:
                         try:
                             raw = json.loads(source) if source is not None else {"current": "v1", "history": []}
@@ -2485,8 +2639,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         if not isinstance(raw, dict):
                             raw = {}
                         snapshot = (signature, raw)
-                        type(self)._meta_snapshot = snapshot
-                        cache.clear()
                     meta = {**snapshot[1], **injected}
                     if owner:
                         meta["owner"] = owner
@@ -2501,9 +2653,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     data = b"{}"
                 packed = gzip.compress(data, compresslevel=6, mtime=0) if compressed else data
                 representation = (packed, True) if len(packed) < len(data) else (data, False)
-                if len(cache) >= 4:
-                    del cache[next(iter(cache))]
-                cache[key] = representation
+                with cls._meta_response_lock:
+                    if order < cls._meta_order:
+                        return representation  # a newer read published: the cache only moves forward (8khz)
+                    cls._meta_order = order
+                    cache = cls._meta_responses
+                    if cls._meta_snapshot is None or cls._meta_snapshot[0] != snapshot[0]:
+                        cls._meta_snapshot = snapshot
+                        cache.clear()
+                    if len(cache) >= 4:
+                        del cache[next(iter(cache))]
+                    cache[key] = representation
         return representation
 
     def _v2_get_history(self, parsed):
@@ -3340,7 +3500,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         elif old_current is not None:
                             _atomic_bytes(current, old_current)
                         type(self)._store_snapshot = None
-                        type(self)._store_responses.clear()
+                        self._drop_responses()
                         raise
                 else:
                     self._v2_save(store)
@@ -4697,95 +4857,117 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             result.update(finding=finding, category="findings")
         return result
 
-    def _get_categories(self):
-        from .categories import (
-            CATEGORIES,
-            _current_versions,
-            category_counts,
-            list_plans,
-            load_categories,
-            safe_path,
-            tally,
-        )
-        from .cold import KEY, ordered
+    def _categories_key(self, raw, agent, author) -> tuple:
+        """What names a categories answer: the stamps of every file it reads (see _categories_taken)."""
+        from .categories import safe_path
+        from .consolidate import ARCHIVE_MARKER, MARKER
+        # uzd: ~60 plan metas and their topics took ~110 ms on FLD; they change only with these files
+        # (of comments.json, list_plans reads approved_plans alone: the same for both readers).
+        topics_stamp = _metadata_stamp(safe_path(self.artifact_dir, "plan-topics.json"))
+        plans_key = (json.dumps(raw.get("approved_plans")), _plan_stamps(self.artifact_dir), topics_stamp)
+        # uzd: everything but the linked pages, while this store snapshot and the files it reads are
+        # unchanged (content hashes, as for the plans: a mapped edit can keep the stat). FLD ~60 ms.
+        return (self._store_signature(), plans_key, agent, author, _metadata_stamp(PROJECTS_TOML),
+                _file_key(self.artifact_dir / ".review-drafts"), _metadata_stamp(self._meta_path()),
+                *(_metadata_stamp(safe_path(self.artifact_dir, name)) for name in (
+                    "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)))
+
+    def _categories_files(self) -> tuple:
+        """The stat of every file a categories answer reads but comments.json: what _categories_taken checks
+        is unchanged across its reads. FLD (230 Plans) ~0.8 ms, where hashing them again as the key does took 12-17."""
+        from .categories import safe_path
+        from .consolidate import ARCHIVE_MARKER, MARKER
+        try:
+            plans = safe_path(self.artifact_dir, "plans")
+            with os.scandir(plans) as entries:
+                metas = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+        except (OSError, ValueError):
+            plans, metas = None, []
+        return tuple(_file_key(path) if path else None for path in (
+            PROJECTS_TOML, self._meta_path(), self.artifact_dir / ".review-drafts", plans,
+            *(safe_path(self.artifact_dir, name) for name in (
+                "plan-topics.json", "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)),
+            *(f"{plans}/{name}/meta.json" for name in metas)))
+
+    def _categories_taken(self) -> tuple:
+        """(author, answer key, read-only hot snapshot, answer or None, the build's inputs or None), all taken
+        under the store lock: every file an answer reads is read with the key naming it, so it is one
+        committed state's (8khz). A cached answer reads only the stamps.
+
+        Sidecar writers (Findings, the Library import, read marks, metadata, Plans files) may write without
+        the store lock, so the lock alone does not make the files one state: their stat is taken before the
+        reads and after the last one, and only an unchanged stat keeps what was read. No input was then
+        written while they were read, so all were on disk together; else read again. Every writer replaces
+        the file (a new inode); shortcut: a write through a shared mmap that keeps the stat is missed, as
+        by the stamps of long_pages; take content hashes again if a tool ever writes these files that way.
+
+        Each read takes the store lock alone, so a writer replacing an input over and over never holds an
+        agent write behind it: after _CATEGORY_TRIES changed reads, the next is kept as it is, as main reads."""
+        from .categories import _current_versions, list_plans, load_categories
+        from .cold import ordered
+        from .consolidate import marker
         from .copy_state import load_copy
         from .plan_topics import file_plans
-        from .project_state import linked_pages
-        try:
+        from .review_versions import visible_store
+        cls = type(self)
+        for attempt in range(_CATEGORY_TRIES + 1):
+            if attempt:
+                time.sleep(0.001)  # a waiting writer takes the store lock between reads
             with _locked_store(self.artifact_dir, write=False):
+                order = next(cls._orders)
                 author = self._warm_author() or self._author()
                 agent = self._agent_reader()
-                from .review_versions import visible_store
                 raw = self._v2_load(read_only=True)  # the hot store: cold items are counted once per generation
-                # uzd: ~60 plan metas and their topics took ~110 ms on FLD; they change only with these files
-                # (of comments.json, list_plans reads approved_plans alone: the same for both readers).
-                topics_stamp = _metadata_stamp(safe_path(self.artifact_dir, "plan-topics.json"))
-                plans_key = (json.dumps(raw.get("approved_plans")), _plan_stamps(self.artifact_dir), topics_stamp)
-                # uzd: everything but the linked pages, while this store snapshot and the files it reads are
-                # unchanged (content hashes, as for the plans: a mapped edit can keep the stat). FLD ~60 ms.
-                from .consolidate import ARCHIVE_MARKER, MARKER
-                drafts, meta_stamp = _file_key(self.artifact_dir / ".review-drafts"), _metadata_stamp(self._meta_path())
-                answer_key = (self._store_signature(), plans_key, agent, author, _metadata_stamp(PROJECTS_TOML), drafts, meta_stamp,
-                              *(_metadata_stamp(safe_path(self.artifact_dir, name)) for name in (
-                                  "read-state.json", "categories.json", "copy.json", MARKER, ARCHIVE_MARKER)))
-                answered = type(self)._categories_answers.get(author, (None, None, None))
-                if answered[0] == answer_key and answered[1] is raw:
-                    result = dict(answered[2])
+                answer_key = self._categories_key(raw, agent, author)
+                plans_key, drafts, meta_stamp = answer_key[1], answer_key[5], answer_key[6]
+                answered = cls._categories_answers.get(author)
+                if answered and answered[0] == answer_key and answered[1] is raw:
+                    return author, answer_key, raw, answered[2], None, order
+                files = self._categories_files()
+                # Read-state writes replace the file atomically and may need the store lock.
+                read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
+                meta = self._read_meta()
+                store = visible_store(self.artifact_dir, ordered(raw), meta)
+                listed = cls._plans_listed
+                if listed[0] == plans_key:
+                    plans, topics = listed[1]  # read-only below
                 else:
-                    # Read-state writes replace the file atomically and may need the store lock.
-                    read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
-                    meta = self._read_meta()
-                    store = visible_store(self.artifact_dir, ordered(raw), meta)
-                    rows = None
-                    if agent:
-                        store = store_view(store)  # fresh comment objects: no memo by id
-                    else:
-                        # uzd: per-comment counting work, kept while this snapshot (and so every id) is alive and unchanged.
-                        signature = self._store_signature()
-                        memo = type(self)._count_rows
-                        if memo[0] != signature or memo[1] is not raw:
-                            memo = type(self)._count_rows = (signature, raw, {})
-                        rows = memo[2]
-                    cached = type(self)._plans_listed
-                    if cached[0] == plans_key:
-                        plans, topics = cached[1]  # read-only below
-                    else:
-                        plans = list_plans(self.artifact_dir, store=store)
-                        topics = file_plans(self.artifact_dir, plans)
-                        type(self)._plans_listed = (plans_key, (plans, topics))
-                    versions = _current_versions(self.artifact_dir, plans)
-                    tallies = [tally(store, versions, rows)]
-                    if KEY in raw:
-                        # uzd.10: a cold generation's items never change; only promoting one changes the summary's lists.
-                        cold_key = (raw.index.gen, raw.index.digest, json.dumps(raw[KEY]["lists"]), drafts, meta_stamp,
-                                    tuple(versions.items()))
-                        hit = type(self)._cold_tallies.get(agent)
-                        if not hit or hit[0] != cold_key:
-                            hit = (cold_key, raw.index.memo(f"tally:{int(agent)}", hashlib.blake2b(repr(cold_key).encode()).hexdigest(),
-                                                            lambda: self._cold_tally(raw, meta, versions, agent)))
-                            type(self)._cold_tallies = {**type(self)._cold_tallies, agent: hit}
-                        tallies.append(hit[1])
-                    counts = category_counts(self.artifact_dir, author, read_state=read, submitted_only=agent,
-                                             tallies=tallies)
-                    category_data = load_categories(self.artifact_dir)
-                    try:
-                        library = load_copy(self.artifact_dir)
-                    except ValueError as exc:
-                        # The other tabs still count; Library reports the problem.
-                        library = {"blocks": [], "error": f"copy.json is invalid ({exc})"}
-                    present = set().union(*(t[2] for t in tallies))
-                    available = {"review": True, "library": bool(library["blocks"]) or "library" in present,
-                                 "findings": bool(category_data["findings_sets"]) or "findings" in present,
-                                 "plans": any(p["section"] != "hidden" for p in plans) or "plans" in present}
-                    result = {"categories": [{"id": c, "label": c.title(), "available": available[c], "counts": counts[c]} for c in CATEGORIES],
-                              "findings_sets": category_data["findings_sets"], "plans": plans, "plan_topics": topics,
-                              "library": {"groups": library.get("groups", []),
-                                          **({"error": library["error"]} if "error" in library else {})}}
-                    # One slot per reader, the last 8; replaced whole, so readers on other threads never see it change.
-                    kept = [(who, entry) for who, entry in type(self)._categories_answers.items() if who != author][-7:]
-                    type(self)._categories_answers = {**dict(kept), author: (answer_key, raw, dict(result))}  # read-only once stored
-                record = self._registered_record()
-                links = linked_pages(record) if record else []
+                    plans = list_plans(self.artifact_dir, store=store)
+                    topics = file_plans(self.artifact_dir, plans)
+                try:
+                    library = load_copy(self.artifact_dir)
+                except ValueError as exc:
+                    # The other tabs still count; Library reports the problem.
+                    library = {"blocks": [], "error": f"copy.json is invalid ({exc})"}
+                inputs = dict(author=author, agent=agent, drafts=drafts, meta_stamp=meta_stamp, read=read, meta=meta,
+                              store=store, plans=plans, topics=topics, versions=_current_versions(self.artifact_dir, plans),
+                              category_data=load_categories(self.artifact_dir), library=library,
+                              frozen=marker(self.artifact_dir) is not None)
+                if attempt < _CATEGORY_TRIES and self._categories_files() != files:
+                    continue
+                if listed[0] != plans_key:
+                    cls._plans_listed = (plans_key, (plans, topics))
+                published = {h.get("version") for h in meta.get("history") or [] if isinstance(h, dict)} | {meta.get("current")}
+                if not published - {None}:
+                    # With nothing published, visible_store lists .review-drafts (cold items' too): built here, as before.
+                    return author, answer_key, raw, self._categories_kept(answer_key, raw, inputs, order), None, order
+                return author, answer_key, raw, None, inputs, order
+
+    def _get_categories(self):
+        from .project_state import linked_pages
+        try:
+            with self._read():
+                author, key, raw, answer, inputs, order = self._categories_taken()
+                if answer is None:
+                    # 8khz: the counting runs after the store lock, on what it took, so other reads and agent
+                    # writes never wait for it; readers of this state wait here for its one build.
+                    with self._build_lock(("categories", key)):
+                        answered = type(self)._categories_answers.get(author)
+                        answer = (answered[2] if answered and answered[0] == key and answered[1] is raw
+                                  else self._categories_kept(key, raw, inputs, order))
+            result = dict(answer)
+            record = self._registered_record()
+            links = linked_pages(record) if record else []
             if not self._identity()["authenticated"]:
                 # As in /api/project: another page's review key only for a signed-in reviewer.
                 from .urls import redact_review_key
@@ -4797,6 +4979,57 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             # Unexpected page data is reported, never a dropped connection.
             return self._respond(400, json.dumps({"error": f"page data could not be read: {exc}"}).encode())
         return self._respond(200, body, cache_control="no-store", conditional=True)
+
+    def _categories_kept(self, answer_key, raw, inputs, order) -> dict:
+        """_categories_built, kept as its reader's answer: one slot per reader, the last 8, replaced whole so
+        readers on other threads never see it change. Read-only once stored. `order`: when its inputs were
+        taken (_orders); an answer taken earlier than the one kept is only served (8khz)."""
+        cls = type(self)
+        result, author = self._categories_built(raw, answer_key, **inputs), inputs["author"]
+        with cls._store_responses_lock:
+            answered = cls._categories_answers.get(author)
+            if answered is None or answered[3] < order:
+                kept = [(who, entry) for who, entry in cls._categories_answers.items() if who != author][-7:]
+                cls._categories_answers = {**dict(kept), author: (answer_key, raw, result, order)}
+        return result
+
+    def _categories_built(self, raw, answer_key, *, author, agent, drafts, meta_stamp, read, meta, store, plans, topics,
+                          versions, category_data, library, frozen) -> dict:
+        """The categories answer for this state, but the linked pages (see _get_categories), from what
+        _categories_taken read: no file but the cold generations, which never change."""
+        from .categories import CATEGORIES, category_counts, tally
+        from .cold import KEY
+        rows = None
+        if agent:
+            store = store_view(store)  # fresh comment objects: no memo by id
+        else:
+            # uzd: per-comment counting work, kept while this snapshot (and so every id) is alive and unchanged.
+            signature = answer_key[0]
+            memo = type(self)._count_rows
+            if memo[0] != signature or memo[1] is not raw:
+                memo = type(self)._count_rows = (signature, raw, {})
+            rows = memo[2]
+        tallies = [tally(store, versions, rows)]
+        if KEY in raw:
+            # uzd.10: a cold generation's items never change; only promoting one changes the summary's lists.
+            cold_key = (raw.index.gen, raw.index.digest, json.dumps(raw[KEY]["lists"]), drafts, meta_stamp,
+                        tuple(versions.items()))
+            hit = type(self)._cold_tallies.get(agent)
+            if not hit or hit[0] != cold_key:
+                hit = (cold_key, raw.index.memo(f"tally:{int(agent)}", hashlib.blake2b(repr(cold_key).encode()).hexdigest(),
+                                                lambda: self._cold_tally(raw, meta, versions, agent)))
+                type(self)._cold_tallies = {**type(self)._cold_tallies, agent: hit}
+            tallies.append(hit[1])
+        counts = category_counts(self.artifact_dir, author, read_state=read, submitted_only=agent,
+                                 tallies=tallies, library=library, frozen=frozen)
+        present = set().union(*(t[2] for t in tallies))
+        available = {"review": True, "library": bool(library["blocks"]) or "library" in present,
+                     "findings": bool(category_data["findings_sets"]) or "findings" in present,
+                     "plans": any(p["section"] != "hidden" for p in plans) or "plans" in present}
+        return {"categories": [{"id": c, "label": c.title(), "available": available[c], "counts": counts[c]} for c in CATEGORIES],
+                "findings_sets": category_data["findings_sets"], "plans": plans, "plan_topics": topics,
+                "library": {"groups": library.get("groups", []),
+                            **({"error": library["error"]} if "error" in library else {})}}
 
     def _cold_tally(self, hot, meta, versions, agent) -> tuple:
         """categories.tally of the cold items comments.json still points at, as this reader sees them
@@ -5278,6 +5511,14 @@ def make_handler(
     BoundHandler._store_responses = {}
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
+    BoundHandler._build_locks = weakref.WeakValueDictionary()  # state -> its build lock, while one is held or awaited
+    BoundHandler._build_locks_guard = threading.Lock()
+    BoundHandler._marks_lock = threading.Lock()
+    BoundHandler._store_responses_lock = threading.Lock()
+    BoundHandler._store_seen = None
+    BoundHandler._reading = 0
+    BoundHandler._orders = itertools.count()
+    BoundHandler._store_orders = {}  # store response cache slot -> _orders of the read that last filled it
     BoundHandler._cold_declined = {}
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}
@@ -5288,6 +5529,7 @@ def make_handler(
     BoundHandler._cold_tallies = {}
     BoundHandler._stamp_checked = {}
     BoundHandler._meta_snapshot = None
+    BoundHandler._meta_order = -1  # _orders of the read the meta cache was last published from
     BoundHandler._meta_responses = {}
     BoundHandler._meta_response_lock = threading.Lock()
     BoundHandler._history_responses = {}

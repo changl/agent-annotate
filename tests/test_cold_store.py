@@ -1141,13 +1141,30 @@ def test_ifyt_a_generation_replaced_while_its_record_is_read_is_read_again(tmp_p
     assert index.lists["anchors"]["d:settled"][0]["text"] == "Restored feedback"
 
 
-@pytest.mark.parametrize("interrupt", [None, 1])
+@pytest.mark.parametrize("interrupt", [None, 1, "reader"])
 def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, interrupt):
     root = _page(tmp_path / "a")
     (root / ".cold").mkdir()
-    first = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    index = cold._write_generation(root, {"anchors": {}, "archived": {}})
+    first = index.gen
     newest = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
     cold.cleanup(root, now=100)
+    if interrupt == "reader":  # 8khz: a page build after the store lock keeps a memo while cleanup removes `first`
+        computing, removed = threading.Event(), threading.Event()
+
+        def compute():
+            computing.set()
+            assert removed.wait(5)
+            return "rows"
+        reader = threading.Thread(target=index.memo, args=("rows", "key", compute))
+        reader.start()
+        assert computing.wait(5)
+        with store.transaction(root):  # as rebalance runs it
+            assert cold.cleanup(root, now=100 + cold.GRACE + 1) == [first]
+        removed.set()
+        reader.join(5)
+        assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.json", f"{newest}.open", cold.RETIRED]
+        return
     if interrupt:  # the pass stops after its first removal
         unlink = Path.unlink
 
