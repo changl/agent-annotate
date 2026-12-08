@@ -143,7 +143,8 @@ _WORDS = """table => {
 
 @pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 @pytest.mark.parametrize("width", [1440, 390])
-def test_normal_table_words_stay_whole_or_scroll_horizontally(tmp_path, width):
+def test_normal_table_words_stay_whole_or_wrap(tmp_path, width):
+    """Words stay whole where the table fits that way; else they hyphenate (is-tight), never a sideways scroll (2026-10-21)."""
     process, base = _serve(tmp_path, _page(tmp_path))
     try:
         with playwright.sync_playwright() as runner:
@@ -154,17 +155,12 @@ def test_normal_table_words_stay_whole_or_scroll_horizontally(tmp_path, width):
             table = page.frame_locator("#content-frame").locator(".aa table")
             table.wait_for(state="visible")
             page.screenshot(path=f"/tmp/annotate-core-table-{width}.png", full_page=True)
-            assert table.evaluate(_WORDS) == []
+            if "is-tight" not in table.evaluate("el => el.closest('.unified-table-scroll').className"):
+                assert table.evaluate(_WORDS) == []
+            assert width == 390 or "is-tight" not in table.evaluate("el => el.closest('.unified-table-scroll').className")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert table.evaluate("el => document.documentElement.scrollWidth <= innerWidth")
-            assert table.evaluate("""el => {
-                const wrap = el.closest('.unified-table-scroll');
-                if (wrap.scrollWidth <= wrap.clientWidth) return true;
-                wrap.scrollLeft = wrap.scrollWidth;
-                const canScroll = wrap.scrollLeft > 0;
-                wrap.scrollLeft = 0;
-                return canScroll;
-            }""")
+            assert table.evaluate("el => { const w = el.closest('.unified-table-scroll'); return w.scrollWidth <= w.clientWidth + 1; }")
             browser.close()
     finally:
         process.terminate()
