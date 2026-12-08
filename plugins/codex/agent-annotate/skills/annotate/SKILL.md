@@ -1,6 +1,6 @@
 ---
 name: annotate
-description: The reviewer's project page. Use when the reviewer needs to look, choose or approve; when orchestrating, handing off or finishing multi-step work; and for decisions otherwise asked in chat.
+description: The reviewer's project page, for the session that owns it only. Use when the reviewer needs to look, choose or approve, or for decisions otherwise asked in chat.
 ---
 
 # annotate
