@@ -33,6 +33,32 @@ def test_no_page_returns_empty_result_without_creating_state(tmp_path, monkeypat
     assert list(tmp_path.iterdir()) == []
 
 
+def test_dispatched_helper_gets_one_line_and_no_session_start_notice(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_annotate.hooks import session_start
+    orca = tmp_path / "orca"
+    orca.mkdir()
+    with closing(sqlite3.connect(orca / "orchestration.db")) as con, con:
+        con.execute("CREATE TABLE dispatch_contexts (assignee_handle TEXT, status TEXT)")
+        con.executemany("INSERT INTO dispatch_contexts VALUES (?, ?)",
+                        [("term_helper", "dispatched"), ("term_done", "completed")])
+    monkeypatch.setenv("ORCA_USER_DATA_PATH", str(orca))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_registry_entries", lambda: [])
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_helper")
+    assert workspace.cmd_workspace(SimpleNamespace(select=None, project=None, json=True)) == 0
+    assert capsys.readouterr().out.splitlines() == [workspace.HELPER_LINE]
+    monkeypatch.setattr(session_start, "selected_page", lambda _: pytest.fail("a helper looked up the page"))
+    assert session_start.notice(tmp_path) is None
+    # the owner's terminal, or a helper whose dispatch has settled, still gets the page
+    for handle in ("term_owner", "term_done"):
+        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", handle)
+        assert workspace.cmd_workspace(SimpleNamespace(select=None, project=None, json=True)) == 0
+        assert json.loads(capsys.readouterr().out) == {"workspace": None, "pages": []}
+
+
 def _repo(path, remote):
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(path), "config", "remote.origin.url", remote], check=True)

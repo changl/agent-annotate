@@ -734,13 +734,11 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
         workspace_owner = record.get("workspace_owner") or {}
         url = redact_review_key(workspace_owner.get("url") or page_url(record))
         name = workspace_owner.get("name") or page_name(record)
-        prompt = (f"[annotate] Round submitted on {name}{f' {url}' if url else ''}. "
-                  f"Read annotate inbox {project}/{slug} --unread. "
-                  "Act on every answer and note; show results on the page; "
-                  "withdraw questions that no longer apply; "
-                  "reply in chat with one line and the URL.")
-        from .board_followups import check_clause
-        prompt += check_clause(record, project, slug)
+        # About 40 tokens and no board line: the answers ride in the prompt hook's notice.
+        count = row.get("comment_count") or 0
+        prompt = (f"[annotate] Round submitted on {name}{f' {url}' if url else ''}: "
+                  f"{count} answer{'' if count == 1 else 's'} in the notice, else annotate inbox {project}/{slug} --unread. "
+                  "Act, then publish.")
         # The prompt is kept so its Orca request ID can be replayed (never repeated) later.
         row.update(state="attempting", attempted_at=_now(), prompt=prompt)
         _atomic(journal, state)

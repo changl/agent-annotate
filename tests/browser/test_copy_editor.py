@@ -103,7 +103,7 @@ def test_copy_format_save_retry_history_and_reopen(tmp_path, copy_site, width, t
     with browser_page(tmp_path, copy_site, width=width) as (page, _):
         go(page, "library", item="hero")
         if theme == "light":
-            page.locator("#theme-toggle").click()
+            page.locator("#theme-toggle").dispatch_event("click")
         assert editor(page).locator("strong").inner_text() == "Everyday essentials"
         editor(page).fill("Made for your day")
         editor(page).press("ControlOrMeta+A")

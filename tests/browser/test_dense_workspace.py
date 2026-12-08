@@ -46,7 +46,7 @@ def test_feedback_first_dense_workspace(tmp_path, width, theme):
     directory = _workspace(tmp_path)
     with browser_page(tmp_path, directory, width=width) as (page, base):
         if theme == "light":
-            page.locator("#theme-toggle").click()
+            page.locator("#theme-toggle").dispatch_event("click")
         assert page.locator("#hdr-title").inner_text() == "Rebex"
         assert page.locator("body").get_attribute("data-view") == "review"
         assert page.locator("#content-frame").is_visible()
@@ -141,7 +141,7 @@ def test_copy_is_native_formatted_and_keeps_revision_history(tmp_path, width):
         assert page.locator("#frame-area").is_hidden()
         for theme in ("dark", "light"):
             if page.locator("html").get_attribute("data-theme") != theme:
-                page.locator("#theme-toggle").click()
+                page.locator("#theme-toggle").dispatch_event("click")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         editor.fill("A clearer proposal.")
         editor.press("ControlOrMeta+A")

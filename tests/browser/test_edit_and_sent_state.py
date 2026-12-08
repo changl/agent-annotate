@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 
 import pytest
-from test_keep_drafts import _directory, _session
+from test_keep_drafts import _directory, _loaded, _session
 
 playwright = pytest.importorskip("playwright.sync_api")
 
@@ -26,6 +26,18 @@ def _card(page, text):
     return page.locator("#comment-list .citem", has_text=text).first
 
 
+def _answered_in_words(page, text):
+    """A saved word answer on question-11, as a page load shows it. Round 23: typing alone answers at
+    Send, so the card has no button that saves words before it; the route is the one that button used."""
+    page.evaluate("""async t => {
+        const r = await fetch('./api/comments/question-11/decision', {method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({verdict: 'comment', text: t, defer_push: true})});
+        if (!r.ok) throw new Error(await r.text());
+    }""", text)
+    page.reload(wait_until="networkidle")
+    _loaded(page)
+
+
 def test_edit_your_comment_and_send_it_again(tmp_path):
     directory = _directory(tmp_path)
     with _session(tmp_path, directory) as (page, base, _):
@@ -39,7 +51,6 @@ def test_edit_your_comment_and_send_it_again(tmp_path):
         playwright.expect(_card(page, "Build note, first take").locator(".send-state")).to_have_text("Waiting for the agent")
         card = _card(page, "Build note, first take")
 
-        card.locator('[data-action="menu"]').click()
         card.locator('[data-action="edit"]').click()
         box = page.locator("#comment-list .edit-ta")
         assert box.input_value() == "Build note, first take"
@@ -100,8 +111,7 @@ def test_an_older_store_read_landing_late_keeps_the_saved_edit(tmp_path):
         item = frame.locator('[data-strip-item="question-11"]')
         decision = "() => window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision || {}"
         saved = f"t => {{ const d = ({decision})(); return !d.pending && (d.text || '').includes(t); }}"
-        item.locator("textarea").fill("Change the time to 10:30")
-        item.locator(".annotate-decision-btns button").last.click()  # Answer in words
+        _answered_in_words(page, "Change the time to 10:30")
         page.wait_for_function(saved, arg="Change the time to 10:30")
         # A store read starts now, before the edit; its answer is held back.
         page.evaluate("""() => {
@@ -136,8 +146,7 @@ def test_notes_add_up_and_every_one_reaches_the_agent(tmp_path):
         page.on("dialog", lambda d: d.accept())
         frame = page.frame_locator("#content-frame")
         item = frame.locator('[data-strip-item="question-11"]')
-        item.locator("textarea").fill("Change the time to 10:30")
-        item.locator(".annotate-decision-btns button").last.click()  # Answer in words
+        _answered_in_words(page, "Change the time to 10:30")
         frame.locator(".annotate-sfold-bar button").click()  # its section folds with it; a tap opens it
         item.locator(".annotate-folded-row").click()  # then the card
         item.locator(".annotate-add-note textarea").wait_for()
@@ -187,8 +196,8 @@ def test_changing_the_choice_keeps_the_notes(tmp_path):
         item.locator(".annotate-folded-row").click()
         item.locator(".annotate-answer-change").click()
         assert "Your notes stay" in item.inner_text()
-        # Changing keeps every way to answer, words included (2026-10-31).
-        assert item.locator(".annotate-decision-btns button", has_text="Answer in words").count() == 1
+        # Changing keeps every way to answer, words included (2026-10-31): the words box (round 23).
+        assert item.locator("textarea.annotate-decision-cmt").count() == 1
         item.locator("textarea.annotate-decision-cmt").fill("Tell QA first")
         item.locator(".annotate-decision-btns button", has_text="Ship later").click()
         page.wait_for_function("() => document.querySelector('#content-frame').contentDocument.querySelector('.annotate-folded-what')?.textContent === 'Ship later'")
@@ -217,7 +226,6 @@ def test_delete_an_unsent_comment_but_not_a_sent_one(tmp_path):
             page.locator("#pop-save").click()
             _card(page, text).wait_for()
         card = _card(page, "Typed by accident")
-        card.locator('[data-action="menu"]').click()
         card.locator('[data-action="delete"]').click()
         page.wait_for_function("() => !document.querySelector('#comment-list').textContent.includes('Typed by accident')")
         texts = [c["text"] for items in json.loads((directory / "comments.json").read_text())["anchors"].values() for c in items]
@@ -225,6 +233,5 @@ def test_delete_an_unsent_comment_but_not_a_sent_one(tmp_path):
         _send(page)
         card = _card(page, "Meant this one")
         playwright.expect(card.locator(".send-state")).to_have_text("Waiting for the agent")
-        card.locator('[data-action="menu"]').click()
         assert card.locator('[data-action="delete"]').count() == 0
         assert card.locator('[data-action="edit"]').count() == 1

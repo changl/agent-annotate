@@ -29,6 +29,9 @@ def unread_round(project: str, slug: str) -> bool:
 
 def notice(cwd: Path, session_id: str | None = None, real_start: bool = True) -> str | None:
     """The page line on a real start; after a compaction or resume only when a round sits unread."""
+    from agent_annotate.workspace import dispatched_worker
+    if dispatched_worker():
+        return None  # helpers report through their brief, never the page
     entries = []
     for state_file in paths.STATE_DIR.glob("*.json"):
         try:

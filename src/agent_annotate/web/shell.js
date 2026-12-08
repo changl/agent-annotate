@@ -74,7 +74,6 @@ const SECTION_DEFAULT_OPEN = { later: false, needs: true, ready: true, waiting: 
 let activeTab = 'feedback';
 const cardExpanded = {};   // C1: answered cards shown in full instead of one line
 const earlierOpen = {};    // B3: "n earlier replies" expanded
-let openMenuId = null;     // C3: the card whose ⋯ menu is open
 let highlightedCommentId = null;
 
 // ── Icons (Lucide, ISC License, (c) Lucide Icons and Contributors) ──
@@ -108,7 +107,7 @@ function applyTheme(t) {
   const btn = document.getElementById('theme-toggle');
   if (btn) {
     const next = t === 'dark' ? 'light' : 'dark';
-    btn.innerHTML = ico(t === 'dark' ? 'sun' : 'moon');
+    btn.innerHTML = ico(t === 'dark' ? 'sun' : 'moon') + (t === 'dark' ? 'Light' : 'Dark');
     btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
     btn.title = 'Switch to ' + next + ' theme';
   }
@@ -945,6 +944,58 @@ async function apiRestore(id) {
   return null;
 }
 
+// ── Meters (round 23, breakdown row 40; as changl/next round 21) ──────
+// Per card: when it first came into view (rail or document) and when his answer
+// last changed, and his clicks and keys on the card in between. Held here until
+// the card's decision write carries it (decision.meter); nothing is drawn, and
+// the agent's routes never return it.
+// shortcut: held in this page view only, so a reload between opening and answering restarts a card's meter; keep it in DRAFTS if that skews the medians.
+const METER = {}, METER_AT = {}, METER_IO = new WeakMap();
+const METER_CARD = '.citem[data-comment-id], [data-strip-item]';
+const METER_MODS = new Set(['Shift', 'Meta', 'Control', 'Alt', 'CapsLock']);
+function meterWatch(root) {
+  const win = (root.ownerDocument || root).defaultView;
+  if (!win || !win.IntersectionObserver) return;
+  let w = METER_IO.get(win);
+  if (!w) {
+    w = { els: new Set() };
+    w.io = new win.IntersectionObserver(es => es.forEach(e => {
+      const k = e.target.dataset.meterId;
+      if (!e.isIntersecting) return;
+      if (k && !METER[k]) METER[k] = { o: Date.now(), c: 0, k: 0 };
+      w.io.unobserve(e.target); w.els.delete(e.target);
+    }));
+    METER_IO.set(win, w);
+  }
+  // cards redrawn since: their old boxes are let go, so the watch list stays the cards on screen
+  for (const old of w.els) if (!old.isConnected) { w.io.unobserve(old); w.els.delete(old); }
+  root.querySelectorAll('[data-options]').forEach(el => {
+    const id = el.querySelector('[data-id]')?.dataset.id;
+    if (!id || METER[id]) return;
+    el.dataset.meterId = id;
+    w.io.observe(el);
+    w.els.add(el);
+  });
+}
+function meterTick(e, f) {
+  if (!e.isTrusted || (f === 'k' && (METER_MODS.has(e.key) || e.repeat))) return;
+  const card = e.target && e.target.closest && e.target.closest(METER_CARD);
+  const id = card && (card.dataset.commentId || card.dataset.stripItem);
+  if (id && METER[id]) METER[id][f]++;
+}
+function meterListen(doc) {
+  if (!doc || doc.__annotateMeter) return;
+  doc.__annotateMeter = true;
+  doc.addEventListener('click', e => meterTick(e, 'c'), true);
+  doc.addEventListener('keydown', e => meterTick(e, 'k'), true);
+}
+// His answer to card `id` changed: what it took up to now. A card never seen has none, never a 0 s one.
+function meterAt(id) {
+  const m = METER[id];
+  if (m) METER_AT[id] = { opened_at: new Date(m.o).toISOString(), answered_at: new Date().toISOString(), clicks: m.c, keys: m.k };
+}
+meterListen(document);
+
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
 async function apiDecision(id, verdict, text, optionId, win = window) {
@@ -961,6 +1012,7 @@ async function apiDecision(id, verdict, text, optionId, win = window) {
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
         defer_push: true,
+        meter: METER_AT[id],
       }),
     });
     if (r.ok) return await r.json();
@@ -2170,15 +2222,11 @@ function renderDrawerNow(id, previousId) {
     // of a pixel and the rail its place (a measured copy drifted on FLD).
     const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
     listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
-    // A block's words never hold an open menu: the click that drew them may close it.
-    const menu = openMenuId;
-    openMenuId = null;
     listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
       if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
       // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
       b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
     });
-    openMenuId = menu;
   } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
     let patched = null;
@@ -2489,14 +2537,6 @@ function decisionOptions(dr) {
   return out;
 }
 
-// Every card offers "Answer in words" as its last choice (the skill promises
-// it); the comment box holds the words. Skipped when the card already poses it.
-function withAnswerInWords(opts) {
-  if (opts.some(o => o.id === 'comment')) return opts;
-  return opts.concat({ id: 'comment', labelHtml: DECISION_BTN_LABEL.comment, labelText: 'comment',
-    plainLabel: DECISION_PLAIN_LABEL.comment, consequence: '', style: null, custom: false });
-}
-
 // Context is what the reviewer needs in order to decide, so it is always
 // shown in full (NN/g: never hide what the decision depends on).
 function renderDecisionContext(dr) {
@@ -2575,6 +2615,32 @@ function renderDecisionExcerpt(c, dr) {
   const own = !S.doc && x[c.anchor_id];
   if (own && own.text && !own.card) return renderExcerptBox(c.id + '|own', own.text, own.name, link);
   return '';
+}
+// Round 23 (breakdown row 37): the agent's picture drawn on the card. Pictures the
+// agent puts on the card (decision_request.card.pics: [{src, cap, w, h}], a file under
+// the page's assets/ or attachments/) show in the rail and the document; in the rail a
+// card with none shows the first two pictures of its evidence, which the document
+// already shows beside its own card.
+const PIC_SRC = /^(assets|attachments)\/(?!.*\.\.)[^?#:]+$/;
+function cardPics(c, dr) {
+  const own = (dr.card && Array.isArray(dr.card.pics) ? dr.card.pics : [])
+    .filter(p => p && typeof p.src === 'string' && PIC_SRC.test(p.src))
+    // resolved against the page, not the document frame (a plan's frame sits deeper)
+    .map(p => ({ src: new URL(p.src, location.href).href, alt: String(p.cap || p.alt || ''), w: +p.w || 0, h: +p.h || 0 }));
+  if (own.length || S.doc) return own.slice(0, 4);
+  const x = excerptsFor(c), out = [];
+  if (!x) return out;
+  for (const e of evidenceList(dr)) {
+    for (const p of (evidenceExcerpt(c, e.anchor, x) || {}).imgs || []) {
+      try { if (out.length < 2 && new URL(p.src, location.href).origin === location.origin) out.push(p); } catch {}
+    }
+  }
+  return out;
+}
+function renderDecisionPics(c, dr) {
+  const pics = cardPics(c, dr);
+  if (!pics.length) return '';
+  return `<div class="${k('decision-pics', 'annotate-decision-pics')}">${pics.map(p => `<figure class="${k('decision-pic', 'annotate-decision-pic')}"><a href="${escAttr(p.src)}" target="_blank" rel="noopener" title="Open the picture full size"><img src="${escAttr(p.src)}" alt="${escAttr(p.alt || 'Picture')}"${p.w && p.h ? ` width="${p.w}" height="${p.h}"` : ''}></a>${p.alt ? `<figcaption>${esc(p.alt)}</figcaption>` : ''}</figure>`).join('')}</div>`;
 }
 function renderDecisionMeta(dr) {
   let h = '';
@@ -2710,8 +2776,9 @@ function renderDecisionBlock(c) {
   const changing = !!S.changing[c.id];
   if (decisionAnswer(c) && !changing) return answerBlockHtml(c);
   // Changing the choice: the options only; your notes stay as they are.
-  // Changing keeps every way to answer, words included (Chang, 2026-10-31).
-  const opts = withAnswerInWords(decisionOptions(dr));
+  // Words stay a way to answer: the box under the options is the answer when
+  // no choice is picked (round 23, his #176, #178: no separate "Answer in words").
+  const opts = decisionOptions(dr);
   const wantsChanges = opts.some(o => o.id === 'changes');
   const hasCons = opts.some(o => !!o.consequence);
   const rec = typeof dr.recommendation === 'string' ? dr.recommendation : null;
@@ -2735,16 +2802,14 @@ function renderDecisionBlock(c) {
       <button type="button" class="${k('btn btn-ghost btn-xs', 'annotate-decision-btn annotate-decision-cancel')}" data-decision-action="cancel-change" data-id="${id}">Cancel</button>
     </div>` : '';
   const hint = decisionHint[c.id];
-  // A1: one optional box under the options; it goes with whichever option is
-  // picked, and with none picked it is the answer at Send.
+  // A1: one words box under the options; it goes with whichever option is
+  // picked, and with none picked typing alone answers the card (round 23).
+  const ph = escAttr(hint && hint.ph ? hint.ph : 'Or answer in your own words. With a choice picked, your words go with it.');
   const cmtHtml = S.doc
-    ? `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Comment (optional)')}" rows="1" aria-label="Comment (optional)"></textarea>
+    ? `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${ph}" rows="1" aria-label="Your answer in your own words"></textarea>
     <div class="annotate-decision-cmt-hint" data-say-hint="${id}"></div>`
     : `<div class="decision-cmt">
-      <div class="add-note">
-        <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Add a note (optional)')}" rows="1" aria-label="Note on #${NUM_MAP[c.id] || ''} (optional)"></textarea>
-        <button type="button" class="btn btn-sm" data-note-action="add" data-id="${id}" title="Answer in words with this note">Add note</button>
-      </div>
+      <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${ph}" rows="2" aria-label="Your answer to #${NUM_MAP[c.id] || ''} in your own words"></textarea>
       ${kbd ? '<kbd class="kbd kbd-xs">C</kbd>' : ''}
       <div class="decision-cmt-hint" data-say-hint="${id}"></div>
     </div>`;
@@ -2762,6 +2827,7 @@ function renderDecisionBlock(c) {
     ${renderDecisionContext(dr)}
     ${renderDecisionReco(opts, dr)}
     ${renderDecisionExcerpt(c, dr)}
+    ${renderDecisionPics(c, dr)}
     <div class="${k('decision-btns', 'annotate-decision-btns')}${hasCons ? ' has-consequences' : ''}" data-options>${btns}</div>
     ${S.doc ? '' : '<div class="decision-later-row">'}${decisionAnswer(c) ? '' : `<button type="button" class="${k('btn btn-ghost btn-sm decision-later', 'annotate-decision-btn annotate-decision-later')}" data-decision-action="later" data-later="${isSetAside(c) ? '0' : '1'}" data-id="${id}">${isSetAside(c) ? 'Back to Needs you' : 'Answer later'}</button>`}
     ${renderDecisionEvidence(c, dr)}${S.doc ? '' : '</div>'}
@@ -2850,34 +2916,10 @@ function syncSayHint(ta) {
   const hint = ta.closest('.decision-block, .annotate-decision-item')?.querySelector('[data-say-hint]');
   if (!hint) return;
   hint.textContent = (ta.value || '').trim()
-    ? 'Saved with your choice. With no choice picked, it counts as your answer when you send.'
+    ? 'Your answer, kept as you type: it goes when you send, with any choice you pick.'
     : '';
 }
 
-// C3: rare actions in one ⋯ menu (Resolve, Re-open, Archive, Re-pin, …).
-function cardMenuItems(c, cls) {
-  const id = escAttr(c.id);
-  const items = [];
-  if (canEditComment(c)) items.push(`<li><button type="button" data-action="edit" data-id="${id}">${ico('pencil')} Edit</button></li>`);
-  if (canDeleteComment(c)) items.push(`<li><button type="button" data-action="delete" data-id="${id}">Delete</button></li>`);
-  if (c.status !== 'archived') {
-    if (cls === 'review' || c.status === 'user_confirmed' || c.status === 'resolved_in_version') {
-      items.push(`<li><button type="button" data-action="accept" data-id="${id}">Resolve</button></li>`);
-      items.push(`<li><button type="button" data-action="reopen" data-id="${id}" data-anchor="${escAttr(c.anchor_id)}">Re-open</button></li>`);
-    } else {
-      items.push(`<li><button type="button" data-action="archive" data-id="${id}">Archive</button></li>`);
-    }
-    if (!isGeneralAnchor(c.anchor_id) && c.version === CURRENT_VERSION) {
-      items.push(`<li><button type="button" data-action="repin" data-id="${id}" title="Click a new location in the document to move this comment's pin">&#128204; Re-pin</button></li>`);
-    }
-    if (c.status === 'resolved_in_version' && c.resolved_in_version && c.resolution_anchor_id) {
-      items.push(`<li><button type="button" data-action="resolution" data-id="${id}">View resolution in ${esc(c.resolved_in_version)}</button></li>`);
-    }
-  } else {
-    items.push(`<li><button type="button" data-action="restore" data-id="${id}">Restore</button></li>`);
-  }
-  return items.join('');
-}
 // Your own comment (not a question card) can be edited; the edit goes to the
 // agent with the next Send (Chang, 2026-10-30).
 const editingComment = {};
@@ -3172,14 +3214,29 @@ function sendStateHtml(c) {
   if (c.flagged_for_session || (c.decision && !c.decision.round_pending)) return stateTag(false, c);
   return '';
 }
+// Round 23 (his #102, #138): one Close in place of Resolve, Archive and the ⋯ menu.
+// Close resolves a card the agent has addressed and archives any other; the few
+// other actions (Edit, Delete, Re-open, Restore, Re-pin) show only where they apply.
 function cardMenuHtml(c, cls) {
-  const num = NUM_MAP[c.id];
-  const open = openMenuId === c.id;
-  return `<button type="button" class="btn btn-ghost btn-xs btn-square citem-menu-btn" data-action="menu" data-id="${escAttr(c.id)}" aria-haspopup="menu" aria-expanded="${open ? 'true' : 'false'}" aria-label="More actions${num ? ' for #' + num : ''}" title="More actions">${ico('more')}</button>`;
+  if (pageReadOnly()) return '';
+  const id = escAttr(c.id), num = NUM_MAP[c.id] ? ' #' + NUM_MAP[c.id] : '';
+  const b = (action, label, extra = '') => `<button type="button" class="btn btn-ghost btn-xs citem-act" data-action="${action}" data-id="${id}"${extra}>${label}</button>`;
+  const out = [];
+  if (canEditComment(c)) out.push(b('edit', ico('pencil'), ` aria-label="Edit${num}" title="Edit"`));
+  if (canDeleteComment(c)) out.push(b('delete', 'Delete'));
+  if (c.status === 'archived') out.push(b('restore', 'Restore'));
+  else if (c.status === 'user_confirmed' || c.status === 'resolved_in_version') {
+    if (c.status === 'resolved_in_version' && c.resolved_in_version && c.resolution_anchor_id) out.push(b('resolution', 'View resolution'));
+    out.push(b('reopen', 'Re-open', ` data-anchor="${escAttr(c.anchor_id)}"`));
+  } else {
+    out.push(b(cls === 'review' ? 'accept' : 'archive', 'Close', ` aria-label="Close${num}" title="${cls === 'review' ? 'Done: close it as resolved' : 'Close it: no answer needed'}"`));
+  }
+  if (!c.decision_request && c.status !== 'archived' && !isGeneralAnchor(c.anchor_id) && c.version === CURRENT_VERSION) {
+    out.push(b('repin', '&#128204;', ` aria-label="Re-pin${num}" title="Click a new location in the document to move this comment's pin"`));
+  }
+  return `<span class="citem-acts">${out.join('')}</span>`;
 }
-function cardMenuPanel(c, cls) {
-  return `<ul class="menu menu-sm citem-menu" role="menu" data-menu-for="${escAttr(c.id)}"${openMenuId === c.id ? '' : ' hidden'}>${cardMenuItems(c, cls)}</ul>`;
-}
+function cardMenuPanel() { return ''; }
 // A1: a reply box only once the agent has said something on this item.
 function agentResponded(c) {
   if (c.response_text) return true;
@@ -3408,7 +3465,7 @@ function wireCardActions(root, scope = root) {
   // Whole-card click navigates (T1). On a one-line answered card (C1) it
   // also expands the card.
   root.querySelectorAll('.citem').forEach(card => card.addEventListener('click', (e) => {
-    if (e.target.closest('button, textarea, a, input, select, .citem-menu')) return;
+    if (e.target.closest('button, textarea, a, input, select')) return;
     const c = findCommentById(card.dataset.commentId);
     if (!c) return;
     markRead([c]);
@@ -3439,19 +3496,8 @@ function wireCardActions(root, scope = root) {
       markActiveCardInPlace(c.id);
     } else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id, { quiet: true });
   }));
-  // C3: the ⋯ menu
-  root.querySelectorAll('[data-action="menu"]').forEach(btn => btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const id = btn.dataset.id;
-    openMenuId = openMenuId === id ? null : id;
-    scope.querySelectorAll('.citem-menu').forEach(m => { m.hidden = m.dataset.menuFor !== openMenuId; });
-    scope.querySelectorAll('[data-action="menu"]').forEach(b => b.setAttribute('aria-expanded', b.dataset.id === openMenuId ? 'true' : 'false'));
-    const first = openMenuId && scope.querySelector('.citem-menu[data-menu-for="' + cssEsc(openMenuId) + '"] button');
-    if (first) first.focus();
-  }));
   const closeMenuThen = (fn) => async (e) => {
     e.stopPropagation();
-    openMenuId = null;
     await fn(e.currentTarget);
   };
   root.querySelectorAll('[data-action="earlier"]').forEach(btn => btn.addEventListener('click', (e) => {
@@ -3682,6 +3728,7 @@ function pickOption(root, btn) {
   const id = btn.dataset.id;
   const action = btn.dataset.decisionAction;
   const c = findCommentById(id);
+  meterAt(id);
   delete DOC_CARD.open[id]; // a choice folds the document's card again; editing a note does not
   // A new choice on an answered card keeps the note that went with the old
   // one (a word answer included); the add-note box is left as it is.
@@ -3725,6 +3772,8 @@ function pickOption(root, btn) {
 // `scope` is where the card's boxes and messages live: the rail list, or the
 // document the card is drawn in.
 function wireDecisionActions(root, scope = root) {
+  meterWatch(root);
+  meterListen(root.ownerDocument || root);
   root.querySelectorAll('[data-options] > [data-decision-action]').forEach(btn => btn.addEventListener('click', (e) => {
     e.stopPropagation();
     pickOption(scope, btn);
@@ -3777,6 +3826,7 @@ function wireDecisionActions(root, scope = root) {
   }));
   root.querySelectorAll('[data-decision-say-ta]').forEach(ta => ta.addEventListener('input', () => {
     typeDraft('say:' + ta.dataset.decisionSayTa, ta.value || '');
+    meterAt(ta.dataset.decisionSayTa);
     syncSayHint(ta);
     mirrorSay(ta.dataset.decisionSayTa, ta);
     updateSendState();
@@ -4462,12 +4512,6 @@ function wireHeader() {
   btn.addEventListener('click', (e) => { e.stopPropagation(); setOpen(panel.hidden); });
   document.addEventListener('click', (e) => {
     if (!panel.hidden && !e.target.closest('#who')) setOpen(false);
-    // C3: a click anywhere else closes an open ⋯ menu
-    if (openMenuId && !e.target.closest('.citem-menu, [data-action="menu"]')) {
-      openMenuId = null;
-      document.querySelectorAll('.citem-menu').forEach(m => { m.hidden = true; });
-      document.querySelectorAll('[data-action="menu"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
-    }
   });
 }
 
@@ -5191,10 +5235,9 @@ function onShellKey(e) {
   {
     if (e.key === 'Escape') {
       // The open rail overlay closes last: only when nothing on top of it was open.
-      const layered = document.getElementById('popover').classList.contains('vis') || document.getElementById('pin-popover').classList.contains('vis') || isRoundConfirmOpen() || openMenuId;
+      const layered = document.getElementById('popover').classList.contains('vis') || document.getElementById('pin-popover').classList.contains('vis') || isRoundConfirmOpen();
       if (!layered && isRailModal()) setMobileSheetOpen(false);
       closePopover(); closePinPopover(); cancelRepin(); closeRoundConfirm();
-      if (openMenuId) { openMenuId = null; document.querySelectorAll('.citem-menu').forEach(m => { m.hidden = true; }); }
       const wp = document.getElementById('who-panel'); if (wp) wp.hidden = true;
     }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -5293,14 +5336,14 @@ let frameWaiters = [];
 function freshDocState(doc) {
   return {
     META: { current: null, history: [], content_stamps: {} }, SEEN: {}, CURRENT_VERSION: null, EXCERPTS: {}, EXCERPTS_VERSION: null, ANCHOR_ORDER: {},
-    DRAFTS: loadDrafts(doc), pendingGoto: null, highlightedCommentId: null, openMenuId: null, sumEditing: null, gfOpen: false,
+    DRAFTS: loadDrafts(doc), pendingGoto: null, highlightedCommentId: null, sumEditing: null, gfOpen: false,
   };
 }
 function captureDocState() {
-  return { META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, openMenuId, sumEditing, gfOpen };
+  return { META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, sumEditing, gfOpen };
 }
 function installDocState(s) {
-  ({ META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, openMenuId, sumEditing, gfOpen } = s);
+  ({ META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, sumEditing, gfOpen } = s);
 }
 function enterDoc(doc) {
   DOC_STATE[DOC] = captureDocState();

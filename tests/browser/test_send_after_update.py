@@ -80,8 +80,14 @@ def test_feedback_survives_publication_and_reaches_owner(tmp_path, monkeypatch, 
         if draft == "saved-note":
             card.locator('[data-note-action="add"]').click()
             playwright.expect(box).to_have_value("")
-        elif draft == "saved-answer":
-            card.locator('[data-note-action="add"]').click()
+        elif draft == "saved-answer":  # round 23: no button saves words before Send; the route it used
+            box.fill("")
+            page.evaluate("""async t => {
+                const r = await fetch('./api/comments/question-11/decision', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({verdict: 'comment', text: t, defer_push: true})});
+                if (!r.ok) throw new Error(await r.text());
+                await window.AnnotateDocs.refreshStore();
+            }""", TEXT)
             page.wait_for_function("() => window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision?.round_pending")
         base = page.url.split("#")[0]
         publish_next(tmp_path, directory, base, keep)

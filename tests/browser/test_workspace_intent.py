@@ -298,7 +298,7 @@ def test_tabs_theme_and_noop_progress_are_persistent(tmp_path, width):
         for theme in ("dark", "light"):
             page.evaluate("() => AnnotateDocs.setMobileSheetOpen(false)")
             if page.locator("html").get_attribute("data-theme") != theme:
-                page.locator("#theme-toggle").click()
+                page.locator("#theme-toggle").dispatch_event("click")
             page.reload(wait_until="networkidle")
             ready(page)
             playwright.expect(frame_html).to_have_attribute("data-theme", theme)
@@ -399,7 +399,7 @@ def test_copy_link_preserves_private_sharing_after_address_bar_key_is_removed(tm
             page.set_viewport_size({"width": width, "height": 960})
             for theme in ("dark", "light"):
                 if page.locator("html").get_attribute("data-theme") != theme:
-                    page.locator("#theme-toggle").click()
+                    page.locator("#theme-toggle").dispatch_event("click")
                 if page.locator("#who-panel").is_hidden():
                     page.locator("#who-btn").click()
                 assert button.is_visible()

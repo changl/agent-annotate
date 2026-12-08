@@ -82,6 +82,7 @@ TESTS = (
     "tests/test_workspace_commands.py",
     "tests/test_shim_install.py",
     "tests/test_ui_numbering.py",
+    "tests/test_future_card.py",
     "tests/test_decision_api.py::test_legacy_comment_numbers_stay_fixed_when_cards_are_added_or_renumbered",
     "tests/test_decision_api.py::test_legacy_number_conflict_hint_works_on_retry_without_partial_migration",
     "tests/test_decision_api.py::test_poll_labels_do_not_report_legacy_pinning_as_a_content_change",

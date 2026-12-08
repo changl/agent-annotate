@@ -114,21 +114,21 @@ def test_wide_document_text_size_earlier_feedback_and_plan_contrast(tmp_path):
             assert old.count() == 1
 
             # One control scales every text, in the shell and the document; it persists.
-            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "11px"
+            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "16px"
             page.locator("#text-size-btn").click()
             page.locator("#text-size-up").click()
             page.locator("#text-size-up").click()
             assert page.locator("#text-size-val").inner_text() == "125%"
-            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "13.75px"
-            assert page.locator(".decision-prompt").first.evaluate("e => getComputedStyle(e).fontSize") == "13.75px"
+            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "20px"
+            assert page.locator(".decision-prompt").first.evaluate("e => getComputedStyle(e).fontSize") == "20px"
             page.keyboard.press("Escape")
             assert page.locator("#text-size-panel").is_hidden()
             page.reload(wait_until="networkidle")
             frame.locator('[data-strip-item="card-1"]').wait_for()
-            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "13.75px"
+            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "20px"
             page.locator("#text-size-btn").click()
             page.locator("#text-size-reset").click()
-            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "11px"
+            assert frame.locator(".aa p").first.evaluate("e => getComputedStyle(e).fontSize") == "16px"
 
             # A Markdown plan is served as a content document and reads in both themes.
             for theme in ("dark", "light"):

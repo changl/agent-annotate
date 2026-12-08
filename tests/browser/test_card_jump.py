@@ -1,4 +1,4 @@
-"""A card jumps to where it sits in the document, and always offers Answer in words.
+"""A card jumps to where it sits in the document, and always takes an answer in words.
 
 Chang, 2026-10-16 (#14): clicking a card said "Location unavailable in this
 version" although the question was right there in the page. A page with no
@@ -155,39 +155,21 @@ def test_a_card_and_its_evidence_jump_to_the_document(tmp_path, page_dir):
         _wait(lambda: "sp-sel" in (row.get_attribute("class") or "") and _in_view(row), page)
 
 
-def test_every_decision_card_offers_answer_in_words(tmp_path, page_dir):
+def test_every_decision_card_takes_its_words_box_as_the_answer(tmp_path, page_dir):
+    # Round 23 (his #176, #178): no separate "Answer in words" choice; the words box is on
+    # every card, and typing alone answers it.
     with browser_page(tmp_path, page_dir) as (page, _):
         frame = page.frame_locator("#content-frame")
         frame.locator('[data-strip-item="card-1"]').wait_for()
         feedback(page)
         for cid in ("card-1", "card-2"):
-            rail = page.locator(f'.citem[data-comment-id="{cid}"] .decision-btns > .decision-btn')
-            assert "Answer in words" in rail.last.inner_text()
-            assert rail.filter(has_text="Answer in words").count() == 1
-            strip = frame.locator(f'[data-strip-item="{cid}"] .annotate-decision-btns > .annotate-decision-btn')
-            assert "Answer in words" in strip.last.inner_text()
-        # In the page flow: an empty box asks for the words, then the words are the answer.
-        item = frame.locator('[data-strip-item="card-1"]')
-        words = item.locator(".annotate-decision-comment")
-        words.click()
-        box = item.locator(".annotate-decision-cmt")
-        assert box.get_attribute("placeholder") == "Answer in your own words…"
-        assert box.evaluate("el => el === document.activeElement")
-        box.fill("Put it next to the tabs.")
-        words.click()
-        _wait(lambda: (_stored(page_dir, "card-1").get("decision") or {}).get("verdict") == "comment", page)
-        assert _stored(page_dir, "card-1")["decision"]["text"] == "Put it next to the tabs."
-        # In the rail.
-        card = page.locator('.citem[data-comment-id="card-2"]')
-        card.locator(".decision-btn.decision-comment").click()
-        ta = card.locator(".decision-say-ta")
-        assert ta.get_attribute("placeholder") == "Answer in your own words…"
-        ta.fill("Archive it after the audit closes.")
-        card.locator(".decision-btn.decision-comment").click()
-        _wait(lambda: (_stored(page_dir, "card-2").get("decision") or {}).get("verdict") == "comment", page)
-        # Findings cards offer it too.
-        go(page, "findings")
-        feedback(page)
-        page.locator('.citem[data-card="finding-4"]').first.click()
-        found = page.locator('.citem[data-card="finding-4"] .decision-btns > .decision-btn')
-        assert "Answer in words" in found.last.inner_text()
+            card = page.locator(f'.citem[data-comment-id="{cid}"]')
+            assert card.locator(".decision-btn", has_text="Answer in words").count() == 0
+            assert card.locator(".decision-say-ta").count() == 1
+            assert card.locator('[data-note-action="add"]').count() == 0
+            strip = frame.locator(f'[data-strip-item="{cid}"]')
+            assert strip.locator(".annotate-decision-btn", has_text="Answer in words").count() == 0
+            assert strip.locator(".annotate-decision-cmt").count() == 1
+        before = int(page.locator("#send-count").inner_text())
+        page.locator('.citem[data-comment-id="card-2"] .decision-say-ta').fill("Archive it after the audit closes.")
+        _wait(lambda: int(page.locator("#send-count").inner_text()) == before + 1, page)

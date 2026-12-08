@@ -1136,6 +1136,14 @@ function ensureStripStyle() {
     .annotate-folded-what { flex: 0 1 auto !important; max-width: 40% !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; font-weight: 700 !important; }
     .annotate-folded:not(.annotate-answered) .annotate-folded-what { font-weight: 600 !important; color: color-mix(in oklab,var(--color-base-content) 65%,transparent) !important; }
     .annotate-decision-strip:has(> .annotate-folded:only-child) { padding-top: 2px !important; padding-bottom: 2px !important; }
+    /* Future card (round 23): a grey bar down each card's left edge (#177); the question, its context and his words at 16 px (#100). */
+    .annotate-decision-strip { border-left: 4px solid color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100)) !important; }
+    .annotate-decision-prompt, .annotate-decision-context, .annotate-decision-text, .annotate-decision-ta, .annotate-decision-cmt { font-size: calc(16px * var(--aa-text, 1)) !important; }
+    /* The agent's pictures on the card (round 23). */
+    .annotate-decision-pics { display: flex !important; flex-wrap: wrap !important; gap: 10px !important; margin: 0 0 8px !important; }
+    .annotate-decision-pic { margin: 0 !important; flex: 0 1 auto !important; max-width: 100% !important; }
+    .annotate-decision-pic img { display: block !important; max-width: min(100%, 640px) !important; height: auto !important; border: 1px solid var(--line) !important; border-radius: 6px !important; }
+    .annotate-decision-pic figcaption { font-size: calc(11px * var(--aa-text, 1)) !important; color: color-mix(in oklab,var(--color-base-content) 70%,transparent) !important; margin-top: 3px !important; }
   `;
   document.head.appendChild(style);
 }
@@ -2272,7 +2280,7 @@ function excerptMap() {
     if (!aid || Object.prototype.hasOwnProperty.call(out, aid)) return;
     const el = findAnchorEl(aid) || foldedAnchorEl(aid);
     out[aid] = el
-      ? { text: excerptText(el), name: excerptSource(aid), card: isStaticCard(el) }
+      ? { text: excerptText(el), name: excerptSource(aid), card: isStaticCard(el), imgs: excerptPics(el) }
       : { missing: true };
   };
   for (const [aid, entries] of Object.entries(latestPins)) {
@@ -2290,6 +2298,13 @@ function excerptMap() {
     }
   }
   return out;
+}
+// The first two pictures in an anchor, so the rail card can draw its evidence's pictures (round 23).
+function excerptPics(el) {
+  if (isStaticCard(el)) return [];
+  const imgs = el.tagName === 'IMG' ? [el] : Array.from(el.querySelectorAll('img'));
+  return imgs.filter(i => i.getAttribute('src')).slice(0, 2).map(i => ({ src: i.src, alt: i.alt || '',
+    w: +i.getAttribute('width') || 0, h: +i.getAttribute('height') || 0 }));
 }
 function postExcerpts() {
   if (window.parent === window) return;

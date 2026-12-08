@@ -1535,8 +1535,9 @@ def _page_dir(raw: str, project: str | None) -> Path | None:
 
 def _publish_page(args) -> int:
     """`publish SLUG --from page.md [--stage]` makes the next version; `--version vN` alone shows a staged one."""
-    if args.section and not args.from_file:
-        print(f"ERROR: --section {args.section} needs the new text · fix: add --from FILE", file=sys.stderr)
+    if (args.section or getattr(args, "resolves", None)) and not args.from_file:
+        flag = f"--section {args.section}" if args.section else "--resolves"
+        print(f"ERROR: {flag} needs the new text · fix: add --from FILE (or --from - for stdin)", file=sys.stderr)
         return 2
     slug_dir = _page_dir(args.slug_dir, args.project)
     if slug_dir is None:
@@ -1547,13 +1548,39 @@ def _publish_page(args) -> int:
             slug_dir=args.slug_dir, version=args.version, label=args.label, project=args.project,
             port=args.port, transport=args.transport, hostname=args.hostname, public=args.public,
             standalone=args.standalone, exception=args.exception))
+    resolves = getattr(args, "resolves", None)
+    page = None
+    if resolves:  # every handle is checked before anything is written
+        page = next(((p, s, r) for p, s, r in _registry_entries()
+                     if r.get("slug_dir") and Path(r["slug_dir"]).resolve() == slug_dir), None)
+        if page is None or args.stage:
+            print("ERROR: --resolves needs a live publish of a registered page · fix: drop --stage, "
+                  "or run annotate resolve after the page exists", file=sys.stderr)
+            return 2
+        _targets, _numbers, error = _resolve_targets(page[2], resolves)
+        if error:
+            print(f"ERROR: {error}; nothing was published or resolved "
+                  "· fix: use the numbers the round notice lists", file=sys.stderr)
+            return 2
     from .pagegen import cmd_new
     args.publish, args.ask, args.example = not args.stage, False, False
-    return cmd_new(args)
+    rc = cmd_new(args)
+    if rc or not resolves:
+        return rc
+    # The round closes in the version just shown: its answered cards are resolved there.
+    closing_args = argparse.Namespace(slug=f"{page[0]}/{page[1]}", project=None, comment_ids=resolves,
+                                      in_version=args.candidate_version, anchor=None, note=None, response=None,
+                                      author=getattr(args, "author", None), json=False)
+    rc = cmd_resolve(closing_args)
+    args.resolved = getattr(closing_args, "resolved", None)
+    if rc:
+        print(f"ERROR: {args.candidate_version} is live but the answers were not all closed "
+              f"· fix: {_inv()} resolve {page[0]}/{page[1]} {' '.join(resolves)}", file=sys.stderr)
+    return rc
 
 
 def cmd_publish(args) -> int:
-    if getattr(args, "from_file", None) or getattr(args, "version", None) or getattr(args, "section", None):
+    if any(getattr(args, key, None) for key in ("from_file", "version", "section", "resolves")):
         return _publish_page(args)
     from .workspace import exception_reason, project_key
     try:
@@ -4992,13 +5019,8 @@ def cmd_archive_comment(args) -> int:
                          done="archived")
 
 
-def cmd_resolve(args) -> int:
-    """Close every item acted on in one call; all handles are checked before any write."""
-    resolved = _resolve_scoped_slug(args.slug, getattr(args, "project", None))
-    if not resolved:
-        return 2
-    record = resolved[2]
-    handles = getattr(args, "comment_ids", None) or [args.comment_id]
+def _resolve_targets(record: dict, handles) -> tuple[list, dict, str | None]:
+    """(items the handles name, the page's numbers, None), or ([], numbers, the error line)."""
     store = _load_store(record, hot=True, handles=handles)  # whole when a handle names a cold item: its order
     numbers = _item_numbers(store)
     comments = [c for _, c in _iter_comments(store)]
@@ -5007,9 +5029,7 @@ def cmd_resolve(args) -> int:
         handle = str(raw).lstrip("#")
         matches = [c for c in comments if c.get("id") == handle or str(numbers.get(c.get("id"))) == handle]
         if len(matches) != 1:
-            print(f"ERROR: item {handle} not found or number is ambiguous; use its comment id"
-                  + ("; nothing was resolved" if len(handles) > 1 else ""), file=sys.stderr)
-            return 2
+            return [], numbers, f"item {handle} not found or number is ambiguous; use its comment id"
         # A number (bare, or "#N" even when an id is N) closes its older open copies (N·2 ...) too.
         if handle.isdigit() and (str(raw).startswith("#") or matches[0].get("id") != handle):
             from .sync_server import _same_question
@@ -5017,6 +5037,20 @@ def cmd_resolve(args) -> int:
                         and (c.get("doc"), c.get("anchor_id")) == (matches[0].get("doc"), matches[0].get("anchor_id"))
                         and str(numbers.get(c.get("id"))).startswith(handle + "·") and _same_question(c, matches[0])]
         targets += [c for c in matches if c not in targets]
+    return targets, numbers, None
+
+
+def cmd_resolve(args) -> int:
+    """Close every item acted on in one call; all handles are checked before any write."""
+    resolved = _resolve_scoped_slug(args.slug, getattr(args, "project", None))
+    if not resolved:
+        return 2
+    record = resolved[2]
+    handles = getattr(args, "comment_ids", None) or [args.comment_id]
+    targets, numbers, error = _resolve_targets(record, handles)
+    if error:
+        print(f"ERROR: {error}" + ("; nothing was resolved" if len(handles) > 1 else ""), file=sys.stderr)
+        return 2
     in_version = getattr(args, "in_version", None) or _read_meta(Path(record["slug_dir"])).get("current")
     anchor = getattr(args, "anchor", None)
     note = getattr(args, "note", None) or getattr(args, "response", None)
@@ -6072,7 +6106,9 @@ def build_parser(*, all_commands=False):
     sp_pub = sub.add_parser("publish", help="publish the next version from markdown, or start server + route")
     sp_pub.add_argument("slug_dir", help="page directory; with --from or --version also SLUG or PROJECT/SLUG")
     sp_pub.add_argument("--from", dest="from_file", default=None, metavar="page.md",
-                        help="generate the next version from this markdown and make it live")
+                        help="generate the next version from this markdown (- reads it from stdin) and make it live")
+    sp_pub.add_argument("--resolves", nargs="+", default=None, metavar="ITEM",
+                        help="with --from: also close these answered items in the new version")
     sp_pub.add_argument("--stage", action="store_true", help="with --from: stage the version without showing it")
     sp_pub.add_argument("--version", default=None,
                         help="with --from: the version to write; alone: show this staged version")
@@ -6480,6 +6516,8 @@ def run_command(args):
                 print(line.strip(), file=sys.stderr)
         prefix = "dry run: would " if dry_run else ""
         short = None if dry_run or getattr(args, "verbose", False) else _short_receipt(args, record)
+        if short and args.cmd == "publish" and getattr(args, "resolved", None):
+            short += f" · resolved {_number_runs(args.resolved)}"
         print(short or f"{prefix}{args.cmd} {page_name(record or directory or {})} — {url or 'no page URL available'}")
     return rc
 

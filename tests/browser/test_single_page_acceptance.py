@@ -131,7 +131,7 @@ def workspace(tmp_path):
 def test_tab_positions_are_identical_across_all_tabs(tmp_path, workspace, theme):
     with browser_page(tmp_path, workspace) as (page, _):
         if theme == "light":
-            page.locator("#theme-toggle").click()
+            page.locator("#theme-toggle").dispatch_event("click")
         positions = []
         for view in ("review", "library", "findings", "plans"):
             go(page, view)
@@ -351,7 +351,7 @@ def test_all_tabs_have_no_horizontal_scroll_or_console_errors(tmp_path, workspac
         page.goto(base + "#view=review", wait_until="networkidle")
         page.locator('body[data-ready="1"]').wait_for(state="attached")
         if theme == "light":
-            page.locator("#theme-toggle").click()
+            page.locator("#theme-toggle").dispatch_event("click")
         for view in ("review", "library", "findings", "plans"):
             go(page, view)
             if view in ("review", "plans"):
@@ -372,7 +372,7 @@ def test_all_tabs_have_no_horizontal_scroll_or_console_errors(tmp_path, workspac
 def test_phone_document_has_no_horizontal_scroll(tmp_path, workspace, theme):
     with browser_page(tmp_path, workspace, width=390, height=844) as (page, _):
         if theme == "light":
-            page.locator("#theme-toggle").click()
+            page.locator("#theme-toggle").dispatch_event("click")
         for view in ("review", "plans"):
             go(page, view)
             assert (
