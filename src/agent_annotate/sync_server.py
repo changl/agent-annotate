@@ -96,6 +96,7 @@ import hashlib
 import hmac
 import http.server
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -106,6 +107,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 import urllib.error
@@ -312,6 +314,7 @@ def _projects_config() -> dict:
 
 
 _GZIPPED = {}  # sha256 of a body -> its gzip: an unchanged poll answer is not compressed again
+_CATEGORY_TRIES = 3  # categories reads whose inputs changed under them, read again before one is kept as read
 
 
 def _gzip(body: bytes) -> bytes:
@@ -1365,6 +1368,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     # store and categories reads between taking the snapshot and publishing what they built. Set per server.
     _build_locks = _build_locks_guard = _marks_lock = _store_responses_lock = _store_seen = None
     _reading = 0
+    _orders = itertools.count()  # set per server: numbers each read's inputs in the order the store lock took them (8khz)
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
@@ -2460,11 +2464,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             self._respond(*args, **kwargs)
 
     def _store_taken(self, view) -> tuple:
-        """(meta, state, read-only hot snapshot, page view documents or None), taken together under the
-        store lock: all a build reads but the cold generations, which never change. `state`:
-        (signature, projection, seq), what names a store response; `seq` orders signatures as committed."""
+        """(meta, state, read-only hot snapshot, page view documents or None, order), taken together under
+        the store lock: all a build reads but the cold generations, which never change. `state`:
+        (signature, projection, seq), what names a store response; `seq` orders signatures as committed,
+        `order` (_orders) every read, so a projection change that keeps the signature is ordered too."""
         cls = type(self)
         with _locked_store(self.artifact_dir, write=False):
+            order = next(cls._orders)
             meta = self._read_meta()
             current_version = meta.get("current")
             try:
@@ -2487,7 +2493,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             docs = self._cold_docs(hot, meta) if view == "page" else None
         if docs is not None:
             projection += (_docs_sig(docs),)  # each Plan body's question anchors: a body restored alone changes them
-        return meta, (signature, projection, seen[1]), hot, docs
+        return meta, (signature, projection, seen[1]), hot, docs, order
 
     def _build_lock(self, key) -> threading.Lock:
         """The lock of one state's build (`key` names it): its readers share the build, and a reader of
@@ -2529,7 +2535,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 with _locked_store(self.artifact_dir, write=False) if held else nullcontext():
                     if held:
                         taken = self._store_taken(view)
-                    built = self._store_built(view, agent, since, compressed, *taken, split=split)
+                    built = self._store_built(view, agent, since, compressed, *taken[:4], split=split)
             except _Superseded:  # a newer state's marks are out: answer for the store as it is now
                 superseded += 1
                 taken = self._store_taken(view)
@@ -2550,9 +2556,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     if seq != state[2]:  # one state's entries at a time
                         cache.clear()
                         cache["seq"] = state[2]
-                    if view == "page":
-                        cache["page", agent] = built[0]
-                    cache[key] = cached
+                    # A slot only moves forward: a read taken before the one that filled it never replaces it,
+                    # also when the state changed but its seq (a Plan body restored alone) (8khz).
+                    orders = type(self)._store_orders
+                    for slot, entry in ([(("page", agent), built[0])] if view == "page" else []) + [(key, cached)]:
+                        if orders.get(slot, -1) <= taken[4]:
+                            cache[slot], orders[slot] = entry, taken[4]
             return cached
 
     def _v2_get_store(self, parsed=None):
@@ -2579,8 +2588,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _v2_get_meta(self):
         # 8khz: the inputs under the store lock; parsing, JSON and gzip (FLD 340 KB) after it.
         with _locked_store(self.artifact_dir, write=False):
+            order = next(type(self)._orders)
             inputs = self._v2_meta_inputs()
-        self._respond(200, b"", representation=self._v2_meta_representation(*inputs))
+        self._respond(200, b"", representation=self._v2_meta_representation(*inputs, order))
 
     def _v2_meta_inputs(self) -> tuple:
         """(current.meta.json bytes or None, injected fields, owner)."""
@@ -2602,7 +2612,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     "delivery_status": delivery_status(_monitor_project(self.bus_dir), self.slug)}
         return source, injected, owner_data(self._registered_record() or {})
 
-    def _v2_meta_representation(self, source, injected, owner):
+    def _v2_meta_representation(self, source, injected, owner, order):
         # mmap writes can leave even nanosecond mtime/ctime unchanged. Hash the
         # exact bytes parsed so stat races and same-size edits cannot hide changes.
         signature = hashlib.sha256(source).digest() if source is not None else None
@@ -2644,6 +2654,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 packed = gzip.compress(data, compresslevel=6, mtime=0) if compressed else data
                 representation = (packed, True) if len(packed) < len(data) else (data, False)
                 with cls._meta_response_lock:
+                    if order < cls._meta_order:
+                        return representation  # a newer read published: the cache only moves forward (8khz)
+                    cls._meta_order = order
                     cache = cls._meta_responses
                     if cls._meta_snapshot is None or cls._meta_snapshot[0] != snapshot[0]:
                         cls._meta_snapshot = snapshot
@@ -4886,7 +4899,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         reads and after the last one, and only an unchanged stat keeps what was read. No input was then
         written while they were read, so all were on disk together; else read again. Every writer replaces
         the file (a new inode); shortcut: a write through a shared mmap that keeps the stat is missed, as
-        by the stamps of long_pages; take content hashes again if a tool ever writes these files that way."""
+        by the stamps of long_pages; take content hashes again if a tool ever writes these files that way.
+
+        Each read takes the store lock alone, so a writer replacing an input over and over never holds an
+        agent write behind it: after _CATEGORY_TRIES changed reads, the next is kept as it is, as main reads."""
         from .categories import _current_versions, list_plans, load_categories
         from .cold import ordered
         from .consolidate import marker
@@ -4894,16 +4910,19 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         from .plan_topics import file_plans
         from .review_versions import visible_store
         cls = type(self)
-        with _locked_store(self.artifact_dir, write=False):
-            author = self._warm_author() or self._author()
-            agent = self._agent_reader()
-            raw = self._v2_load(read_only=True)  # the hot store: cold items are counted once per generation
-            while True:
+        for attempt in range(_CATEGORY_TRIES + 1):
+            if attempt:
+                time.sleep(0.001)  # a waiting writer takes the store lock between reads
+            with _locked_store(self.artifact_dir, write=False):
+                order = next(cls._orders)
+                author = self._warm_author() or self._author()
+                agent = self._agent_reader()
+                raw = self._v2_load(read_only=True)  # the hot store: cold items are counted once per generation
                 answer_key = self._categories_key(raw, agent, author)
                 plans_key, drafts, meta_stamp = answer_key[1], answer_key[5], answer_key[6]
                 answered = cls._categories_answers.get(author)
                 if answered and answered[0] == answer_key and answered[1] is raw:
-                    return author, answer_key, raw, answered[2], None
+                    return author, answer_key, raw, answered[2], None, order
                 files = self._categories_files()
                 # Read-state writes replace the file atomically and may need the store lock.
                 read = self._reviewer_state(_load_read_state(self.artifact_dir), author)
@@ -4924,28 +4943,28 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                               store=store, plans=plans, topics=topics, versions=_current_versions(self.artifact_dir, plans),
                               category_data=load_categories(self.artifact_dir), library=library,
                               frozen=marker(self.artifact_dir) is not None)
-                if self._categories_files() == files:
-                    break
-            if listed[0] != plans_key:
-                cls._plans_listed = (plans_key, (plans, topics))
-            published = {h.get("version") for h in meta.get("history") or [] if isinstance(h, dict)} | {meta.get("current")}
-            if not published - {None}:
-                # With nothing published, visible_store lists .review-drafts (cold items' too): built here, as before.
-                return author, answer_key, raw, self._categories_kept(answer_key, raw, inputs), None
-            return author, answer_key, raw, None, inputs
+                if attempt < _CATEGORY_TRIES and self._categories_files() != files:
+                    continue
+                if listed[0] != plans_key:
+                    cls._plans_listed = (plans_key, (plans, topics))
+                published = {h.get("version") for h in meta.get("history") or [] if isinstance(h, dict)} | {meta.get("current")}
+                if not published - {None}:
+                    # With nothing published, visible_store lists .review-drafts (cold items' too): built here, as before.
+                    return author, answer_key, raw, self._categories_kept(answer_key, raw, inputs, order), None, order
+                return author, answer_key, raw, None, inputs, order
 
     def _get_categories(self):
         from .project_state import linked_pages
         try:
             with self._read():
-                author, key, raw, answer, inputs = self._categories_taken()
+                author, key, raw, answer, inputs, order = self._categories_taken()
                 if answer is None:
                     # 8khz: the counting runs after the store lock, on what it took, so other reads and agent
                     # writes never wait for it; readers of this state wait here for its one build.
                     with self._build_lock(("categories", key)):
                         answered = type(self)._categories_answers.get(author)
                         answer = (answered[2] if answered and answered[0] == key and answered[1] is raw
-                                  else self._categories_kept(key, raw, inputs))
+                                  else self._categories_kept(key, raw, inputs, order))
             result = dict(answer)
             record = self._registered_record()
             links = linked_pages(record) if record else []
@@ -4961,13 +4980,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._respond(400, json.dumps({"error": f"page data could not be read: {exc}"}).encode())
         return self._respond(200, body, cache_control="no-store", conditional=True)
 
-    def _categories_kept(self, answer_key, raw, inputs) -> dict:
+    def _categories_kept(self, answer_key, raw, inputs, order) -> dict:
         """_categories_built, kept as its reader's answer: one slot per reader, the last 8, replaced whole so
-        readers on other threads never see it change. Read-only once stored."""
+        readers on other threads never see it change. Read-only once stored. `order`: when its inputs were
+        taken (_orders); an answer taken earlier than the one kept is only served (8khz)."""
         cls = type(self)
         result, author = self._categories_built(raw, answer_key, **inputs), inputs["author"]
-        kept = [(who, entry) for who, entry in cls._categories_answers.items() if who != author][-7:]
-        cls._categories_answers = {**dict(kept), author: (answer_key, raw, result)}
+        with cls._store_responses_lock:
+            answered = cls._categories_answers.get(author)
+            if answered is None or answered[3] < order:
+                kept = [(who, entry) for who, entry in cls._categories_answers.items() if who != author][-7:]
+                cls._categories_answers = {**dict(kept), author: (answer_key, raw, result, order)}
         return result
 
     def _categories_built(self, raw, answer_key, *, author, agent, drafts, meta_stamp, read, meta, store, plans, topics,
@@ -5494,6 +5517,8 @@ def make_handler(
     BoundHandler._store_responses_lock = threading.Lock()
     BoundHandler._store_seen = None
     BoundHandler._reading = 0
+    BoundHandler._orders = itertools.count()
+    BoundHandler._store_orders = {}  # store response cache slot -> _orders of the read that last filled it
     BoundHandler._cold_declined = {}
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}
@@ -5504,6 +5529,7 @@ def make_handler(
     BoundHandler._cold_tallies = {}
     BoundHandler._stamp_checked = {}
     BoundHandler._meta_snapshot = None
+    BoundHandler._meta_order = -1  # _orders of the read the meta cache was last published from
     BoundHandler._meta_responses = {}
     BoundHandler._meta_response_lock = threading.Lock()
     BoundHandler._history_responses = {}
