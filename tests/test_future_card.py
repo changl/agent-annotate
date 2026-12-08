@@ -13,6 +13,13 @@ def test_theme_switch_is_in_the_name_menu_not_the_top_bar():
     assert html.count('id="theme-toggle"') == 1
 
 
+def test_one_close_replaces_resolve_archive_and_the_menu():
+    shell = (WEB / "shell.js").read_text()
+    assert 'data-action="menu"' not in shell and "citem-menu" not in shell and "openMenuId" not in shell
+    assert ">Resolve<" not in shell and ">Archive<" not in shell
+    assert "b(cls === 'review' ? 'accept' : 'archive', 'Close'" in shell
+
+
 def test_cards_have_a_grey_bar_and_16px_main_text():
     shell, adapter, content = ((WEB / f).read_text() for f in ("shell.css", "adapter.js", "content.css"))
     assert re.search(r"\.citem\{border-left:4px solid", shell)

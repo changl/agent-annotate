@@ -74,7 +74,6 @@ const SECTION_DEFAULT_OPEN = { later: false, needs: true, ready: true, waiting: 
 let activeTab = 'feedback';
 const cardExpanded = {};   // C1: answered cards shown in full instead of one line
 const earlierOpen = {};    // B3: "n earlier replies" expanded
-let openMenuId = null;     // C3: the card whose ⋯ menu is open
 let highlightedCommentId = null;
 
 // ── Icons (Lucide, ISC License, (c) Lucide Icons and Contributors) ──
@@ -2170,15 +2169,11 @@ function renderDrawerNow(id, previousId) {
     // of a pixel and the rail its place (a measured copy drifted on FLD).
     const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
     listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
-    // A block's words never hold an open menu: the click that drew them may close it.
-    const menu = openMenuId;
-    openMenuId = null;
     listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
       if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
       // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
       b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
     });
-    openMenuId = menu;
   } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
     let patched = null;
@@ -2854,30 +2849,6 @@ function syncSayHint(ta) {
     : '';
 }
 
-// C3: rare actions in one ⋯ menu (Resolve, Re-open, Archive, Re-pin, …).
-function cardMenuItems(c, cls) {
-  const id = escAttr(c.id);
-  const items = [];
-  if (canEditComment(c)) items.push(`<li><button type="button" data-action="edit" data-id="${id}">${ico('pencil')} Edit</button></li>`);
-  if (canDeleteComment(c)) items.push(`<li><button type="button" data-action="delete" data-id="${id}">Delete</button></li>`);
-  if (c.status !== 'archived') {
-    if (cls === 'review' || c.status === 'user_confirmed' || c.status === 'resolved_in_version') {
-      items.push(`<li><button type="button" data-action="accept" data-id="${id}">Resolve</button></li>`);
-      items.push(`<li><button type="button" data-action="reopen" data-id="${id}" data-anchor="${escAttr(c.anchor_id)}">Re-open</button></li>`);
-    } else {
-      items.push(`<li><button type="button" data-action="archive" data-id="${id}">Archive</button></li>`);
-    }
-    if (!isGeneralAnchor(c.anchor_id) && c.version === CURRENT_VERSION) {
-      items.push(`<li><button type="button" data-action="repin" data-id="${id}" title="Click a new location in the document to move this comment's pin">&#128204; Re-pin</button></li>`);
-    }
-    if (c.status === 'resolved_in_version' && c.resolved_in_version && c.resolution_anchor_id) {
-      items.push(`<li><button type="button" data-action="resolution" data-id="${id}">View resolution in ${esc(c.resolved_in_version)}</button></li>`);
-    }
-  } else {
-    items.push(`<li><button type="button" data-action="restore" data-id="${id}">Restore</button></li>`);
-  }
-  return items.join('');
-}
 // Your own comment (not a question card) can be edited; the edit goes to the
 // agent with the next Send (Chang, 2026-10-30).
 const editingComment = {};
@@ -3172,14 +3143,29 @@ function sendStateHtml(c) {
   if (c.flagged_for_session || (c.decision && !c.decision.round_pending)) return stateTag(false, c);
   return '';
 }
+// Round 23 (his #102, #138): one Close in place of Resolve, Archive and the ⋯ menu.
+// Close resolves a card the agent has addressed and archives any other; the few
+// other actions (Edit, Delete, Re-open, Restore, Re-pin) show only where they apply.
 function cardMenuHtml(c, cls) {
-  const num = NUM_MAP[c.id];
-  const open = openMenuId === c.id;
-  return `<button type="button" class="btn btn-ghost btn-xs btn-square citem-menu-btn" data-action="menu" data-id="${escAttr(c.id)}" aria-haspopup="menu" aria-expanded="${open ? 'true' : 'false'}" aria-label="More actions${num ? ' for #' + num : ''}" title="More actions">${ico('more')}</button>`;
+  if (pageReadOnly()) return '';
+  const id = escAttr(c.id), num = NUM_MAP[c.id] ? ' #' + NUM_MAP[c.id] : '';
+  const b = (action, label, extra = '') => `<button type="button" class="btn btn-ghost btn-xs citem-act" data-action="${action}" data-id="${id}"${extra}>${label}</button>`;
+  const out = [];
+  if (canEditComment(c)) out.push(b('edit', ico('pencil'), ` aria-label="Edit${num}" title="Edit"`));
+  if (canDeleteComment(c)) out.push(b('delete', 'Delete'));
+  if (c.status === 'archived') out.push(b('restore', 'Restore'));
+  else if (c.status === 'user_confirmed' || c.status === 'resolved_in_version') {
+    if (c.status === 'resolved_in_version' && c.resolved_in_version && c.resolution_anchor_id) out.push(b('resolution', 'View resolution'));
+    out.push(b('reopen', 'Re-open', ` data-anchor="${escAttr(c.anchor_id)}"`));
+  } else {
+    out.push(b(cls === 'review' ? 'accept' : 'archive', 'Close', ` aria-label="Close${num}" title="${cls === 'review' ? 'Done: close it as resolved' : 'Close it: no answer needed'}"`));
+  }
+  if (!c.decision_request && c.status !== 'archived' && !isGeneralAnchor(c.anchor_id) && c.version === CURRENT_VERSION) {
+    out.push(b('repin', '&#128204;', ` aria-label="Re-pin${num}" title="Click a new location in the document to move this comment's pin"`));
+  }
+  return `<span class="citem-acts">${out.join('')}</span>`;
 }
-function cardMenuPanel(c, cls) {
-  return `<ul class="menu menu-sm citem-menu" role="menu" data-menu-for="${escAttr(c.id)}"${openMenuId === c.id ? '' : ' hidden'}>${cardMenuItems(c, cls)}</ul>`;
-}
+function cardMenuPanel() { return ''; }
 // A1: a reply box only once the agent has said something on this item.
 function agentResponded(c) {
   if (c.response_text) return true;
@@ -3408,7 +3394,7 @@ function wireCardActions(root, scope = root) {
   // Whole-card click navigates (T1). On a one-line answered card (C1) it
   // also expands the card.
   root.querySelectorAll('.citem').forEach(card => card.addEventListener('click', (e) => {
-    if (e.target.closest('button, textarea, a, input, select, .citem-menu')) return;
+    if (e.target.closest('button, textarea, a, input, select')) return;
     const c = findCommentById(card.dataset.commentId);
     if (!c) return;
     markRead([c]);
@@ -3439,19 +3425,8 @@ function wireCardActions(root, scope = root) {
       markActiveCardInPlace(c.id);
     } else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id, { quiet: true });
   }));
-  // C3: the ⋯ menu
-  root.querySelectorAll('[data-action="menu"]').forEach(btn => btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const id = btn.dataset.id;
-    openMenuId = openMenuId === id ? null : id;
-    scope.querySelectorAll('.citem-menu').forEach(m => { m.hidden = m.dataset.menuFor !== openMenuId; });
-    scope.querySelectorAll('[data-action="menu"]').forEach(b => b.setAttribute('aria-expanded', b.dataset.id === openMenuId ? 'true' : 'false'));
-    const first = openMenuId && scope.querySelector('.citem-menu[data-menu-for="' + cssEsc(openMenuId) + '"] button');
-    if (first) first.focus();
-  }));
   const closeMenuThen = (fn) => async (e) => {
     e.stopPropagation();
-    openMenuId = null;
     await fn(e.currentTarget);
   };
   root.querySelectorAll('[data-action="earlier"]').forEach(btn => btn.addEventListener('click', (e) => {
@@ -4462,12 +4437,6 @@ function wireHeader() {
   btn.addEventListener('click', (e) => { e.stopPropagation(); setOpen(panel.hidden); });
   document.addEventListener('click', (e) => {
     if (!panel.hidden && !e.target.closest('#who')) setOpen(false);
-    // C3: a click anywhere else closes an open ⋯ menu
-    if (openMenuId && !e.target.closest('.citem-menu, [data-action="menu"]')) {
-      openMenuId = null;
-      document.querySelectorAll('.citem-menu').forEach(m => { m.hidden = true; });
-      document.querySelectorAll('[data-action="menu"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
-    }
   });
 }
 
@@ -5191,10 +5160,9 @@ function onShellKey(e) {
   {
     if (e.key === 'Escape') {
       // The open rail overlay closes last: only when nothing on top of it was open.
-      const layered = document.getElementById('popover').classList.contains('vis') || document.getElementById('pin-popover').classList.contains('vis') || isRoundConfirmOpen() || openMenuId;
+      const layered = document.getElementById('popover').classList.contains('vis') || document.getElementById('pin-popover').classList.contains('vis') || isRoundConfirmOpen();
       if (!layered && isRailModal()) setMobileSheetOpen(false);
       closePopover(); closePinPopover(); cancelRepin(); closeRoundConfirm();
-      if (openMenuId) { openMenuId = null; document.querySelectorAll('.citem-menu').forEach(m => { m.hidden = true; }); }
       const wp = document.getElementById('who-panel'); if (wp) wp.hidden = true;
     }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -5293,14 +5261,14 @@ let frameWaiters = [];
 function freshDocState(doc) {
   return {
     META: { current: null, history: [], content_stamps: {} }, SEEN: {}, CURRENT_VERSION: null, EXCERPTS: {}, EXCERPTS_VERSION: null, ANCHOR_ORDER: {},
-    DRAFTS: loadDrafts(doc), pendingGoto: null, highlightedCommentId: null, openMenuId: null, sumEditing: null, gfOpen: false,
+    DRAFTS: loadDrafts(doc), pendingGoto: null, highlightedCommentId: null, sumEditing: null, gfOpen: false,
   };
 }
 function captureDocState() {
-  return { META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, openMenuId, sumEditing, gfOpen };
+  return { META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, sumEditing, gfOpen };
 }
 function installDocState(s) {
-  ({ META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, openMenuId, sumEditing, gfOpen } = s);
+  ({ META, SEEN, CURRENT_VERSION, EXCERPTS, EXCERPTS_VERSION, ANCHOR_ORDER, DRAFTS, pendingGoto, highlightedCommentId, sumEditing, gfOpen } = s);
 }
 function enterDoc(doc) {
   DOC_STATE[DOC] = captureDocState();

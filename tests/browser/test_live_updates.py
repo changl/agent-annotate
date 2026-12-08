@@ -216,9 +216,7 @@ def test_a_confirmed_post_updates_only_its_own_card_without_rereading_the_store(
         else:
             card = page.locator('#comment-list .citem', has_text="A new note")
             assert card.locator('.citem-txt-more').is_visible()
-            card.locator('[data-action="menu"]').click()
-            assert card.locator('.citem-menu').is_visible()
-            card.locator('[data-action="menu"]').click()
+            assert card.locator('.citem-acts [data-action]').first.is_visible()
         # What a refresh brings is what is on screen.
         page.evaluate("() => window.AnnotateDocs.reload()")
         page.wait_for_timeout(300)

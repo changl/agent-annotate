@@ -39,7 +39,6 @@ def test_edit_your_comment_and_send_it_again(tmp_path):
         playwright.expect(_card(page, "Build note, first take").locator(".send-state")).to_have_text("Waiting for the agent")
         card = _card(page, "Build note, first take")
 
-        card.locator('[data-action="menu"]').click()
         card.locator('[data-action="edit"]').click()
         box = page.locator("#comment-list .edit-ta")
         assert box.input_value() == "Build note, first take"
@@ -217,7 +216,6 @@ def test_delete_an_unsent_comment_but_not_a_sent_one(tmp_path):
             page.locator("#pop-save").click()
             _card(page, text).wait_for()
         card = _card(page, "Typed by accident")
-        card.locator('[data-action="menu"]').click()
         card.locator('[data-action="delete"]').click()
         page.wait_for_function("() => !document.querySelector('#comment-list').textContent.includes('Typed by accident')")
         texts = [c["text"] for items in json.loads((directory / "comments.json").read_text())["anchors"].values() for c in items]
@@ -225,6 +223,5 @@ def test_delete_an_unsent_comment_but_not_a_sent_one(tmp_path):
         _send(page)
         card = _card(page, "Meant this one")
         playwright.expect(card.locator(".send-state")).to_have_text("Waiting for the agent")
-        card.locator('[data-action="menu"]').click()
         assert card.locator('[data-action="delete"]').count() == 0
         assert card.locator('[data-action="edit"]').count() == 1
