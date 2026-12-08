@@ -14,7 +14,8 @@ read of a file checks the digest and every range, later reads trust it while its
 stat (inode, size, mtime_ns, ctime_ns) is unchanged, and every cache over merged
 data keys on that stat too (`stamp`). Each generation's open record (.cold/<n>.open, see
 _save_record) carries that trust across a restart: the page open reads it instead of parsing the
-generation. Any failure raises Unreadable: readers fail
+generation; its agent record (.cold/<n>.agent, `sidecar`) does the same for the agent commands
+(cli._with_cold). Any failure raises Unreadable: readers fail
 loudly, writers cannot load a store to persist. Once comments.json stops naming a
 generation, the next `cleanup` records it retired (RETIRED) and removes it GRACE
 seconds later; the newest file always stays, so numbers only grow.
@@ -68,6 +69,7 @@ RETIRED = "retired"  # in DIR, JSON {n: when comments.json was first seen not na
 # Below this many cold items a page keeps one file.
 MIN_ITEMS = 200
 _NAME = re.compile(r"([1-9][0-9]{0,17})\.json")
+RECORDS = ("open", "agent", "claims")  # .cold/<n>.<suffix>: what readers keep of generation n; removed with it
 
 
 class Unreadable(_Unreadable):
@@ -85,6 +87,8 @@ class Hot(dict):
         super().__init__(*args)
         self.index = index
         self.checkouts = {}
+        # A reader's own view of live cold items {(area, anchor, i): brief, or None: unseen or in the store}; see phantoms.
+        self.briefs = None
 
 
 class Index:
@@ -93,8 +97,9 @@ class Index:
     Loaded from its open record (`data` None), it is parsed only when something reads `lists`:
     a page open after a restart takes what it needs from the record (see _save_record)."""
 
-    def __init__(self, data, gen=None, digest=None, *, slug_dir=None, record=None, fd=None):
+    def __init__(self, data, gen=None, digest=None, *, slug_dir=None, record=None, fd=None, stat=None):
         self.gen, self.digest = gen, digest
+        self.stat = list(stat) if stat else None  # the file's, when its digest or open record was checked (sidecar)
         self._slug_dir, self.record = slug_dir, record
         self._lists = None if data is None else _lists_of(data)
         # A lazy index reads the file its record was checked against, never whatever has its name now.
@@ -232,10 +237,11 @@ def stamp(slug_dir) -> tuple:
     return tuple((n, *_stat(st)) for n, st in sorted(_numbers(slug_dir).items()))
 
 
-def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=True) -> Index:
+def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=True, persist=True) -> Index:
     """Generation `gen`, its digest checked on first read. `fresh`: parsed anew, objects nobody else holds.
     `lazy` (the server's store): from its open record when that is valid (and `use_record`), else parsed
-    and the record saved."""
+    and the record saved. `persist` False (the CLI): never writes the open record, which a running server
+    may be adding to (Index.memo)."""
     if type(gen) is not int or gen < 1 or not isinstance(digest, str):
         raise Unreadable(slug_dir, f"comments.json names no valid cold generation ({gen!r})")
     path, key = Path(slug_dir) / DIR / f"{gen}.json", (str(Path(slug_dir)), gen)
@@ -246,12 +252,13 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=Tru
                 with _FILES_LOCK:
                     hit = _FILES.get(key)
                 if not fresh and hit and hit[:2] == (stat, digest) and (use_record or hit[2]._lists is not None):
-                    if lazy and hit[2].record is None:  # parsed by a whole-store reader or preload in this process
+                    if lazy and persist and hit[2].record is None:  # parsed by a whole-store reader or preload in this process
                         _save_record(hit[2], stat)
                     return hit[2]
                 record = _read_record(slug_dir, gen, stat, digest) if lazy and use_record and not fresh else None
                 if record is not None:
-                    index = Index(None, gen, digest, slug_dir=slug_dir, record=record, fd=os.dup(stream.fileno()))
+                    index = Index(None, gen, digest, slug_dir=slug_dir, record=record, fd=os.dup(stream.fileno()),
+                                  stat=stat)
                     _remember(key, (stat, digest, index))
                     return index
                 body = stream.read()
@@ -259,10 +266,10 @@ def load_index(slug_dir, gen, digest, *, fresh=False, lazy=False, use_record=Tru
             raise Unreadable(slug_dir, f"{DIR}/{gen}.json is missing") from None
         except OSError as exc:
             raise Unreadable(slug_dir, f"{DIR}/{gen}.json: {exc}") from None
-        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
+        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir, stat=stat)
         if not fresh:
             _remember(key, (stat, digest, index))
-            if lazy:
+            if lazy and persist:
                 _save_record(index, stat)
         return index
 
@@ -322,7 +329,7 @@ def preload(slug_dir, idle) -> None:
             if (hit and hit[:2] == (stat, digest)) or _read_record(slug_dir, gen, stat, digest) is not None:
                 return
             body = stream.read()
-        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir)
+        index = Index(_parse(slug_dir, gen, digest, body), gen, digest, slug_dir=slug_dir, stat=stat)
         for area, aid, i in ((a, d, i) for a in AREAS for d, items in index.lists[a].items() for i in range(len(items))):
             if not idle():
                 break
@@ -356,20 +363,25 @@ _CHECK = b'{"check":"'
 _CHECKED = len(_CHECK) + 2 * 16 + 2  # through the digest's closing quote and comma
 
 
-def _record_path(slug_dir, gen) -> Path:
-    return Path(slug_dir) / DIR / f"{gen}.open"  # not *.json: no generation
+def _record_path(slug_dir, gen, suffix="open") -> Path:
+    return Path(slug_dir) / DIR / f"{gen}.{suffix}"  # not *.json: no generation
+
+
+def _read_checked(path):
+    """The object _write_checked wrote at `path`; None when it is missing or damaged."""
+    try:
+        raw = path.read_bytes()
+        body = b"{" + raw[_CHECKED:]
+        if raw[:_CHECKED] != _CHECK + _digest(body).encode() + b'",':
+            return None
+        return json.loads(body)
+    except (OSError, ValueError):
+        return None
 
 
 def _read_record(slug_dir, gen, stat, digest):
     from . import __version__
-    try:
-        raw = _record_path(slug_dir, gen).read_bytes()
-        body = b"{" + raw[_CHECKED:]
-        if raw[:_CHECKED] != _CHECK + _digest(body).encode() + b'",':
-            return None
-        record = json.loads(body)
-    except (OSError, ValueError):
-        return None
+    record = _read_checked(_record_path(slug_dir, gen))
     ok = (isinstance(record, dict) and record.get("version") == __version__ and record.get("digest") == digest
           and record.get("stat") == list(stat) and isinstance(record.get("plan_docs"), list)
           and isinstance(record.get("items"), dict) and all(isinstance(record["items"].get(a), dict) for a in AREAS))
@@ -387,19 +399,39 @@ def _save_record(index: Index, stat) -> None:
     _write_record(index._slug_dir, index.gen, index.record)
 
 
-def _write_record(slug_dir, gen, record) -> None:
-    """Best effort: without its record a generation is parsed at the next start, as before."""
+def _write_record(slug_dir, gen, record, suffix="open", quiet=False) -> None:
+    """Best effort: without its record a generation is parsed at the next start, as before.
+    `quiet`: a failure says nothing (an agent command's output stays as without the record)."""
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".open-", dir=Path(slug_dir) / DIR)
         try:
             body = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             with os.fdopen(descriptor, "wb") as output:
                 output.write(_CHECK + _digest(body).encode() + b'",' + body[1:])
-            os.replace(temporary, _record_path(slug_dir, gen))
+            os.replace(temporary, _record_path(slug_dir, gen, suffix))
         finally:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError) as exc:
-        print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
+        if not quiet:
+            print(f"  cold: open record for {DIR}/{gen}.json not saved: {exc}", flush=True)
+
+
+def sidecar(index: Index, suffix: str, compute, valid=lambda value: True):
+    """compute(index) (JSON), kept in .cold/<gen>.<suffix> (one of RECORDS) for this release and generation file
+    (its checked stat); a saved value `valid` rejects is computed anew. A generation never changes, so it is
+    computed once per release; only its own reader writes the file, silently and best effort (the server
+    rewrites the open record from memory, which would drop another reader's Index.memo)."""
+    from . import __version__
+    path = _record_path(index._slug_dir, index.gen, suffix)
+    saved = _read_checked(path) if index.stat else None
+    if (isinstance(saved, dict) and saved.get("version") == __version__ and saved.get("digest") == index.digest
+            and saved.get("stat") == index.stat and "value" in saved and valid(saved["value"])):
+        return saved["value"]
+    value = compute(index)
+    if index.stat:
+        _write_record(index._slug_dir, index.gen, {"version": __version__, "digest": index.digest,
+                                                   "stat": index.stat, "value": value}, suffix, quiet=True)
+    return value
 
 
 def _remember(key, entry) -> None:
@@ -446,7 +478,7 @@ def _write_generation(slug_dir, cold: dict, floor=0) -> Index:
     _fsync_dir(base)
     stat = _stat((base / f"{gen}.json").stat())  # after the unlink: it changes the inode's ctime
     # Parsed from the bytes: no object shared with the store split.
-    index = Index(json.loads(body), gen, _digest(body), slug_dir=slug_dir)
+    index = Index(json.loads(body), gen, _digest(body), slug_dir=slug_dir, stat=stat)
     _remember((str(Path(slug_dir)), gen), (stat, index.digest, index))
     _save_record(index, stat)
     return index
@@ -467,7 +499,8 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
             continue
         since = retired.get(str(n))
         if isinstance(since, (int, float)) and now - since > GRACE:
-            _record_path(slug_dir, n).unlink(missing_ok=True)  # first: an interrupted pass still finds n
+            for suffix in RECORDS:  # first: an interrupted pass still finds n
+                _record_path(slug_dir, n, suffix).unlink(missing_ok=True)
             (base / f"{n}.json").unlink(missing_ok=True)
             removed.append(n)
             with _FILES_LOCK:
@@ -478,7 +511,7 @@ def cleanup(slug_dir, keep=None, now=None) -> list:
     if records != retired:
         write_bytes(base / RETIRED, json.dumps(records).encode())
     # Records whose generation is gone (an older release's cleanup leaves them): nothing reads them.
-    for orphan in base.glob("*.open"):
+    for orphan in (path for suffix in RECORDS for path in base.glob(f"*.{suffix}")):
         if not orphan.with_suffix(".json").exists():
             orphan.unlink(missing_ok=True)
     # A record write that died before its rename leaves its temporary; GRACE outlasts any writer in flight.
@@ -506,21 +539,24 @@ def _check(slug_dir, hot: Hot) -> None:
                     raise Unreadable(slug_dir, f"{DIR}/{index.gen}.json lacks {area}/{aid} items {t}")
 
 
-def attach(slug_dir, raw: dict, *, fresh=False, lazy=False) -> Hot:
-    """comments.json's parsed content as a Hot store with its verified cold generation (`lazy`: see load_index)."""
+def attach(slug_dir, raw: dict, *, fresh=False, lazy=False, persist=True) -> Hot:
+    """comments.json's parsed content as a Hot store with its verified cold generation (`lazy`, `persist`:
+    see load_index)."""
     hot = raw if isinstance(raw, Hot) else Hot(raw)
     summary = hot.get(KEY)
     if summary is not None:
         if not isinstance(summary, dict):
             raise Unreadable(slug_dir, "comments.json has a malformed cold summary")
-        hot.index = load_index(slug_dir, summary.get("gen"), summary.get("digest"), fresh=fresh, lazy=lazy)
+        hot.index = load_index(slug_dir, summary.get("gen"), summary.get("digest"), fresh=fresh, lazy=lazy,
+                                persist=persist)
         try:
             _check(slug_dir, hot)
         except Unreadable:
             if hot.index._lists is not None:
                 raise
             # Ranges checked against the record only: the generation itself decides (and replaces the record).
-            hot.index = load_index(slug_dir, hot.index.gen, hot.index.digest, lazy=lazy, use_record=False)
+            hot.index = load_index(slug_dir, hot.index.gen, hot.index.digest, lazy=lazy, use_record=False,
+                                   persist=persist)
             _check(slug_dir, hot)
     return hot
 
@@ -749,18 +785,21 @@ def numbered(hot, number) -> list:
 
 def phantoms(hot, also=()) -> list:
     """The cold items cli._item_numbers needs to label every hot item as in the merged store:
-    those sharing a number a hot item claims, and the highest (Index.brief: read them, never mutate)."""
+    those sharing a number a hot item claims, and the highest (Index.brief: read them, never mutate).
+    A reader's `briefs` replace the open record's: those claiming no number are numbered in turn, so all count."""
     if not isinstance(hot, Hot) or hot.index is None or KEY not in hot:
         return []
     from .cli import _claimed_number, _iter_comments
     wanted = {_claimed_number(c) for _, c in _iter_comments(hot, include_archived=True)} | set(also)
-    out, top = [], None
+    out, top, briefs = [], None, hot.briefs or {}
     for key in live_keys(hot):
-        c = hot.index.brief(*key)
+        c = briefs[key] if key in briefs else hot.index.brief(*key)
+        if c is None:
+            continue
         n = c.get("number")
-        if n in wanted:
+        if n in wanted or n is None:
             out.append(c)
-        if top is None or n > top.get("number"):
+        if type(n) is int and (top is None or n > top.get("number")):
             top = c
     if top is not None and top.get("number") not in wanted:
         out.append(top)
