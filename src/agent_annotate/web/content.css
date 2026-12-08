@@ -134,3 +134,6 @@
 .aa > .aa-page-title{display:none}
 /* Future version (round 23, his #100): the document's main text at 16 px; tables, captions and chips keep their sizes. */
 .aa :is(p,li,.lede):not(td *,th *,.muted){font-size:calc(16px * var(--aa-text, 1))}
+/* Headings keep their old step above the main text (13 and 12.5 over 11 px), so a heading never reads smaller than what it heads. */
+.aa h2{font-size:calc(19px * var(--aa-text, 1))}
+.aa h3{font-size:calc(18px * var(--aa-text, 1))}

@@ -31,7 +31,7 @@ def _picture_page(tmp_path):
         for n, prompt, anchor, extra in ((1, "Approve the new sheet?", "s:checks:p1", {}), (2, "Approve the checks?", "s:checks", {}))]
     (tmp_path / "review.md").write_text(
         "---\ntitle: Pictures\nversion: v1\nfull_plan: true\nother_files_required: none\n---\n"
-        "\n## Checks\n\nBuild passed on both machines.\n\n![The sheet](sheet.png)\n\n## Questions for Chang\n\n```cards\n"
+        "\n## Checks\n\nBuild passed on both machines ([run](https://example.com/run)).\n\n![The sheet](sheet.png)\n\n## Questions for Chang\n\n```cards\n"
         + json.dumps(cards) + "\n```\n")
     generate(tmp_path / "review.md", directory)
     complete(directory)
