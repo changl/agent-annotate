@@ -17,7 +17,6 @@ from agent_annotate.page_names import page_name
 from agent_annotate.urls import page_url
 from agent_annotate.workspace import candidates, selected_page
 
-
 _UNREAD = ("pending", "attempting", "accepted", "started", "uncertain")
 
 
