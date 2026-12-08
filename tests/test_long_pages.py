@@ -26,7 +26,7 @@ def source(tmp_path: Path, sections: dict[str, str], cards: list | None = None, 
 
 def card(number: int, evidence: str) -> dict:
     return {"number": number, "anchor_id": f"d:q{number}", "decision_request": {
-        "prompt": f"Ship part {number}?", "context": "Checks passed.", "recommendation": "yes",
+        "prompt": f"Go live with part {number}?", "context": "Checks passed.", "recommendation": "yes",
         "options": [{"id": "yes", "label": "Yes", "consequence": "Ships."},
                     {"id": "no", "label": "No", "consequence": "Waits."}],
         "evidence": [{"label": "The part", "anchor": evidence}]}}

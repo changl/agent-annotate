@@ -19,9 +19,9 @@ The receipt remains visible in the comparison.
         "recommendation": "one-step", "options": [
             {"id": "one-step", "label": "One step", "consequence": "Payment and receipt share a screen."},
             {"id": "keep-current", "label": "Keep current", "consequence": "Payment stays on a separate screen."}]}}),
-    ("#19012 Ship it?\n- Ship: Goes out.\n- Hold\nsee: cmp:checkout, s:plan\nimpact: HIGH\nblocking: yes\ncatalog: no",
+    ("#19012 Go live?\n- Ship: Goes out.\n- Hold\nsee: cmp:checkout, s:plan\nimpact: HIGH\nblocking: yes\ncatalog: no",
      {"source_kind": "ask", "number": 19012, "decision_request": {
-         "prompt": "Ship it?", "options": [{"id": "ship", "label": "Ship", "consequence": "Goes out."},
+         "prompt": "Go live?", "options": [{"id": "ship", "label": "Ship", "consequence": "Goes out."},
                                            {"id": "hold", "label": "Hold", "consequence": ""}],
          "evidence": [{"label": "cmp:checkout", "anchor": "cmp:checkout"}, {"label": "s:plan", "anchor": "s:plan"}],
          "impact": "high", "blocking": True, "catalog": False}}),
@@ -86,16 +86,16 @@ def test_stored_source_distinguishes_implicit_asks_from_explicit_section_citatio
 
 
 def test_see_labels_come_from_the_whole_page_and_unknown_anchors_are_refused(tmp_path):
-    later = _source(tmp_path, "## Plan\n\n```ask\nShip?\n- Yes: y\n- No: n\nsee: s:results\n```\n\n## Results\n\nDone.\n")
+    later = _source(tmp_path, "## Plan\n\n```ask\nGo live?\n- Yes: y\n- No: n\nsee: s:results\n```\n\n## Results\n\nDone.\n")
     [card] = json.loads(pagegen.generate(later, tmp_path / "ok")["cards_json"].read_text())
     assert card["decision_request"]["evidence"] == [{"label": "Results", "anchor": "s:results"}]
-    typo = _source(tmp_path, "## Plan\n\n```ask\nShip?\n- Yes: y\n- No: n\nsee: s:resuls\n```\n\n## Results\n\nDone.\n")
+    typo = _source(tmp_path, "## Plan\n\n```ask\nGo live?\n- Yes: y\n- No: n\nsee: s:resuls\n```\n\n## Results\n\nDone.\n")
     with pytest.raises(pagegen.PageGenError, match="s:resuls"):
         pagegen.generate(typo, tmp_path / "typo")
 
 
 def test_a_numbered_card_keeps_its_question_anchor(tmp_path):
-    source = _source(tmp_path, "## Plan\n\nText.\n\n```ask\n#7 Ship?\n- Yes: y\n- No: n\n```\n")
+    source = _source(tmp_path, "## Plan\n\nText.\n\n```ask\n#7 Go live?\n- Yes: y\n- No: n\n```\n")
     [card] = json.loads(pagegen.generate(source, tmp_path / "page")["cards_json"].read_text())
     assert (card["number"], card["anchor_id"]) == (7, "d:q7")
 
@@ -103,7 +103,7 @@ def test_a_numbered_card_keeps_its_question_anchor(tmp_path):
 def test_json_cards_fence_is_unchanged(tmp_path):
     source = _source(tmp_path, "## Plan\n\nText.\n\n```cards\n" + json.dumps([{
         "anchor_id": "d:q1", "number": 1, "decision_request": {
-            "prompt": "Ship?", "options": ["yes", "no"], "evidence": [{"label": "Plan", "anchor": "s:plan"}]}}]) + "\n```\n")
+            "prompt": "Go live?", "options": ["yes", "no"], "evidence": [{"label": "Plan", "anchor": "s:plan"}]}}]) + "\n```\n")
     [card] = json.loads(pagegen.generate(source, tmp_path / "page")["cards_json"].read_text())
     assert "source_kind" not in card and card["anchor_id"] == "d:q1"
 

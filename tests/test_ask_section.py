@@ -38,7 +38,7 @@ Pay in one step.
 ## Questions for reviewer
 
 ```ask
-#2 Ship on Friday?
+#2 Go live on Friday?
 + Friday: It ships.
 - Monday: It waits.
 ```
@@ -102,10 +102,10 @@ def test_answered_questions_leave_kept_sections_and_open_ones_stay(tmp_path):
     answered = {"id": "a", "anchor_id": "d:q1", "number": 1, "author": "agent:x", "status": "open",
                 "decision_request": {"prompt": "Use one-step payment?"}, "decision": {"verdict": "select"}}
     asked = {"id": "b", "anchor_id": "d:q2", "number": 2, "author": "agent:x", "status": "open",
-             "decision_request": {"prompt": "Ship on Friday?"}}
+             "decision_request": {"prompt": "Go live on Friday?"}}
     (tmp_path / "comments.json").write_text(json.dumps({"anchors": {"d:q1": [answered], "d:q2": [asked]}, "archived": {}}))
     merged = pagegen.section_source(tmp_path, "New.", "Results")
-    assert "#1 Use one-step" not in merged["text"] and "#2 Ship on Friday?" in merged["text"]
+    assert "#1 Use one-step" not in merged["text"] and "#2 Go live on Friday?" in merged["text"]
     assert merged["kept"] == [2]
 
 
@@ -136,7 +136,7 @@ def test_section_publish_carries_open_questions_with_their_numbers(round_server,
     assert pagegen.cmd_new(args) == 0
     first = json.loads((directory / "comments.json").read_text())["anchors"]["d:q1"][0]
     part = tmp_path / "results.md"
-    part.write_text("Measured.\n\n```ask\nShip it?\n+ Ship: Goes out.\n- Hold: Waits.\n```\n")
+    part.write_text("Measured.\n\n```ask\nGo live?\n+ Ship: Goes out.\n- Hold: Waits.\n```\n")
     args = argparse.Namespace(slug_dir=str(directory), from_file=str(part), version=None, section="Results",
                               label=None, project="test", publish=True, ask=False, cmd="publish")
     assert pagegen.cmd_new(args) == 0
@@ -222,7 +222,7 @@ def test_a_version_picked_twice_is_picked_again_under_the_lock(tmp_path, monkeyp
     from agent_annotate import review_versions
     page = tmp_path / "page"
     source = tmp_path / "page.md"
-    source.write_text("## Plan\n\nText.\n\n```ask\nShip?\n+ Yes: y\n- No: n\n```\n")
+    source.write_text("## Plan\n\nText.\n\n```ask\nGo live?\n+ Yes: y\n- No: n\n```\n")
     first = pagegen.generate(source, page)
     real, calls = review_versions.next_version, []
     monkeypatch.setattr(review_versions, "next_version", lambda d: calls.append(1) or ("v1" if len(calls) == 1 else real(d)))

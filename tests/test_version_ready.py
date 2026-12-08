@@ -27,7 +27,7 @@ def _page(tmp_path):
 def test_failing_card_never_makes_version_current(tmp_path, monkeypatch):
     directory = _page(tmp_path)
     source = tmp_path / 'page.md'
-    source.write_text('---\ntitle: Next\n---\n\n## Evidence\n\nReady.\n\n```cards\n' + json.dumps([{'anchor_id': 'd:q1', 'number': 1, 'decision_request': {'prompt': 'Ship?', 'context': 'Ready', 'recommendation': 'yes', 'options': [{'id': 'yes', 'label': 'Yes', 'consequence': 'Ship'}, {'id': 'no', 'label': 'No', 'consequence': 'Wait'}], 'evidence': [{'anchor': 's:evidence', 'label': 'Proof'}]}}]) + '\n```\n')
+    source.write_text('---\ntitle: Next\n---\n\n## Evidence\n\nReady: [checks](https://example.com/checks).\n\n```cards\n' + json.dumps([{'anchor_id': 'd:q1', 'number': 1, 'decision_request': {'prompt': 'Ship?', 'context': 'Ready', 'recommendation': 'yes', 'options': [{'id': 'yes', 'label': 'Yes', 'consequence': 'Ship'}, {'id': 'no', 'label': 'No', 'consequence': 'Wait'}], 'evidence': [{'anchor': 's:evidence', 'label': 'Proof'}]}}]) + '\n```\n')
     monkeypatch.setattr(cli, '_slug_project', lambda *a: ('test', 'review'))
     monkeypatch.setattr('agent_annotate.workspace.duplicate_page', lambda *a: None)
     monkeypatch.setattr(pagegen, '_call_publish', lambda *a: 0)
@@ -95,7 +95,7 @@ def _http(server, method, path, body=None):
 
 def _stage_round(directory, tmp_path, fixes=None, cards=None):
     source = tmp_path / 'round.md'
-    source.write_text('---\ntitle: Round\n---\n\n## Evidence\n\nReady.\n\n```cards\n' + json.dumps([_card()] if cards is None else cards) + '\n```\n')
+    source.write_text('---\ntitle: Round\n---\n\n## Evidence\n\nReady: [checks](https://example.com/checks).\n\n```cards\n' + json.dumps([_card()] if cards is None else cards) + '\n```\n')
     result = pagegen.generate(source, directory, 'v2', fixes=fixes)
     draft = read_draft(directory, 'v2')
     draft.update(verified=True, fingerprint=fingerprint(directory, 'v2'))
@@ -216,7 +216,7 @@ def test_publishing_an_answered_number_over_many_versions_leaves_one_open_copy(r
     prior["replies"] = [{"author": "reviewer@example.com", "ts": prior["decision"]["ts"], "text": "☑ Selected: Yes"}]
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [prior]}, "archived": {}}))
     source = tmp_path / "round.md"
-    source.write_text("---\ntitle: Round\n---\n\n## Evidence\n\nReady.\n\n```cards\n" + json.dumps([_card()]) + "\n```\n")
+    source.write_text("---\ntitle: Round\n---\n\n## Evidence\n\nReady: [checks](https://example.com/checks).\n\n```cards\n" + json.dumps([_card()]) + "\n```\n")
     for version in ("v2", "v3", "v4", "v5"):
         pagegen.generate(source, directory, version)
         draft = read_draft(directory, version)

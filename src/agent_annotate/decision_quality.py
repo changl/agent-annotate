@@ -18,8 +18,44 @@ def page_anchors(markup: str) -> set[str]:
     return anchors
 
 
-def card_refusal(card: dict, anchors: set[str]) -> str | None:
-    """Reject bulk approvals and missing or nonexistent evidence targets."""
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+# What the reviewer can check: a picture, a file or run link, test output (a code or details block).
+_PROOF_TAGS = {"img", "video", "pre", "details"}
+
+
+def proof_anchors(markup: str) -> set[str]:
+    """Anchors whose content holds a picture, a link to a file or run, or test output."""
+    found: set[str] = set()
+    stack: list[tuple[str, str | None]] = []
+
+    class Walk(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            values = dict(attrs)
+            anchor = values.get("data-anchor-id")
+            if tag in _PROOF_TAGS or (tag == "a" and values.get("href")) or (anchor or "").startswith(("fig:", "cmp:")):
+                found.update(a for _, a in stack if a)
+                if anchor:
+                    found.add(anchor)
+            if tag not in _VOID:
+                stack.append((tag, anchor))
+
+        def handle_endtag(self, tag):
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == tag:
+                    del stack[i:]
+                    break
+
+    Walk().feed(markup)
+    return found
+
+
+# Work approvals (part C step 6); a rule, plan or fact question is not one.
+_APPROVAL = re.compile(r"^\s*(?:#\d+\s+)?(?:approve|ship|merge|release|deploy)\b", re.I)
+
+
+def card_refusal(card: dict, anchors: set[str], proof: set[str] | None = None) -> str | None:
+    """Reject bulk approvals, missing or nonexistent evidence targets, and (with `proof`)
+    an approval card that cites no picture, file or test output."""
     request = card.get("decision_request")
     if not isinstance(request, dict):
         return None
@@ -53,8 +89,45 @@ def card_refusal(card: dict, anchors: set[str]) -> str | None:
             if anchor in anchors:
                 return f"cites its own card {anchor}, not visible content · fix: {fix}"
             return f"cites {anchor}, not on this page · fix: {fix}"
-
+    if proof is not None and _APPROVAL.match(texts[0]) and not any(
+            isinstance(item, dict) and item.get("anchor") in proof for item in evidence):
+        return ("asks for an approval with nothing to check · fix: put the picture, the file link or the test "
+                "output in the section it cites")
     return None
+
+
+def _words(text) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) > 2 and w not in _STOP}
+
+
+_STOP = {"the", "and", "for", "this", "that", "with", "from", "into", "are", "was", "you", "your", "our",
+         "should", "will", "can", "now", "all", "its", "not", "any", "has", "have", "does", "but", "one"}
+
+
+def closest_answer(prompt: str, answers, threshold: float = 0.6) -> dict | None:
+    """His latest earlier answer whose question shares at least `threshold` of its words (Jaccard) with `prompt`."""
+    want = _words(prompt)
+    best, best_key = None, None
+    for answer in answers:
+        got = _words(answer.get("prompt"))
+        if not want or not got:
+            continue
+        key = (len(want & got) / len(want | got), str(answer.get("ts") or ""))  # closest, then latest
+        if key[0] >= threshold and (best_key is None or key > best_key):
+            best, best_key = answer, key
+    return best
+
+
+def earlier_line(label: str, answer: dict) -> str:
+    """One line for the agent: what he answered before to the closest question."""
+    words = " ".join(str(answer.get("text") or "").split())
+    words = words if len(words) <= 120 else words[:119].rstrip() + "…"
+    number = answer.get("number")
+    prompt = " ".join(str(answer.get("prompt") or "").split())[:80]
+    where = f" as #{number}" if isinstance(number, int) else ""
+    when = f" on {str(answer['ts'])[:10]}" if answer.get("ts") else ""
+    said = f"{answer.get('verdict') or 'comment'}" + (f": {words}" if words else "")
+    return f'WARN {label} answered before{where}{when}: "{prompt}" → {said} · withdraw the card if that settles it'
 
 
 def decision_warnings(request: dict) -> list[str]:
