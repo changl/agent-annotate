@@ -5430,7 +5430,8 @@ def _warm_start(slug_dir: Path, quiet: float = WARM_START_QUIET) -> None:
     """2p1s: after a restart or release, parse the page's cold generation in memory (cold.preload) once
     the server has had no request for `quiet` s, so the first open skips the parse. It takes no store lock
     and writes nothing; a request that comes first parses as it always did, and the preload then finds it done.
-    An open that comes during it waits for its parse and reuses it; any request stops its stamping."""
+    An open that comes during it waits for its parse (at most cold.PARSE_WAIT, then parses alone) and reuses it;
+    any request stops its stamping."""
     from .cold import preload
     while (wait := (mark := AnnotateHandler._last_request) + quiet - time.perf_counter()) > 0:
         time.sleep(wait)
