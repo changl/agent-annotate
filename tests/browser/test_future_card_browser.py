@@ -55,22 +55,43 @@ WIDE = ("| Who | Member | Test-app invitation | Booking | Email to you | Notes |
         "| `annotate ask --from cards.json --project long-project-name` | **bold-words-without-any-spaces-at-all** | x | y | z | w |\n")
 
 
+# A page made by an older annotate (the future demo's copy, v1133): same markup, but a real page keeps it, and
+# its section sits folded as "Unchanged since" until opened. Made-up words shaped like that page's two tables.
+OLD = ('<section data-anchor-id="s:new-members" data-unchanged-since="v0"><h2>New members</h2>\n<div class="wrap">\n'
+       '<table data-anchor-id="tbl:new-members"><thead><tr><th>Who</th><th>Member</th><th>Test-app invitation</th>'
+       '<th>Booking</th><th>Email to you</th></tr></thead><tbody>'
+       '<tr><td>Rowan Example (r…@examplemail.com)</td><td>New, Desert Town. No match on any sheet (the hits were a motorcycle'
+       ' in a car list)</td><td>Sent 17:31 UTC</td><td>Desert Town Anniversary (the only one), just them</td><td>Sent 17:34 UTC</td></tr>'
+       '</tbody></table></div>\n<div class="wrap">\n<table data-anchor-id="tbl:sign-in"><thead><tr><th>What happens</th>'
+       '<th>Words shown</th><th>New?</th></tr></thead><tbody><tr><td>100 wrong in a row, member</td><td>"Too many attempts.'
+       ' Sign-in codes are turned off for this email. Continue with Apple or Google, or email member@example.com."</td>'
+       '<td>New (replaces "Try again later")</td></tr></tbody></table></div>\n</section>\n')
+
+
 def test_no_table_scrolls_sideways_on_a_phone(tmp_path):
-    """The standing rule: nothing scrolls sideways at any width; tables wrap (round 23, from the future demo at 390)."""
+    """The standing rule: nothing scrolls sideways at any width; tables wrap (round 23, from the future demo at 390).
+    Measured at the table's own scroll box, in new page HTML and in an older page's, folded section opened."""
     directory = tmp_path / "review"
     (tmp_path / "review.md").write_text("---\ntitle: Tables\nversion: v1\nfull_plan: true\nother_files_required: none\n---\n"
                                         "\n## Checks\n\nBuild passed.\n\n" + WIDE)
     generate(tmp_path / "review.md", directory)
     complete(directory)
+    current = directory / "current.html"
+    current.write_text(current.read_text().replace("</section>", "</section>\n" + OLD, 1))
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {}, "archived": {}}))
     with _session(tmp_path, directory) as (page, _base, _):
+        body = page.frame_locator("#content-frame").locator("body")
         for width in (320, 390, 768, 1024):
             page.set_viewport_size({"width": width, "height": 900})
-            page.wait_for_timeout(200)
-            sizes = page.frame_locator("#content-frame").locator("body").evaluate(
-                "() => [...document.querySelectorAll('.aa table')].map(t => { const b = t.closest('.wrap') || t.parentElement;"
-                " return [b.scrollWidth, b.clientWidth]; }).concat([[document.documentElement.scrollWidth, innerWidth]])")
-            assert all(s <= c + 1 for s, c in sizes), (width, sizes)
+            body.evaluate("() => document.querySelectorAll('.annotate-unchanged-collapsed .annotate-unchanged-toggle')"
+                          ".forEach(b => b.click())")
+            page.wait_for_timeout(300)
+            sizes = body.evaluate(
+                "() => [...document.querySelectorAll('.aa table')].map(t => { const b = t.closest('.unified-table-scroll');"
+                " return [t.dataset.anchorId, b.scrollWidth, b.clientWidth]; })"
+                ".concat([['page', document.documentElement.scrollWidth, innerWidth]])")
+            assert len(sizes) == 4 and all(c > 0 for _id, _s, c in sizes), (width, sizes)
+            assert all(s <= c + 1 for _id, s, c in sizes), (width, sizes)
 
 
 def test_each_answer_stores_its_meter(tmp_path):

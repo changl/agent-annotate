@@ -2737,10 +2737,11 @@ function wireCommentableHover() {
     }
   });
 }
-// Tables wrap to fit the document at every width, whole words only (lh1).
-// Only when a single word or image cannot fit does the table scroll sideways
-// in its own labelled region; then the side with more columns fades and the
-// hint shows, so it reads as its own scroll box, not the page.
+// Tables wrap to fit the document at every width: nothing scrolls sideways
+// (Chang, 2026-10-21). Words stay whole; addresses, links and ids break, and a
+// table still too wide lets every word break (fitTables). Only an image too
+// wide to fit scrolls sideways in its own labelled region; then the side with
+// more columns fades and the hint shows, so it reads as its own scroll box.
 function wrapScrollTables() {
   const wraps = [];
   document.querySelectorAll('table').forEach(t => {
@@ -2753,6 +2754,7 @@ function wrapScrollTables() {
     wrap.setAttribute('role', 'region');
     wrap.setAttribute('aria-label', 'Table · scroll sideways');
     sizeTableColumns(t);
+    t.querySelectorAll('th,td').forEach(c => { if (/\S{16}/.test(c.textContent)) c.classList.add('aa-break'); });
     t.before(frame);
     frame.append(wrap);
     wrap.append(t);
@@ -2765,9 +2767,30 @@ function wrapScrollTables() {
     wraps.push(wrap);
   });
   // Every table wrapped first, then measured: one layout, not one per table (~55 ms on FLD).
-  wraps.map(wrap => [wrap, tableEdges(wrap)]).forEach(([wrap, edges]) => showTableEdges(wrap, edges));
-  window.addEventListener('resize', () => document.querySelectorAll('.unified-table-scroll').forEach(markTableEdges));
+  fitTables(wraps);
+  // Refit when a box's width changes: a window resize, or a folded section opening (it measured 0 while hidden).
+  tableFitObserver ||= new ResizeObserver(entries => {
+    const changed = entries.filter(e => e.target._fitW !== Math.round(e.contentRect.width)).map(e => e.target);
+    if (changed.length) fitTables(changed);
+  });
+  wraps.forEach(wrap => tableFitObserver.observe(wrap));
   scheduleBadgeRefresh();
+}
+let tableFitObserver = null;
+// A table wider than its box with whole words hyphenates them (is-tight); one
+// still too wide lets every word break anywhere (is-tighter), so its columns
+// shrink to fit. Reads and writes are batched: four layouts in all.
+function fitTables(wraps) {
+  wraps.forEach(wrap => wrap.classList.remove('is-tight', 'is-tighter'));
+  let wide = wraps;
+  for (const level of ['is-tight', 'is-tighter']) {
+    wide = wide.filter(wrap => tableEdges(wrap).wide);
+    wide.forEach(wrap => wrap.classList.add(level));
+  }
+  wraps.map(wrap => [wrap, tableEdges(wrap), wrap.clientWidth]).forEach(([wrap, edges, width]) => {
+    wrap._fitW = width;
+    showTableEdges(wrap, edges);
+  });
 }
 // Short columns shrink to their content (content.css, from 768 px up). A short
 // column with a longer cell wraps it to about two lines instead of widening,
@@ -2869,6 +2892,8 @@ function ensureAffordanceStyle() {
     .unified-table-frame.is-wide .unified-table-scroll{border-right:2px solid var(--color-base-300)}
     .unified-table-scroll table{width:100%;min-width:0;max-width:100%;table-layout:auto!important}
     .unified-table-scroll th,.unified-table-scroll td{overflow-wrap:normal!important;word-break:normal!important;hyphens:none!important;min-width:0}
+    .unified-table-scroll.is-tight :is(th,td){hyphens:auto!important}
+    .unified-table-scroll :is(th,td).aa-break,.unified-table-scroll.is-tighter :is(th,td){overflow-wrap:anywhere!important}
     @media (max-width:480px){.unified-table-scroll th,.unified-table-scroll td{padding-left:4px!important;padding-right:4px!important}}
     .unified-table-hint{font-size:calc(10.5px * var(--aa-text, 1));margin:4px 0 14px;color:var(--color-base-content)}
     pre{white-space:pre-wrap!important;overflow-wrap:anywhere}

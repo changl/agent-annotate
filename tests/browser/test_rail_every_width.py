@@ -319,13 +319,18 @@ UNBREAKABLE = WIDE.replace("| Already filed | 1 | #33 |", "| Already filed | 1 |
 
 
 @pytest.mark.parametrize("size", [(1440, 900), (390, 844)])
-def test_a_word_that_cannot_fit_scrolls_inside_its_table_with_a_fade(tmp_path, size):
+def test_a_long_word_breaks_and_only_a_box_that_cannot_fit_scrolls_with_a_fade(tmp_path, size):
     width, height = size
     with browser_page(tmp_path, _wide_page(tmp_path, UNBREAKABLE), width=width, height=height) as (page, _):
         doc = _closed(page, size)
+        assert doc.evaluate(DOCUMENT_FITS) == {"scrolls": False, "over": [], "tables": [], "hints": 0}, size
+        # Something that cannot break (a wide image, here a 3000 px box in a cell) still scrolls in its own box.
+        doc.evaluate("() => { const b = document.createElement('span'); b.style.cssText = 'display:inline-block;width:3000px';"
+                     " document.querySelector('.unified-table-scroll td').append(b); }")
+        page.set_viewport_size({"width": width - 10, "height": height})  # a width change refits the tables
+        _wait(lambda: doc.evaluate(DOCUMENT_FITS)["hints"] == 1, page)
         fits = doc.evaluate(DOCUMENT_FITS)
         assert fits["scrolls"] is False and fits["over"] == [] and len(fits["tables"]) == 1, size
-        assert fits["hints"] == 1, "the hint shows only on the table that scrolls"
         table = page.frame_locator("#content-frame").locator(".unified-table-frame").first
         classes = lambda: table.get_attribute("class").split()  # noqa: E731
         assert "is-more-right" in classes() and "is-more-left" not in classes(), size
