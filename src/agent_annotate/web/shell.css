@@ -147,7 +147,6 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
    margin is the block's, so it collapses with the section's as in other sections. */
 .earlier-block{display:flow-root;contain:layout style paint;content-visibility:auto;contain-intrinsic-size:auto 900px;overflow-clip-margin:4px;margin-bottom:6px} /* flow-root: measured as drawn */
 .earlier-block>.citem:last-child{margin-bottom:0}
-.earlier-block:has(.citem-menu:not([hidden])){content-visibility:visible;contain:none}
 .earlier-block[data-block]{contain:strict;color:transparent} /* not drawn yet: keeps its height on screen too; its cards' words are there for find-in-page only */
 .earlier-block:not([data-block]):empty{display:none}
 /* v9o: posted, not yet confirmed by the server */
@@ -169,10 +168,8 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .unread-dot{width:8px;height:8px;border-radius:50%;background:var(--color-error);flex-shrink:0}
 .unread-dot.new-reply{background:var(--color-secondary)}
 .citem-kbd{display:inline-flex;gap:2px;flex-shrink:0}
-.citem-menu-btn{margin-left:auto;flex-shrink:0;color:var(--muted)}
-.citem-menu{position:absolute;right:8px;top:34px;z-index:40;min-width:190px;background:var(--color-base-100);border:1px solid var(--line);border-radius:var(--radius-box);box-shadow:0 10px 30px color-mix(in oklab,var(--color-neutral) 25%,transparent)}
-.citem-menu[hidden]{display:none}
-.citem-menu button{width:100%;text-align:left}
+.citem-acts{margin-left:auto;display:inline-flex;align-items:center;gap:2px;flex-shrink:0}
+.citem-act{color:var(--muted);padding:0 6px}
 .citem-loc{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:calc(11px * var(--aa-text, 1));min-width:0}
 .citem-loc.unavailable{color:var(--faint);font-style:italic}
 .citem-loc .err{font-style:normal}
@@ -511,8 +508,7 @@ body.has-summary #send-btn{visibility:hidden}
   .decision-later{position:relative;touch-action:manipulation}
   .decision-later::before{content:"";position:absolute;inset:-8px 0}
   .decision-evidence-toggle,.decision-evidence-link,.decision-excerpt-more,.open-doc,.earlier-toggle{min-height:44px;padding:10px 4px;touch-action:manipulation}
-  .citem-menu-btn,.collapse-btn,.change-btn,.rail-collapse{min-width:44px;min-height:44px}
-  .citem-menu button{min-height:44px}
+  .citem-act,.collapse-btn,.change-btn,.rail-collapse{min-width:44px;min-height:44px}
   .gf-row,.sec-hdr{min-height:44px}
   .pop-ta,.reply-ta,.decision-say-ta,.gf-ta,.sum-gf-ta{font-size:calc(14px * var(--aa-text, 1))}
   .citem{padding:12px}
@@ -538,7 +534,7 @@ body.has-summary #send-btn{visibility:hidden}
 .page-read-only #general-feedback-toggle,
 .page-read-only #general-feedback-box,
 .page-read-only #round-bar,
-.page-read-only .citem-menu-btn { display: none !important; }
+.page-read-only .citem-acts { display: none !important; }
 /* Editing your own comment (⋯ → Edit), and whether your items are sent yet. */
 .comment-edit{display:flex;flex-direction:column;gap:6px;margin:4px 0}
 .comment-edit .edit-ta{width:100%;font-size:calc(12px * var(--aa-text, 1))}
