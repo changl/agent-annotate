@@ -58,7 +58,9 @@ export function decide(state: State, current: Record<string, string>, now: numbe
   const seen: Record<string, number> = {};
   for (const k of Object.keys(current)) seen[k] = (state.seen?.[k] ?? 0) + 1;
   const confirmed = Object.keys(current).filter((k) => seen[k] >= (once(k) ? 1 : LIMITS.confirmChecks)).sort();
-  const mailed = (state.mailed ?? []).filter((k) => confirmed.includes(k));
+  // The host could not look, so a question or flag it mailed may still be open: keep it, or recovery mails it as new.
+  const blind = "host:quiet" in current || "orca:unreadable" in current;
+  const mailed = (state.mailed ?? []).filter((k) => confirmed.includes(k) || (blind && once(k)));
   const fresh = confirmed.filter((k) => !mailed.includes(k));
   const listed = confirmed.filter((k) => fresh.includes(k) || !once(k));
   const due = listed.length > 0 && now - (state.mail_at ?? 0) >= LIMITS.remindHours * 3600e3;
@@ -71,7 +73,7 @@ export function decide(state: State, current: Record<string, string>, now: numbe
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
       "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
-    return { next: { seen, mailed: confirmed, mail_at: now }, mail: { subject, body } };
+    return { next: { seen, mailed: [...new Set([...confirmed, ...mailed])], mail_at: now }, mail: { subject, body } };
   }
   // Clear only when nothing at all is waiting, not while a new problem is still being confirmed.
   if (!Object.keys(current).length && state.mailed?.length)

@@ -80,13 +80,32 @@ def q(i, minutes, dispatch="ctx_live", **kw):
             "payload": json.dumps({"dispatchId": dispatch}), **kw}
 
 
-def test_an_answer_sent_with_send_to_the_worker_settles_its_question():
-    # WAIT-761-ROOT-1: msg_ee3f9d1435f7 asked at 09:45:38Z with no thread; the coordinator answered at 09:49:12Z
-    # with `send --to dispatch:ctx_16f21da61677` (thread_id None). It was mailed to Chang as waiting 761 min.
-    mail = [{"id": "a1", "created_at": ago(810), "run_id": "run_x", "read": 1, "type": "status",
-             "to_handle": "dispatch:ctx_live", "thread_id": None, "subject": "Re: which BL specs are running?"},
-            q("q1", 814, subject="which BL specs are running?")]
-    assert hb.orca_mail(mail, {"ctx_live": "run_x"}, {"run_x": "FLD"}, NOW) == {}
+# WAIT-761-ROOT-1, as recorded in FLD's Orca inbox (bodies cut): the question went out with `orca orchestration ask`
+# and the coordinator answered with `send --to dispatch:<id>`, so no thread and no question id. It was mailed to Chang
+# as waiting 761 min.
+ASKED = {"id": "msg_ee3f9d1435f7", "run_id": "run_c9d587c967ba", "from_handle": "term_00b09bef",
+         "to_handle": "run:run_c9d587c967ba", "subject": "Ask: which BL specs are running?",
+         "body": "No report changed in the last hour.", "type": "question", "thread_id": None,
+         "payload": '{"taskId":"task_e3706055169c","dispatchId":"ctx_16f21da61677"}', "read": 1,
+         "created_at": "2026-12-01T09:45:38Z"}
+ANSWERED = {"id": "msg_cd4bf6218698", "run_id": "run_c9d587c967ba", "from_handle": "term_c0ed674b",
+            "to_handle": "dispatch:ctx_16f21da61677", "subject": "Re: which BL specs are running?",
+            "body": "m1g 09:5xZ: BL-staff-test-cleanup and BL-m16-sitting-1 completed", "type": "status",
+            "thread_id": None, "payload": None, "read": 1, "created_at": "2026-12-01T09:49:12Z"}
+
+
+def test_the_recorded_wait_761_answer_settles_its_question_and_only_it():
+    active, hour_on = {"ctx_16f21da61677": "run_c9d587c967ba"}, hb.moment(ASKED["created_at"]) + datetime.timedelta(hours=1)
+
+    def still_open(*mail):
+        return [m["id"] for m, _ in hb.open_questions(list(mail), active, hour_on)]
+    assert hb.orca_mail([ANSWERED, ASKED], active, {}, hour_on) == {}
+    # review-pr207-2 #1: one subject-only answer settled two questions with that subject; it now settles neither
+    twin = dict(ASKED, id="msg_twin", created_at="2026-12-01T09:46:00Z")
+    assert still_open(ANSWERED, twin, ASKED) == ["msg_twin", "msg_ee3f9d1435f7"]
+    assert still_open(dict(ANSWERED, thread_id="msg_twin"), twin, ASKED) == ["msg_ee3f9d1435f7"]  # a thread still does
+    later = dict(twin, created_at="2026-12-01T09:50:00Z")  # asked after the answer: not a rival
+    assert still_open(ANSWERED, later, ASKED) == ["msg_twin"]
 
 
 def test_only_an_answer_to_a_question_settles_it():
@@ -146,7 +165,7 @@ def test_workers_flag_only_those_asking_for_action():
                {"dispatchId": "ctx_b", "runId": "run_x", "projection": {"attention": {"requiresAction": False}}}]
     flagged = {d: {"since": ago(61), "reminded": True} for d in ("ctx_a", "ctx_b")}
     assert hb.orca_workers(workers, {"run_x": "FLD"}, NOW, flagged) == {
-        "worker:ctx_a": 'An Orca worker in "FLD" is stuck: permission for 61 min (its coordinator was reminded at 30 min)'}
+        "worker:ctx_a": 'An Orca worker in "FLD" is stuck: permission for 61 min (its coordinator was reminded)'}
 
 
 def flagged_worker(dispatch="ctx_a", why="input"):
@@ -421,7 +440,7 @@ def test_orca_reads_stop_at_the_deadline_and_keep_what_they_read(tmp_path, monke
         return answers[command]
     monkeypatch.setattr(hb, "_orca", orca)
     expected = {"worker:ctx_a": 'An Orca worker in "FLD" is stuck: needs action for 90 min '
-                                 '(its coordinator was reminded at 30 min)',
+                                 '(its coordinator was reminded)',
                 "orca:unreadable": "The host check could not read Orca: TimeoutError"}
     assert hb.queues(NOW, 0) == expected  # the mail read ran out of time
     answers["worker-list"] = {"workers": [stuck], "page": {"nextCursor": "c2"}}
@@ -477,9 +496,9 @@ def test_a_question_or_flag_reaches_chang_only_at_60_under_its_own_key(tmp_path,
     got, sent = checks(tmp_path, monkeypatch, lose_replies=False)
     assert all(got[m] == {} for m in range(0, 60, 10)), got
     assert got[60] == {"question:q1": 'A worker in "FLD" has waited 60 min for an answer '
-                                      '(its coordinator was reminded at 30 min)',
+                                      '(its coordinator was reminded)',
                        "worker:ctx_a": 'An Orca worker in "FLD" is stuck: input for 60 min '
-                                       '(its coordinator was reminded at 30 min)'}
+                                       '(its coordinator was reminded)'}
     assert sorted(sent) == ["Unanswered worker question q1 for 30 min", "Worker ctx_a flagged by Orca (input) for 30 min"]
 
 
@@ -487,7 +506,7 @@ def test_a_reminder_orca_took_is_not_sent_again_when_its_reply_is_lost(tmp_path,
     # review-pr207 #3: Orca accepted both statuses, the replies were lost, and the next check sent both again.
     got, sent = checks(tmp_path, monkeypatch, lose_replies=True)
     assert len(sent) == 2, sent
-    assert all(text.endswith("(its coordinator was reminded at 30 min)") for text in got[60].values()), got[60]
+    assert all(text.endswith("(its coordinator was reminded)") for text in got[60].values()), got[60]
 
 
 def test_odd_state_or_a_bad_record_costs_only_itself(tmp_path, monkeypatch):
@@ -522,5 +541,59 @@ def test_stalled_flag_sends_leave_the_inbox_and_the_question_reminder_their_time
         clock[0] = 0.0
         got = hb.queues(at(minutes), 360, save=True)
     assert sent == ["Unanswered worker question q1 for 30 min"]
-    assert "orca:unreadable" not in got and got["question:q1"].endswith("(its coordinator was reminded at 30 min)")
+    assert "orca:unreadable" not in got and got["question:q1"].endswith("(its coordinator was reminded)")
     assert got["worker:ctx_0"].endswith("(its coordinator could not be reminded)"), got
+
+
+def test_other_mail_a_run_sends_itself_stays_unread_mail():
+    # review-pr207-2 #2: the recorded mac-watch status msg_83ec430e24d5 (run to itself) vanished with the reminders.
+    mine = {"from_handle": "run:run_x", "to_handle": "run:run_x", "run_id": "run_x", "type": "status", "read": 0,
+            "created_at": ago(31)}
+    mail = [dict(mine, id="watch", subject="ESCALATION (urgent) TEST mac-watch proof"),
+            dict(mine, id="ask", subject="Unanswered worker question msg_e064c5336039 for 32 min"),
+            dict(mine, id="flag", subject="Worker ctx_d1d49d712a64 flagged by Orca (input) for 31 min")]
+    assert list(hb.orca_mail(mail, {}, {}, NOW)) == ["unread:watch"]
+
+
+def test_an_unconfirmed_flag_reminder_waits_for_a_readable_inbox(tmp_path, monkeypatch):
+    # review-pr207-2 #3: a flag reminder Orca took (its reply lost) was sent again when the next inbox read failed.
+    sent, held = [], []
+    fake_orca(tmp_path, monkeypatch, held, [flagged_worker()], lambda args: sent.append(args["--subject"]))
+    readable = hb._orca
+
+    def unreadable(end, command, *args):
+        if command == "inbox":
+            raise TimeoutError("inbox read timed out")
+        return readable(end, command, *args)
+    monkeypatch.setattr(hb, "_orca", unreadable)
+    hb.FLAGGED.write_text(json.dumps({"ctx_a": {"since": ago(41), "reminded": False}}))
+    got = hb.queues(NOW, hb.time.monotonic() + 360, save=True)
+    assert sent == [] and "orca:unreadable" in got
+    assert hb.load_flagged(hb.FLAGGED) == {"ctx_a": {"since": ago(41), "reminded": False}}  # the clock is kept
+    held.append({"id": "s1", "created_at": ago(11), "run_id": "run_x", "read": 1, "type": "status",
+                 "from_handle": "run:run_x", "to_handle": "run:run_x", "thread_id": None,
+                 "subject": "Worker ctx_a flagged by Orca (input) for 30 min"})  # the one Orca took
+    monkeypatch.setattr(hb, "_orca", readable)
+    hb.queues(NOW, hb.time.monotonic() + 360, save=True)
+    assert sent == [] and hb.load_flagged(hb.FLAGGED)["ctx_a"]["reminded"] is True
+
+
+def test_a_question_without_an_id_does_not_hide_the_next_one(tmp_path, monkeypatch):
+    # review-pr207-2 #4: it passed the open-question scan, and its missing id aborted the report and every reminder.
+    sent, nameless = [], q("x", 65)
+    del nameless["id"]
+    fake_orca(tmp_path, monkeypatch, [nameless, q("q1", 65)], [LIVE], lambda args: sent.append(args["--subject"]))
+    got = hb.queues(NOW, hb.time.monotonic() + 360, save=True)
+    assert list(got) == ["question:q1"], got
+    assert sent == ["Unanswered worker question q1 for 65 min"]
+
+
+def test_the_escalation_says_what_this_pass_sent(tmp_path, monkeypatch):
+    # review-pr207-2 #5: a question first seen at 60 min was reported as "could not be reminded", then reminded in the
+    # same pass; a flag whose earlier reminders failed, likewise.
+    sent = []
+    fake_orca(tmp_path, monkeypatch, [q("q1", 60)], [LIVE, flagged_worker()], lambda args: sent.append(args["--subject"]))
+    hb.FLAGGED.write_text(json.dumps({"ctx_a": {"since": ago(60), "reminded": False}}))
+    got = hb.queues(NOW, hb.time.monotonic() + 360, save=True)
+    assert len(sent) == 2, sent
+    assert all(text.endswith("(its coordinator was reminded)") for text in got.values()) and len(got) == 2, got

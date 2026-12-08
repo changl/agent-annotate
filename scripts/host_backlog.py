@@ -17,6 +17,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -83,26 +84,36 @@ def _dispatch(m: dict):
     return payload.get("dispatchId") if isinstance(payload, dict) else None
 
 
-def _answers(r: dict, q: dict) -> bool:
-    """Mail r to a worker answers its question q: a reply in q's thread, or an unthreaded Send after q that names it
-    (its id, or "Re: <q's subject>"). Coordinators often answer with `send --to dispatch:<id>`, which leaves no thread
-    (FLD WAIT-761-ROOT-1); other mail to the worker, such as a status saying "CI finished", answers nothing."""
+def _topic(subject) -> str:
+    """A subject without the prefixes real asks and answers carry: "Ask: x" answered by "Re: x" (FLD WAIT-761)."""
+    return re.sub(r"^((re|ask)\s*:\s*)+", "", str(subject or "").strip().lower())
+
+
+def _answers(r: dict, q: dict, asked: list) -> bool:
+    """Mail r to a worker answers its question q: a reply in q's thread, or an unthreaded Send after q that names q's
+    id or has q's subject (_topic) while no other question in asked (the worker's) shares it. Coordinators often
+    answer with `send --to dispatch:<id>`, which leaves no thread (FLD WAIT-761-ROOT-1); other mail to the worker,
+    such as a status saying "CI finished", answers nothing."""
     try:
         if r.get("thread_id"):
             return r["thread_id"] == q["id"]
         if moment(r["created_at"]) < moment(q["created_at"]):
             return False
-        subject = (r.get("subject") or "").strip()
-        asked = (q.get("subject") or "").strip().lower()
-        return (q["id"] in f"{subject}\n{r.get('body') or ''}\n{r.get('payload') or ''}"
-                or bool(asked) and subject.lower().removeprefix("re:").strip() == asked)
+        if q["id"] in f"{r.get('subject') or ''}\n{r.get('body') or ''}\n{r.get('payload') or ''}":
+            return True
+        topic = _topic(q.get("subject"))
+        return bool(topic) and _topic(r.get("subject")) == topic and sum(
+            _topic(p.get("subject")) == topic and moment(p["created_at"]) <= moment(r["created_at"]) for p in asked) == 1
     except BAD:
         return False
 
 
 def _ours(m: dict) -> bool:
-    """A Run's mail to itself is this check's own reminder (send() below); the question and flag paths cover it."""
-    return str(m.get("from_handle") or "").startswith("run:") and m.get("from_handle") == m.get("to_handle")
+    """This check's own reminder (send() below): a Run's mail to itself under a reminder subject. The question and flag
+    paths cover it; other mail a Run sends itself (mac-watch, overruns) stays unread mail."""
+    return (str(m.get("from_handle") or "").startswith("run:") and m.get("from_handle") == m.get("to_handle")
+            and bool(re.match(r"(Unanswered worker question \S+ for |Worker \S+ flagged by Orca )",
+                              str(m.get("subject") or ""))))
 
 
 def _sent_before(mail, run: str, prefix: str, since=None) -> bool:
@@ -118,26 +129,27 @@ def _sent_before(mail, run: str, prefix: str, since=None) -> bool:
 
 
 def _told(reminded: bool) -> str:
-    return f"its coordinator was reminded at {WAIT_MIN} min" if reminded else "its coordinator could not be reminded"
+    return "its coordinator was reminded" if reminded else "its coordinator could not be reminded"
 
 
 def open_questions(mail: list, active: dict, now) -> list:
     """(question, its age in min) for each question from a running worker that no mail to that worker answers
     (_answers). The worker's own follow-ups go to the run. A malformed record is skipped on its own."""
-    to_worker = collections.defaultdict(list)
-    for m in mail:
-        if isinstance(m, dict) and str(m.get("to_handle") or "").startswith("dispatch:"):
-            to_worker[m["to_handle"].removeprefix("dispatch:")].append(m)
-    out = []
+    to_worker, asked, questions = collections.defaultdict(list), collections.defaultdict(list), []
     for m in mail:
         try:
-            if m.get("type") != "question" or (dispatch := _dispatch(m)) not in active:
-                continue
-            if not any(_answers(r, m) for r in to_worker.get(dispatch, ())):
-                out.append((m, age_min(m["created_at"], now)))
+            if str(m.get("to_handle") or "").startswith("dispatch:"):
+                to_worker[m["to_handle"].removeprefix("dispatch:")].append(m)
+            elif m.get("type") == "question" and (dispatch := _dispatch(m)) in active:
+                if not isinstance(m["id"], str):
+                    raise TypeError("question id")
+                moment(m["created_at"])
+                asked[dispatch].append(m)
+                questions.append((m, dispatch))
         except BAD:
             continue
-    return out
+    return [(m, age_min(m["created_at"], now)) for m, dispatch in questions
+            if not any(_answers(r, m, asked[dispatch]) for r in to_worker[dispatch])]
 
 
 def orca_mail(mail: list, active: dict, objectives: dict, now, reminded=frozenset()) -> dict:
@@ -181,10 +193,10 @@ def _save(path: pathlib.Path, data) -> None:
         print(f"could not save {path.name}: {type(error).__name__}", file=sys.stderr)
 
 
-def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
+def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> set:
     """Mail each open question's Run once, as a high-priority status (orca-quiet-wait wakes on it), once it is WAIT_MIN
     old. send(run, subject, body) raises on failure; a failed one is tried again next run unless the inbox shows Orca
-    took it. path keeps the ids already reminded, pruned to mail still in the inbox read."""
+    took it. path keeps the ids already reminded, pruned to mail still in the inbox read. Returns the ids reminded."""
     done = load_reminded(path)
     for m, age in open_questions(mail, active, now):
         if age < WAIT_MIN or m["id"] in done or not m.get("run_id"):
@@ -200,6 +212,7 @@ def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path)
         except Exception as error:  # noqa: BLE001 - one failed reminder must not cost the report; retried next run
             print(f"reminder for {m['id']} failed: {str(error)[:200]}", file=sys.stderr)
     _save(path, sorted(done & {m.get("id") for m in mail if isinstance(m, dict)}))
+    return done
 
 
 def _flag(w: dict):
@@ -239,10 +252,11 @@ def orca_workers(workers: list, objectives: dict, now, flagged: dict) -> dict:
     return out
 
 
-def remind_flagged(workers: list, now, send, path: pathlib.Path, mail=()) -> None:
+def remind_flagged(workers: list, now, send, path: pathlib.Path, mail=()) -> dict:
     """Start the clock for each newly flagged worker, mail its Run once the flag is WAIT_MIN old, drop the clock when
     the flag clears. workers: the complete active list. send(run, subject, body) raises on failure; retried next run
-    unless mail (the inbox read) shows Orca took it.
+    unless mail (the inbox read) shows Orca took it. mail None (unreadable): no sends, as a lost reply cannot be
+    checked; the clocks still run. Returns the new clocks.
     shortcut: a flag that clears and comes back between two checks keeps its first time; fine at a 10-min cadence."""
     before, following = load_flagged(path), {}
     for w in workers:
@@ -250,7 +264,8 @@ def remind_flagged(workers: list, now, send, path: pathlib.Path, mail=()) -> Non
         if not why or not dispatch:
             continue
         entry = before.get(dispatch) or {"since": stamp(now), "reminded": False}
-        if not entry["reminded"] and w.get("runId") and (age := age_min(entry["since"], now)) >= WAIT_MIN:
+        if (not entry["reminded"] and mail is not None and w.get("runId")
+                and (age := age_min(entry["since"], now)) >= WAIT_MIN):
             subject = f"Worker {dispatch} flagged by Orca "
             try:
                 if not _sent_before(mail, w["runId"], subject, entry["since"]):
@@ -263,6 +278,7 @@ def remind_flagged(workers: list, now, send, path: pathlib.Path, mail=()) -> Non
                 print(f"reminder for {dispatch} failed: {str(error)[:200]}", file=sys.stderr)
         following[dispatch] = entry
     _save(path, following)
+    return following
 
 
 def moment(text: str) -> datetime.datetime:
@@ -537,21 +553,22 @@ def queues(now, end: float, save: bool = False) -> dict:
                 break
             cursor = ["--cursor", following]
         active = {w["dispatchId"]: w.get("runId") for w in workers}
-        mail = None
+        mail, reminded = None, load_reminded(REMINDED)
         try:
             # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
             read = _orca(end, "inbox", "--limit", "500")["messages"]
             if not isinstance(read, list):
                 raise TypeError("inbox is not a list")
             mail = read
-            problems |= orca_mail(mail, active, objectives, now, load_reminded(REMINDED))
         finally:
             if save:  # after every read, so stalled sends cannot cost them; questions get half the time left
                 half = time.monotonic() + (end - time.monotonic()) / 2
                 if mail is not None:
-                    remind_coordinators(mail, active, now, sender(half), REMINDED)
+                    reminded = remind_coordinators(mail, active, now, sender(half), REMINDED)
                 # only with the complete worker list, so a worker on an unread page keeps its clock
-                remind_flagged(workers, now, sender(end), FLAGGED, mail or ())
+                flagged = remind_flagged(workers, now, sender(end), FLAGGED, mail)
+            problems |= orca_workers(workers, objectives, now, flagged)  # says what this pass's reminders did
+        problems |= orca_mail(mail, active, objectives, now, reminded)
     except (OSError, *BAD, subprocess.SubprocessError) as error:  # TimeoutError is OSError
         problems["orca:unreadable"] = f"The host check could not read Orca: {type(error).__name__}"
     return problems

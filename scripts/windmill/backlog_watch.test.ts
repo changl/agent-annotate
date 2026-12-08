@@ -91,6 +91,19 @@ test("a worker's question or Orca flag is mailed when the host reports it, once,
   expect(decide(r.next, {}, now + 13 * 3600e3 + 600e3).mail?.subject).toBe("Queues and Macs are clear again");
 });
 
+test("a question or flag already mailed is not mailed as new after the host could not look", () => {
+  // review-pr207-2 #3: two unreadable or quiet host reports dropped both from the mailed list, and recovery mailed both.
+  const h = { "question:q1": "Q1 still open", "worker:ctx1": "Worker still flagged" };
+  for (const gap of [{ "orca:unreadable": "The host check could not read Orca: TimeoutError" }, hostProblems(undefined, now)]) {
+    let r = decide({}, h, now);
+    expect(r.mail?.subject).toBe("Work is piling up: 2 problems");
+    r = decide(decide(r.next, gap, now + 600e3).next, gap, now + 1200e3);
+    expect(r.mail?.body).not.toContain("Q1 still open"); // the outage itself is mailed, not the old items
+    r = decide(r.next, h, now + 1800e3);
+    expect(r.mail).toBeNull();
+  }
+});
+
 test("passes on the host check's problems, and says when it goes quiet", () => {
   const send = { "send:rebex/rebex": "Your Send on the rebex/rebex page has waited 45 min for its agent to read it" };
   expect(hostProblems(JSON.stringify({ at: ago(8), problems: send }), now)).toEqual(send);
