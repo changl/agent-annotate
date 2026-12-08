@@ -50,7 +50,9 @@ USAGE (directory layout, version-pivot, comment lifecycle)
       GET  /comments.json                   → entire v2 comment store
       GET  /api/comments?status=&version=   → filtered comments
       PUT  /api/comments/<id>               → set status / response_text / decision_request
-      POST /api/comments/<id>/reply         → append a thread reply
+      POST /api/comments/<id>/reply         → append a thread reply; {"draft_id"}: the same
+                                              draft and text again (another tab, or a
+                                              reissued copy of the card) returns the saved one
       POST /api/comments/<id>/archive       → move comment to archived
       POST /api/comments/<id>/answer-later  → {"on": bool}: set an unanswered question
                                               aside (page state; no bus event)
@@ -64,7 +66,8 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               carry the reversal explicitly.
       POST /api/comments                    → v2 whole-store POST OR
                                               v2-compatible single-comment create
-                                              (may carry decision_request; v2.19)
+                                              (may carry decision_request; v2.19);
+                                              {"draft_id"} as for a reply
       GET  /api/capabilities                → {"version","batch","rounds","decision_schema",
                                                "verdicts"}
       GET  /api/board                       → {"board","ready","counts","checked_at"}: the
@@ -74,7 +77,11 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               creates/updates many decision cards at once
       POST /api/rounds/submit               → close a review round: clears
                                               decision.round_pending on every deferred
-                                              verdict and emits ONE session_push{round:true}
+                                              verdict and emits ONE session_push{round:true};
+                                              History files it under {"version"}, the Review
+                                              version on screen (else the current one)
+      POST /api/push-session                → the same for open comments when no round is
+                                              pending; {"version"} likewise
       POST /api/rounds/discard              → clear round_pending flags without pushing
       *                                     → serve public assets/attachments from <slug-dir>
 
@@ -1123,6 +1130,13 @@ def _new_id() -> str:
 
 _VERSION_ID = re.compile(r"v[0-9]{1,10}\Z", re.ASCII)
 _AGENT_ID = re.compile(r"agent:[^\x00-\x1f\x7f]{1,128}\Z")
+_DRAFT_ID = re.compile(r"[A-Za-z0-9-]{8,64}\Z", re.ASCII)
+
+
+def _draft_id(payload: dict) -> str | None:
+    """The browser draft a post came from (one id per draft, shared by the page's tabs), if it named one."""
+    draft = payload.get("draft_id")
+    return draft if isinstance(draft, str) and _DRAFT_ID.fullmatch(draft) else None
 
 
 def _contained_path(artifact_dir: Path, relative: str, subtree: str | None = None) -> Path:
@@ -3013,21 +3027,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         identity = self._identity()
         author = identity["email"] or "anonymous"
+        draft = _draft_id(payload)
 
         try:
             with _locked_store(self.artifact_dir):
                 meta = self._read_meta()
                 store = self._v2_load()
-                comment = self._new_comment_from_payload(payload, identity, meta, store)
-                _assign_item_number(store, comment, comment.get("number"))
-                store["anchors"].setdefault(anchor_id, []).append(comment)
-                self._v2_save(store)
+                # d41: the page's tabs share drafts. The same draft posted again (another tab, or
+                # after a new version) is the comment already saved; an edited copy is new text.
+                same = draft and next((c for items in store["anchors"].values() for c in items
+                                       if c.get("draft_id") == draft and c.get("author") == author
+                                       and c.get("text") == text), None)
+                if not same:
+                    comment = self._new_comment_from_payload(payload, identity, meta, store)
+                    if draft:
+                        comment["draft_id"] = draft
+                    _assign_item_number(store, comment, comment.get("number"))
+                    store["anchors"].setdefault(anchor_id, []).append(comment)
+                    self._v2_save(store)
         except DecisionRequestError as exc:
             self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             return
         except (OSError, ValueError) as exc:
             self._respond(500, json.dumps({"error": f"write error: {exc}"}).encode())
             return
+        if same:
+            print(f"  POST /api/comments → {same['id']} already saved from this draft", flush=True)
+            return self._respond(200, json.dumps(same, ensure_ascii=False).encode(), "application/json")
 
         version = comment["version"]
         session = self._session_fields()
@@ -3677,6 +3703,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "ts": _now_iso(),
             **({} if author.startswith("agent:") else {"sent_at": None}),
         }
+        draft = _draft_id(payload)
+        if draft:
+            reply["draft_id"] = draft
 
         with _locked_store(self.artifact_dir):
             store = self._v2_load()
@@ -3686,6 +3715,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             answered_by_reply = None
             for anchor_id, items in store["anchors"].items():
                 for c in items:
+                    if c.get("id") == comment_id and draft:
+                        # d41: one draft posted again, by another tab or onto a reissued copy of
+                        # this card, is the reply already saved; an edited copy is new text.
+                        from .cold import anchor_items
+                        root = c.get("origin_id") or c["id"]
+                        same = next((k for k in anchor_items(store, anchor_id, lambda k: (k.get("origin_id") or k["id"]) == root)
+                                     if any(isinstance(r, dict) and r.get("draft_id") == draft and r.get("author") == author
+                                            and r.get("text") == text for r in k.get("replies") or [])), None)
+                        if same:
+                            print(f"  POST /api/comments/{comment_id}/reply → already saved from this draft", flush=True)
+                            return self._respond(200, json.dumps(same, ensure_ascii=False).encode(), "application/json")
                     if c.get("id") == comment_id:
                         remember(c, author)
                         c.setdefault("replies", []).append(reply)
@@ -3952,7 +3992,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send = {}
+        send, version = {}, None
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -3961,11 +4001,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            version = payload.get("version")  # d41: the Review version on screen
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
             if self._refuse_moved_write("/api/push-session"):
                 return
+            if version is not None and not self._published_version(version):
+                return self._respond(400, b'{"error":"unknown review version"}')
             store = self._v2_load()
             flagged_count = 0
             flagged_ids = []
@@ -3984,7 +4027,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=send)
+                version = self._queue_feedback_delivery(delivery, feedback, author, send=send, version=version)
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -3999,6 +4042,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             **delivery,
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
+            **({"version": version} if flagged_ids else {}),
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -4052,8 +4096,42 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         }, ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
-    def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
-        """Explicit Send feedback uses the same durable owner outbox as Finish review."""
+    def _published_version(self, version) -> bool:
+        return (isinstance(version, str) and bool(_VERSION_ID.fullmatch(version))
+                and version in {h.get("version") for h in self._read_meta().get("history", [])})
+
+    def _unfiled_rounds(self) -> dict:
+        """Sends that reached the outbox but not History, because their request died in between: round id -> version.
+
+        shortcut: reads the bus's last 1 MB only; a retry made after more traffic than that is a new delivery.
+        """
+        try:
+            with open(self.bus_dir / f"{self.slug}.ndjson", "rb") as bus:
+                bus.seek(max(0, bus.seek(0, os.SEEK_END) - (1 << 20)))
+                data = bus.read()
+        except (OSError, TypeError):
+            return {}
+        ids = {m.group(1).decode(): m.start() for m in re.finditer(rb'"round_submitted".*?"round_id": ?"([0-9a-f]{12,32})"', data)}
+        if not ids:
+            return {}
+        filed = {r.get("id") for r in _receipts(self.artifact_dir / "rounds.ndjson")}
+        found = {}
+        for rid, at in ids.items():
+            if rid in filed:
+                continue
+            try:
+                event = json.loads(data[data.rfind(b"\n", 0, at) + 1:data.find(b"\n", at)])
+            except ValueError:
+                continue
+            if event.get("event") == "round_submitted" and isinstance(event.get("version"), str):
+                found[rid] = event["version"]
+        return found
+
+    def _queue_feedback_delivery(self, delivery, comments, author, send=None, version=None, **extra):
+        """Explicit Send feedback uses the same durable owner outbox as Finish review.
+
+        History files it under `version` (the Review version on screen), else the current one;
+        a retry of an attempt that died before History keeps that attempt's. Returns the version."""
         from .consolidate import refuse_if_moved
         refuse_if_moved(self.artifact_dir)  # nothing reaches the bus from a frozen page
         owner = self._read_meta().get("owner") or {}
@@ -4061,9 +4139,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                      if key not in ("flagged_at", "flagged_by", "flagged_for_session")}
                                     for c in comments], "author": author, "owner": owner.get("owner_session")}
         delivery["delivery_id"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:24]
+        version = self._unfiled_rounds().get(delivery["delivery_id"]) or version or self._read_meta().get("current")
         comment_ids = [c["id"] for c in comments]
         _bus_append(self.bus_dir, self.slug, {
-            "event": "round_submitted", "by": author, "round_id": delivery["delivery_id"],
+            "event": "round_submitted", "by": author, "round_id": delivery["delivery_id"], "version": version,
             "comment_ids": comment_ids, "answers": _push_answers(comments, self._reviewer_authors(author)),
         })
         from .delivery import outbox_lock
@@ -4076,9 +4155,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             })
         from .review_history import save_round
         save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": _now_iso(), "by": author,
-                                      "version": self._read_meta().get("current"), "note": None,
+                                      "version": version, "note": None,
                                       "answers": _push_answers(comments, self._reviewer_authors(author)), "edits": [], "snapshot": True,
                                       "delivery": delivery["delivery"], **(send or {})})
+        return version
 
     def _wake_feedback_owner(self):
         def wake():
@@ -4448,17 +4528,24 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                               "undecided_ids": undecided_ids, **skipped}).encode())
             owner = self._read_meta().get("owner") or {}
             version = payload.get("version") or self._read_meta().get("current")
-            if version and (not isinstance(version, str) or not _VERSION_ID.fullmatch(version)
-                            or version not in {h.get("version") for h in self._read_meta().get("history", [])}):
+            if version and not self._published_version(version):
                 return defer(400, b'{"error":"unknown review version"}')
             fingerprint = {"answers": [(c["id"], c["decision"]) for c in pending],
                            "edits": edits, "reopens": [(c["id"], c["reopened"][-1]) for c in reopens],
                            "pushed": [{k: v for k, v in c.items() if k not in ("flagged_at", "flagged_by", "flagged_for_session")}
                                       for c in pushed],
-                           "note": note, "owner": owner.get("owner_session"),
-                           "version": version}
+                           "note": note, "owner": owner.get("owner_session")}
+
+            def round_id(v):  # keep this formula: releases on either side of a switch must agree on it
+                return hashlib.sha256(json.dumps({**fingerprint, "version": v}, sort_keys=True).encode()).hexdigest()[:24]
             delivery = self._compute_delivery()
-            delivery["delivery_id"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:24]
+            delivery["delivery_id"] = round_id(version)
+            # d41: a retry, from a newer version's page, of a Send that died between the outbox
+            # and History is that Send: one delivery, filed under the version it was sent from.
+            for rid, earlier in self._unfiled_rounds().items():
+                if earlier != version and round_id(earlier) == rid:
+                    delivery["delivery_id"], version = rid, earlier
+                    break
             event = {"comment_ids": comment_ids, "verdict_counts": verdict_counts,
                      "undecided_ids": undecided_ids, "note": note, "edits": edits, "edit_count": len(edits), **self._session_fields()}
             answers = [{"comment_id": c["id"], "number": c.get("number"),
@@ -4519,7 +4606,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 submit_revisions(self.artifact_dir, {edit["revision_id"] for edit in edits}, reviewer_authors)
             self._v2_save(store)
 
-        self._respond(200, json.dumps({"ok": True, **delivery,
+        self._respond(200, json.dumps({"ok": True, **delivery, "version": version,
                                       "comment_count": len(comment_ids), **event,
                                       "undecided_count": len(undecided_ids), **skipped},
                                      ensure_ascii=False).encode(), "application/json")

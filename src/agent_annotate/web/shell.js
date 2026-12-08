@@ -56,7 +56,6 @@ function docOf(c) {
 
 let STORE = { schema_version: 2, anchors: {}, archived: {} };
 let META = { current: null, history: [], content_stamps: {} };
-let reviewSnapshotVersion = null;
 let SEEN = {}; // { version: {ts, whole_hash} }
 let READ = {}; // { commentId: {ts, sig} } — this viewer's per-comment read state
 let NUM_MAP = {}; // { commentId: n } — canonical item number shared by rail, body and pin
@@ -199,16 +198,24 @@ function readDrafts(doc) {
 }
 // Two tabs on one page share the key: a write changes only its own entry in
 // what is stored, so one tab never erases what the other typed.
+// d41: a draft that Send posts (general feedback, a reply, a card's comment
+// box) keeps one identity, 'id:<key>', stored beside it, so tabs that restored
+// it post it once. Clearing the draft drops its identity.
+function draftIdKey(key) { return !/^(pop$|sending:|note:|edit:|id:)/.test(key) && 'id:' + key; }
 function setDraft(key, value, drafts = DRAFTS) {
   if ((drafts[key] || '') === (value || '')) return;
-  if (value) drafts[key] = value;
-  else delete drafts[key];
-  try {
-    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
-    const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else delete stored[key];
-    localStorage.setItem(k, JSON.stringify(stored));
-  } catch {}
+  const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch {}
+  const idKey = draftIdKey(key);
+  // The stored identity, not this tab's: a draft another tab has sent and cleared starts a new one.
+  const id = idKey && value ? (stored || drafts)[idKey] || newSendId() : null;
+  for (const o of [drafts, stored]) {
+    if (!o) continue;
+    if (value) o[key] = value; else delete o[key];
+    if (id) o[idKey] = id; else if (idKey) delete o[idKey];
+  }
+  try { if (stored) localStorage.setItem(k, JSON.stringify(stored)); } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
 function typeDraft(key, value) {
@@ -585,7 +592,7 @@ function omitted() {
 }
 function draftCardIds() {
   const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
-    : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
+    : k === 'gf' || k === 'pop' || k.startsWith('sending:') || k.startsWith('id:') ? '' : k;
   return Object.keys(DRAFTS).filter(k => String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
@@ -857,12 +864,13 @@ function findCommentById(id) {
 
 // `extra` carries a Library/Findings comment's category; a Plans comment
 // names its plan document.
-async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
+async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId || undefined,
         anchor_id: anchorId,
         anchor_label: anchorLabel,
         text,
@@ -896,13 +904,14 @@ async function apiPutComment(id, patch) {
   return null;
 }
 
-async function apiReply(id, text) {
+async function apiReply(id, text, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
+        draft_id: draftId || undefined,
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
@@ -1018,9 +1027,10 @@ function hasDecisionRequest(c) {
     c.status !== 'archived' && c.status !== 'resolved_in_version');
 }
 
-async function apiPushAll(send) {
+async function apiPushAll(send, version) {
   try {
-    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
+    const body = JSON.stringify(Object.assign(version ? { version } : {}, send || {}));
+    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     if (r.ok) return await r.json();
   } catch {}
   return null;
@@ -1690,7 +1700,6 @@ function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
-  if (DOC === 'review') reviewSnapshotVersion = projectedVersion();
   loadIframe(v);
   // final/: the version is part of the page's hash (#view=plans&v=v5), since
   // one URL holds several documents.
@@ -4584,12 +4593,12 @@ async function prepareDocCore() {
     wrote++;
     const target = feedbackTarget(c);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
+      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c), DRAFTS['id:say:' + c.id]);
     if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
+    if (await apiReply(feedbackTarget(c).id, replyDraft(c), DRAFTS['id:' + c.id])) {
       setDraft(c.id, '');
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
     } else { ok = false; failed.push(c.id); }
@@ -4597,7 +4606,7 @@ async function prepareDocCore() {
   const gf = gfDraft();
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
-    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
+    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION, null, null, DRAFTS['id:gf']) : null;
     if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
@@ -4629,8 +4638,9 @@ function pageRoundPending() {
 async function submitPage(alsoPending, receipt) {
   let sentCount = 0, delivered = false, last = null;
   const lines = Array.isArray(receipt) ? receipt : [];
-  // Sending from a known historical version is intentional. Only pause for an unseen publication.
-  const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
+  // d41 (Chang #286): a Send goes out under the Review version on screen, even
+  // when a newer one is up; that version's page then shows it as sent.
+  const version = DOCS.includes('review') ? withDoc('review', () => CURRENT_VERSION) : undefined;
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
     if (!it.id || !DOCS.includes(it.cat)) return [];
     const keys = withDoc(it.cat, () => {
@@ -4642,9 +4652,11 @@ async function submitPage(alsoPending, receipt) {
     return keys.length ? [{ it, keys }] : [];
   }));
   if (!await pollStore()) return null;
-  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
-    if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
-    return { refreshRequired: true };
+  // Now an older version is on screen: read the whole store from here on, as opening one
+  // does, so a card the newer version dropped still takes the text typed on it.
+  if (STORE.partial && version && LIVE.current_version && LIVE.current_version !== version) {
+    STORE_VIEW = 'poll';
+    if (!await pollStore()) return null;
   }
   const sendId = lines.length ? newSendId() : null;
   const failedIds = new Set();
@@ -4682,7 +4694,7 @@ async function submitPage(alsoPending, receipt) {
     doPush = false;
   }
   if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId));
+    const j = await apiPushAll(receiptPayload(pushLines, sendId), version);
     if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);
@@ -4708,7 +4720,8 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  // The server says which version it filed the Send under (a retry can complete an earlier attempt's).
+  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, version: last?.version || version, readBack: back };
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5180,7 +5193,6 @@ function projectedVersion() {
 async function loadDocState(doc) {
   return withDocAsync(doc, async () => {
     await loadMeta();
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
     const want = window.AA ? window.AA.versionFor(doc) : null;
     if (!CURRENT_VERSION) CURRENT_VERSION = (want && (META.history || []).some(h => h.version === want)) ? want : projectedVersion();
     await loadSeen();
@@ -5232,11 +5244,9 @@ async function activateDoc(doc, version, switching) {
   if (!CURRENT_VERSION) {
     await loadMeta();
     CURRENT_VERSION = projectedVersion();
-    if (doc === 'review') reviewSnapshotVersion = CURRENT_VERSION;
   }
   if (version && version !== CURRENT_VERSION && (META.history || []).some(h => h.version === version)) {
     CURRENT_VERSION = version;
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
   }
   const frame = document.getElementById('content-frame');
   if (frame.dataset.doc !== doc || frame.dataset.version !== CURRENT_VERSION || frame.dataset.plan !== String(PLAN_ID)) {
