@@ -196,7 +196,9 @@ def test_refresh_keeps_every_card_on_screen_in_place_on_every_frame(tmp_path):
         }""")
         assert frames["redrawn"]
         frames = frames["frames"]
-        assert all(frames[0]), frames[0]
+        # A probe may fall in the gap between two cards (card heights change with the card's design);
+        # it must then stay a gap on every frame, which the equality below checks.
+        assert sum(map(bool, frames[0])) >= 4, frames[0]
         assert all(f == frames[0] for f in frames), [f for f in frames if f != frames[0]][:3]
 
 
