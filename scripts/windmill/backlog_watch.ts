@@ -50,16 +50,21 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
+// A worker's question or an Orca flag: host_backlog.py already waited 60 min (its coordinator reminded at 30), so it is
+// mailed at first sight and only once while it lasts (FLD-yc3zl).
+const once = (k: string) => k.startsWith("question:") || k.startsWith("worker:");
+
 export function decide(state: State, current: Record<string, string>, now: number) {
   const seen: Record<string, number> = {};
   for (const k of Object.keys(current)) seen[k] = (state.seen?.[k] ?? 0) + 1;
-  const confirmed = Object.keys(current).filter((k) => seen[k] >= LIMITS.confirmChecks).sort();
+  const confirmed = Object.keys(current).filter((k) => seen[k] >= (once(k) ? 1 : LIMITS.confirmChecks)).sort();
   const mailed = (state.mailed ?? []).filter((k) => confirmed.includes(k));
   const fresh = confirmed.filter((k) => !mailed.includes(k));
-  const due = confirmed.length > 0 && now - (state.mail_at ?? 0) >= LIMITS.remindHours * 3600e3;
+  const listed = confirmed.filter((k) => fresh.includes(k) || !once(k));
+  const due = listed.length > 0 && now - (state.mail_at ?? 0) >= LIMITS.remindHours * 3600e3;
   if (fresh.length || due) {
-    const lines = confirmed.map((k) => `- ${current[k]}${fresh.includes(k) ? " (new)" : ""}`);
-    const subject = `Work is piling up: ${confirmed.length} problem${confirmed.length > 1 ? "s" : ""}`; // the lines name the Mac
+    const lines = listed.map((k) => `- ${current[k]}${fresh.includes(k) ? " (new)" : ""}`);
+    const subject = `Work is piling up: ${listed.length} problem${listed.length > 1 ? "s" : ""}`; // the lines name the Mac
     const body = [`Found ${new Date(now).toISOString()}:`, ...lines, "",
       `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
       "Pages and Orca: a Send or a coordinator's mail untouched for 30 min; a worker's question unanswered, or a worker Orca marks stuck, for 60 min (its coordinator is reminded at 30).",
