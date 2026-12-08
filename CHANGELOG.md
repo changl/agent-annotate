@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.42.0
+
+- Earlier feedback opens at once: on FLD's page it opens in 0.4 s (was 2.6 s), and every card looks exactly as before in light and dark (agent-annotate-7csf, PR 243).
+
 ## 2.41.3
 
 - Publishing a new version of a large page does less work and no longer waits behind the server's background warm-up (agent-annotate-mac5, PR 244). On a copy of FLD's round-8 page with 4 question cards a publish takes 3.13 s (was 7.65 s); output is unchanged.
