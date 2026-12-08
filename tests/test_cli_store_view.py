@@ -199,8 +199,8 @@ def test_read_commands_do_not_deep_copy_or_change_the_store(tmp_path, monkeypatc
         copies.append(1)
         return real(value, *a)
 
-    def remembered(record):
-        store = load(record)
+    def remembered(record, **kwargs):
+        store = load(record, **kwargs)
         loaded.append((store, json.dumps(store, sort_keys=True)))
         return store
 

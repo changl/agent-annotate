@@ -21,6 +21,7 @@ import marshal
 import os
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -34,6 +35,13 @@ _EMPTY_STORE = {"schema_version": 2, "anchors": {}, "archived": {}}
 
 _STORE_LOCK = threading.RLock()
 _STORE_LOCAL = threading.local()
+
+
+def lock_waited() -> float:
+    """Seconds this thread waited to begin store transactions since its last call (the slow-request log)."""
+    waited = getattr(_STORE_LOCAL, "waited", 0.0)
+    _STORE_LOCAL.waited = 0.0
+    return waited
 
 
 def backend(slug_dir) -> str:
@@ -361,12 +369,16 @@ def transaction(directory, *, write=True):
     other processes changed are taken in first, and every record write inside
     lands in the same commit."""
     from .categories import safe_path
+    started = time.perf_counter()
     with _STORE_LOCK:
         path = safe_path(directory, ".comments.json.lock")
         held = getattr(_STORE_LOCAL, "held", {})
         if path in held:
             yield held[path]
             return
+
+        def waited():
+            _STORE_LOCAL.waited = getattr(_STORE_LOCAL, "waited", 0.0) + time.perf_counter() - started
         try:
             if write:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,11 +396,13 @@ def transaction(directory, *, write=True):
             lock = None
         tx = Tx(directory, strict=write)
         if lock is None:
+            waited()
             yield tx
             tx._flush()
             return
         with lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            waited()
             _STORE_LOCAL.held = {**held, path: tx}
             try:
                 if backend(directory) == "sqlite":

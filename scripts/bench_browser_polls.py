@@ -54,6 +54,8 @@ def main():
     (root / "state").mkdir(exist_ok=True)
     (root / "state/project.json").write_text(json.dumps({"slugs": {"fixture": record}}))
     server_code = """
+from agent_annotate.server_malloc import use_server_allocator
+use_server_allocator()  # the production page server's allocator
 import sys
 from pathlib import Path
 from agent_annotate.sync_server import ReviewHTTPServer, make_handler

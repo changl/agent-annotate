@@ -1784,14 +1784,18 @@ function ticketsHTML(value) {
   }
   return html + esc(text.slice(offset));
 }
-// One formatter: toLocaleString with options builds one per call (40 µs).
+// One formatter per task: toLocaleString with options builds one per call (40 µs).
+// It is dropped when the task ends, so the next draw follows a new time zone.
 let tsFormat = null;
 function fmtTs(iso) {
   if (!iso) return '';
   try {
     const d = new Date(iso);
     if (isNaN(d)) return 'Invalid Date'; // as toLocaleString says it
-    tsFormat = tsFormat || new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    if (!tsFormat) {
+      tsFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      queueMicrotask(() => { tsFormat = null; });
+    }
     return tsFormat.format(d);
   } catch { return String(iso).slice(0, 16).replace('T', ' '); }
 }
@@ -2190,11 +2194,15 @@ function renderDrawerNow(id, previousId) {
     // of a pixel and the rail its place (a measured copy drifted on FLD).
     const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
     listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
+    // A block's words never hold an open menu: the click that drew them may close it.
+    const menu = openMenuId;
+    openMenuId = null;
     listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
       if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
       // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
       b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
     });
+    openMenuId = menu;
   } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
     let patched = null;

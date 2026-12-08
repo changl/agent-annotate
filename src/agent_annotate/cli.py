@@ -413,11 +413,11 @@ def _all_state_files() -> list[Path]:
 
 
 @contextlib.contextmanager
-def _flock(lock_path: Path):
+def _flock(lock_path: Path, wait: float = 30):
     """Advisory exclusive lock spanning a read-modify-write cycle.
 
     Only coordinates with other processes going through this same helper.
-    Tries non-blocking first; if held, polls for up to 30s before failing
+    Tries non-blocking first; if held, polls for up to `wait` s (30) before failing
     loudly rather than blocking forever on a peer that crashed mid-write.
     """
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,7 +426,7 @@ def _flock(lock_path: Path):
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + wait
             acquired = False
             while time.monotonic() < deadline:
                 time.sleep(0.5)
@@ -438,7 +438,7 @@ def _flock(lock_path: Path):
                     continue
             if not acquired:
                 raise TimeoutError(
-                    f"timed out after 30s waiting for lock {lock_path} — "
+                    f"timed out after {wait:g}s waiting for lock {lock_path} — "
                     "check for a stuck annotate process holding it"
                 )
         yield
@@ -1055,44 +1055,49 @@ def _stamp_owner_in_registry(project: str, slug: str, fields: dict) -> str | Non
 # ────────────────────────────────────────────────────────────────────────────
 # Publish verification gate
 # ────────────────────────────────────────────────────────────────────────────
-def _verify_published(record: dict, transport_details: dict, base_path: str,
-                      timeout: float):
-    """Walk origin → tailscale → public, stopping at the first broken hop.
-
-    Continuing past a failure only buys another timeout and a second, noisier
-    error for the same cause.
-    """
-    from .verify import VerifyReport, probe_browser, probe_http
-
-    report = VerifyReport()
+def _check_targets(record: dict, transport_details: dict, base_path: str) -> tuple[str, str | None, str | None]:
+    """The origin, tailscale and public URLs the gate probes (None: that stage does not run)."""
     base = (base_path or "") + record.get("_review_preview", "")
-    hop_timeout = min(timeout, 30.0)
-
-    report.stages.append(
-        probe_http("origin", f"http://127.0.0.1:{record['port']}{base}/", timeout=hop_timeout)
-    )
-    if report.failed:
-        return report
-
+    origin = f"http://127.0.0.1:{record['port']}{base}/"
     details = transport_details or {}
     ts = details.get("tailscale") if isinstance(details.get("tailscale"), dict) else None
     if ts is None and details.get("transport") in {"tailscale", "funnel"}:
         ts = details
-    if ts and ts.get("hostname") and ts.get("https_port"):
-        report.stages.append(
-            probe_http("tailscale",
-                       f"https://{ts['hostname']}:{ts['https_port']}{base}/",
-                       timeout=hop_timeout)
-        )
-        if report.failed:
-            return report
-
+    tailscale = (f"https://{ts['hostname']}:{ts['https_port']}{base}/"
+                 if ts and ts.get("hostname") and ts.get("https_port") else None)
     public = (page_url(record) if record.get("transport") == "funnel" else mounted_url(record.get("public_url"), base_path)) or (
         page_url(record) if record.get("transport") == "cloudflare" else None) or ""
-    if public.startswith("https://"):
-        if record.get("_review_preview"):
-            base_url, separator, fragment = public.partition("#")
-            public = base_url.rstrip("/") + record["_review_preview"] + "/" + separator + fragment
+    if not public.startswith("https://"):
+        return origin, tailscale, None
+    if record.get("_review_preview"):
+        base_url, separator, fragment = public.partition("#")
+        public = base_url.rstrip("/") + record["_review_preview"] + "/" + separator + fragment
+    return origin, tailscale, public
+
+
+def _verify_published(record: dict, transport_details: dict, base_path: str,
+                      timeout: float, trusted_instance: str | None = None):
+    """Walk origin → tailscale → public, stopping at the first broken hop.
+
+    Continuing past a failure only buys another timeout and a second, noisier
+    error for the same cause. With `trusted_instance`, an origin answered by
+    that same server process ends the walk: the caller holds recent proof of
+    the rest of the route.
+    """
+    from .verify import VerifyReport, probe_browser, probe_http
+
+    report = VerifyReport()
+    hop_timeout = min(timeout, 30.0)
+    origin, tailscale, public = _check_targets(record, transport_details, base_path)
+
+    report.stages.append(probe_http("origin", origin, timeout=hop_timeout))
+    if report.failed or (trusted_instance and report.stages[0].instance == trusted_instance):
+        return report
+    if tailscale:
+        report.stages.append(probe_http("tailscale", tailscale, timeout=hop_timeout))
+        if report.failed:
+            return report
+    if public:
         report.stages.append(probe_browser("public", public, timeout=timeout))
     return report
 
@@ -1121,23 +1126,160 @@ class _AlreadyRunning(Exception):
         self.record = record
 
 
+# How long a full check (origin, tailscale, public browser) vouches for a page's
+# route. Version publishes onto the same server and route inside this window
+# check only the loopback origin. One hour caps how long a route broken outside
+# annotate (a dropped Funnel mapping, a signed-out browser) goes unnoticed by
+# agent publishes, while a busy page publishing every few minutes still skips
+# the slow browser stage on almost every publish.
+FULL_CHECK_MAX_AGE_S = 3600
+# Wall and boot-relative ages of a proof may drift this far apart (clock slew).
+# More means the wall clock was set, or the machine slept or rebooted: expired.
+CLOCK_SLACK_S = 60
+
+
+def _route_key(record: dict) -> dict:
+    """What the last full check proved: this server, port and mount, and every URL the checks probe."""
+    _, tailscale, public = _check_targets(record, record.get("transport_details") or {},
+                                          record.get("public_base_path") or "")
+    # Redacted as the registry stores it, so a key computed in memory compares equal to a saved one.
+    return redact_share_links({**{k: record.get(k) for k in ("pid", "port", "public_base_path", "transport", "url")},
+                               "tailscale": tailscale, "public": public})
+
+
+def _route_epoch_path(project: str, slug: str) -> Path:
+    return LOCK_DIR / f"{project}.{slug}.route-epoch"
+
+
+def _route_epoch(project: str, slug: str) -> int:
+    """How many times this page's route proof was voided. Proof stamped with any other count is void."""
+    try:
+        return _route_epoch_path(project, slug).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _void_route_proof(project: str, slug: str) -> int:
+    """Void every route proof of this page; returns the new count.
+
+    One appended byte needs no lock, so a stuck registry lock cannot keep old
+    proof alive, and the count only grows, so void proof never comes back.
+    """
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_route_epoch_path(project, slug), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, b".")
+        return os.fstat(fd).st_size
+    finally:
+        os.close(fd)
+
+
+_PROOF_KEYS = {"route", "instance", "at", "mono", "epoch"}
+
+
+def _usable_proof(proof, route: dict, epoch: int) -> tuple[str, float, str] | None:
+    """(server instance, age in s, check time UTC) when `proof` vouches for `route` now, else None.
+
+    Anything but exactly the shape `_run_gate` writes is not proof, and every
+    value returned is checked here, so nothing that uses it later can raise.
+    """
+    if not (isinstance(proof, dict) and proof.keys() == _PROOF_KEYS and proof["route"] == route
+            and type(proof["epoch"]) is int and proof["epoch"] == epoch
+            and type(proof["instance"]) is str and proof["instance"]
+            and type(proof["at"]) is float and type(proof["mono"]) is float):
+        return None
+    wall, boot = time.time() - proof["at"], time.monotonic() - proof["mono"]
+    # NaN fails every comparison and infinities fail the range, so only a finite recent time passes.
+    if not (0 <= wall < FULL_CHECK_MAX_AGE_S and 0 <= boot < FULL_CHECK_MAX_AGE_S
+            and abs(wall - boot) < CLOCK_SLACK_S):
+        return None
+    return proof["instance"], wall, datetime.fromtimestamp(proof["at"], UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _save_gate(project: str, slug: str, record: dict, route: dict, epoch: int) -> None:
+    """Record a full check in the registry.
+
+    A pass lands only if the route it checked is still the page's and nothing
+    voided proof since it began. A failure always lands, and voids proof first,
+    without the registry lock.
+    """
+    passed = record["verified"] is True
+    if not passed:
+        _void_route_proof(project, slug)
+    try:
+        with _flock(_state_lock_path(project)):
+            state = _load_state_for_project(project)
+            current = state.get("slugs", {}).get(slug)
+            if not isinstance(current, dict) or (passed and (
+                    _route_epoch(project, slug) != epoch or _route_key(current) != route)):
+                return  # gone, or a newer result or route stands
+            current.update({k: record[k] for k in ("verified", "verify_stages", "verified_route")})
+            _save_state_for_project(project, state)
+    except TimeoutError as e:
+        print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
+
+
+def _restore_route_proof(project: str, slug: str, before: int, after: int) -> None:
+    """Re-stamp proof that was current when a commit voided it (count `before`) with the count after.
+    Only if the registry lock is free now: the version is already live, and nothing waits behind another publish."""
+    try:
+        with _flock(_state_lock_path(project), wait=0):
+            state = _load_state_for_project(project)
+            current = state.get("slugs", {}).get(slug)
+            proof = current.get("verified_route") if isinstance(current, dict) else None
+            if isinstance(proof, dict) and type(proof.get("epoch")) is int and proof["epoch"] == before:
+                proof["epoch"] = after
+                _save_state_for_project(project, state)
+    except TimeoutError:
+        pass  # the proof stays void: the next publish runs every check
+
+
 def _run_gate(record: dict, args):
-    """Verify `record` in place. Returns the report, or None when skipped."""
+    """Verify `record` in place and record the result in its registry entry. Returns the report, or None when skipped."""
     if getattr(args, "no_verify", False):
         return None
     candidate = getattr(args, "candidate_version", None)
-    probe_record = record
     if candidate:
         from .review_versions import fingerprint, read_draft
         draft = read_draft(Path(record["slug_dir"]), candidate)
         checked_fingerprint = fingerprint(Path(record["slug_dir"]), candidate)
-        probe_record = {**record, "_review_preview": f"/__review_preview/{candidate}/{draft['preview']}"}
-    report = _verify_published(
-        probe_record,
-        record.get("transport_details") or {},
-        record.get("public_base_path") or "",
-        timeout=getattr(args, "verify_timeout", 45.0),
-    )
+
+    def check(trusted_instance=None):
+        probe_record = ({**record, "_review_preview": f"/__review_preview/{candidate}/{draft['preview']}"}
+                        if candidate else record)
+        return _verify_published(probe_record, record.get("transport_details") or {},
+                                 record.get("public_base_path") or "",
+                                 timeout=getattr(args, "verify_timeout", 45.0), trusted_instance=trusted_instance)
+
+    project, slug = record.get("project"), record.get("slug")
+    page = (project, slug) if project and slug else None
+    epoch, route = (_route_epoch(*page) if page else None), _route_key(record)
+    # A first publish, new server, remount, changed route, malformed, stale or
+    # voided proof all come back None here and get the full chain.
+    proof = (_usable_proof(record.get("verified_route"), route, epoch)
+             if candidate and page and record.get("verified") is True else None)
+    report = check(proof[0] if proof else None)
+    loopback_only = proof is not None and len(report.stages) == 1 and report.fully_verified
+    if loopback_only:
+        current = _load_state_for_project(project).get("slugs", {}).get(slug)  # saves replace the file whole
+        if _route_epoch(*page) != epoch or not isinstance(current, dict) or _route_key(current) != route:
+            # Proof was voided or the route moved while this probed: check the route as it is now.
+            loopback_only = False
+            if isinstance(current, dict):
+                record.update(current)
+            epoch, route = _route_epoch(*page), _route_key(record)
+            report = check()
+    if loopback_only:
+        report.skipped = (f"tailscale and public checks: not run; they last passed "
+                          f"{int(proof[1] // 60)} min ago on this same server and route")
+        report.route_checked_at = proof[2]
+    else:
+        instance = report.stages[0].instance if report.stages else None
+        # Proof of the whole route needs the browser to have rendered it, on a server that names itself.
+        full = (report.fully_verified and instance and page
+                and any(s.name == "public" for s in report.stages))
+        record["verified_route"] = ({"route": route, "instance": instance, "at": time.time(),
+                                     "mono": time.monotonic(), "epoch": epoch} if full else None)
     if candidate and report.fully_verified:
         from .review_versions import draft_path, require_draft
         from .store import transaction as _locked_store
@@ -1157,6 +1299,9 @@ def _run_gate(record: dict, args):
          "detail": redact_share_links(s.detail)}
         for s in report.stages
     ]
+    if not loopback_only and page:
+        # A loopback-only result changes nothing the full check recorded, so it writes nothing.
+        _save_gate(project, slug, record, route, epoch)
     return report
 
 
@@ -1256,6 +1401,8 @@ def _print_publish(project: str, slug: str, slug_dir: Path, record: dict,
         else:
             for line in format_report(report):
                 print(line)
+        if report.skipped:
+            print(f"  SKIP  {report.skipped}")
     print("  ─────────────────────────────────────────────")
     if record.get("owner_label"):
         print(f"  Owner:         {record['owner_label']}")
@@ -1268,6 +1415,7 @@ def _print_publish(project: str, slug: str, slug_dir: Path, record: dict,
     print(f"  Invocation:    {_inv()} inbox {slug} --unread")
     print()
 
+    loopback_only = report is not None and bool(report.skipped)
     _bus_emit(record.get("bus_file"), {
         "event": "page_published",
         "slug": slug,
@@ -1276,7 +1424,9 @@ def _print_publish(project: str, slug: str, slug_dir: Path, record: dict,
         "version": _read_meta(slug_dir).get("current"),
         "url": redact_review_key(page_url(record)),
         "transport": record.get("transport"),
-        "verified": bool(record.get("verified")),
+        "verified": bool(record.get("verified")) and not loopback_only,
+        **({"checked": "loopback only",
+            "route_checked_at": report.route_checked_at} if loopback_only else {}),
         "verify_stages": [
             {"name": s["name"], "status": s["status"]}
             for s in (record.get("verify_stages") or [])
@@ -1355,22 +1505,13 @@ def _publish_already_running(project: str, slug: str, slug_dir: Path,
             if (not resumed and capture_target(_session_id(), _session_agent())
                     and cmd_claim(argparse.Namespace(slug=f"{project}/{slug}", project=None)) == 0):
                 record = _load_state_for_project(project)["slugs"].get(slug, record)
+    record.update(project=project, slug=slug)  # where _run_gate records its result
     report = _run_gate(record, args)
-    if report is not None:
-        try:
-            with _flock(_state_lock_path(project)):
-                state = _load_state_for_project(project)
-                if slug in state.get("slugs", {}):
-                    # Re-read and merge only our own keys: a peer may have
-                    # rewritten this record while the gate was running.
-                    state["slugs"][slug]["verified"] = record["verified"]
-                    state["slugs"][slug]["verify_stages"] = record["verify_stages"]
-                    _save_state_for_project(project, state)
-        except TimeoutError as e:
-            print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
+    checked = ("loopback check only; see SKIP below" if report is not None and report.skipped
+               else "re-verified in place")
     return _print_publish(
         project, slug, slug_dir, record, report, getattr(args, "no_verify", False),
-        headline=f"Already running (pid {record['pid']}); re-verified in place. "
+        headline=f"Already running (pid {record['pid']}); {checked}. "
                  f"`{_inv()} unpublish {slug}` to re-publish from scratch.",
     )
 
@@ -1676,16 +1817,6 @@ def _publish(args) -> int:
     # "it's fixed" over a broken page is the failure this gate exists to stop.
     skip_verify = getattr(args, "no_verify", False)
     report = _run_gate(record, args)
-    if report is not None:
-        try:
-            with _flock(_state_lock_path(project)):
-                st = _load_state_for_project(project)
-                if slug in st.get("slugs", {}):
-                    st["slugs"][slug]["verified"] = record["verified"]
-                    st["slugs"][slug]["verify_stages"] = record["verify_stages"]
-                    _save_state_for_project(project, st)
-        except TimeoutError as e:
-            print(f"WARN: verification result not recorded: {e}", file=sys.stderr)
 
     return _print_publish(project, slug, slug_dir, record, report, skip_verify,
                           hook_msg=hook_msg, hook_added=hook_added,
@@ -2259,7 +2390,27 @@ VERSION_TAKEN = 10  # internal: another publish showed this or a later version f
 
 
 def _commit_review(record, version, items, author, renumber=False, newest=False):
-    """renumber: a card number taken first returns NUMBERS_TAKEN; newest: a version shown first returns VERSION_TAKEN."""
+    """renumber: a card number taken first returns NUMBERS_TAKEN; newest: a version shown first returns VERSION_TAKEN.
+
+    Route proof is void while this runs and comes back only when the version
+    went live, so every refusal, retry or crash sends the next publish through
+    every check.
+    """
+    try:
+        page = ((record["project"], record["slug"]) if record.get("project") and record.get("slug")
+                else _slug_project(Path(record["slug_dir"]), record.get("project")))
+    except (KeyError, ValueError):
+        page = None
+    if page:
+        before = _route_epoch(*page)
+        after = _void_route_proof(*page)
+    rc = _post_review(record, version, items, author, renumber, newest)
+    if rc == 0 and page and after == before + 1:  # anything else voided proof meanwhile: it stays void
+        _restore_route_proof(*page, before, after)
+    return rc
+
+
+def _post_review(record, version, items, author, renumber, newest):
     from .review_versions import read_draft
     current = _read_meta(Path(record["slug_dir"])).get("current") if newest else None
     if current and re.fullmatch(r"v\d+", current) and int(current[1:]) >= int(version[1:]):
@@ -2267,7 +2418,12 @@ def _commit_review(record, version, items, author, renumber=False, newest=False)
     try:
         draft = read_draft(Path(record["slug_dir"]), version)
         if not draft.get("verified"):
-            raise ValueError("server checks did not all pass · fix: rerun the publish")
+            # A page's first version says what it always said; a later one names the stage that failed.
+            first = not _read_meta(Path(record["slug_dir"])).get("current")
+            unpassed = "" if first else "; ".join(f"{s.get('name')} stage: {str(s.get('detail'))[:160]}"
+                                                  for s in record.get("verify_stages") or [] if s.get("status") != "pass")
+            raise ValueError("server checks did not all pass" + (f" ({unpassed})" if unpassed else "")
+                             + " · fix: rerun the publish")
     except (OSError, ValueError) as exc:
         print(_with_fix(f"ERROR: cannot read the staged version: {exc}", "rerun the publish"), file=sys.stderr)
         return 2
@@ -2538,12 +2694,25 @@ def _category_events(events: list[dict], store: dict, category: str) -> list[dic
 def _category_counts(record: dict, store: dict | None = None) -> dict | None:
     """The page's per-tab counts, as the server shows them (without a
     reviewer's unread), so the CLI and the UI agree. `store`: _load_store's, if the caller has it."""
-    from .categories import category_counts
+    from .categories import category_counts, tally
     try:
-        return category_counts(record["slug_dir"], store=_load_store(record) if store is None else store,
-                               submitted_only=True) if record.get("slug_dir") else None
+        store = _load_store(record) if store is None else store
+        tallies = None
+        if hasattr(store, "counted"):  # _load_store(hot=True): the cold items not in it count from their rows
+            counts, present = {}, set()
+            for key, (category, section, counted) in store.counted:
+                if key not in store.added:
+                    present.add(category)
+                    if section:
+                        counts.setdefault(counted, {})[section] = counts.get(counted, {}).get(section, 0) + 1
+            tallies = [tally(store, {}, unread=False), (counts, [], present)]
+        return category_counts(record["slug_dir"], store=store, submitted_only=True,
+                               tallies=tallies) if record.get("slug_dir") else None
     except (OSError, ValueError, LookupError, TypeError):
         return None
+
+
+_HOT_INBOX_EVENTS = 1000  # above this an inbox reads the whole store (see cmd_inbox)
 
 
 def cmd_inbox(args) -> int:
@@ -2612,7 +2781,11 @@ def cmd_inbox(args) -> int:
     events = [e for e in events if not draft_event(e)]
     shown = events if getattr(args, "all_events", False) else [
         e for e in events if _inbox_visible(e, session_id)]
-    store = _load_store(record)
+    # A replay of the page's history (FLD's first read: 78,000 events) names most of the cold items: reading the
+    # whole store is cheaper than looking each up.
+    store = _load_store(record, hot=len(shown) <= _HOT_INBOX_EVENTS)
+    if hasattr(store, "cold_ids"):
+        _add_cold(store, _event_ids(shown))  # their words, category and number
     if category:
         shown = _category_events(shown, store, category)
     texts = _comment_texts(store)
@@ -3716,6 +3889,7 @@ def _revive_one(project: str, slug: str, live: dict, dry_run: bool,
                     # Its runtime is unknown; doctor --versions asks the server.
                     record.pop("runtime_python", None)
                     record.pop("runtime_manifest", None)
+                    record.pop("verified_route", None)  # a server the checks never saw
                     _save_state_for_project(project, state)
                 return "adopted", f"pid {procs[0]['pid']}"
             moved = _rerouted_if_renamed(project, slug, record, live_host, dry_run)
@@ -3775,6 +3949,7 @@ def _revive_one(project: str, slug: str, live: dict, dry_run: bool,
             "revived_at": _now_iso(),
             "runtime_python": sys.executable,
             "runtime_manifest": runtime_manifest(),
+            "verified_route": None,  # a new server: the next publish checks the whole route
         })
         _save_state_for_project(project, state)
     _bus_emit(record.get("bus_file") or str(bus_dir / f"{slug}.ndjson"),
@@ -4817,11 +4992,11 @@ def cmd_resolve(args) -> int:
     if not resolved:
         return 2
     record = resolved[2]
-    store = _load_store(record)
+    handles = getattr(args, "comment_ids", None) or [args.comment_id]
+    store = _load_store(record, hot=True, handles=handles)  # whole when a handle names a cold item: its order
     numbers = _item_numbers(store)
     comments = [c for _, c in _iter_comments(store)]
     targets = []
-    handles = getattr(args, "comment_ids", None) or [args.comment_id]
     for raw in handles:
         handle = str(raw).lstrip("#")
         matches = [c for c in comments if c.get("id") == handle or str(numbers.get(c.get("id"))) == handle]
@@ -5008,7 +5183,7 @@ def _resolve_scoped_slug(raw: str, project_hint: str | None = None):
 # ────────────────────────────────────────────────────────────────────────────
 # comments.json — the one place its shape is decoded
 # ────────────────────────────────────────────────────────────────────────────
-def _load_store(record: dict) -> dict:
+def _load_store(record: dict, *, hot: bool = False, handles=()) -> dict:
     """Read a slug's comment store.
 
     The shape is {"schema_version":…, "anchors": {anchor_id: [comment, …]},
@@ -5017,6 +5192,11 @@ def _load_store(record: dict) -> dict:
 
     Read-only: its comments share nested values with the parsed file and the process's cold cache
     (store_view shared=True); a deep copy per comment cost FLD's commands 2-6 s.
+
+    `hot`, for agent commands: the hot items and the cold generation's live cards, without parsing the
+    generation (FLD: 24 MB, half of each inbox or resolve); cards, counts and numbers come out as from the
+    whole store. Other cold items are only named (_with_cold): a caller that needs one adds it (_add_cold).
+    `handles`, resolve's: the whole store when one could name a live cold item (_names_cold_early, _names_cold).
     """
     from .consolidate import inactive
     if inactive(record):
@@ -5024,11 +5204,23 @@ def _load_store(record: dict) -> dict:
     slug_dir = record.get("slug_dir")
     if not slug_dir:
         return {"anchors": {}, "archived": []}
-    from .cold import Unreadable, merged
+    from .cold import KEY, Unreadable, attach, merge, ordered
     try:
-        data = merged(slug_dir, json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8")))
+        raw = json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8"))
+        if hot and handles and isinstance(raw, dict) and KEY in raw and _names_cold_early(slug_dir, raw, handles):
+            hot = False  # the whole store, read as without `hot`
+        split = attach(slug_dir, raw, lazy=hot, persist=False) if isinstance(raw, dict) and KEY in raw else None
     except Unreadable:
         raise  # never an empty page: main() says which page and why
+    except Exception:
+        return {"anchors": {}, "archived": []}
+    cold = _with_cold(split) if hot and split is not None and split.index is not None else None
+    if cold is not None and _names_cold(cold, handles):
+        cold = None  # the agent record was new: still before the hot view, the whole store from this one read
+    try:
+        data = raw if split is None else ordered(split) if cold is not None else merge(split)
+    except Unreadable:
+        raise
     except Exception:
         return {"anchors": {}, "archived": []}
     if not isinstance(data, dict):
@@ -5038,8 +5230,191 @@ def _load_store(record: dict) -> dict:
         anchors = {}
     archived = data.get("archived")
     from .submitted import store_view
-    return store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
-                       "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
+    store = store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
+                        "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
+    if cold is None:
+        return store
+    cold.update(store)
+    cold[KEY] = split[KEY]
+    for anchor, card in cold.cards:
+        cold["anchors"].setdefault(anchor, []).append(card)
+    return cold
+
+
+def _agent_record(index) -> dict:
+    """What agent commands read of each item of cold generation `index`, as the agent's view (store_view) has it;
+    kept in .cold/<n>.agent (cold.sidecar). {"table": [[category, section, counted category]], "items": {area:
+    {anchor: [per item: its table row, -1 when the view files it as archived (not counted), None when unseen]}},
+    "views": {area: {anchor: {i: [its brief where the view numbers it otherwise than the open record, else 0;
+    [anchor, view] when it is a live decision card, else 0]}}}}. Beside it, .cold/<n>.claims: {"listed": [the ids
+    of the listed items that are not cards], "numbers": [the numbers the listed items claim], "unnumbered": does
+    one claim none} (_names_cold_early)."""
+    from .categories import _count_row
+    from .cold import _BRIEF, AREAS, sidecar
+    from .submitted import store_view
+    rows, items, views, listed, numbers = {}, {}, {}, set(), set()
+    for area in AREAS:
+        for aid, raw in index.lists[area].items():
+            codes = items.setdefault(area, {})[aid] = []
+            for i, c in enumerate(raw):
+                view = store_view({area: {aid: [c]}}, shared=True)  # where the whole store's view files it
+                placed = [(bucket, key, v) for bucket in ("anchors", "archived")
+                          for key, seen in view[bucket].items() for v in seen]
+                if not placed:
+                    codes.append(None)
+                    continue
+                bucket, key, v = placed[0]
+                code = -1
+                if bucket == "anchors":
+                    counted = _count_row(v)
+                    code = rows.setdefault((_comment_category(v), *(counted[:2] if counted else (None, None))), len(rows))
+                codes.append(code)
+                brief = {k: v[k] for k in _BRIEF if k in v and k != "number"}
+                if _claimed_number(v):  # _item_numbers reads only the claim
+                    brief["number"] = _claimed_number(v)
+                brief = 0 if brief == {k: c[k] for k in _BRIEF if k in c} else brief
+                card = [key, v] if bucket == "anchors" and is_live_card(v) else 0
+                if brief or card:
+                    views.setdefault(area, {}).setdefault(aid, {})[str(i)] = [brief, card]
+                if code >= 0:  # listed: what _names_cold reads (_names_cold_early)
+                    if not card:
+                        listed.add((brief or c).get("id"))
+                    numbers.add((brief or c).get("number"))
+    # Its own small file: resolve reads only this before choosing how to read the store.
+    sidecar(index, "claims", lambda _: {"listed": sorted(map(str, listed)),
+                                        "numbers": sorted(map(str, numbers - {None})), "unnumbered": None in numbers})
+    return {"table": [list(row) for row in rows], "items": items, "views": views}
+
+
+def _with_cold(split) -> dict:
+    """What agent commands need of the live cold items of `split` (a cold.Hot), from the generation's agent record
+    (_agent_record) instead of the generation; _load_store adds the agent's view of the hot items:
+    - `cards`: [(anchor, card)] of the live decision cards, for their lists: cards, verdicts and undecided as from
+      the whole store;
+    - `briefs`: items the agent's view numbers otherwise than the open record (cold.phantoms);
+    - `counted`: [((area, anchor, i), [category, section, counted category])] for _category_counts;
+    - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store (`cold_listed`: the
+      ids of those the view lists under anchors), the claimed `cold_numbers` of those listed (resolve matches
+      no other) and the `cold_versions` of all live items: a caller naming one adds it or loads the whole store."""
+    from .cold import Hot, live_keys, sidecar
+    seen = sidecar(split.index, "agent", _agent_record, lambda value: _fits(value, live_keys(split)))
+    out = Hot(index=split.index)
+    out.cards, out.briefs, out.counted, out.added = [], {}, [], set()
+    out.cold_ids, out.cold_listed, out.cold_numbers, out.cold_versions = {}, set(), set(), set()
+    for key in live_keys(split):
+        area, aid, i = key
+        code = seen["items"][area][aid][i]
+        if code is None:
+            out.briefs[key] = None  # the agent never sees it
+            continue
+        brief, card = seen["views"].get(area, {}).get(aid, {}).get(str(i)) or (0, 0)
+        if brief:
+            out.briefs[key] = brief
+        brief = brief or split.index.brief(*key)
+        if code >= 0:
+            out.cold_numbers.add(brief.get("number"))
+        out.cold_versions.add(brief.get("version"))
+        if card:
+            out.cards.append(card)
+            out.briefs[key] = None  # numbered as the store's own item, not again from its brief
+            continue  # tally counts it in the store
+        out.cold_ids.setdefault(brief.get("id"), []).append(key)
+        if code >= 0:
+            out.counted.append((key, seen["table"][code]))
+            out.cold_listed.add(brief.get("id"))
+    return out
+
+
+def _fits(seen, keys) -> bool:
+    """Does agent record `seen` hold, in the shape _with_cold reads, each of the cold items `keys`?
+    (A checksummed record of this release and generation can still be wrong: hand-edited or a bug's.)"""
+    try:
+        table, items, views = seen["table"], seen["items"], seen["views"]
+        for area, aid, i in keys:
+            code = items[area][aid][i]
+            if code is not None and not (type(code) is int and -1 <= code < len(table)
+                                         and (code < 0 or isinstance(table[code], list) and len(table[code]) == 3)):
+                return False
+            view = views.get(area, {}).get(aid, {}).get(str(i))
+            if view is not None:
+                brief, card = view
+                if not ((brief == 0 or isinstance(brief, dict)) and (card == 0 or len(card) == 2
+                        and isinstance(card[0], str) and isinstance(card[1], dict))):
+                    return False
+        return True
+    except (LookupError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _add_cold(store: dict, ids) -> None:
+    """Add to a _load_store(hot=True) store the live cold items `ids` name (parsing the generation once)."""
+    keys = [key for cid in ids if isinstance(cid, str) for key in getattr(store, "cold_ids", {}).pop(cid, ())]
+    if not keys:
+        return
+    from .submitted import store_view
+    raw = {"anchors": {}, "archived": {}}
+    for area, aid, i in keys:
+        raw[area].setdefault(aid, []).append(store.index.lists[area][aid][i])
+    for area, groups in store_view(raw, shared=True).items():
+        for key, items in groups.items():
+            (store[area] if isinstance(store[area], list) else store[area].setdefault(key, [])).extend(items)
+    store.added.update(keys)
+    store.briefs.update(dict.fromkeys(keys))  # numbered as the store's own items now
+
+
+def _event_ids(events: list[dict]) -> set:
+    """Every comment id inbox events name, where _category_events and the inbox lines look them up."""
+    ids = []
+    for ev in events:
+        ids.append(ev.get("comment_id"))
+        for field in ("comment_ids", "undecided_ids"):
+            ids += ev[field] if isinstance(ev.get(field), list) else []
+        for field in ("answers", "edits", "comments"):
+            items = ev[field] if isinstance(ev.get(field), list) else []
+            ids += [item.get("comment_id") or item.get("id") for item in items if isinstance(item, dict)]
+    return {cid for cid in ids if isinstance(cid, str)}
+
+
+def _names_cold_early(slug_dir, raw: dict, handles) -> bool:
+    """_names_cold from comments.json (`raw`) and the generation's claims (_agent_record) alone, so a resolve that
+    needs the whole store reads it as main does, never the open record or the hot view first. True also for an
+    item since made hot (the whole store answers that too); False when the claims cannot say (missing, of another
+    release or file): the hot read then decides."""
+    from . import __version__
+    from .cold import DIR, KEY, _read_checked, _record_path, _stat
+    try:
+        gen = raw[KEY]["gen"]
+        seen = _read_checked(_record_path(slug_dir, gen, "claims"))
+        if not (seen["version"] == __version__ and seen["digest"] == raw[KEY]["digest"]
+                and seen["stat"] == list(_stat(os.stat(Path(slug_dir) / DIR / f"{gen}.json")))):
+            return False
+        claims = seen["value"]
+        listed, numbers, unnumbered = set(claims["listed"]), set(claims["numbers"]), claims["unnumbered"]
+        for handle in handles:
+            handle = str(handle).lstrip("#")
+            head = handle.split("·")[0]
+            if handle in listed or (head.isascii() and head.isdigit() and (unnumbered is not False or head in numbers)):
+                return True
+        return False
+    except (LookupError, TypeError, ValueError, AttributeError, OSError):
+        return False
+
+
+def _names_cold(store: dict, handles) -> bool:
+    """Could a resolve handle (an id, a number or an N·k label) be, or take along, a live cold item?"""
+    numbers = getattr(store, "cold_numbers", None)
+    if numbers is None:
+        return False
+    # Compared as text, as resolve matches: int() of a long handle would raise. One set: thousands of handles.
+    claimed, unnumbered = {str(n) for n in numbers if n is not None}, None in numbers
+    for raw in handles:
+        handle = str(raw).lstrip("#")
+        head = handle.split("·")[0]
+        # An id or a number: only an item the view lists can match (an archived one is "not found" either way).
+        # None: a listed item the agent's view leaves unnumbered takes the next free number, which may be the handle.
+        if handle in store.cold_listed or (head.isascii() and head.isdigit() and (unnumbered or head in claimed)):
+            return True
+    return False
 
 
 def _iter_comments(store: dict, *, include_archived=False):
@@ -5118,10 +5493,12 @@ def _item_numbers(store: dict, current_version: str | None = None, extra=None) -
 
 def _decision_cards(store: dict) -> list[dict]:
     """Every live decision card, flattened for printing (fields share `store`'s values: read only)."""
+    from .cold import phantoms
     from .submitted import store_view
+    extra = phantoms(store)  # the view below drops a _load_store(hot=True) store's cold part
     store = store_view(store, shared=True)
     comments = list(_iter_comments(store))
-    numbers = _item_numbers(store)
+    numbers = _item_numbers(store, extra=extra)
     cards = []
     for anchor_id, c in comments:
         dr = c.get("decision_request")
@@ -6155,7 +6532,9 @@ def _short_receipt(args, record: dict | None) -> str | None:
         line += f" · {section} replaced" + (f" on {base}" if base else "")
     if args.cmd == "ask" or (state and (staged or getattr(args, "version", None))):
         try:
-            store = _load_store(record)
+            store = _load_store(record, hot=True)
+            if version in getattr(store, "cold_versions", ()):  # its cold items list in the whole store's order
+                store = _load_store(record)
         except (OSError, ValueError):
             return line
         numbers = _item_numbers(store)
