@@ -128,7 +128,7 @@ def test_only_manual_send_and_confirmed_owner_receipt_can_say_sent(tmp_path, mon
         if not received:
             assert "Sent" not in note.inner_text()
             assert page.locator('.send-state:text-is("Sent")').count() == 0
-        assert hook._scan("sandbox-owner")[0].startswith("ROUND SUBMITTED")
+        assert hook._scan("sandbox-owner")[0].startswith("[annotate] Round on ")  # the round as data (#260)
         after = io.StringIO()
         with redirect_stdout(after):
             cli.cmd_inbox(SimpleNamespace(slug="review", project="sandbox", unread=True, json=True, all_events=False))
