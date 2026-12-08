@@ -4835,9 +4835,7 @@ def cmd_resolve(args) -> int:
         return 2
     record = resolved[2]
     handles = getattr(args, "comment_ids", None) or [args.comment_id]
-    store = _load_store(record, hot=True)
-    if _names_cold(store, handles):  # its matches and their order come from the whole store
-        store = _load_store(record)
+    store = _load_store(record, hot=True, handles=handles)  # whole when a handle names a cold item: its order
     numbers = _item_numbers(store)
     comments = [c for _, c in _iter_comments(store)]
     targets = []
@@ -5027,7 +5025,7 @@ def _resolve_scoped_slug(raw: str, project_hint: str | None = None):
 # ────────────────────────────────────────────────────────────────────────────
 # comments.json — the one place its shape is decoded
 # ────────────────────────────────────────────────────────────────────────────
-def _load_store(record: dict, *, hot: bool = False) -> dict:
+def _load_store(record: dict, *, hot: bool = False, handles=()) -> dict:
     """Read a slug's comment store.
 
     The shape is {"schema_version":…, "anchors": {anchor_id: [comment, …]},
@@ -5040,6 +5038,7 @@ def _load_store(record: dict, *, hot: bool = False) -> dict:
     `hot`, for agent commands: the hot items and the cold generation's live cards, without parsing the
     generation (FLD: 24 MB, half of each inbox or resolve); cards, counts and numbers come out as from the
     whole store. Other cold items are only named (_with_cold): a caller that needs one adds it (_add_cold).
+    `handles`, resolve's: the whole store when one could name a live cold item (_names_cold_early, _names_cold).
     """
     from .consolidate import inactive
     if inactive(record):
@@ -5050,10 +5049,20 @@ def _load_store(record: dict, *, hot: bool = False) -> dict:
     from .cold import KEY, Unreadable, attach, merge, ordered
     try:
         raw = json.loads((Path(slug_dir) / "comments.json").read_text(encoding="utf-8"))
+        if hot and handles and isinstance(raw, dict) and KEY in raw and _names_cold_early(slug_dir, raw, handles):
+            hot = False  # the whole store, read as without `hot`
         split = attach(slug_dir, raw, lazy=hot, persist=False) if isinstance(raw, dict) and KEY in raw else None
-        data = raw if split is None else ordered(split) if hot else merge(split)
     except Unreadable:
         raise  # never an empty page: main() says which page and why
+    except Exception:
+        return {"anchors": {}, "archived": []}
+    cold = _with_cold(split) if hot and split is not None and split.index is not None else None
+    if cold is not None and _names_cold(cold, handles):
+        cold = None  # the agent record was new: still before the hot view, the whole store from this one read
+    try:
+        data = raw if split is None else ordered(split) if cold is not None else merge(split)
+    except Unreadable:
+        raise
     except Exception:
         return {"anchors": {}, "archived": []}
     if not isinstance(data, dict):
@@ -5065,7 +5074,13 @@ def _load_store(record: dict, *, hot: bool = False) -> dict:
     from .submitted import store_view
     store = store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
                         "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
-    return _with_cold(store, split) if hot and split is not None and split.index is not None else store
+    if cold is None:
+        return store
+    cold.update(store)
+    cold[KEY] = split[KEY]
+    for anchor, card in cold.cards:
+        cold["anchors"].setdefault(anchor, []).append(card)
+    return cold
 
 
 def _agent_record(index) -> dict:
@@ -5073,11 +5088,13 @@ def _agent_record(index) -> dict:
     kept in .cold/<n>.agent (cold.sidecar). {"table": [[category, section, counted category]], "items": {area:
     {anchor: [per item: its table row, -1 when the view files it as archived (not counted), None when unseen]}},
     "views": {area: {anchor: {i: [its brief where the view numbers it otherwise than the open record, else 0;
-    [anchor, view] when it is a live decision card, else 0]}}}}."""
+    [anchor, view] when it is a live decision card, else 0]}}}}. Beside it, .cold/<n>.claims: {"listed": [the ids
+    of the listed items that are not cards], "numbers": [the numbers the listed items claim], "unnumbered": does
+    one claim none} (_names_cold_early)."""
     from .categories import _count_row
-    from .cold import _BRIEF, AREAS
+    from .cold import _BRIEF, AREAS, sidecar
     from .submitted import store_view
-    rows, items, views = {}, {}, {}
+    rows, items, views, listed, numbers = {}, {}, {}, set(), set()
     for area in AREAS:
         for aid, raw in index.lists[area].items():
             codes = items.setdefault(area, {})[aid] = []
@@ -5101,23 +5118,30 @@ def _agent_record(index) -> dict:
                 card = [key, v] if bucket == "anchors" and is_live_card(v) else 0
                 if brief or card:
                     views.setdefault(area, {}).setdefault(aid, {})[str(i)] = [brief, card]
+                if code >= 0:  # listed: what _names_cold reads (_names_cold_early)
+                    if not card:
+                        listed.add((brief or c).get("id"))
+                    numbers.add((brief or c).get("number"))
+    # Its own small file: resolve reads only this before choosing how to read the store.
+    sidecar(index, "claims", lambda _: {"listed": sorted(map(str, listed)),
+                                        "numbers": sorted(map(str, numbers - {None})), "unnumbered": None in numbers})
     return {"table": [list(row) for row in rows], "items": items, "views": views}
 
 
-def _with_cold(store: dict, split) -> dict:
-    """`store` (the agent's view of the hot items of `split`, a cold.Hot) with what agent commands need of the live
-    cold items, from the generation's agent record (_agent_record) instead of the generation:
-    - the live decision cards, in their lists: cards, verdicts and undecided as from the whole store;
+def _with_cold(split) -> dict:
+    """What agent commands need of the live cold items of `split` (a cold.Hot), from the generation's agent record
+    (_agent_record) instead of the generation; _load_store adds the agent's view of the hot items:
+    - `cards`: [(anchor, card)] of the live decision cards, for their lists: cards, verdicts and undecided as from
+      the whole store;
     - `briefs`: items the agent's view numbers otherwise than the open record (cold.phantoms);
     - `counted`: [((area, anchor, i), [category, section, counted category])] for _category_counts;
     - `cold_ids` {id: [(area, anchor, i)]} of the other live items, which are not in the store (`cold_listed`: the
       ids of those the view lists under anchors), the claimed `cold_numbers` of those listed (resolve matches
       no other) and the `cold_versions` of all live items: a caller naming one adds it or loads the whole store."""
-    from .cold import KEY, Hot, live_keys, sidecar
+    from .cold import Hot, live_keys, sidecar
     seen = sidecar(split.index, "agent", _agent_record, lambda value: _fits(value, live_keys(split)))
-    out = Hot(store, index=split.index)
-    out[KEY] = split[KEY]
-    out.briefs, out.counted, out.added = {}, [], set()
+    out = Hot(index=split.index)
+    out.cards, out.briefs, out.counted, out.added = [], {}, [], set()
     out.cold_ids, out.cold_listed, out.cold_numbers, out.cold_versions = {}, set(), set(), set()
     for key in live_keys(split):
         area, aid, i = key
@@ -5133,7 +5157,7 @@ def _with_cold(store: dict, split) -> dict:
             out.cold_numbers.add(brief.get("number"))
         out.cold_versions.add(brief.get("version"))
         if card:
-            out["anchors"].setdefault(card[0], []).append(card[1])
+            out.cards.append(card)
             out.briefs[key] = None  # numbered as the store's own item, not again from its brief
             continue  # tally counts it in the store
         out.cold_ids.setdefault(brief.get("id"), []).append(key)
@@ -5193,19 +5217,44 @@ def _event_ids(events: list[dict]) -> set:
     return {cid for cid in ids if isinstance(cid, str)}
 
 
+def _names_cold_early(slug_dir, raw: dict, handles) -> bool:
+    """_names_cold from comments.json (`raw`) and the generation's claims (_agent_record) alone, so a resolve that
+    needs the whole store reads it as main does, never the open record or the hot view first. True also for an
+    item since made hot (the whole store answers that too); False when the claims cannot say (missing, of another
+    release or file): the hot read then decides."""
+    from . import __version__
+    from .cold import DIR, KEY, _read_checked, _record_path, _stat
+    try:
+        gen = raw[KEY]["gen"]
+        seen = _read_checked(_record_path(slug_dir, gen, "claims"))
+        if not (seen["version"] == __version__ and seen["digest"] == raw[KEY]["digest"]
+                and seen["stat"] == list(_stat(os.stat(Path(slug_dir) / DIR / f"{gen}.json")))):
+            return False
+        claims = seen["value"]
+        listed, numbers, unnumbered = set(claims["listed"]), set(claims["numbers"]), claims["unnumbered"]
+        for handle in handles:
+            handle = str(handle).lstrip("#")
+            head = handle.split("·")[0]
+            if handle in listed or (head.isascii() and head.isdigit() and (unnumbered is not False or head in numbers)):
+                return True
+        return False
+    except (LookupError, TypeError, ValueError, AttributeError, OSError):
+        return False
+
+
 def _names_cold(store: dict, handles) -> bool:
     """Could a resolve handle (an id, a number or an N·k label) be, or take along, a live cold item?"""
     numbers = getattr(store, "cold_numbers", None)
     if numbers is None:
         return False
+    # Compared as text, as resolve matches: int() of a long handle would raise. One set: thousands of handles.
+    claimed, unnumbered = {str(n) for n in numbers if n is not None}, None in numbers
     for raw in handles:
         handle = str(raw).lstrip("#")
         head = handle.split("·")[0]
         # An id or a number: only an item the view lists can match (an archived one is "not found" either way).
         # None: a listed item the agent's view leaves unnumbered takes the next free number, which may be the handle.
-        # Compared as text, as resolve matches: int() of a long handle would raise.
-        if handle in store.cold_listed or (head.isascii() and head.isdigit()
-                                           and (None in numbers or head in map(str, numbers))):
+        if handle in store.cold_listed or (head.isascii() and head.isdigit() and (unnumbered or head in claimed)):
             return True
     return False
 

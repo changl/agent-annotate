@@ -68,7 +68,7 @@ RETIRED = "retired"  # in DIR, JSON {n: when comments.json was first seen not na
 # Below this many cold items a page keeps one file.
 MIN_ITEMS = 200
 _NAME = re.compile(r"([1-9][0-9]{0,17})\.json")
-RECORDS = ("open", "agent")  # .cold/<n>.<suffix>: what readers keep of generation n; removed with it
+RECORDS = ("open", "agent", "claims")  # .cold/<n>.<suffix>: what readers keep of generation n; removed with it
 
 
 class Unreadable(_Unreadable):

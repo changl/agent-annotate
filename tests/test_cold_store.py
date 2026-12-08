@@ -1368,3 +1368,31 @@ def test_wk0i_review2_2_resolving_an_archived_cold_number_reads_no_generation(tm
     monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
     assert _resolve(monkeypatch, record, "71") == 2 and parsed == []
     assert capsys.readouterr().err == "ERROR: item 71 not found or number is ambiguous; use its comment id\n"
+
+
+def test_wk0i_review3_1_resolving_a_listed_cold_item_reads_the_store_once(tmp_path, monkeypatch):
+    """A listed cold target needs the whole store: decided before the hot view is built, from the same read."""
+    from agent_annotate import cli
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    whole = cli._load_store(record)
+    cold._FILES.clear()
+    reads, real = [], cli.Path.read_text
+    monkeypatch.setattr(cli.Path, "read_text", lambda self, *a, **k: reads.append(self.name) or real(self, *a, **k))
+    monkeypatch.setattr(cold, "ordered", lambda *a: pytest.fail("hot view built"))
+    monkeypatch.setattr(cold, "_read_record", lambda *a: pytest.fail("open record read"))
+    # 4: a listed cold card's number
+    assert cli._load_store(record, hot=True, handles=["#4"]) == whole and reads.count("comments.json") == 1
+
+
+def test_wk0i_review3_1_the_early_choice_matches_the_hot_reads(tmp_path, monkeypatch):
+    """From the claims alone: every handle _names_cold sends to the whole store, and not the others."""
+    from agent_annotate import cli
+    root, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    light, raw = cli._load_store(record, hot=True), _raw(root)
+    handles = [*light.cold_listed, *map(str, range(0, 80)), "#4", "4·2", "now", "gone", "fresh"]
+    assert any(cli._names_cold(light, [h]) for h in handles) and not all(cli._names_cold(light, [h]) for h in handles)
+    for handle in handles:
+        assert cli._names_cold_early(root, raw, [handle]) == cli._names_cold(light, [handle]), handle
+    assert not cli._names_cold_early(root, raw, [str(n) for n in range(900000, 904000)])
+    (root / ".cold" / f"{raw[cold.KEY]['gen']}.claims").unlink()  # the hot read decides: the same answer
+    assert not cli._names_cold_early(root, raw, ["#4"]) and cli._names_cold(light, ["#4"])
