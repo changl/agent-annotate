@@ -49,6 +49,30 @@ def _picture_page(tmp_path):
     return directory
 
 
+WIDE = ("| Who | Member | Test-app invitation | Booking | Email to you | Notes |\n|---|---|---|---|---|---|\n"
+        "| A person with a long name | member-0001-0002-0003 | sent-2026-12-08T17:18:00Z-via-email-and-text | two places, Friday | "
+        "a-very-long-address-without-spaces@example.com | https://example.com/a/very/long/path/that/never/breaks/anywhere |\n"
+        "| `annotate ask --from cards.json --project long-project-name` | **bold-words-without-any-spaces-at-all** | x | y | z | w |\n")
+
+
+def test_no_table_scrolls_sideways_on_a_phone(tmp_path):
+    """The standing rule: nothing scrolls sideways at any width; tables wrap (round 23, from the future demo at 390)."""
+    directory = tmp_path / "review"
+    (tmp_path / "review.md").write_text("---\ntitle: Tables\nversion: v1\nfull_plan: true\nother_files_required: none\n---\n"
+                                        "\n## Checks\n\nBuild passed.\n\n" + WIDE)
+    generate(tmp_path / "review.md", directory)
+    complete(directory)
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {}, "archived": {}}))
+    with _session(tmp_path, directory) as (page, _base, _):
+        for width in (320, 390, 768, 1024):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_timeout(200)
+            sizes = page.frame_locator("#content-frame").locator("body").evaluate(
+                "() => [...document.querySelectorAll('.aa table')].map(t => { const b = t.closest('.wrap') || t.parentElement;"
+                " return [b.scrollWidth, b.clientWidth]; }).concat([[document.documentElement.scrollWidth, innerWidth]])")
+            assert all(s <= c + 1 for s, c in sizes), (width, sizes)
+
+
 def test_each_answer_stores_its_meter(tmp_path):
     directory = _picture_page(tmp_path)
     with _session(tmp_path, directory) as (page, _base, _):
