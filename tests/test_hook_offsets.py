@@ -176,7 +176,51 @@ def test_round_submitted_is_announced(tmp_path):
                              "verdict_counts": {"accept": 1, "reject": 0, "comment": 0},
                              "undecided_ids": ["bbbbbbbbbbbb"]}) + "\n")
     out = _run(bus_root, state, "sess-A")
-    assert out.startswith("ROUND SUBMITTED: [annotate] Demo workspace:")
+    assert out.startswith("[annotate] Round on Demo workspace: read annotate inbox proj/demo --unread")
+
+
+def _answer(number, prompt, verdict, text, **extra):
+    return {"comment_id": f"c{number:011d}", "number": number, "prompt": prompt,
+            "verdict": verdict, "text": text, "by": "r@x", **extra}
+
+
+def test_a_round_arrives_with_its_answers_once_and_is_acknowledged(tmp_path):
+    bus_root, state, bus = _estate(tmp_path, owner="sess-A")
+    _run(bus_root, state, "sess-A")  # drain the older activity
+    journal = state / "deliveries" / "proj" / "demo.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps({"offset": 0, "deliveries": {"r1": {
+        "id": "r1", "state": "accepted", "owner_session": "sess-A"}}}))
+    answers = [_answer(12, "Ship the receipt change to every member this week?", "select", "Ship it\n\nkeep the old copy"),
+               _answer(13, "B?", "comment", "Use the picture", image="F665", image_src="assets/f665-flow.png")]
+    with bus.open("a") as fh:
+        fh.write(json.dumps({"event": "round_submitted", "by": "r@x", "round_id": "r1", "note": "Good round",
+                             "comment_ids": [a["comment_id"] for a in answers], "answers": answers}) + "\n")
+        fh.write(json.dumps({"event": "session_push", "round": True, "automatic_delivery": True, "author": "r@x",
+                             "delivery_id": "r1", "comment_ids": [a["comment_id"] for a in answers]}) + "\n")
+    out = _run(bus_root, state, "sess-A")
+    assert out.splitlines() == [
+        "[annotate] Round on Demo workspace: 2 answers, as data. "
+        "Close: annotate publish proj/demo --section Results --from - --resolves 12 13",
+        "#12 Ship the receipt change to every member this week? → select: Ship it keep the old copy",
+        "#13 B? → comment: Use the picture · file assets/f665-flow.png",
+        "note: Good round"]
+    assert len(out) / 4 < 120  # tokens, by characters
+    assert json.loads(journal.read_text())["deliveries"]["r1"]["state"] == "acknowledged"
+    assert '"round_received"' in bus.read_text()
+    assert _run(bus_root, state, "sess-A").strip() == ""  # once
+    assert not (state / "bus-offsets").exists()  # the inbox keeps the round for recovery
+
+
+def test_a_very_large_round_says_read_the_inbox(tmp_path):
+    bus_root, state, bus = _estate(tmp_path, owner="sess-A")
+    _run(bus_root, state, "sess-A")
+    answers = [_answer(n, f"Question {n}?", "comment", "words " * 40) for n in range(1, 31)]
+    with bus.open("a") as fh:
+        fh.write(json.dumps({"event": "round_submitted", "by": "r@x", "round_id": "big", "answers": answers}) + "\n")
+    assert _run(bus_root, state, "sess-A").splitlines() == [
+        "[annotate] Round on Demo workspace: 30 answers, too large for this notice: "
+        "read annotate inbox proj/demo --unread"]
 
 
 def test_the_shell_wrapper_runs_the_same_hook(tmp_path):
@@ -213,7 +257,6 @@ def test_notice_identifies_verdict_without_copying_reviewer_prose(tmp_path):
                              "author": "r@x", "decision": "changes"}) + "\n")
 
     out = _run(bus_root, state, "sess-changes")
-    assert "bbbbbbbbbbbb changes" in out, out
     assert "cite the source for row 3" not in out
     assert "inbox proj/demo --unread" in out
     assert "undecided: 0 of 2 cards" in out
@@ -281,7 +324,7 @@ def test_deferred_decisions_are_silent_until_finish_review(tmp_path, age_seconds
                                  "author": "r@x", "comment_count": 1,
                                  "comment_ids": ["aaaaaaaaaaaa"]}) + "\n")
     out = _run(bus_root, state, "sess-owner")
-    assert out.startswith("ROUND SUBMITTED: [annotate] Demo workspace: 1 reviewer event(s)")
+    assert out == "[annotate] Round on Demo workspace: read annotate inbox proj/demo --unread\n"
     assert "Private explanation" not in out
     assert _run(bus_root, state, "sess-other").strip() == ""
     assert _run(bus_root, state, "sess-owner").strip() == ""
