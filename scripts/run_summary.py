@@ -3,8 +3,8 @@
 
   run_summary.py RUN [--beads-dir DIR] [--extra FILE ...]
 
-A coordinator reads this instead of carrying run history in context, and a fresh
-session reads it when the old one recycles (docs/orchestration-recycle.md).
+A coordinator reads this instead of carrying run history in context; a session that
+takes over on Chang's instruction reads it first (docs/orchestration-light.md).
 Sources: orca orchestration run-show / task-list / worker-list / gate-list,
 `bd list --status in_progress` and `bd ready` (run in --beads-dir, default cwd),
 leases and status.log under $ORCA_RUNS_DIR/<run> (default ~/.local/state/orca-runs),
