@@ -413,11 +413,11 @@ def _all_state_files() -> list[Path]:
 
 
 @contextlib.contextmanager
-def _flock(lock_path: Path):
+def _flock(lock_path: Path, wait: float = 30):
     """Advisory exclusive lock spanning a read-modify-write cycle.
 
     Only coordinates with other processes going through this same helper.
-    Tries non-blocking first; if held, polls for up to 30s before failing
+    Tries non-blocking first; if held, polls for up to `wait` s (30) before failing
     loudly rather than blocking forever on a peer that crashed mid-write.
     """
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,7 +426,7 @@ def _flock(lock_path: Path):
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + wait
             acquired = False
             while time.monotonic() < deadline:
                 time.sleep(0.5)
@@ -438,7 +438,7 @@ def _flock(lock_path: Path):
                     continue
             if not acquired:
                 raise TimeoutError(
-                    f"timed out after 30s waiting for lock {lock_path} — "
+                    f"timed out after {wait:g}s waiting for lock {lock_path} — "
                     "check for a stuck annotate process holding it"
                 )
         yield
@@ -1220,9 +1220,10 @@ def _save_gate(project: str, slug: str, record: dict, route: dict, epoch: int) -
 
 
 def _restore_route_proof(project: str, slug: str, before: int, after: int) -> None:
-    """Re-stamp proof that was current when a commit voided it (count `before`) with the count after."""
+    """Re-stamp proof that was current when a commit voided it (count `before`) with the count after.
+    Only if the registry lock is free now: the version is already live, and nothing waits behind another publish."""
     try:
-        with _flock(_state_lock_path(project)):
+        with _flock(_state_lock_path(project), wait=0):
             state = _load_state_for_project(project)
             current = state.get("slugs", {}).get(slug)
             proof = current.get("verified_route") if isinstance(current, dict) else None
@@ -2417,8 +2418,10 @@ def _post_review(record, version, items, author, renumber, newest):
     try:
         draft = read_draft(Path(record["slug_dir"]), version)
         if not draft.get("verified"):
-            unpassed = "; ".join(f"{s.get('name')} stage: {str(s.get('detail'))[:160]}"
-                                 for s in record.get("verify_stages") or [] if s.get("status") != "pass")
+            # A page's first version says what it always said; a later one names the stage that failed.
+            first = not _read_meta(Path(record["slug_dir"])).get("current")
+            unpassed = "" if first else "; ".join(f"{s.get('name')} stage: {str(s.get('detail'))[:160]}"
+                                                  for s in record.get("verify_stages") or [] if s.get("status") != "pass")
             raise ValueError("server checks did not all pass" + (f" ({unpassed})" if unpassed else "")
                              + " · fix: rerun the publish")
     except (OSError, ValueError) as exc:

@@ -421,6 +421,35 @@ def test_a_version_refused_at_commit_sends_the_next_through_every_check(page, mo
     assert page.calls == FULL
 
 
+def test_review3_6_a_live_version_never_waits_behind_another_publishs_registry_lock(page, monkeypatch):
+    """Re-stamping proof after the commit is optional: with the lock held elsewhere it is skipped, not awaited."""
+    import fcntl
+    _seed(page)
+    page.gate("v1")
+    monkeypatch.setattr(cli, "_api", lambda record, method, path, body, author: (
+        200, {"review_ready": True} if method == "GET" else {}))
+    with open(cli._state_lock_path("scratch"), "a+") as held:  # another publish holds the registry lock
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        started = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cli._commit_review(page.load(), "v1", [], "agent:test") == 0
+        assert time.monotonic() - started < 2
+    page.gate("v2")
+    assert page.calls == FULL  # the proof stayed void
+
+
+def test_review3_7_a_failed_first_version_prints_todays_message(page, monkeypatch):
+    stages = [{"name": "origin", "status": "pass", "detail": "ok"},
+              {"name": "public", "status": "fail", "detail": "orca tab create returned no page id: {'result': {}}"}]
+    record = {**page.load(), "verify_stages": stages}
+    for current, detail in ((None, ""), ("v0", " (public stage: orca tab create returned no page id: {'result': {}})")):
+        monkeypatch.setattr(cli, "_read_meta", lambda slug_dir, current=current: {"current": current})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            assert cli._commit_review(record, "v1", [], "agent:test") == 2
+        assert err.getvalue() == cli._with_fix(f"ERROR: cannot read the staged version: server checks did not all pass"
+                                               f"{detail} · fix: rerun the publish", "rerun the publish") + "\n"
+
+
 @pytest.mark.parametrize("status", [FAIL, UNAVAILABLE])
 def test_a_failed_check_leaves_no_proof(page, status):
     _seed(page)
