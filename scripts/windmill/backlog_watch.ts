@@ -51,17 +51,21 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
-// The run breaker's last state: a trip line (what it did and how to undo it) per path, else the over-limit count.
-// A missing state says nothing: the breaker's own failures show as its schedule's failure streak.
+// The run breaker's last live state: one line per trip of the last 24 h (each its own problem, so a repeat trip is
+// mailed too), with what it did, whether that worked and how to undo it; else the over-limit count.
+// A missing or dry-run state says nothing: the breaker's own failures show as its schedule's failure streak.
 export function breakerProblems(raw: unknown): Record<string, string> {
-  let s: { over?: Record<string, { count: number; limit: number }>; tripped?: Record<string, { at: number; count: number; limit: number; action: string; undo: string }> } = {};
+  let s: { live?: boolean; over?: Record<string, { count: number; limit: number }>;
+    trips?: { id: string; key: string; at: number; count: number; limit: number; action: string; undo: string; status: string }[] } = {};
   try { s = (typeof raw === "string" ? JSON.parse(raw) : raw) ?? {}; } catch { /* unreadable reads as nothing */ }
   const out: Record<string, string> = {};
-  for (const [path, o] of Object.entries(s.over ?? {}))
-    out[`over:${path}`] = `${path} ran ${o.count} times in the last hour (run breaker limit ${o.limit})`;
-  for (const [path, t] of Object.entries(s.tripped ?? {})) {
-    delete out[`over:${path}`];
-    out[`breaker:${path}`] = `Run breaker tripped ${path} at ${new Date(t.at).toISOString()} (${t.count} runs in an hour, limit ${t.limit}): ${t.action}; ${t.undo}`;
+  if (!s.live) return out;
+  const name = (key: string) => (key.startsWith("schedule:") ? `schedule ${key.slice(9)}` : key);
+  for (const [key, o] of Object.entries(s.over ?? {}))
+    out[`over:${key}`] = `${name(key)} ran ${o.count} times in the last hour (run breaker limit ${o.limit})`;
+  for (const t of s.trips ?? []) {
+    delete out[`over:${t.key}`];
+    out[`breaker:${t.id}`] = `Run breaker tripped ${name(t.key)} at ${new Date(t.at).toISOString()} (${t.count} runs in an hour, limit ${t.limit}): ${t.action} (${t.status}); ${t.undo}`;
   }
   return out;
 }
