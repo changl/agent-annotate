@@ -45,6 +45,7 @@ test("the Dec 1 on_merge loop (one request repeated) gates on_merge once and is 
   expect(r.mail?.subject).toBe("Run breaker: f/uat/on_merge ran 12 times in an hour");
   expect(r.mail?.body).toContain("its first step skips the work of later runs; Windmill still creates them");
   expect(r.mail?.body).toContain('re-allow: delete the "f/uat/on_merge" key from variable f/ops/run_breaker_off');
+  Object.assign(r.next.trips![0], { status: "done", mailed: true }); // as main leaves it
   r = decide(loop, schedules, r.next, now + 300e3, true); // the same runs again: no second trip or mail
   expect(r.mail).toBeNull();
   expect(r.next.trips).toHaveLength(1);
@@ -96,8 +97,48 @@ test("an older dry-run state does not suppress a live trip", () => {
   expect(decide(loop, schedules, old, now + 300e3, true).trips.map((t) => t.gate)).toEqual([true]);
 });
 
+// Review 2 blocker 1: only an enabled schedule's runs under its current target and settings can switch it off.
+test("a repointed, slowed or already-off schedule is not switched off by its older runs", () => {
+  const old = runs("f/host/step", 12, 4, "f/fld_ops/fixture_doctor_schedule"); // hourly schedule: limit 6
+  const set = (s: object) => schedules.map((x) => (x.path === "f/fld_ops/fixture_doctor_schedule" ? { ...x, ...s } : x));
+  expect(decide(old, set({}), {}, now, true).trips.map((t) => t.disable)).toEqual(["f/fld_ops/fixture_doctor_schedule"]);
+  expect(decide(old, set({ script_path: "f/fld_ops/down_alert" }), {}, now, true).trips).toEqual([]); // repointed
+  expect(decide(old, set({ edited_at: new Date(now - 10 * 60e3).toISOString() }), {}, now, true).trips).toEqual([]); // 3 runs since the edit
+  expect(decide(old, set({ enabled: false }), {}, now, true).trips.map((t) => [t.disable, t.trip.action, t.trip.undo]))
+    .toEqual([[undefined, "mail only: schedule f/fld_ops/fixture_doctor_schedule is already off", "nothing to undo"]]);
+});
+
+// Review 2 blockers 2 and 3: key order does not split one request; stuck notices are not evidence for the gate.
+test("one request in two key orders gates; nine identical stuck notices do not", () => {
+  const a = { repos: [{ repo: "product", commit: "same" }], stuck: false };
+  const b = { stuck: false, repos: [{ commit: "same", repo: "product" }] };
+  const twelve = runs("f/uat/on_merge", 12, 5, null).map((j, i) => ({ ...j, args: i % 2 ? a : b }));
+  expect(decide(twelve, schedules, {}, now, true).trips.map((t) => t.gate)).toEqual([true]);
+  const notices = decide(runs("f/uat/on_merge", 9, 5, null, { stuck: true, notice: { repo: "product", commit: "b" } }), schedules, {}, now, true);
+  expect(notices.trips.map((t) => [t.gate, t.trip.action])).toEqual([[false,
+    "mail only: Windmill cannot stop runs that have no schedule; not one request repeating (at most 1 identical)"]]);
+});
+
+// Review 2 blocker 4: a failed or mail-only trip never holds back a later stop; mail-only trips still mail once an hour.
+test("a failed gate is tried again and a mail-only trip does not hide the ninth copy", () => {
+  const loop = runs("f/uat/on_merge", 12, 5, null, merge);
+  const first = decide(loop, schedules, {}, now, true);
+  Object.assign(first.next.trips![0], { status: "failed: HTTP 503", mailed: true });
+  const later = now + 300e3;
+  const again = [{ ...loop[0], id: "new", created_at: new Date(later - 60e3).toISOString() }, ...loop];
+  expect(decide(again, schedules, first.next, later, true).trips.map((t) => t.gate)).toEqual([true]);
+  const eight = [...loop.slice(0, 8), { ...loop[8], args: { repos: [{ repo: "product", commit: "other" }] } }];
+  const alert = decide(eight, schedules, {}, now, true);
+  expect(alert.trips.map((t) => t.gate)).toEqual([false]);
+  Object.assign(alert.next.trips![0], { status: "done", mailed: true });
+  expect(decide(eight, schedules, alert.next, later, true).trips).toEqual([]); // nothing new: no second mail
+  const ninth = [{ ...loop[0], id: "ninth", created_at: new Date(later - 60e3).toISOString() }, ...eight];
+  expect(decide(ninth, schedules, alert.next, later, true).trips.map((t) => t.gate)).toEqual([true]);
+});
+
 type Call = { method: string; path: string; body?: any };
-async function withFetch(jobs: unknown[], failOn: string | null, fn: (calls: Call[]) => Promise<void>) {
+type Fault = string | null | ((path: string, body: any) => Response | undefined);
+async function withFetch(jobs: unknown[], fault: Fault, fn: (calls: Call[]) => Promise<void>, details: (id: string) => unknown = () => ({ args: merge })) {
   const before = globalThis.fetch;
   const calls: Call[] = [];
   process.env.WM_WORKSPACE = "w";
@@ -106,9 +147,11 @@ async function withFetch(jobs: unknown[], failOn: string | null, fn: (calls: Cal
     const path = new URL(url).pathname.replace(/^\/api\/w\/w\//, "");
     const body = req.body ? JSON.parse(req.body as string) : undefined;
     calls.push({ method: req.method ?? "GET", path, body });
-    if (path === failOn) return new Response("", { status: 403 });
+    if (path === fault) return new Response("", { status: 403 });
+    const faulted = typeof fault === "function" ? fault(path, body) : undefined;
+    if (faulted) return faulted;
     if (path === "jobs/list") return Response.json(jobs);
-    if (path.startsWith("jobs_u/get/")) return Response.json({ args: merge });
+    if (path.startsWith("jobs_u/get/")) return Response.json(details(path.slice(11)));
     if (path === "schedules/list") return Response.json(schedules);
     if (path.startsWith("variables/get_value/f/ops/run_breaker")) return new Response("", { status: 404 });
     if (path === "variables/get_value/f/ops/agentmail_changbot") return Response.json("k");
@@ -146,4 +189,56 @@ test("a 403 on the second disable keeps the first disable saved and mailed", asy
     expect(mail).toContain("re-enable: Windmill > Schedules > f/fld_ops/fixture_doctor_schedule > Enable");
     expect(mail).toContain("Not done (failed: schedules/setenabled/f/fld_ops/cleanup_hourly_schedule: HTTP 403)");
   });
+});
+
+// Review 2 blocker 2: a readable reply with no arguments is not one repeated request.
+test("nine runs whose details have absent or null arguments are mailed, not gated", async () => {
+  await withFetch(fresh("f/uat/on_merge", 9, null), null, async () => {
+    const r: any = await main(false);
+    expect(r.trips.map((t: any) => t.action)).toEqual(["mail only: Windmill cannot stop runs that have no schedule; not one request repeating (at most 1 identical)"]);
+  }, (id) => (id.endsWith("0") ? { args: null } : {}));
+});
+
+// Review 2 blocker 5: a repeat older than 50 newer distinct requests is still read and gated.
+test("50 newer distinct merges do not hide 12 copies of one request", async () => {
+  const jobs = fresh("f/uat/on_merge", 62, null).map((j, i) => ({ ...j, id: i < 50 ? `d${i}` : `loop${i}`,
+    created_at: new Date(Date.now() - (i + 1) * 50e3).toISOString() }));
+  await withFetch(jobs, null, async (calls) => {
+    const r: any = await main(false);
+    expect(calls.filter((c) => c.path.startsWith("jobs_u/get/"))).toHaveLength(62);
+    expect(r.trips.map((t: any) => [t.count, t.action.startsWith("named f/uat/on_merge")])).toEqual([[62, true]]);
+  }, (id) => ({ args: id.startsWith("loop") ? merge : { repos: [{ repo: "product", commit: id }] } }));
+});
+
+// Review 2 blocker 6: a state save that fails after the first stop still mails at once, never tries the next stop
+// unsaved, and keeps "not attempted" apart from "result unknown".
+test("a 503 on the result save mails at once and leaves the second stop not attempted", async () => {
+  const jobs = [...fresh("f/host/step", 7, "f/fld_ops/fixture_doctor_schedule"), ...fresh("f/host/step", 7, "f/fld_ops/cleanup_hourly_schedule")];
+  await withFetch(jobs, (path) => (path.startsWith("variables/update/f/ops/run_breaker_state") ? new Response("", { status: 503 }) : undefined), async (calls) => {
+    await expect(main(true)).rejects.toThrow("state not saved: variables/update/f/ops/run_breaker_state: HTTP 503");
+    expect(calls.filter((c) => c.path.startsWith("schedules/setenabled/")).map((c) => c.path)).toEqual(["schedules/setenabled/f/fld_ops/fixture_doctor_schedule"]);
+    const saved = JSON.parse(calls.find((c) => c.path === "variables/create")!.body.value);
+    expect(saved.trips.map((t: any) => t.status)).toEqual(["started, result unknown: check it by hand", "not attempted"]);
+    const mail = calls.filter((c) => c.path.endsWith("/messages/send")).map((c) => c.body.text);
+    expect(mail).toHaveLength(1);
+    expect(mail[0]).toContain("Done: disabled schedule f/fld_ops/fixture_doctor_schedule");
+    expect(mail[0]).toContain("Not done (not attempted: the state could not be saved)");
+    expect(mail[0]).toContain("could not save its state");
+  });
+});
+
+test("a trip whose mail failed is kept past 24 h and resent until a mail goes through", async () => {
+  let saved: any;
+  await withFetch(fresh("f/host/step", 7, "f/fld_ops/fixture_doctor_schedule"), (path, body) => {
+    if (path === "variables/create" || path.startsWith("variables/update/f/ops/run_breaker_state")) saved = JSON.parse(body.value);
+    if (path.endsWith("/messages/send")) return new Response("", { status: 503 });
+  }, async () => {
+    await expect(main(true)).rejects.toThrow("agentmail HTTP 503");
+  });
+  expect(saved.trips.map((t: any) => [t.status, t.mailed])).toEqual([["done", false]]);
+  const later = decide([], schedules, saved, saved.at + 25 * 3600e3, true);
+  expect(later.next.trips).toHaveLength(1);
+  expect(later.mail?.body).toContain("re-enable: Windmill > Schedules > f/fld_ops/fixture_doctor_schedule > Enable");
+  later.next.trips![0].mailed = true;
+  expect(decide([], schedules, later.next, saved.at + 25 * 3600e3, true).next.trips).toEqual([]); // mailed: now it expires
 });

@@ -51,7 +51,7 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
-// The run breaker's last live state: one line per trip of the last 24 h (each its own problem, so a repeat trip is
+// The run breaker's last live state: one line per trip of the last 24 h, or not yet mailed (each its own problem, so a repeat trip is
 // mailed too), with what it did, whether that worked and how to undo it; else the over-limit count.
 // A missing or dry-run state says nothing: the breaker's own failures show as its schedule's failure streak.
 export function breakerProblems(raw: unknown): Record<string, string> {
