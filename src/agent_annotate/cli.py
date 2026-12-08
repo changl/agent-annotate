@@ -1559,7 +1559,8 @@ def _publish_page(args) -> int:
             return 2
         _targets, _numbers, error = _resolve_targets(page[2], resolves)
         if error:
-            print(f"ERROR: {error}; nothing was published or resolved", file=sys.stderr)
+            print(f"ERROR: {error}; nothing was published or resolved "
+                  "· fix: use the numbers the round notice lists", file=sys.stderr)
             return 2
     from .pagegen import cmd_new
     args.publish, args.ask, args.example = not args.stage, False, False
