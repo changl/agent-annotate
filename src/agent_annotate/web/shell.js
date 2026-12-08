@@ -2484,14 +2484,6 @@ function decisionOptions(dr) {
   return out;
 }
 
-// Every card offers "Answer in words" as its last choice (the skill promises
-// it); the comment box holds the words. Skipped when the card already poses it.
-function withAnswerInWords(opts) {
-  if (opts.some(o => o.id === 'comment')) return opts;
-  return opts.concat({ id: 'comment', labelHtml: DECISION_BTN_LABEL.comment, labelText: 'comment',
-    plainLabel: DECISION_PLAIN_LABEL.comment, consequence: '', style: null, custom: false });
-}
-
 // Context is what the reviewer needs in order to decide, so it is always
 // shown in full (NN/g: never hide what the decision depends on).
 function renderDecisionContext(dr) {
@@ -2705,8 +2697,9 @@ function renderDecisionBlock(c) {
   const changing = !!S.changing[c.id];
   if (decisionAnswer(c) && !changing) return answerBlockHtml(c);
   // Changing the choice: the options only; your notes stay as they are.
-  // Changing keeps every way to answer, words included (Chang, 2026-10-31).
-  const opts = withAnswerInWords(decisionOptions(dr));
+  // Words stay a way to answer: the box under the options is the answer when
+  // no choice is picked (round 23, his #176, #178: no separate "Answer in words").
+  const opts = decisionOptions(dr);
   const wantsChanges = opts.some(o => o.id === 'changes');
   const hasCons = opts.some(o => !!o.consequence);
   const rec = typeof dr.recommendation === 'string' ? dr.recommendation : null;
@@ -2730,16 +2723,14 @@ function renderDecisionBlock(c) {
       <button type="button" class="${k('btn btn-ghost btn-xs', 'annotate-decision-btn annotate-decision-cancel')}" data-decision-action="cancel-change" data-id="${id}">Cancel</button>
     </div>` : '';
   const hint = decisionHint[c.id];
-  // A1: one optional box under the options; it goes with whichever option is
-  // picked, and with none picked it is the answer at Send.
+  // A1: one words box under the options; it goes with whichever option is
+  // picked, and with none picked typing alone answers the card (round 23).
+  const ph = escAttr(hint && hint.ph ? hint.ph : 'Or answer in your own words. With a choice picked, your words go with it.');
   const cmtHtml = S.doc
-    ? `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Comment (optional)')}" rows="1" aria-label="Comment (optional)"></textarea>
+    ? `<textarea class="annotate-decision-ta annotate-decision-cmt" data-decision-say-ta="${id}" data-strip-say="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${ph}" rows="1" aria-label="Your answer in your own words"></textarea>
     <div class="annotate-decision-cmt-hint" data-say-hint="${id}"></div>`
     : `<div class="decision-cmt">
-      <div class="add-note">
-        <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${escAttr(hint && hint.ph ? hint.ph : 'Add a note (optional)')}" rows="1" aria-label="Note on #${NUM_MAP[c.id] || ''} (optional)"></textarea>
-        <button type="button" class="btn btn-sm" data-note-action="add" data-id="${id}" title="Answer in words with this note">Add note</button>
-      </div>
+      <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${id}" data-wants-changes="${wantsChanges ? '1' : ''}" placeholder="${ph}" rows="2" aria-label="Your answer to #${NUM_MAP[c.id] || ''} in your own words"></textarea>
       ${kbd ? '<kbd class="kbd kbd-xs">C</kbd>' : ''}
       <div class="decision-cmt-hint" data-say-hint="${id}"></div>
     </div>`;
@@ -2845,7 +2836,7 @@ function syncSayHint(ta) {
   const hint = ta.closest('.decision-block, .annotate-decision-item')?.querySelector('[data-say-hint]');
   if (!hint) return;
   hint.textContent = (ta.value || '').trim()
-    ? 'Saved with your choice. With no choice picked, it counts as your answer when you send.'
+    ? 'Your answer, kept as you type: it goes when you send, with any choice you pick.'
     : '';
 }
 
