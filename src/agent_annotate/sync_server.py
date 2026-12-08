@@ -4185,6 +4185,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             # Only a round whose outbox entry was written went out.
             if isinstance(rid, str) and f'"delivery_id": "{rid}"'.encode() in data:
                 found[rid] = event
+        if not found:
+            return []
         history = self._read_meta().get("history") or []
         out = []
         for rid, event in found.items():
