@@ -1147,6 +1147,8 @@ def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, inte
     (root / ".cold").mkdir()
     first = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
     newest = cold._write_generation(root, {"anchors": {}, "archived": {}}).gen
+    for gen in (first, newest):  # agent records (cli._with_cold) go with their generation too
+        cold._write_record(root, gen, {"value": {}}, "agent")
     cold.cleanup(root, now=100)
     if interrupt:  # the pass stops after its first removal
         unlink = Path.unlink
@@ -1162,7 +1164,8 @@ def test_ifyt_no_open_record_outlives_its_generation(tmp_path, monkeypatch, inte
     else:  # an older release's cleanup removes the generation alone
         (root / ".cold" / f"{first}.json").unlink()
     cold.cleanup(root, now=100 + cold.GRACE + 2)
-    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.json", f"{newest}.open", cold.RETIRED]
+    assert sorted(p.name for p in (root / ".cold").iterdir()) == [f"{newest}.agent", f"{newest}.json", f"{newest}.open",
+                                                                   cold.RETIRED]
 
 
 def test_ifyt_a_record_write_killed_before_its_rename_is_reaped_after_grace(tmp_path):
@@ -1220,3 +1223,176 @@ def test_yj7w_content_matches_the_whole_store_with_archived_items(tmp_path, sand
     whole = _content(b, sandbox, v)
     assert '"evidence": {}' not in whole  # every version here has a card to seal
     assert _content(a, sandbox, v) == whole
+
+
+def test_wk0i_agent_reads_take_cards_counts_and_numbers_from_the_hot_store(tmp_path, monkeypatch):
+    """inbox, resolve and the publish receipt read comments.json and the agent record, never the generation
+    (FLD: 24 MB, half of each command), and print what a whole-store read prints."""
+    from agent_annotate import cli
+    monkeypatch.setattr(cold, "MIN_ITEMS", 2)
+    root = _page(tmp_path / "p")
+    whole = _store()
+    whole["anchors"]["d:fresh"] = [_q("fresh", "d:fresh", "v3", "Fresh question?", None)]  # takes the next number
+    hot, _, _ = _split_hot(root, whole)
+    store.write_json(root / "comments.json", hot)
+    record = {"slug_dir": str(root)}
+    assert "gone" in hot.index.ids() and cold.live_id(hot, "gone")  # number 71, the highest, held only cold
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    cold._FILES.clear()  # a new CLI process
+    cli._load_store(record, hot=True)  # the first agent read of a generation writes its agent record
+    assert parsed and (root / ".cold" / f"{hot.index.gen}.agent").exists()
+    parsed.clear()
+    cold._FILES.clear()
+    light = cli._load_store(record, hot=True)
+    cards, counts, numbers = cli._decision_cards(light), cli._category_counts(record, light), cli._item_numbers(light)
+    assert parsed == []
+    # An event naming a cold item that is not a card: looked up by id, parsing the generation then.
+    assert "d:gone" not in light["archived"] and "old-note" not in light.cold_ids  # an unsent reviewer note: unseen
+    cli._add_cold(light, cli._event_ids([{"event": "comment_archived", "comment_id": "gone"}]))
+    assert parsed and "gone" in light["archived"]["d:gone"][0]["id"]
+    full = cli._load_store(record)
+    assert cards == cli._decision_cards(full) and counts == cli._category_counts(record, full)
+    assert numbers == {k: v for k, v in cli._item_numbers(full).items() if k in numbers}
+    assert numbers["fresh"] == 72  # never 71, which only a cold item holds
+    assert {"settled", "body-new"} <= {c["id"] for c in cards}  # cold, answered, still listed as cards
+    assert cli._comment_texts(light) == cli._comment_texts(full)
+    assert cli._item_numbers(light)["gone"] == cli._item_numbers(full)["gone"] == 71
+    assert cli._category_counts(record, light) == counts
+    assert cli._names_cold(light, ["#4"])  # 4 is also a cold card's number
+    assert not cli._names_cold(light, ["1", "now", "fresh", "71"])  # 71: archived, never matched
+
+
+def _agent_page(tmp_path, monkeypatch):
+    """A split page whose generation has its open and agent records, as a new CLI process finds it."""
+    from agent_annotate import cli
+    monkeypatch.setattr(cold, "MIN_ITEMS", 2)
+    root = _page(tmp_path / "p")
+    hot, _, _ = _split_hot(root, _store())
+    store.write_json(root / "comments.json", hot)
+    record = {"slug_dir": str(root)}
+    cold._FILES.clear()
+    cli._load_store(record, hot=True)
+    cold._FILES.clear()
+    return root, record, root / ".cold" / f"{hot.index.gen}.open", root / ".cold" / f"{hot.index.gen}.agent"
+
+
+def _resolve(monkeypatch, record, handle):
+    from agent_annotate import cli
+    monkeypatch.setattr(cli, "_resolve_scoped_slug", lambda *a: ("t", "p", record))
+    return cli.cmd_resolve(argparse.Namespace(slug="p", comment_id=handle, project=None))
+
+
+def test_wk0i_review_1_an_agent_read_never_writes_the_servers_open_record(tmp_path, monkeypatch):
+    """A running server adds to the open record (Index.memo); a CLI that replaced it would erase that."""
+    from agent_annotate import cli
+    root, record, opened, _ = _agent_page(tmp_path, monkeypatch)
+    cold.attach(root, _raw(root), lazy=True).index.memo("tally:0", "k", lambda: 1)  # the server's
+    before = opened.read_bytes()
+    cli._load_store(record, hot=True)
+    assert opened.read_bytes() == before
+    opened.unlink()  # the server has not opened the page since a release
+    cold._FILES.clear()
+    cli._load_store(record, hot=True)
+    assert not opened.exists()
+
+
+def test_wk0i_review_2_the_first_read_after_a_release_builds_only_the_agent_record(tmp_path, monkeypatch):
+    from agent_annotate import cli
+    root, record, opened, agent = _agent_page(tmp_path, monkeypatch)
+    for path in (opened, agent):  # both from the release before
+        cold._write_record(root, int(path.stem), {**cold._read_checked(path), "version": "0.0.1"}, path.suffix[1:])
+    before, built, real = opened.read_bytes(), [], cli._agent_record
+    monkeypatch.setattr(cli, "_agent_record", lambda index: built.append(1) or real(index))
+    for _ in range(2):
+        cold._FILES.clear()
+        cli._load_store(record, hot=True)
+    assert opened.read_bytes() == before and built == [1]  # the agent record, once; never the open record
+
+
+def test_wk0i_review_3_an_agent_record_that_does_not_fit_is_rebuilt(tmp_path, monkeypatch):
+    from agent_annotate import cli
+    root, record, _, agent = _agent_page(tmp_path, monkeypatch)
+    good = cold._read_checked(agent)
+    cold._write_record(root, int(agent.stem), {**good, "value": {"table": [], "items": {}, "views": {}}}, "agent")
+    light = cli._load_store(record, hot=True)
+    assert cli._decision_cards(light) == cli._decision_cards(cli._load_store(record))
+    assert cold._read_checked(agent) == good
+
+
+def test_wk0i_review_4_an_agent_record_that_cannot_be_saved_says_nothing(tmp_path, monkeypatch, capsys):
+    from agent_annotate import cli
+    root, record, _, agent = _agent_page(tmp_path, monkeypatch)
+    agent.unlink()
+    agent.mkdir()
+    capsys.readouterr()
+    light = cli._load_store(record, hot=True)
+    assert capsys.readouterr() == ("", "")
+    assert cli._decision_cards(light) == cli._decision_cards(cli._load_store(record))
+    assert not list((root / ".cold").glob(".open-*"))
+
+
+def test_wk0i_review_5_a_handle_of_non_ascii_digits_is_not_found(tmp_path, monkeypatch, capsys):
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    assert _resolve(monkeypatch, record, "²") == 2
+    assert capsys.readouterr().err == "ERROR: item ² not found or number is ambiguous; use its comment id\n"
+
+
+def test_wk0i_review_6_a_null_cold_marker_reads_as_the_whole_store(tmp_path):
+    from agent_annotate import cli
+    root = _page(tmp_path / "p", {**_store(), cold.KEY: None})
+    record = {"slug_dir": str(root)}
+    assert cli._load_store(record, hot=True) == cli._load_store(record)
+
+
+def test_wk0i_review_7_resolving_an_archived_cold_id_reads_no_generation(tmp_path, monkeypatch, capsys):
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    assert _resolve(monkeypatch, record, "gone") == 2 and parsed == []
+    assert "item gone not found" in capsys.readouterr().err
+
+
+def test_wk0i_review2_1_a_long_numeric_handle_is_not_found(tmp_path, monkeypatch, capsys):
+    """4,301 digits: past int()'s limit, which must not turn an unknown item into a traceback."""
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    handle = "7" * 4301
+    assert _resolve(monkeypatch, record, handle) == 2
+    assert capsys.readouterr().err == f"ERROR: item {handle} not found or number is ambiguous; use its comment id\n"
+
+
+def test_wk0i_review2_2_resolving_an_archived_cold_number_reads_no_generation(tmp_path, monkeypatch, capsys):
+    """71 is held only by an archived cold item: no listed item can match it, so the hot view answers."""
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    parsed, real = [], cold._parse
+    monkeypatch.setattr(cold, "_parse", lambda *args: parsed.append(args[1]) or real(*args))
+    assert _resolve(monkeypatch, record, "71") == 2 and parsed == []
+    assert capsys.readouterr().err == "ERROR: item 71 not found or number is ambiguous; use its comment id\n"
+
+
+def test_wk0i_review3_1_resolving_a_listed_cold_item_reads_the_store_once(tmp_path, monkeypatch):
+    """A listed cold target needs the whole store: decided before the hot view is built, from the same read."""
+    from agent_annotate import cli
+    _, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    whole = cli._load_store(record)
+    cold._FILES.clear()
+    reads, real = [], cli.Path.read_text
+    monkeypatch.setattr(cli.Path, "read_text", lambda self, *a, **k: reads.append(self.name) or real(self, *a, **k))
+    monkeypatch.setattr(cold, "ordered", lambda *a: pytest.fail("hot view built"))
+    monkeypatch.setattr(cold, "_read_record", lambda *a: pytest.fail("open record read"))
+    # 4: a listed cold card's number
+    assert cli._load_store(record, hot=True, handles=["#4"]) == whole and reads.count("comments.json") == 1
+
+
+def test_wk0i_review3_1_the_early_choice_matches_the_hot_reads(tmp_path, monkeypatch):
+    """From the claims alone: every handle _names_cold sends to the whole store, and not the others."""
+    from agent_annotate import cli
+    root, record, _, _ = _agent_page(tmp_path, monkeypatch)
+    light, raw = cli._load_store(record, hot=True), _raw(root)
+    handles = [*light.cold_listed, *map(str, range(0, 80)), "#4", "4·2", "now", "gone", "fresh"]
+    assert any(cli._names_cold(light, [h]) for h in handles) and not all(cli._names_cold(light, [h]) for h in handles)
+    for handle in handles:
+        assert cli._names_cold_early(root, raw, [handle]) == cli._names_cold(light, [handle]), handle
+    assert not cli._names_cold_early(root, raw, [str(n) for n in range(900000, 904000)])
+    (root / ".cold" / f"{raw[cold.KEY]['gen']}.claims").unlink()  # the hot read decides: the same answer
+    assert not cli._names_cold_early(root, raw, ["#4"]) and cli._names_cold(light, ["#4"])

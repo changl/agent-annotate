@@ -87,6 +87,10 @@ USAGE (directory layout, version-pivot, comment lifecycle)
 
 """
 
+if __name__ == "__main__":  # 3ifq: ahead of the imports below, so the re-exec repeats as little as it can
+    from agent_annotate.server_malloc import use_server_allocator
+    use_server_allocator()
+
 import argparse
 import difflib
 import faulthandler
@@ -106,12 +110,13 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 import urllib.error
 import urllib.parse
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -366,6 +371,9 @@ from .store import (  # noqa: E402,F401  (tests inspect the held locks)
 from .store import bus_append as _bus_append  # noqa: E402
 from .store import transaction as _locked_store  # noqa: E402
 from .store import write_json as _atomic_write_json  # noqa: E402
+
+# New for every server process, so a restart on a recycled pid and port is still a new server.
+_INSTANCE = secrets.token_hex(8)
 
 
 class ReviewHTTPServer(http.server.ThreadingHTTPServer):
@@ -1338,6 +1346,34 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
     }
 
 
+# A reviewer notices a 1 s stall; warm reads and agent writes take 10-300 ms on FLD (perf-next), and a cold
+# open on main 1-1.5 s. So a healthy server logs nothing, and any stall worth explaining logs one line.
+SLOW_REQUEST_SECONDS = 1.0
+SLOW_REQUEST_LINES = 1000  # per server process (~100 B each): a server stuck slow cannot fill the disk
+_SLOW_LOG_LOCK = threading.Lock()
+_STORE_VIEWS = ("page", "poll")  # the only query value a slow line names
+# Slow-line route labels. A path is named only when it is one of these routes; dynamic routes by their
+# prefix; anything else is "other". Never a value from the path (preview tokens, card ids, file names).
+_LOG_ROUTES = frozenset({
+    "/", "/content", "/comments.json", "/current.meta.json", "/api/capabilities", "/api/poll", "/api/comments",
+    "/api/comments/batch", "/api/seen", "/api/identity", "/api/share-link", "/api/copy", "/api/read-state",
+    "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history",
+    "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/push-session"})
+_LOG_PREFIXES = ("/api/comments/", "/api/plans/", "/api/copy/", "/plans/", "/__review_preview/", "/assets/")
+_LOG_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
+_LOG_ACTIONS = frozenset({"reopen", "reply", "archive", "answer-later", "accept", "restore", "push", "decision"})
+
+
+def _route_label(path: str) -> str:
+    if path in _LOG_ROUTES:
+        return path
+    for prefix in _LOG_PREFIXES:
+        if path.startswith(prefix):
+            action = path.rsplit("/", 1)[1]
+            return prefix + "*" + (f"/{action}" if prefix == "/api/comments/" and action in _LOG_ACTIONS else "")
+    return "other"
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Handler
 # ────────────────────────────────────────────────────────────────────────────
@@ -1356,9 +1392,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _cold_tallies = {}  # agent reader? -> (key, categories.tally of the cold generation's live items)
     _capture = None  # while /api/poll asks a read: the ETags its _respond would send
     _stamp_checked = {}
+    _slow_logged = 0  # slow-request lines this process wrote
+    _last_request = time.perf_counter()  # when a request last began or ended (_warm_start lets requests go first)
 
     def handle_one_request(self):
         from .page_names import resolution_scope
+        self._started = None
         with resolution_scope():
             try:
                 return super().handle_one_request()
@@ -1367,12 +1406,62 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             except Unreadable as exc:  # raised by the store load, before any response: say so, never serve less
                 self.close_connection = True
                 self._respond(500, json.dumps({"error": str(exc)}).encode())
+            finally:
+                if self._started is not None:
+                    AnnotateHandler._last_request = time.perf_counter()
+                    self._log_if_slow()
+
+    # ── Slow-request log (2p1s): one line per request slower than SLOW_REQUEST_SECONDS ──
+    def parse_request(self):
+        from .store import lock_waited
+        self._started, self._status, self._sent = time.perf_counter(), None, None  # after the request line: idle keep-alive is not counted
+        AnnotateHandler._last_request = self._started
+        lock_waited()
+        return super().parse_request()
+
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        if keyword == "Content-Length":
+            self._sent = value
+        super().send_header(keyword, value)
+
+    def _log_if_slow(self) -> None:
+        from .store import lock_waited
+        wall, waited = time.perf_counter() - self._started, lock_waited()
+        if wall < SLOW_REQUEST_SECONDS:
+            return
+        cls = AnnotateHandler
+        with _SLOW_LOG_LOCK:
+            cls._slow_logged += 1
+            count = cls._slow_logged
+        if count > SLOW_REQUEST_LINES:
+            return
+        # A fixed route label and view only: paths carry preview tokens and ids, queries and bodies people's words.
+        # String operations only, so a request the parser or dispatcher rejected still logs (as "other").
+        path, _, query = (getattr(self, "path", None) or "").partition("?")  # unset when the request line was bad
+        route = _route_label(self._strip_base(path))
+        view = next((f" view={v}" for v in _STORE_VIEWS if f"view={v}" in query.split("&")), "")
+        view += " (warm-up)" if getattr(self, "headers", None) is not None and self._warm_request() else ""
+        method = self.command if self.command in _LOG_METHODS else "other"  # a rejected request's is any text
+        line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {method} {route}{view}"
+                f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
+        if count == SLOW_REQUEST_LINES:
+            line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError):  # a full disk or closed log: the request it describes is already answered
+            pass
 
     protocol_version = "HTTP/1.1"
     timeout = 15  # Bound idle keep-alive sockets, including abandoned browser connections.
 
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Annotate-Instance", _INSTANCE)  # verify.INSTANCE_HEADER: route proof belongs to this process
         super().end_headers()
 
     # Set per-instance via make_handler():
@@ -5314,7 +5403,7 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
 
     from .store import publish_running
     # Not at start: a page read then would re-register the marks open tabs took before a restart,
-    # and they must expire so those tabs adopt the full store.
+    # and they must expire so those tabs adopt the full store. _warm_start does what a start may.
     warmed = last = tuple(_file_key(path) for path in watched)
     waited = 0
     while not (stop and stop.is_set()):
@@ -5340,6 +5429,25 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
                         warmed = previous
                         break
         (stop or threading.Event()).wait(interval)
+
+
+WARM_START_QUIET = 1.0  # seconds with no request before the start-up parse: restart checks and opens go first
+
+
+def _warm_start(slug_dir: Path, quiet: float = WARM_START_QUIET) -> None:
+    """2p1s: after a restart or release, parse the page's cold generation in memory (cold.preload) once
+    the server has had no request for `quiet` s, so the first open skips the parse. It takes no store lock
+    and writes nothing; a request that comes first parses as it always did, and the preload then finds it done.
+    An open that comes during it waits for its parse (at most cold.PARSE_WAIT, then parses alone) and reuses it;
+    any request stops its stamping."""
+    from .cold import preload
+    while (wait := (mark := AnnotateHandler._last_request) + quiet - time.perf_counter()) > 0:
+        time.sleep(wait)
+    try:
+        preload(slug_dir, lambda: AnnotateHandler._last_request == mark)
+    except Exception as exc:  # noqa: BLE001  best effort: the reader validates the generation itself
+        with suppress(Exception):  # the log too: nothing leaves this thread
+            print(f"  cold: start-up parse skipped: {type(exc).__name__}: {exc}", flush=True)
 
 
 def _load_signin() -> None:
@@ -5497,6 +5605,7 @@ def main():
         readers = lambda: [who for who in handler._categories_answers if not who.startswith("agent:")]  # noqa: E731
         threading.Thread(target=_warm_after_change, args=(port, public_base_path, watched),
                          kwargs={"readers": readers, "page": slug_dir}, daemon=True).start()
+        threading.Thread(target=_warm_start, args=(slug_dir,), daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Server stopped.")

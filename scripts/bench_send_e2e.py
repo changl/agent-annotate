@@ -23,6 +23,11 @@ import time
 import urllib.request
 from pathlib import Path
 
+from agent_annotate.server_malloc import use_server_allocator
+
+if __name__ == "__main__":
+    use_server_allocator()  # the production page server's allocator; before the sandbox, which a re-exec would leak
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "browser"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402  (tests/conftest.py: the sandbox, ahead of tests/browser's)
