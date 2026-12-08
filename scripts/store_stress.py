@@ -249,8 +249,9 @@ def main(argv=None) -> int:
               f"kill -9 × {result['kills']} · {result['mid_write']} mid-write · "
               f"{len(result['problems'])} problems · {result['seconds']:.1f} s")
         return 1 if result["problems"] else 0
-    from agent_annotate.server_malloc import use_server_allocator
-    use_server_allocator()  # this process hosts the page server: production's allocator (the CLI workers keep theirs)
+    if __name__ == "__main__":  # run as a script, never when a host imports and calls main(): a re-exec restarts it
+        from agent_annotate.server_malloc import use_server_allocator
+        use_server_allocator()  # this process hosts the page server: production's allocator (the CLI workers keep theirs)
     import contextlib
     with contextlib.redirect_stdout(sys.stderr):  # the page server logs each request
         result = run(args.backend, args.writes, args.unlocked_meta)

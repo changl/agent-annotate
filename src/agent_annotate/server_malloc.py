@@ -19,9 +19,9 @@ _MARK = "AGENT_ANNOTATE_MALLOC_DEFAULT"
 def use_server_allocator() -> None:
     if sys.platform != "darwin" or not sys.executable:
         return
-    # The re-exec keeps the pid, so only a marker naming this process is ours; a stale or inherited one never
-    # discards a caller's own MallocLargeCache.
-    if os.environ.pop(_MARK, None) == str(os.getpid()):
+    # The re-exec keeps the pid, so only a marker naming this process beside the 0 it set is ours; a stale or
+    # inherited one (even with a reused pid) never discards a caller's own MallocLargeCache.
+    if os.environ.pop(_MARK, None) == str(os.getpid()) and os.environ.get("MallocLargeCache") == "0":
         os.environ.pop("MallocLargeCache", None)
         return
     if "MallocLargeCache" in os.environ:
