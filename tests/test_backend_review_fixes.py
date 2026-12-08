@@ -695,7 +695,7 @@ def test_be10_docs_say_the_unfiltered_unread_read_acknowledges(tmp_path, monkeyp
     root = Path(__file__).resolve().parents[1]
     for doc in (root / "src/agent_annotate/skills/claude/SKILL.md",
                 root / "plugins/codex/agent-annotate/skills/annotate/SKILL.md"):
-        assert "inbox SLUG --unread` once, unfiltered" in doc.read_text()
+        assert "(else `annotate inbox SLUG --unread`)" in doc.read_text()  # the fallback is unfiltered
     # ...and the code does what they say.
     page = _finding_page(tmp_path, monkeypatch)
     calls = []

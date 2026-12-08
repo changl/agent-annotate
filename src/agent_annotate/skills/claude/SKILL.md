@@ -9,13 +9,13 @@ The reviewer looks and decides on the page. Chat points to it.
 
 1. **Find the page.** Use the session-start link or `annotate workspace --json`. Reuse the project's one page; share its full URL in updates. None yet: `annotate publish DIR --from page.md --project NAME --verbose`.
 
-2. **Show, then ask.** Put what must be judged on the page (screenshots, plan, copy): `annotate publish SLUG --from page.md`. `--section Results` replaces just that `##` section; the rest keeps its questions. A shown version is frozen (`--fixes vN` marks a fix). One decision per `ask` fence: question, context lines, `+ Label: consequence` recommended, `- Label: consequence` others, `see: anchor` for what it concerns (default: its section). For a newcomer, say first what is decided, in words, not ids or numbers. Offer only true options from the record; the reviewer's words go with any choice. Hold work that failed checks or lacks a needed picture.
+2. **Show, then ask.** Put what must be judged on the page (screenshots, plan, copy): `annotate publish SLUG --from page.md`. `--section Results` replaces just that `##` section; the rest keeps its questions. A shown version is frozen (`--fixes vN` marks a fix). One decision per `ask` fence: question, context lines, `+ Label: consequence` recommended, `- Label: consequence` others, `see: anchor` for what it concerns (default: its section). For a newcomer, say first what is decided, in words, not ids or numbers. Offer only true options from the record; the reviewer's words go with any choice.
 
    **Settle what you can.** No card when an earlier answer covers it (cite it), you have access to do it, it is housekeeping within the reviewer's rules, or research or common practice settles it; log the call as a progress item with one way to step in.
 
 3. **Keep questions live.** A new version withdraws unanswered questions it leaves out; to keep one in a rewritten section, lead it with its number (`#12 …`). Drop one: `annotate withdraw SLUG N --why "Reason"`.
 
-4. **After Send**, run `annotate inbox SLUG --unread` once, unfiltered. Act on each numbered answer or note, show the result on the page, then close all at once: `annotate resolve SLUG 1 2 3`. Reply in chat: one line and the URL. Fixed finding: `annotate finding SLUG --fixed N --proof shot.png`.
+4. **Send is the only signal; never poll.** Its notice lists each answer (else `annotate inbox SLUG --unread`): act on each, then show results and close at once: `annotate publish SLUG --section Results --from - --resolves 1 2 3` (or `annotate resolve`). Reply in chat: one line and the URL. Fixed finding: `annotate finding SLUG --fixed N --proof shot.png`.
 5. **Hand-off.** Put the page URL first. The successor runs `annotate claim SLUG`, inheriting the read position and feedback.
 
 6. **Failures.** Report an error once; keep doing authorized work.
