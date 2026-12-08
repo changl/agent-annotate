@@ -202,11 +202,21 @@ function readDrafts(doc) {
 // box) keeps one identity, 'id:<key>', stored beside it, so tabs that restored
 // it post it once. Clearing the draft drops its identity.
 function draftIdKey(key) { return !/^(pop$|sending:|note:|edit:|id:)/.test(key) && 'id:' + key; }
-function setDraft(key, value, drafts = DRAFTS) {
+// A draft saved before drafts had an identity gets one from its key and text, the same in every tab.
+function draftId(key) {
+  if (DRAFTS['id:' + key] || !DRAFTS[key]) return DRAFTS['id:' + key];
+  let h = 0x811c9dc5;
+  for (const ch of key + '\n' + DRAFTS[key]) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0;
+  return 'legacy-' + h.toString(16).padStart(8, '0');
+}
+// `sent`: the text a Send just posted. Another tab may have changed the
+// shared draft since; then its text stays stored for that tab.
+function setDraft(key, value, drafts = DRAFTS, sent) {
   if ((drafts[key] || '') === (value || '')) return;
   const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
   let stored = null;
   try { stored = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch {}
+  if (sent !== undefined && stored && (stored[key] || '').trim() !== sent) stored = null;
   const idKey = draftIdKey(key);
   // The stored identity, not this tab's: a draft another tab has sent and cleared starts a new one.
   const id = idKey && value ? (stored || drafts)[idKey] || newSendId() : null;
@@ -956,12 +966,13 @@ async function apiRestore(id) {
 
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
-async function apiDecision(id, verdict, text, optionId, win = window) {
+async function apiDecision(id, verdict, text, optionId, win = window, draftId) {
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId || undefined,
         verdict,
         text: text || undefined,
         option_id: optionId,
@@ -1719,8 +1730,12 @@ function loadIframe(v) {
   const frame = document.getElementById('content-frame');
   frame.dataset.doc = DOC;
   frame.dataset.version = v;
+  // d41: Send waits while the document on screen is still the previous version's.
+  frame.dataset.loading = '1';
   const doc = DOC;
   frame.onload = () => {
+    delete frame.dataset.loading;
+    if (window.AA) window.AA.changed();
     if (doc !== 'review') return;
     if (DOC === 'review') updateProjectTitle();
   };
@@ -1969,8 +1984,8 @@ function feedbackTarget(c) {
 }
 // Clear a card's comment draft everywhere it is shown (rail, summary, body
 // strip), so a re-render cannot read the old text back out of a box.
-function clearSayDraft(id) {
-  setDraft('say:' + id, '');
+function clearSayDraft(id, sent) {
+  setDraft('say:' + id, '', DRAFTS, sent);
   document.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = ''; });
   mirrorSay(id);
 }
@@ -4743,32 +4758,34 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [];
+  const failed = [], posted = []; // `posted`: the comments the drafts went to
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
-    const target = feedbackTarget(c);
+    const target = feedbackTarget(c), text = sayDraft(c), id = draftId('say:' + c.id);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c), DRAFTS['id:say:' + c.id]);
-    if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+      ? await apiDecision(target.id, 'comment', text, undefined, window, id) : await apiReply(target.id, text, id);
+    if (r) { posted.push(target.id); clearSayDraft(c.id, text); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c), DRAFTS['id:' + c.id])) {
-      setDraft(c.id, '');
+    const target = feedbackTarget(c), text = replyDraft(c);
+    if (await apiReply(target.id, text, draftId(c.id))) {
+      posted.push(target.id);
+      setDraft(c.id, '', DRAFTS, text);
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
     } else { ok = false; failed.push(c.id); }
   }
   const gf = gfDraft();
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
-    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION, null, null, DRAFTS['id:gf']) : null;
-    if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
+    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION, null, null, draftId('gf')) : null;
+    if (created) { posted.push(created.id); setDraft('gf', '', DRAFTS, gf); } else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
     if (g) g.value = DRAFTS.gf || '';
   }
-  return { ok, items, failed, wrote };
+  return { ok, items, failed, wrote, posted };
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4818,10 +4835,14 @@ async function submitPage(alsoPending, receipt) {
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
+  // On an older version, only what this summary listed goes (another tab's newer-version feedback waits for its own Send).
+  const confirmed = version && LIVE.current_version && LIVE.current_version !== version
+    ? lines.map(it => it.id).filter(Boolean) : null;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
     wrote += r.wrote;
+    if (confirmed) confirmed.push(...r.posted);
   }
   // A refreshed projection can omit a card whose draft was in the summary.
   for (const { it, keys } of shownDrafts) {
@@ -4843,13 +4864,13 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), confirmed ? { confirmed } : {})));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId), version);
+    const j = await apiPushAll(Object.assign(receiptPayload(pushLines, sendId), confirmed ? { confirmed } : {}), version);
     if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);

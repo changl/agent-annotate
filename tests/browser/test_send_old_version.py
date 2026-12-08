@@ -6,7 +6,7 @@ import json
 import time
 
 import pytest
-from single_page import CHROME, feedback, ready, section
+from single_page import CHROME, feedback, history, ready, section
 from test_explicit_send_browser import sandbox_page, wait_sends
 from test_send_after_update import publish_next
 
@@ -288,3 +288,278 @@ def test_a_retry_after_a_crash_on_another_release_is_the_same_send(tmp_path, mon
 
 
 PINNED = "fd57c18594801c209c7416f7"  # main 36430e9 (2.41.3) computes this id for the round above
+
+
+# ── review-pr252: the first fix round ──────────────────────────────────
+
+def held(page, pattern):
+    """Hold the next request to `pattern`; returns a function that waits for it."""
+    routes = []
+    page.route(pattern, lambda route: routes.append(route))
+
+    def take():
+        deadline = time.monotonic() + 5
+        while not routes and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert routes, "the request was not made"
+        return routes.pop(0)
+    return take
+
+
+def same_profile_tab(page):
+    """Another tab in the same browser profile: it shares the drafts as they change."""
+    with page.context.expect_page() as info:
+        page.evaluate("u => { window.open(u); }", page.url.split("#")[0])
+    other = info.value
+    other.set_default_timeout(5000)
+    other.wait_for_load_state("networkidle")
+    ready(other)
+    return other
+
+
+def test_one_typed_answer_sent_by_two_tabs_across_a_reissue_goes_out_once(tmp_path, monkeypatch):
+    text = "One typed answer across the reissue."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        feedback(a)
+        a.locator(CARD).locator('[data-decision-say-ta="question-11"]').fill(text)
+        b = second_tab(a)
+        take = held(a, "**/api/comments/question-11/decision*")
+        send(a)
+        first = take()
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)  # #11 asked again under a new id
+        show_newer(b)
+        refresh(b)
+        sent(b)
+        wait_sends(sends, 1)
+        first.continue_()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        expect(a.locator("#send-note")).to_contain_text("Already sent")
+        assert len(copies_of(directory, text)) == 1 and delivered(tmp_path, text) == 1
+        assert [r["version"] for r in rounds(directory)] == ["v2"]
+        time.sleep(0.3)
+        assert len(sends) == 1
+
+
+def test_a_reply_draft_saved_before_drafts_had_ids_goes_out_once(tmp_path, monkeypatch):
+    text = "Follow-up restored from before the release change."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        answered_and_addressed(directory)
+        a.reload(wait_until="networkidle")
+        ready(a)
+        open_reply(a).fill(text)
+        a.evaluate("""() => {
+            const key = Object.keys(localStorage).find(k => k.startsWith('annotate:drafts:') && k.endsWith(':review'));
+            const draft = JSON.parse(localStorage.getItem(key));
+            delete draft['id:question-11'];  // as 2.41 stored it
+            localStorage.setItem(key, JSON.stringify(draft));
+        }""")
+        a.reload(wait_until="networkidle")
+        ready(a)
+        b = same_profile_tab(a)
+        take = held(a, "**/api/comments/question-11/reply*")
+        send(a)
+        first = take()
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)
+        show_newer(b)
+        refresh(b)
+        sent(b)
+        wait_sends(sends, 1)
+        first.continue_()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        a.wait_for_timeout(300)
+        assert len(copies_of(directory, text)) == 1 and delivered(tmp_path, text) == 1
+        assert [r["version"] for r in rounds(directory)] == ["v2"] and len(sends) == 1
+
+
+def test_send_waits_until_refresh_shows_the_newer_version(tmp_path, monkeypatch):
+    text = "Feedback typed while the older version was on screen."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        feedback(page)
+        page.locator(CARD).locator(".decision-btn").first.click()
+        page.wait_for_function("() => window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision?.round_pending")
+        type_gf(page, text)
+        publish_next(tmp_path, directory, page.url.split("#")[0], True)
+        show_newer(page)
+        take = held(page, "**/content?v=v2")
+        refresh(page)
+        response = take()
+        page.locator("#send-btn").click()
+        expect(page.locator("#round-submit-btn")).to_be_disabled()  # v1's body is still on screen
+        response.continue_()
+        expect(page.locator("#round-submit-btn")).to_be_enabled()
+        page.locator("#round-submit-btn").click()
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        wait_sends(sends, 1)
+        assert [r["version"] for r in rounds(directory)] == ["v2"] and text in json.dumps(rounds(directory)[0]["answers"])
+
+
+def test_an_older_version_send_leaves_another_tabs_newer_feedback_to_that_tab(tmp_path, monkeypatch):
+    mine, theirs = "Old-tab general feedback.", "New-tab text that its reviewer has not confirmed."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        type_gf(a, mine)
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)
+        show_newer(a)
+        b = second_tab(a)
+        feedback(b)
+        card = b.locator('#comment-list .citem[data-comment-id]:has(.decision-btn)').first
+        cid = card.get_attribute("data-comment-id")
+        assert cid != "question-11"
+        card.locator('[data-decision-say-ta]').fill(theirs)
+        card.locator('[data-note-action="add"]').click()
+        b.wait_for_function("id => window.AnnotateDocs.comments().find(c => c.id === id).decision?.round_pending", arg=cid)
+        a.locator("#send-btn").click()
+        expect(a.locator("#round-confirm-backdrop")).not_to_contain_text(theirs)
+        a.locator("#round-submit-btn").click()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        wait_sends(sends, 1)
+        saved = rounds(directory)
+        assert [r["version"] for r in saved] == ["v1"]
+        assert mine in json.dumps(saved[0]["answers"]) and theirs not in json.dumps(saved[0]["answers"])
+        # Still the new tab's to send, under v2; the old tab's note (restored there too) goes once.
+        b.reload(wait_until="networkidle")
+        ready(b)
+        sent(b)
+        wait_sends(sends, 2)
+        assert [r["version"] for r in rounds(directory)] == ["v1", "v2"]
+        assert delivered(tmp_path, theirs) == 1 and delivered(tmp_path, mine) == 1 and len(copies_of(directory, mine)) == 1
+
+
+def test_a_send_keeps_another_tabs_edit_of_the_shared_draft(tmp_path, monkeypatch):
+    first, edited = "First tab draft.", "Second tab changed its restored draft."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        type_gf(a, first)
+        b = same_profile_tab(a)
+        type_gf(b, edited)
+        expect(a.locator("#gf-ta")).to_have_value(first)
+        sent(a)
+        wait_sends(sends, 1)
+        b.reload(wait_until="networkidle")
+        ready(b)
+        expect(b.locator("#send-count")).to_have_text("1")
+        sent(b)
+        wait_sends(sends, 2)
+        assert len(copies_of(directory, first)) == 1 and len(copies_of(directory, edited)) == 1
+        assert delivered(tmp_path, first) == 1 and delivered(tmp_path, edited) == 1
+
+
+def test_a_tab_whose_reply_another_tab_sent_shows_no_second_receipt(tmp_path, monkeypatch):
+    text = "One shared reply with a draft ID."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (a, directory, _, sends):
+        answered_and_addressed(directory)
+        a.reload(wait_until="networkidle")
+        ready(a)
+        open_reply(a).fill(text)
+        b = same_profile_tab(a)
+        take = held(a, "**/api/comments/question-11/reply*")
+        send(a)
+        first = take()
+        publish_next(tmp_path, directory, a.url.split("#")[0], True)
+        show_newer(b)
+        refresh(b)
+        sent(b)
+        wait_sends(sends, 1)
+        first.continue_()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        expect(a.locator("#send-note")).to_contain_text("Already sent")
+        history(a)
+        a.wait_for_function("() => window.AnnotateDocs.sentRounds().some(r => r.version === 'v2')")
+        assert [r["version"] for r in a.evaluate("() => window.AA.send.receipts()")] == ["v2"]
+        assert len(rounds(directory)) == len(sends) == 1
+
+
+def as_241(tmp_path):
+    """The outbox as 2.41 writes it: its rounds name no version."""
+    path = tmp_path / "bus" / "sandbox" / "review.ndjson"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    for e in events:
+        if e.get("event") == "round_submitted":
+            e.pop("version", None)
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+@pytest.mark.parametrize("release", ["this", "2.41"])
+@pytest.mark.parametrize("what", ["typed-answer", "note"])
+def test_a_retry_after_a_crash_and_a_reissue_is_the_same_send(tmp_path, monkeypatch, crash_before_history, what, release):
+    """The new version moves the unsent answer or note to #11's new card, which gives the retry another round id."""
+    text = "Durable feedback from before the crash."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        if what == "note":
+            answered_and_addressed(directory)
+            page.reload(wait_until="networkidle")
+            ready(page)
+            open_reply(page).fill(text)
+        else:
+            feedback(page)
+            page.locator(CARD).locator('[data-decision-say-ta="question-11"]').fill(text)
+        send(page)
+        expect(page.locator("#round-confirm-sub")).to_contain_text("try again")
+        first, = delivery_ids(tmp_path)
+        assert not rounds(directory)
+        crash_before_history["down"] = False  # restarted
+        if release == "2.41":
+            as_241(tmp_path)
+        page.locator("#round-cancel-btn").click()
+        publish_next(tmp_path, directory, page.url.split("#")[0], True)
+        show_newer(page)
+        refresh(page)
+        sent(page)
+        wait_sends(sends, 1)
+        assert delivery_ids(tmp_path) == {first} and delivered(tmp_path, text) == 1
+        assert [r["version"] for r in rounds(directory)] == ["v1"]
+        time.sleep(0.3)
+        assert len(sends) == 1
+
+
+def test_a_retry_after_a_crash_with_new_feedback_sends_the_first_answer_once(tmp_path, monkeypatch, crash_before_history):
+    text, later = "Durable answer from before the crash.", "Another note typed before the retry."
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        feedback(page)
+        page.locator(CARD).locator('[data-decision-say-ta="question-11"]').fill(text)
+        send(page)
+        expect(page.locator("#round-confirm-sub")).to_contain_text("try again")
+        first, = delivery_ids(tmp_path)
+        crash_before_history["down"] = False
+        page.locator("#round-cancel-btn").click()
+        type_gf(page, later)
+        sent(page)
+        wait_sends(sends, 2)  # the first Send, then the new note
+        assert first in delivery_ids(tmp_path) and len(delivery_ids(tmp_path)) == 2
+        assert delivered(tmp_path, text) == 1 and delivered(tmp_path, later) == 1
+        saved = rounds(directory)
+        assert [r["version"] for r in saved] == ["v1", "v1"] and first in [r["id"] for r in saved]
+        assert [json.dumps(r["answers"]).count(text) for r in saved if r["id"] == first] == [1]
+        expect(page.locator("#send-count")).to_have_text("0")
+
+
+def test_a_notes_only_send_does_not_read_history(tmp_path, monkeypatch):
+    """review-pr252 #7: the recovery scan parsed all of History on every Send once the outbox held a round."""
+    import threading
+
+    from agent_annotate import sync_server
+    post = """([path, body]) => fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)}).then(r => r.json())"""
+    note = lambda text: {"anchor_id": "general:v1", "anchor_label": "General feedback", "text": text, "version": "v1"}  # noqa: E731
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"]) as (page, directory, _, sends):
+        page.evaluate(post, ["./api/comments", note("First note.")])
+        assert page.evaluate(post, ["./api/push-session", {"version": "v1"}])["flagged_count"] == 1
+        wait_sends(sends, 1)
+        page.evaluate(post, ["./api/comments", note("Second note.")])
+        inside, reads = threading.local(), []
+        real_push, real_receipts = sync_server.AnnotateHandler._v2_post_push_session, sync_server._receipts
+
+        def push(self, parsed):
+            inside.on = True
+            try:
+                return real_push(self, parsed)
+            finally:
+                inside.on = False
+
+        def receipts(path):
+            if getattr(inside, "on", False):
+                reads.append(path)
+            return real_receipts(path)
+        monkeypatch.setattr(sync_server.AnnotateHandler, "_v2_post_push_session", push)
+        monkeypatch.setattr(sync_server, "_receipts", receipts)
+        assert page.evaluate(post, ["./api/push-session", {"version": "v1"}])["flagged_count"] == 1
+        wait_sends(sends, 2)
+        assert reads == []

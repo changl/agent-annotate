@@ -118,6 +118,10 @@ def test_only_manual_send_and_confirmed_owner_receipt_can_say_sent(tmp_path, mon
         page.locator("#round-submit-btn").click()
         page.locator("#round-confirm-backdrop").wait_for(state="hidden")
         wait_sends(sends, 1)
+        # The dispatcher saves the owner's acceptance just after the Orca call returns.
+        deadline = time.monotonic() + 5
+        while delivery.delivery_status("sandbox", "review")["latest"]["delivered"] is not received and time.monotonic() < deadline:
+            time.sleep(0.05)
         status = delivery.delivery_status("sandbox", "review")["latest"]
         assert status["delivered"] is received
         note = page.locator("#send-note")
@@ -165,3 +169,18 @@ def test_owner_receipt_updates_badges_without_replacing_a_typed_draft(tmp_path, 
             playwright.expect(card.locator('[data-delivery-ids]').first).to_have_text("Sent")
             assert draft.input_value() == "Keep typing while delivery finishes"
         assert len(sends) == 1
+
+
+def test_explicit_send_waits_for_the_owner_acceptance_to_be_saved(tmp_path, monkeypatch):
+    """review-pr252 #8: the receipt check ran before the dispatcher saved the owner's acceptance."""
+    real, held = delivery._atomic, threading.Event()
+
+    def slow_acceptance(path, data):
+        if path.name == "review.json" and not held.is_set() and any(
+                row["state"] == "accepted" for row in data.get("deliveries", {}).values()):
+            held.set()
+            time.sleep(0.5)
+        return real(path, data)
+    monkeypatch.setattr(delivery, "_atomic", slow_acceptance)
+    test_only_manual_send_and_confirmed_owner_receipt_can_say_sent(tmp_path, monkeypatch, ["input_accepted"], True)
+    assert held.is_set()
