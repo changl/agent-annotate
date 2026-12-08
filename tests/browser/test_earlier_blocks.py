@@ -261,3 +261,58 @@ def test_earlier_cards_not_drawn_hold_the_words_their_drawn_cards_show(tmp_path)
         match = page.evaluate(WORDS_MATCH)
         assert match["bad"] == [] and match["held"] == match["blocks"] == 5, match
         assert match["clamps"] == 1, match  # old-9's note, measured as cut
+
+
+def test_a_closed_menu_is_never_found_in_a_block_not_drawn(tmp_path):
+    # PR #243 third review: a click on another heading redrew the rail while a deep
+    # card's menu was open; the click then closed the menu, but the block not drawn
+    # yet kept its words, so find selected "View resolution in v1".
+    directory = _directory(tmp_path)
+    _long_history(directory, 120)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    store["anchors"]["s:old98"][0].update(status="resolved_in_version", resolved_in_version="v1", resolution_anchor_id="s:checks")
+    path.write_text(json.dumps(store))
+    with _session(tmp_path, directory) as (page, _base, _):
+        page.locator('#comment-list [data-section-toggle="earlier"]').click()
+        page.wait_for_function(ALL_DRAWN)
+        menu = page.locator(f'{EARLIER} [data-comment-id="old-98"] [data-action="menu"]')
+        menu.scroll_into_view_if_needed()
+        menu.click()
+        assert page.locator('.citem-menu[data-menu-for="old-98"]').is_visible()
+        page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
+        found = page.evaluate("""() => {
+          document.querySelector('#comment-list [data-section-toggle]:not([data-section-toggle="earlier"])').click();
+          const drawn = !!document.querySelector('#comment-list [data-comment-id="old-98"]');
+          getSelection().removeAllRanges();
+          return {drawn, found: window.find('View resolution in v1', true, false, true)};
+        }""")
+        assert found == {"drawn": False, "found": False}, found
+        page.wait_for_function(ALL_DRAWN)
+        assert page.locator('.citem-menu[data-menu-for="old-98"]').is_hidden()
+
+
+def test_earlier_times_follow_a_time_zone_change_without_reload(tmp_path):
+    # PR #243 third review: one formatter was kept for good, so after the computer's
+    # time zone changed Earlier kept the old zone's times until a reload.
+    directory = _directory(tmp_path)
+    _long_history(directory, 30)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    del store["anchors"]["s:old0"][0]["decision_request"], store["anchors"]["s:old0"][0]["decision"]  # a plain note shows its time
+    path.write_text(json.dumps(store))
+    with _session(tmp_path, directory) as (page, _base, _):
+        cdp = page.context.new_cdp_session(page)
+        when = """() => new Date('2026-09-01T09:00:00Z').toLocaleString(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})"""
+        card = page.locator(f'{EARLIER} [data-comment-id="old-0"]')
+        toggle = page.locator('#comment-list [data-section-toggle="earlier"]')
+        shown = []
+        for zone in ("America/Los_Angeles", "Pacific/Honolulu"):
+            cdp.send("Emulation.setTimezoneOverride", {"timezoneId": zone})
+            if shown:
+                toggle.click()  # closes Earlier, to open it again in the new zone
+            toggle.click()
+            page.wait_for_function(ALL_DRAWN)
+            shown.append(page.evaluate(when))
+            assert shown[-1] in card.inner_text(), (zone, shown[-1], card.inner_text())
+        assert shown[0] != shown[1], shown
