@@ -171,7 +171,7 @@ def test_rounds_are_readonly_and_ticket_links_preserve_current_drafts(tmp_path, 
             feedback(page)
             if theme == "light":
                 page.evaluate("() => AnnotateDocs.setMobileSheetOpen(false)")
-                page.locator("#theme-toggle").click()
+                page.locator("#theme-toggle").dispatch_event("click")
                 feedback(page)
             card = page.locator('.citem[data-comment-id="question-11"]')
             draft = "Keep this explanation while reviewing past rounds."

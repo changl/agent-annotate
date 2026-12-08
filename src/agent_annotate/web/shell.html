@@ -40,14 +40,14 @@
         <button type="button" class="btn btn-ghost btn-xs" id="text-size-reset">Reset</button>
       </div>
     </div>
-    <button type="button" class="btn btn-ghost btn-sm btn-square" id="theme-toggle" aria-label="Switch to light theme" title="Switch to light theme"></button>
-    <!-- E1: owner + reviewer in one avatar menu -->
+    <!-- E1: owner + reviewer in one avatar menu; the light/dark switch lives here, not in the top bar (his #89) -->
     <div class="who" id="who">
       <button type="button" class="btn btn-ghost btn-sm btn-circle who-btn" id="who-btn" aria-haspopup="true" aria-expanded="false" aria-controls="who-panel" aria-label="Reviewer and page owner"><span class="who-initials" id="who-initials">?</span></button>
       <div class="who-panel" id="who-panel" hidden>
         <div class="who-row"><span class="who-lbl">Reviewer</span><span class="author-ind" id="author-ind" title="Identity supplied by OAuth">&nbsp;</span></div>
         <div class="who-row" id="owner-row" hidden><span class="who-lbl">Owner</span><span class="owner-chip" id="owner-chip"></span></div>
         <div class="who-row" id="share-row" hidden><span class="who-lbl">Review link</span><button type="button" class="btn btn-ghost btn-xs" id="copy-link-btn">Copy link</button></div>
+        <div class="who-row"><span class="who-lbl">Theme</span><button type="button" class="btn btn-ghost btn-xs who-theme" id="theme-toggle" aria-label="Switch to light theme" title="Switch to light theme"></button></div>
       </div>
     </div>
     <span class="send-note" id="send-note" role="status" aria-live="polite"></span>

@@ -157,7 +157,7 @@ def test_foreign_navigation_reuses_windowproxy_but_cannot_send_commands_or_recei
         assert not page.locator("#popover").is_visible()
         assert page.locator("#pin-popover").is_hidden()
         assert page.locator("body").get_attribute("data-view") == "review"
-        page.locator("#theme-toggle").click()
+        page.locator("#theme-toggle").dispatch_event("click")
         page.wait_for_timeout(100)
         assert frame.locator("body").evaluate("() => window.received") == []
 
@@ -249,7 +249,7 @@ def test_shell_posts_only_to_exact_bridge_origin(tmp_path):
                 return original(message,target,...rest);
             };
         }""")
-        page.locator("#theme-toggle").click()
+        page.locator("#theme-toggle").dispatch_event("click")
         page.locator(f'.citem[data-comment-id="{cid}"]').click()
         page.wait_for_function(
             "() => bridgeTargets.some(m=>m.type==='annotate:theme') && bridgeTargets.some(m=>m.type==='annotate:scroll-to')"

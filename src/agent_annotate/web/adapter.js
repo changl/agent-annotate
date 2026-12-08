@@ -1136,6 +1136,9 @@ function ensureStripStyle() {
     .annotate-folded-what { flex: 0 1 auto !important; max-width: 40% !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; font-weight: 700 !important; }
     .annotate-folded:not(.annotate-answered) .annotate-folded-what { font-weight: 600 !important; color: color-mix(in oklab,var(--color-base-content) 65%,transparent) !important; }
     .annotate-decision-strip:has(> .annotate-folded:only-child) { padding-top: 2px !important; padding-bottom: 2px !important; }
+    /* Future card (round 23): a grey bar down each card's left edge (#177); the question, its context and his words at 16 px (#100). */
+    .annotate-decision-strip { border-left: 4px solid color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100)) !important; }
+    .annotate-decision-prompt, .annotate-decision-context, .annotate-decision-text, .annotate-decision-ta, .annotate-decision-cmt { font-size: calc(16px * var(--aa-text, 1)) !important; }
   `;
   document.head.appendChild(style);
 }

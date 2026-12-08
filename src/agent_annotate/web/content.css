@@ -132,3 +132,5 @@
    content title), so the title the server adds to extracted documents is not
    repeated inside the document. */
 .aa > .aa-page-title{display:none}
+/* Future version (round 23, his #100): the document's main text at 16 px; tables, captions and chips keep their sizes. */
+.aa :is(p,li,.lede):not(td *,th *,.muted){font-size:calc(16px * var(--aa-text, 1))}
