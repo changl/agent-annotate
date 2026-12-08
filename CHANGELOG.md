@@ -1,8 +1,12 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.43.0
 
-- Earlier feedback: a menu closed while a block was still drawing is no longer found by the browser's find, and times follow a time zone change without a reload (agent-annotate-7csf).
+- Earlier feedback: a menu closed while a block was still drawing is no longer found by the browser's find, and times follow a time zone change without a reload (agent-annotate-7csf, PR 251).
+- A page server's memory stays flat as agents write: on FLD's page 168 MB after 26 notes (was 1.6 GB) (agent-annotate-3ifq, PR 250).
+- The first open of a page after a restart is faster: the archive is read in the background at start, and an open waits for it at most 0.5 s (FLD 1.16 s to 0.74 s) (agent-annotate-2p1s, PR 246).
+- Agent inbox and resolve are faster: they read the live cards plus a small summary of the archive (FLD inbox 0.95 s to 0.45 s, resolve under 0.31 s) (agent-annotate-wk0i, PR 248).
+- Publishing a new version skips the public browser check when it passed within the hour and the route is unchanged (FLD 6.8 s to 2.5 s on a copy) (agent-annotate-ok49, PR 247).
 
 ## 2.42.0
 
