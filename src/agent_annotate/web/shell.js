@@ -108,7 +108,7 @@ function applyTheme(t) {
   const btn = document.getElementById('theme-toggle');
   if (btn) {
     const next = t === 'dark' ? 'light' : 'dark';
-    btn.innerHTML = ico(t === 'dark' ? 'sun' : 'moon');
+    btn.innerHTML = ico(t === 'dark' ? 'sun' : 'moon') + (t === 'dark' ? 'Light' : 'Dark');
     btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
     btn.title = 'Switch to ' + next + ' theme';
   }

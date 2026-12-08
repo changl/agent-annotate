@@ -562,3 +562,7 @@ body.has-summary #send-btn{visibility:hidden}
 .add-note{display:flex;align-items:flex-end;gap:8px;margin-top:10px}
 .add-note .decision-say-ta{flex:1 1 auto;min-width:0}
 .decision-changing-note{display:flex;align-items:center;justify-content:space-between;gap:8px}
+/* Future card (round 23): a grey bar down each card's left edge (#177); the question, its context and his words at 16 px (#100). */
+.citem{border-left:4px solid color-mix(in oklab,var(--color-base-content) 45%,var(--color-base-100))}
+.decision-prompt,.decision-context,.decision-say-ta{font-size:calc(16px * var(--aa-text, 1))}
+.who-theme{display:inline-flex;align-items:center;gap:6px;align-self:flex-start}
