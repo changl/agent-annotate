@@ -2662,7 +2662,9 @@ def _compact_inbox(events: list[dict], store: dict, texts: dict, cards: list[dic
         lines.append(" ".join(x for x in (label, kind.replace("comment_", ""), str(verdict),
                                           _image_tag(ev.get("target")) + str(text)) if x))
     if not lines:
-        lines.append("(no new events)" if unread else "(no events)")
+        if unread:
+            return []  # nothing unread prints nothing: an empty poll costs no tokens
+        lines.append("(no events)")
     open_cards = sum(1 for c in cards if _is_undecided(c))
     unsent = sum(1 for c in cards if c["pending"])
     if open_cards or unsent:
@@ -2843,9 +2845,11 @@ def cmd_inbox(args) -> int:
             "category_counts": _category_counts(record, store),
             **({"category": category} if category else {}),
         }, ensure_ascii=False, indent=2))
+    elif args.unread and not shown:
+        pass  # nothing unread prints nothing
     elif getattr(args, "verbose", False):
         if not shown:
-            print("(no new events)" if args.unread else "(no events)")
+            print("(no events)")
         pending = _round_pending_ids(store)
         for ev in shown:
             print(_inbox_line(ev, texts, pending))
@@ -2854,8 +2858,10 @@ def cmd_inbox(args) -> int:
         if cards:
             print(_decision_line(cards))
     else:
-        print("\n".join(_compact_inbox(shown, store, texts, cards, f"{project}/{slug}",
-                                       getattr(args, "all_events", False), args.unread)))
+        lines = _compact_inbox(shown, store, texts, cards, f"{project}/{slug}",
+                               getattr(args, "all_events", False), args.unread)
+        if lines:
+            print("\n".join(lines))
 
     if args.unread and new_offset > offset:
         if record.get("owner_session") == session_id and not category:
