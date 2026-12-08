@@ -22,6 +22,17 @@ def require_draft(meta, version):
                          ' · fix: leave out --version and the next one is picked')
 
 
+def last_shown(directory, version):
+    """The newest version the reviewer was shown before `version`; None when none was.
+    A draft whose publish failed is not it: comparing with one folds topics the reviewer never saw."""
+    from .cli import _read_meta
+    meta = _read_meta(Path(directory))
+    names = [meta.get('current'), *(h.get('version') for h in meta.get('history') or [] if isinstance(h, dict))]
+    numbers = [int(v[1:]) for v in names if isinstance(v, str) and re.fullmatch(r'v[0-9]+', v)]
+    earlier = [n for n in numbers if n < int(version[1:])]
+    return f'v{max(earlier)}' if earlier else None
+
+
 def next_version(directory):
     """One past every version the page shows, has staged or holds as a file; v1 for a new page."""
     from .cli import _read_meta

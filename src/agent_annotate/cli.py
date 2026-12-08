@@ -2535,12 +2535,13 @@ def _category_events(events: list[dict], store: dict, category: str) -> list[dic
     return result
 
 
-def _category_counts(record: dict) -> dict | None:
+def _category_counts(record: dict, store: dict | None = None) -> dict | None:
     """The page's per-tab counts, as the server shows them (without a
-    reviewer's unread), so the CLI and the UI agree."""
+    reviewer's unread), so the CLI and the UI agree. `store`: _load_store's, if the caller has it."""
     from .categories import category_counts
     try:
-        return category_counts(record["slug_dir"], store=_load_store(record), submitted_only=True) if record.get("slug_dir") else None
+        return category_counts(record["slug_dir"], store=_load_store(record) if store is None else store,
+                               submitted_only=True) if record.get("slug_dir") else None
     except (OSError, ValueError, LookupError, TypeError):
         return None
 
@@ -2639,7 +2640,7 @@ def cmd_inbox(args) -> int:
             "card_count": len(cards),
             "undecided": undecided,
             "unsent": [c["anchor_id"] or c["id"] for c in cards if c["pending"]],
-            "category_counts": _category_counts(record),
+            "category_counts": _category_counts(record, store),
             **({"category": category} if category else {}),
         }, ensure_ascii=False, indent=2))
     elif getattr(args, "verbose", False):
@@ -4821,15 +4822,20 @@ def cmd_resolve(args) -> int:
     comments = [c for _, c in _iter_comments(store)]
     targets = []
     handles = getattr(args, "comment_ids", None) or [args.comment_id]
-    for handle in handles:
-        handle = str(handle).lstrip("#")
+    for raw in handles:
+        handle = str(raw).lstrip("#")
         matches = [c for c in comments if c.get("id") == handle or str(numbers.get(c.get("id"))) == handle]
         if len(matches) != 1:
             print(f"ERROR: item {handle} not found or number is ambiguous; use its comment id"
                   + ("; nothing was resolved" if len(handles) > 1 else ""), file=sys.stderr)
             return 2
-        if matches[0] not in targets:
-            targets.append(matches[0])
+        # A number (bare, or "#N" even when an id is N) closes its older open copies (N·2 ...) too.
+        if handle.isdigit() and (str(raw).startswith("#") or matches[0].get("id") != handle):
+            from .sync_server import _same_question
+            matches += [c for c in comments if c.get("status", "open") in ("open", "user_confirmed")
+                        and (c.get("doc"), c.get("anchor_id")) == (matches[0].get("doc"), matches[0].get("anchor_id"))
+                        and str(numbers.get(c.get("id"))).startswith(handle + "·") and _same_question(c, matches[0])]
+        targets += [c for c in matches if c not in targets]
     in_version = getattr(args, "in_version", None) or _read_meta(Path(record["slug_dir"])).get("current")
     anchor = getattr(args, "anchor", None)
     note = getattr(args, "note", None) or getattr(args, "response", None)
@@ -5008,6 +5014,9 @@ def _load_store(record: dict) -> dict:
     The shape is {"schema_version":…, "anchors": {anchor_id: [comment, …]},
     "archived": {anchor_id: [comment, …]} (or a legacy list)}. Every observed first-attempt parse reached for
     store["comments"], which does not exist and never has.
+
+    Read-only: its comments share nested values with the parsed file and the process's cold cache
+    (store_view shared=True); a deep copy per comment cost FLD's commands 2-6 s.
     """
     from .consolidate import inactive
     if inactive(record):
@@ -5030,7 +5039,7 @@ def _load_store(record: dict) -> dict:
     archived = data.get("archived")
     from .submitted import store_view
     return store_view({"anchors": anchors, "archived": archived if isinstance(archived, (dict, list)) else [],
-                       "current_version": _read_meta(Path(slug_dir)).get("current")})
+                       "current_version": _read_meta(Path(slug_dir)).get("current")}, shared=True)
 
 
 def _iter_comments(store: dict, *, include_archived=False):
@@ -5108,9 +5117,9 @@ def _item_numbers(store: dict, current_version: str | None = None, extra=None) -
 
 
 def _decision_cards(store: dict) -> list[dict]:
-    """Every live decision card, flattened for printing."""
+    """Every live decision card, flattened for printing (fields share `store`'s values: read only)."""
     from .submitted import store_view
-    store = store_view(store)
+    store = store_view(store, shared=True)
     comments = list(_iter_comments(store))
     numbers = _item_numbers(store)
     cards = []
@@ -5949,7 +5958,8 @@ def build_parser(*, all_commands=False):
     sp_resolve.add_argument("slug", help="<slug> or <project>/<slug>")
     sp_resolve.add_argument("comment_ids", nargs="+", metavar="ITEM",
                             help="item numbers or comment ids; all are checked before any is resolved")
-    sp_resolve.add_argument("--in-version", default=None, help="default: current version")
+    sp_resolve.add_argument("--in-version", default=None,
+                            help="the version that resolves the items (default: current); it does not pick a copy")
     sp_resolve.add_argument("--anchor", default=None, help="default: the item's own anchor")
     sp_resolve.add_argument("--response", default=None)
     sp_resolve.add_argument("--note", default=None, help="optional action note")

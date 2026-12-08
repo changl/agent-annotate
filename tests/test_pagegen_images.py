@@ -250,6 +250,8 @@ def test_a_later_version_with_a_changed_screenshot_is_not_marked_unchanged(tmp_p
     src = page(tmp_path, "## Shot\n\n![Home](a.png)\n\n## Text\n\nSame words.")
     slug_dir = tmp_path / "slug"
     generate(src, slug_dir)
+    from agent_annotate.review_versions import activate
+    activate(slug_dir, "v1")                            # the reviewer saw v1
     shot.write_bytes(png(390, 844, (10, 10, 10)))       # same path, new picture
     result = generate(src, slug_dir, version="v2")
     assert result["unchanged_sections"] == ["s:text"]

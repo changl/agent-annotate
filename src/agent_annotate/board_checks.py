@@ -72,8 +72,10 @@ def sh(*argv, cwd=None):
     return proc.stdout
 
 
+# Every bd call runs from the repository (cwd), as `bd where` does: an Orca worktree has no .beads of its own,
+# and `bd -C <worktree>` then falls through to ~/.beads (agent-annotate-98lb).
 def bd(board, *argv):
-    return sh("bd", "--readonly", "-C", board["repo"], *argv)
+    return sh("bd", "--readonly", *argv, cwd=board["repo"])
 
 
 def first_line(text):
@@ -258,8 +260,8 @@ def apply_actions(board, actions, stamp, apply):
         if cur["status"] != a["before"]:
             a["readback"] = {"skipped": "status is now %s" % cur["status"]}
             continue
-        sh("bd", "-C", board["repo"], "update", a["bead"], "--status", a["after"])
-        sh("bd", "-C", board["repo"], "note", a["bead"], a["note"])
+        sh("bd", "update", a["bead"], "--status", a["after"], cwd=board["repo"])
+        sh("bd", "note", a["bead"], a["note"], cwd=board["repo"])
         back = json.loads(bd(board, "show", a["bead"], "--json"))[0]
         a["readback"] = {"status": back["status"], "note_ok": (back.get("notes") or "").rstrip().endswith(a["note"]),
                          "ok": back["status"] == a["after"] and (back.get("notes") or "").rstrip().endswith(a["note"])}
@@ -384,7 +386,7 @@ def discover_boards():
                 board_path = str(Path(where["path"]).resolve())
                 page_boards[project + "/" + slug] = board_path
                 try:
-                    prefix = sh("bd", "--readonly", "-C", repo, "config", "get", "issue_prefix").strip()
+                    prefix = sh("bd", "--readonly", "config", "get", "issue_prefix", cwd=repo).strip()
                     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prefix):
                         raise ValueError("invalid board prefix")
                     # For folder-owned pages, use the enclosing repository for proof and git user.name.

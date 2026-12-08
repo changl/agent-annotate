@@ -56,7 +56,8 @@ _BROWSER_PROBE_JS = """(() => {
     httpStatus: (doc.defaultView.performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0,
     hasFrame: !!f,
     contentLen: body ? body.innerHTML.length : 0,
-    anchors: doc ? doc.querySelectorAll('[data-anchor-id]').length : 0,
+    anchors: doc ? doc.querySelectorAll('[data-anchor-id]').length + [...doc.querySelectorAll('template')]
+      .reduce((n, t) => n + t.content.querySelectorAll('[data-anchor-id]').length, 0) : 0,
     text: document.body ? document.body.innerText.slice(0, 200) : ''
   });
 })()"""

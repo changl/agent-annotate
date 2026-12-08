@@ -145,6 +145,31 @@ def _comments(page_dir):
     return attach(page_dir, _load_v2_store(safe_path(page_dir, "comments.json")))
 
 
+_APPROVED: tuple = (None, None)  # (stamps of comments.json and its cold generations, its approved_plans as JSON)
+
+
+def _approved_plans(page_dir) -> dict:
+    """comments.json's approved_plans, a copy of their last read while the files are unchanged (any write
+    moves a stat's ctime): an archive publish asked 19 times (FLD), parsing the whole store each time."""
+    global _APPROVED
+    from .cold import _stat, stamp
+    path = safe_path(page_dir, "comments.json")
+
+    def stamps():
+        try:
+            return str(path), _stat(path.stat()), stamp(page_dir)
+        except OSError:
+            return None
+    before, (seen, text) = stamps(), _APPROVED
+    if before is None or seen != before:
+        plans = _comments(page_dir).get("approved_plans", {})
+        if before is None or stamps() != before:
+            return plans
+        text = json.dumps(plans)  # read from JSON, so loads gives an equal copy (deepcopy took 12 ms on FLD)
+        _APPROVED = (before, text)
+    return json.loads(text)
+
+
 def _finding(store: dict, identifier, current_version=None) -> dict:
     from .cli import _item_numbers
     numbers = _item_numbers(store, current_version)
@@ -290,7 +315,7 @@ def reopen_finding(page_dir: Path | str, comment_id: str, *, by: str, text: str)
 def plan_meta(page_dir: Path | str, plan_id: str, *, store: dict | None = None) -> dict:
     validate_plan_id(plan_id)
     from .approval_catalog import catalog_meta
-    managed = (store if store is not None else _comments(page_dir)).get("approved_plans", {}).get(plan_id)
+    managed = (store.get("approved_plans", {}) if store is not None else _approved_plans(page_dir)).get(plan_id)
     if managed:
         return catalog_meta(managed)
     path = safe_path(page_dir, f"plans/{plan_id}/meta.json")
@@ -305,7 +330,7 @@ def list_plans(page_dir: Path | str, *, store: dict | None = None) -> list[dict]
     reachable by id); by title within a section (Chang, 2026-10-25)."""
     from .approval_catalog import catalog_meta
     managed = [{"id": identifier, "section": "approved", **catalog_meta(plan)} for identifier, plan in
-               (store if store is not None else _comments(page_dir)).get("approved_plans", {}).items()]
+               (store.get("approved_plans", {}) if store is not None else _approved_plans(page_dir)).items()]
     directory = safe_path(page_dir, "plans")
     # A folder without meta.json (notes, a half-copied plan) is not a plan.
     folders = [{"id": p.name, "section": "reference", **_json(safe_path(page_dir, f"plans/{p.name}/meta.json"), {})}
@@ -330,7 +355,7 @@ def publish_plan_revision(page_dir: Path | str, plan_id: str, html: str, *, titl
         raise ValueError("plan section must be one of: " + ", ".join(PLAN_SECTIONS))
     from .store import transaction as _locked_store
     with _locked_store(page_dir), _lock(page_dir, f"plans/{plan_id}/.meta.json.lock"):
-        if plan_id in _comments(page_dir).get("approved_plans", {}):
+        if plan_id in _approved_plans(page_dir):
             raise ValueError("this item is filed by reviewer decisions; publish its next revision in Review")
         path = safe_path(page_dir, f"plans/{plan_id}/meta.json")
         meta = _json(path, {"title": title or plan_id, "current": None, "history": []})
@@ -548,9 +573,9 @@ def _count_row(comment: dict) -> list | None:
 _SECTIONS = ("needs_you", "later", "ready", "waiting", "done", "unread")
 
 
-def tally(store: dict, versions: dict, rows: dict | None = None) -> tuple[dict, list, set]:
+def tally(store: dict, versions: dict, rows: dict | None = None, unread: bool = True) -> tuple[dict, list, set]:
     """What category_counts takes from store's comments, the read state aside: (section counts,
-    [(category, id, sig)] of those that may be unread, the categories present).
+    [(category, id, sig)] of those that may be unread (none without `unread`), the categories present).
     `rows` memoizes _count_row by id(comment): pass one only while every comment object is unchanged and alive."""
     counts = {c: dict.fromkeys(_SECTIONS, 0) for c in CATEGORIES}
     maybe, present = [], set()
@@ -565,7 +590,7 @@ def tally(store: dict, versions: dict, rows: dict | None = None) -> tuple[dict, 
                 continue
             section, category, can_be_unread, doc, follows, sig = row
             counts[category][section] += 1
-            if not can_be_unread:
+            if not can_be_unread or not unread:
                 continue
             # Review and Plans: unread on the document's current version (the
             # rail's scope), plus cards that follow the viewer to it. Checked
@@ -597,7 +622,7 @@ def category_counts(page_dir: Path | str, author: str | None = None, *, read_sta
             from .cold import merge
             store = merge(_comments(page_dir))
         versions = _current_versions(page_dir, plans if plans is not None else list_plans(page_dir, store=store)) if author else {}
-        tallies = [tally(store, versions, rows)]
+        tallies = [tally(store, versions, rows, unread=bool(author))]  # no author: unread is never counted
     for sections, maybe, _ in tallies:
         for category, values in sections.items():
             for section, n in values.items():

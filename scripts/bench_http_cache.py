@@ -17,6 +17,7 @@ import conftest  # sandbox all state before package imports
 
 root = conftest._SANDBOX
 
+from browser_pick import SYSTEM_CHROME, pick_browser  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 from agent_annotate.paths import WEB_DIR  # noqa: E402
@@ -25,7 +26,7 @@ from agent_annotate.sync_server import ReviewHTTPServer, make_handler  # noqa: E
 parser = argparse.ArgumentParser()
 parser.add_argument("--source", type=Path, required=True)
 parser.add_argument("--output", required=True)
-parser.add_argument("--browser", type=Path, required=True)
+parser.add_argument("--browser", type=Path, default=pick_browser() or SYSTEM_CHROME)
 args = parser.parse_args()
 source = args.source
 page_dir = root / "page"

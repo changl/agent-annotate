@@ -1344,6 +1344,7 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_snapshot = None
     _store_merged = None  # (snapshot signature, cold.merge of that snapshot)
+    _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
     _store_revision = None
@@ -1629,12 +1630,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _author(self, parsed=None) -> str:
         return self._identity()["email"] or "anonymous"
 
-    def _warm_author(self) -> str | None:
-        """uzd: the reader whose categories the warm-up rebuilds; its token never leaves this process."""
+    def _warm_request(self) -> bool:
+        """uzd: this process's own warm-up asks; its token never leaves this process."""
         token = self.headers.get("X-Annotate-Warm") or ""
-        if self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode()):
-            return self.headers.get("X-Annotate-Warm-Author") or None
-        return None
+        return self._is_direct_loopback_request() and hmac.compare_digest(token.encode(), _WARM_TOKEN.encode())
+
+    def _warm_author(self) -> str | None:
+        """uzd: the reader whose categories the warm-up rebuilds."""
+        return (self.headers.get("X-Annotate-Warm-Author") or None) if self._warm_request() else None
 
     def _is_funnel_origin(self) -> bool:
         origin = self._origin("https://" + (self.headers.get("Host") or ""))
@@ -1841,6 +1844,25 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         self._respond(200, json.dumps({"etags": etags}).encode(), extra_headers={"Vary": "X-Annotate-Store-Mark"})
 
     def do_GET(self):
+        if not self._warm_request():
+            return self._do_get()
+        from .store import warming
+        with warming(self.artifact_dir) as release:
+            if release:
+                respond = self._respond
+
+                def released(*args, **kwargs):  # the store work is done: a publish never waits for the response
+                    release()
+                    return respond(*args, **kwargs)
+                self._respond = released
+                try:
+                    return self._do_get()
+                finally:
+                    del self._respond  # a kept-alive connection's next request answers as usual
+        # A publish holds the page folder: this read would take the store lock its next step needs.
+        self._respond(423, b"")
+
+    def _do_get(self):
         self._promote_ids = ()  # a kept-alive connection's last write must not reach this request
         if self._signin_route() or not self._allow_request():
             return
@@ -2174,8 +2196,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if snapshot is None or snapshot[0] != signature:
                 # Unreadable (not missing) raises for readers too: a 500 caches nothing, so no empty
                 # projection or ETag outlives the fault, and the next request reads again.
-                store = attach(self.artifact_dir, _load_v2_store(self._store_path()))
-                snapshot = (self._store_signature(), store)
+                for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
+                    store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
+                    before, signature = signature, self._store_signature()
+                    if signature == before:
+                        break
+                snapshot = (before, store)  # still changing: the next request reads again
                 cls._store_snapshot = snapshot
             elif not isinstance(snapshot[1], Hot):
                 # A save's bytes (_write_hot), parsed now: no object its handler still reads.
@@ -2251,7 +2277,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _store_cards(self, signature, store: dict, cold=None) -> tuple:
         """(mark, revision, {id: (stamp, revision changed)}) for this store revision.
         `cold`: the cold.Hot `store` was projected from; its live cold items count too."""
-        from .cold import live
+        from .cold import live_keys
         from .store import _mark
         cls = type(self)
         last = cls._store_revision
@@ -2276,8 +2302,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                             stamp = hit[1] if hit and key[2] is not None and hit[0] == key else _item_stamp(area, anchor, c)
                             cls._item_stamps[c["id"]] = (key, stamp)
                             note(c["id"], stamp)
-            for area, anchor, i, c in live(cold) if cold is not None else ():
-                note(c["id"], cold.index.stamp(area, anchor, i))
+            for key in live_keys(cold) if cold is not None else ():
+                note(cold.index.brief(*key)["id"], cold.index.stamp(*key))
             cls._store_revision = (signature, mark, revision, cards)
         return cls._store_revision[1:]
 
@@ -2296,7 +2322,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _store_base(self, view, agent, meta, signature, *, split=True):
         """The store response before any tab's mark: (store, marks or None); None when the page
         view first needs a new cold split (cold.py) and `split` allows one."""
-        from .cold import KEY, live, ordered, phantoms
+        from .cold import KEY, live_keys, ordered, phantoms
         from .review_versions import visible_store
         hot = self._v2_load(read_only=True)
         fast = False
@@ -2330,8 +2356,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if view == "page":
                 rows = ()
                 if fast:
-                    derived = hot.index.derived(sig, _page_rules(docs))["rows"]
-                    rows = [derived[key] for area, aid, i, _ in live(hot) if (key := (area, aid, i)) in derived]
+                    index = hot.index
+
+                    def by_place():  # {area: {anchor: [row or None per item]}}: JSON, for the open record
+                        derived = index.derived(sig, _page_rules(docs))["rows"]
+                        return {area: {aid: [derived.get((area, aid, i)) for i in range(len(items))]
+                                       for aid, items in index.lists[area].items()} for area in ("anchors", "archived")}
+                    placed = index.memo("rows", sig, by_place)
+                    rows = [row for area, aid, i in live_keys(hot) if (row := placed[area][aid][i])]
                 store = _page_store(store, numbers, docs, rows)
         return store, marks
 
@@ -2807,8 +2839,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         evidence_tokens = {}
         if plan_id is None and not self._moved():
             from .approval_catalog import seal_review
+            from .cold import live_keys, ordered
             with _locked_store(self.artifact_dir, write=False):
-                html, evidence_tokens = seal_review(self.artifact_dir, html, v, self._v2_load(read_only=True, merged=True), base)
+                hot, cls = self._v2_load(read_only=True), type(self)
+                # Cards are anchors items on version v: when the open record shows no cold one, the hot
+                # store yields the same cards and the archive stays unparsed.
+                cached = cls._cold_versions
+                if cached is None or cached[0] is not hot:
+                    briefs = [hot.index.brief(*key) for key in live_keys(hot) if key[0] == "anchors"]
+                    cached = cls._cold_versions = (hot, {b.get("version") for b in briefs if isinstance(b.get("version"), str)})
+                store = self._v2_load(read_only=True, merged=True) if v in cached[1] else ordered(hot)
+                html, evidence_tokens = seal_review(self.artifact_dir, html, v, store, base)
         if plan_id is not None:
             # A plan version has the same page-local asset root as Review.
             html = re.sub(r"<base\b[^>]*>", "", html, flags=re.IGNORECASE)
@@ -3252,8 +3293,20 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                     for prior in lineage:
                                         _carry_unsent_feedback(prior, fresh)
                                 answered = next((c for c in reversed(lineage) if _sent_decision(c)), None)
-                                if answered:
-                                    _share_answer(answered, fresh)
+                                if answered and _share_answer(answered, fresh) and publication:
+                                    # The new copy shows the answer now; older open copies of it would pile up (4jz7).
+                                    sent = _sent_decision(answered)
+                                    for old in lineage:
+                                        # A reviewer's follow-up after the answer is not carried: that thread stays waiting.
+                                        follow_up = any(max(_iso_timestamp(r.get("ts")), _iso_timestamp(r.get("edited_at")))
+                                                        >= _iso_timestamp(sent.get("ts")) for r in _reviewer_notes(old))
+                                        if (old.get("status", "open") == "open" and not follow_up
+                                                and not (old.get("decision") or {}).get("round_pending")
+                                                and _decision_key(_sent_decision(old)) == _decision_key(sent)):
+                                            old["status"] = "addressed_by_agent"
+                                            old["response_text"] = old.get("response_text") or f"Asked again in {version}."
+                                            if isinstance(old.get("agent_snapshot"), dict):
+                                                old["agent_snapshot"]["status"] = "addressed_by_agent"
                         _assign_item_number(store, fresh, fresh.get("number"))
                         store["anchors"].setdefault(aid, []).append(fresh)
                         created += 1
@@ -4708,7 +4761,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                     tuple(versions.items()))
                         hit = type(self)._cold_tallies.get(agent)
                         if not hit or hit[0] != cold_key:
-                            hit = (cold_key, self._cold_tally(raw, meta, versions, agent))
+                            hit = (cold_key, raw.index.memo(f"tally:{int(agent)}", hashlib.blake2b(repr(cold_key).encode()).hexdigest(),
+                                                            lambda: self._cold_tally(raw, meta, versions, agent)))
                             type(self)._cold_tallies = {**type(self)._cold_tallies, agent: hit}
                         tallies.append(hit[1])
                     counts = category_counts(self.artifact_dir, author, read_state=read, submitted_only=agent,
@@ -4745,7 +4799,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         return self._respond(200, body, cache_control="no-store", conditional=True)
 
     def _cold_tally(self, hot, meta, versions, agent) -> tuple:
-        """categories.tally of the cold items comments.json still points at, as this reader sees them."""
+        """categories.tally of the cold items comments.json still points at, as this reader sees them
+        (JSON values, kept in the open record)."""
         from .categories import tally
         from .cold import live
         from .review_versions import visible_store
@@ -4753,7 +4808,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         for area, aid, _, item in live(hot):
             whole[area].setdefault(aid, []).append(item)
         store = visible_store(self.artifact_dir, whole, meta)
-        return tally(store_view(store) if agent else store, versions)
+        counts, maybe, present = tally(store_view(store) if agent else store, versions)
+        return counts, maybe, sorted(present, key=str)
 
     def _bounded_json_body(self):
         try:
@@ -5245,8 +5301,8 @@ _WARM_TOKEN = secrets.token_urlsafe(32)
 
 
 def _warm_after_change(port: int, base: str, watched: list[Path], interval: float = 1.0, stop=None,
-                       readers=lambda: ()) -> None:
-    """uzd: rebuild what an open reads as soon as the page changes, so the reviewer's next open finds it built.
+                       readers=lambda: (), page: Path | None = None) -> None:
+    """uzd: rebuild what an open reads once the page has changed, so the reviewer's next open finds it built.
 
     Agents add cards every few minutes (FLD ~16 an hour), and each change made
     the next open rebuild the page store, categories and the last Send
@@ -5255,23 +5311,34 @@ def _warm_after_change(port: int, base: str, watched: list[Path], interval: floa
     differ per reader (the reviewer reads as their tailnet or Funnel login, not as
     this loopback read), so they are rebuilt for each recent reader too."""
     import urllib.request
+
+    from .store import publish_running
     # Not at start: a page read then would re-register the marks open tabs took before a restart,
     # and they must expire so those tabs adopt the full store.
-    warmed = tuple(_file_key(path) for path in watched)
+    warmed = last = tuple(_file_key(path) for path in watched)
+    waited = 0
     while not (stop and stop.is_set()):
         stamp = tuple(_file_key(path) for path in watched)
-        if stamp != warmed:
-            warmed = stamp
+        # Once the writer is done (unchanged for a whole interval, or after 5 intervals of steady writes) and
+        # no publish is running: mid-command, a rebuild holds the store lock the agent's next step needs
+        # (FLD publish waited 2-3 s behind one).
+        waited = waited + 1 if stamp != warmed else 0
+        settled, last = stamp == last, stamp
+        if stamp != warmed and (settled or waited > 5) and not (page and publish_running(page)):
+            previous, warmed, waited = warmed, stamp, 0
             reads = [(route, {}) for route in _WARM_ROUTES] + [
-                ("/api/categories", {"X-Annotate-Warm": _WARM_TOKEN, "X-Annotate-Warm-Author": who}) for who in readers()]
+                ("/api/categories", {"X-Annotate-Warm-Author": who}) for who in readers()]
             for route, extra in reads:
                 request = urllib.request.Request(f"http://127.0.0.1:{port}{base}{route}", headers={
-                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", **extra})
+                    "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin", "X-Annotate-Warm": _WARM_TOKEN,
+                    **extra})
                 try:
                     with urllib.request.urlopen(request, timeout=120) as response:
                         response.read()
-                except (OSError, ValueError):
-                    pass  # The reviewer's own read reports any error.
+                except (OSError, ValueError) as exc:  # The reviewer's own read reports any other error.
+                    if getattr(exc, "code", None) == 423:  # a publish began since the check: warm once it ends
+                        warmed = previous
+                        break
         (stop or threading.Event()).wait(interval)
 
 
@@ -5429,7 +5496,7 @@ def main():
         watched = [slug_dir / "comments.json", slug_dir / "current.meta.json", bus_dir / f"{slug}.ndjson"]
         readers = lambda: [who for who in handler._categories_answers if not who.startswith("agent:")]  # noqa: E731
         threading.Thread(target=_warm_after_change, args=(port, public_base_path, watched),
-                         kwargs={"readers": readers}, daemon=True).start()
+                         kwargs={"readers": readers, "page": slug_dir}, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Server stopped.")

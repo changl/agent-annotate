@@ -1,5 +1,45 @@
 # agent-annotate — changelog
 
+## 2.42.0
+
+- Earlier feedback opens at once: on FLD's page it opens in 0.4 s (was 2.6 s), and every card looks exactly as before in light and dark (agent-annotate-7csf, PR 243).
+
+## 2.41.3
+
+- Publishing a new version of a large page does less work and no longer waits behind the server's background warm-up (agent-annotate-mac5, PR 244). On a copy of FLD's round-8 page with 4 question cards a publish takes 3.13 s (was 7.65 s); output is unchanged.
+
+## 2.41.2
+
+- Agent commands on large pages no longer copy every comment to build the agent's view, and `annotate inbox` reads the page once instead of three times (agent-annotate-94wz, PR 242). On a copy of FLD's page inbox takes 2.0 s (was 5.8 s) and resolve 3.3 s (was 4.8 s); output is unchanged.
+
+## 2.41.1
+
+- The first full Review open after a server restart no longer reads the whole cold archive when no archived item is on the requested version (agent-annotate-yj7w, PR 241). On a copy of FLD's page the Review is ready in 1.4 s (was 2.0 s); warm opens are unchanged.
+
+## 2.41.0
+
+- The first page open after a server restart reads a small record kept beside each cold archive generation (`.cold/<n>.open`) instead of the whole archive (agent-annotate-ifyt, PR 240). On a fresh copy of FLD's page the first card shows in 2.2 s (was 7.5 s); later opens are unchanged.
+
+## 2.40.4
+
+- Board discovery finds pages owned from Orca worktrees (agent-annotate-98lb, PR 232). It ran `bd -C <worktree>`, which in a worktree with no `.beads` of its own reads `~/.beads`, so every such page failed "invalid board prefix" and the agent-annotate board's home fell to an old ponytail page. Every `bd` call in board checks now runs from inside the repository, as `bd where` does. The other four boards resolve exactly as before.
+
+## 2.40.3
+
+- Publish compares a new version with the last one the reviewer saw (agent-annotate-j1yf). It compared with the version numbered just before, which can be a draft whose publish failed: FLD's usage audit retried v149 as v150 and v151, every topic matched the failed draft and folded into Earlier updates, and the browser check found no anchors, so each retry said "the page does not render". On a copy of that page the next version now compares with v148 and keeps 36 anchors on view (was 0). The card-round check uses the same baseline, and the browser check counts anchors inside a folded Earlier updates bar.
+
+## 2.40.2
+
+- Attach (2.39.0) and Milestones (2.40.0, 2.40.1) are taken back out (agent-annotate-q0x0, Chang's card #186); they were meant for the prototype only. Pages keep any milestone or attachment files already saved, and nothing reads them.
+
+## 2.40.0
+
+- `annotate board SLUG` lists only the follow-ups its own page holds (agent-annotate-l54v, PR #210). When several pages shared one board, it showed the page board discovery picked, so one page listed another's items with settle hints pointing there. It now keeps the page you asked for; the board check still saves to the picked page.
+
+## 2.38.4
+
+- Old copies of an answered card no longer pile up (agent-annotate-4jz7). Each publish that kept an answered card made a new open copy and left the older ones open, so FLD's #39252 had 104. Publish now closes the older copies whose answer the new copy shows ("Asked again in vN."; a thread the reviewer followed up after answering stays open), and `annotate resolve SLUG N` closes every open copy of the same question under N; a comment id still closes only that record. On a copy of FLD's page, resolving its 32 numbers closed 681 of 694 open copies (was 31; the 13 left ask an earlier wording of #39269), and one publish keeping #39252 left 1 open copy (was 105). `--in-version` help now says it names the resolving version.
+
 ## 2.38.3
 
 - Annotate guide: settle what you can, card kinds, worker briefs by kind of work; the guide is smaller.

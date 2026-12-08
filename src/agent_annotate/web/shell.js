@@ -1722,9 +1722,10 @@ function loadIframe(v) {
 
 // ── Drawer ───────────────────────────────────────────────────────
 function esc(s) {
-  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  s = String(s == null ? '' : s);
+  return /[&<>"]/.test(s) ? s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') : s;
 }
-function escAttr(s) { return esc(s).replace(/'/g, '&#39;'); }
+function escAttr(s) { s = esc(s); return s.indexOf("'") === -1 ? s : s.replace(/'/g, '&#39;'); }
 function safeHttpUrl(value) {
   try {
     const url = new URL(value);
@@ -1759,11 +1760,15 @@ function ticketsHTML(value) {
   }
   return html + esc(text.slice(offset));
 }
+// One formatter: toLocaleString with options builds one per call (40 µs).
+let tsFormat = null;
 function fmtTs(iso) {
   if (!iso) return '';
   try {
     const d = new Date(iso);
-    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    if (isNaN(d)) return 'Invalid Date'; // as toLocaleString says it
+    tsFormat = tsFormat || new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return tsFormat.format(d);
   } catch { return String(iso).slice(0, 16).replace('T', ' '); }
 }
 
@@ -1899,8 +1904,18 @@ function gotoVersionFor(c) {
   return followsViewer(c) ? CURRENT_VERSION : c.version;
 }
 // Position in the published history, so any version label orders correctly.
+// One lookup table per history list (META.history is replaced, never edited):
+// Earlier feedback asks twice per card, 12k cards × 2,365 versions on FLD.
+let versionPositions = { history: null, at: null };
 function versionIndex(v) {
-  return (META.history || []).findIndex(h => h.version === v);
+  const history = META.history || [];
+  if (versionPositions.history !== history) {
+    const at = new Map();
+    for (let i = history.length - 1; i >= 0; i--) at.set(history[i].version, i); // first match wins, as findIndex
+    versionPositions = { history, at };
+  }
+  const i = versionPositions.at.get(v);
+  return i === undefined ? -1 : i;
 }
 // A card posed on a version published after the one being viewed.
 function isNewerThanViewed(c) {
@@ -1914,6 +1929,7 @@ function isNewerThanViewed(c) {
 // Archived at the bottom when there is any).
 // mme (Chang, card #78): Needs you comes first, Answer later under it.
 const SECTION_ORDER = ['needs', 'later', 'ready','waiting', 'done', 'earlier', 'archived'];
+const EARLIER_BLOCK = 25; // cards per lazily laid-out block in Earlier feedback
 const SECTION_LABEL = { later: 'Answer later', needs: 'Needs you', ready: 'Ready to send', waiting: 'Waiting on agent', done: 'Done', earlier: 'Earlier feedback', archived: 'Archived' };
 function sectionOpen(k) {
   return Object.prototype.hasOwnProperty.call(SECTION_OPEN, k) ? !!SECTION_OPEN[k] : !!SECTION_DEFAULT_OPEN[k];
@@ -2089,6 +2105,7 @@ function renderDrawerNow(id, previousId) {
     listEl.innerHTML = '<div class="vrail-empty" role="status">Loading feedback…</div>';
     return;
   }
+  if (id && unfilledEarlierBlocks().length) id = null; // a card not drawn yet has no place to patch
   const groups = id ? drawerGroups.groups : { later: [], needs: [], ready: [], waiting: [], done: [], earlier: [], archived: [] };
   // Feedback given on earlier versions stays listed, collapsed under
   // "Earlier feedback", instead of vanishing when a version is published.
@@ -2138,11 +2155,23 @@ function renderDrawerNow(id, previousId) {
     if (loading) wantFullStore();
     return `<section class="sec sec-${k}" data-section="${k}">
       <button type="button" class="sec-hdr" data-section-toggle="${k}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${bodyId}">${ico('chevDown')}<span>${SECTION_LABEL[k]}</span><span class="badge badge-sm ${badgeCls}">${count(k)}</span></button>
-      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !id ? groups[k].map(renderCItem).join('') : ''}</div>
+      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !id ? cardsHtml(k) : ''}</div>
     </section>`;
   };
-  if (!id) listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
-  else {
+  // Earlier feedback goes in blocks, filled by fillEarlier().
+  const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
+    : Array.from({ length: Math.ceil(groups[k].length / EARLIER_BLOCK) }, (_, b) => `<div class="earlier-block" data-block="${b}"></div>`).join('');
+  if (!id) {
+    // The blocks themselves are kept, so each keeps its height to the fraction
+    // of a pixel and the rail its place (a measured copy drifted on FLD).
+    const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
+    listEl.innerHTML = SECTION_ORDER.filter(count).map(sectionHtml).join('');
+    listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
+      if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
+      // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
+      b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
+    });
+  } else {
     const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
     let patched = null;
     for (const key of SECTION_ORDER) {
@@ -2166,7 +2195,7 @@ function renderDrawerNow(id, previousId) {
         wireRailCards(fresh, listEl);
         const next = groups[key].slice(index + 1).map(c => body.querySelector('[data-comment-id="' + cssEsc(c.id) + '"]')).find(Boolean);
         patched = fresh.firstElementChild;
-        body.insertBefore(patched, next || null);
+        if (next) next.before(patched); else body.append(patched); // next may sit in an Earlier block
       }
     }
     if (old) old.remove();
@@ -2187,6 +2216,89 @@ function renderDrawerNow(id, previousId) {
     renderDrawer();
   }; });
   if (drawerBodyEl) drawerBodyEl.scrollTop = savedScrollTop;
+  if (!id) {
+    // Earlier feedback: the blocks on screen now, the rest in the background.
+    const blocks = unfilledEarlierBlocks();
+    const view = drawerBodyEl && drawerBodyEl.getBoundingClientRect();
+    const near = view && view.height ? blocks.filter(b => { const r = b.getBoundingClientRect(); return r.bottom > view.top - view.height && r.top < view.bottom + view.height; }) : [];
+    fillEarlier(near);
+    holdDrawn(near);
+    if (blocks.length) fillEarlierSoon();
+  }
+}
+
+// Earlier feedback can hold thousands of cards (FLD: 12k), too many to draw at
+// once (4-10 s). Its cards go in blocks: the ones on screen are drawn with the
+// list, the rest a few at a time in the background, so the page answers at once
+// and find-in-page, links and jumps still reach every card. The browser skips
+// laying out blocks off screen (content-visibility, shell.css); each keeps the
+// height measured when it was filled, so scrolling and jumps land as before.
+function unfilledEarlierBlocks() {
+  return Array.prototype.filter.call(document.getElementById('comment-list').getElementsByClassName('earlier-block'), b => 'block' in b.dataset);
+}
+function fillEarlier(blocks) {
+  blocks = blocks.filter(b => 'block' in b.dataset);
+  if (!blocks.length || !drawerGroups) return;
+  const cards = drawerGroups.groups.earlier;
+  const draft = document.createElement('div');
+  withIdIndex(() => {
+    for (const b of blocks) {
+      const i = Number(b.dataset.block);
+      delete b.dataset.block;
+      // Wired before it is in the page, so no layout per block: the clamps are measured once below.
+      draft.innerHTML = cards.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join('');
+      wireRailCards(draft, document.getElementById('comment-list'));
+      b.replaceChildren(...draft.childNodes);
+    }
+  });
+  keepEarlierHeights(blocks);
+  // Text laid out before a web font arrived (font-display: swap) is measured again.
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => keepEarlierHeights(blocks.filter(b => b.isConnected)));
+}
+// Lay the blocks out once to measure their clamps and keep their heights.
+function keepEarlierHeights(blocks) {
+  blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
+  blocks.forEach(b => syncExcerptClamps(b, true));
+  const heights = blocks.map(b => b.getBoundingClientRect().height); // fractional: rounding adds up over blocks
+  blocks.forEach((b, i) => {
+    b.style.contentVisibility = '';
+    // Far down the rail (FLD: 500k px) a measure is off by up to 1/16 px: a block
+    // drawn again unchanged keeps its height, or the rail creeps on each Refresh.
+    const was = parseFloat(b.style.containIntrinsicSize.replace('auto', ''));
+    if (heights[i] && !(Math.abs(heights[i] - was) < 0.5)) b.style.containIntrinsicSize = `auto ${heights[i]}px`;
+  });
+}
+// Blocks drawn for the screen stay drawn for two frames: the browser judges a
+// block it has not drawn yet off screen for its first frame, so the cards on
+// screen would blink (Refresh, a jump).
+function holdDrawn(blocks) {
+  blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
+  requestAnimationFrame(() => requestAnimationFrame(() => blocks.forEach(b => { b.style.contentVisibility = ''; })));
+}
+let earlierFillTimer = 0;
+function fillEarlierSoon() {
+  clearTimeout(earlierFillTimer);
+  earlierFillTimer = setTimeout(function step() {
+    const t = performance.now();
+    withIdIndex(() => {
+      for (const b of unfilledEarlierBlocks()) {
+        if (performance.now() - t > 10) { earlierFillTimer = setTimeout(step, 0); return; } // keep frames and input flowing
+        fillEarlier([b]);
+      }
+    });
+  }, 0);
+}
+// The card's element in the rail. An Earlier card draws its block first, and
+// every block above it is drawn and measured, so a scroll to it lands.
+function railCardEl(commentId) {
+  const at = drawerGroups ? drawerGroups.groups.earlier.findIndex(c => c.id === commentId) : -1;
+  if (at !== -1) {
+    const above = Array.from(document.getElementById('comment-list').getElementsByClassName('earlier-block')).slice(0, Math.floor(at / EARLIER_BLOCK) + 1);
+    fillEarlier(above);
+    keepEarlierHeights(above.filter(b => !b.style.containIntrinsicSize)); // filled while the rail was hidden
+    holdDrawn(above.slice(-1));
+  }
+  return document.querySelector('#comment-list [data-comment-id="' + cssEsc(commentId) + '"]');
 }
 
 function wireRailCards(root, scope = root) {
@@ -2505,19 +2617,23 @@ function evidenceItemsHtml(c, ev) {
   }).join('');
 }
 // Show "Show more" only under an excerpt the clamp actually cuts off. An
-// unrendered one (collapsed rail, closed preview) is judged by its length.
-function syncExcerptClamps(root) {
+// unrendered one (collapsed rail, closed preview, an Earlier feedback card
+// still off screen) is judged by its length. laidOut: root is being laid out
+// on purpose (fillEarlier), so measure even inside a skipped block.
+function syncExcerptClamps(root, laidOut) {
   if (!root) return;
   // Every measurement first, then every change: interleaving them forced a
   // layout per card (150 ms per render on FLD).
   const writes = [];
+  // Measuring a card content-visibility skips would lay it out: 2 s for FLD's 12k.
+  const drawn = t => (laidOut || t.checkVisibility?.({ contentVisibilityAuto: true }) !== false) && t.clientHeight > 0;
   root.querySelectorAll('.decision-excerpt, .annotate-excerpt').forEach(box => {
     const t = box.querySelector('.decision-excerpt-text, .annotate-excerpt-text');
     const more = box.querySelector('.decision-excerpt-more, .annotate-excerpt-more');
     if (!t || !more) return;
     if (box.classList.contains('is-open')) { writes.push([more, false]); return; }
     const text = t.textContent || '';
-    writes.push([more, !(t.clientHeight > 0
+    writes.push([more, !(drawn(t)
       ? t.scrollHeight > t.clientHeight + 1
       : (text.length > 220 || (text.match(/\n/g) || []).length >= 4))]);
   });
@@ -2526,7 +2642,7 @@ function syncExcerptClamps(root) {
     const t = document.getElementById(more.getAttribute('aria-controls'));
     if (!t) return;
     if (t.classList.contains('is-open')) { writes.push([more, false]); return; }
-    writes.push([more, !(t.clientHeight > 0 ? t.scrollHeight > t.clientHeight + 1 : true)]);
+    writes.push([more, !(drawn(t) ? t.scrollHeight > t.clientHeight + 1 : true)]);
   });
   for (const [el, hidden] of writes) el.hidden = hidden;
 }
@@ -3195,6 +3311,45 @@ function renderCItem(c) {
     ${replyFormHtml}
   </div>`;
 }
+// The words cards' markup (renderCItem) shows, for an Earlier feedback block
+// not drawn yet, so find-in-page reaches its cards. Taken from the markup the
+// block will draw, it holds the words the drawn cards show and none they hide:
+// the tags go, and so does all an element marked hidden holds (a closed menu,
+// collapsed replies). Words in separate elements stay apart, except across
+// inline text markup.
+const VOID_TAG = new Set(['area', 'br', 'col', 'embed', 'hr', 'img', 'input', 'source', 'track', 'wbr']), SAME_TAG = {};
+// Parsing the words as HTML cost 20 ms on FLD; this decodes the few entities there
+// are (escaped text, and &rarr; and the like in the markup), each kind parsed once.
+const ENTITY = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+function entityText(entity) {
+  const name = entity.slice(1, -1);
+  if (!(name in ENTITY)) { const t = document.createElement('textarea'); t.innerHTML = entity; ENTITY[name] = t.value; }
+  return ENTITY[name];
+}
+function markupWords(html) {
+  let shown = '', from = 0;
+  for (let at = html.indexOf(' hidden'); at !== -1; at = html.indexOf(' hidden', Math.max(at + 7, from))) {
+    const open = html.lastIndexOf('<', at), close = html.indexOf('>', at);
+    if (open === -1 || close === -1 || html.lastIndexOf('>', at) > open) continue; // in words, not a tag
+    const head = html.slice(open, close + 1), tag = head.match(/^<([a-zA-Z][\w-]*)/);
+    if (!tag || !/\shidden(?=[\s=/>])/.test(head.replace(/"[^"]*"|'[^']*'/g, '""'))) continue; // in a value
+    const name = tag[1].toLowerCase();
+    let end = close + 1;
+    if (!VOID_TAG.has(name) && !head.endsWith('/>')) { // to its closing tag
+      const same = SAME_TAG[name] || (SAME_TAG[name] = new RegExp('<(/?)' + name + '[\\s/>]', 'gi'));
+      let depth = 1;
+      for (let m; depth && (same.lastIndex = end, m = same.exec(html));) {
+        depth += m[1] ? -1 : 1;
+        end = html.indexOf('>', m.index) + 1;
+      }
+      if (depth) end = html.length;
+    }
+    shown += html.slice(from, open);
+    from = end;
+  }
+  return (shown + html.slice(from)).replace(/<\/?(?:a|b|i|em|strong|code)\b[^>]*>/g, '').replace(/<[^>]*>/g, '\n')
+    .replace(/&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/gi, entityText);
+}
 // The card's own text is left out when it only repeats the question (the
 // body strip in adapter.js already does this).
 function sameText(a, b) {
@@ -3625,7 +3780,7 @@ function wireDecisionActions(root, scope = root) {
     highlightedCommentId = btn.dataset.id;
     renderDrawer();
     updateSendState();
-    const ta = document.querySelector('#comment-list [data-comment-id="' + cssEsc(btn.dataset.id) + '"]');
+    const ta = railCardEl(btn.dataset.id);
     if (ta) ta.scrollIntoView({ block: 'nearest' });
   }));
   root.querySelectorAll('[data-decision-action="later"]').forEach(btn => btn.addEventListener('click', (e) => {
@@ -4075,7 +4230,7 @@ function focusSidebarCard(commentId) {
   const fc = findCommentById(commentId);
   if (fc && !sectionOpen(sectionOf(fc))) SECTION_OPEN[sectionOf(fc)] = true; // for this visit only
   renderDrawer();
-  const el = document.querySelector('#comment-list [data-comment-id="' + cssEsc(commentId) + '"]');
+  const el = railCardEl(commentId);
   if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   sendCommentCountsToFrame(); // pin unread coloring may have changed via markRead
 }
@@ -5065,6 +5220,7 @@ function onShellKey(e) {
 // A previous / F next card · 1–9 pick an option on the active card ·
 // C comment on the active card · ⌘↵ send. Never while typing.
 function visibleCards() {
+  fillEarlier(unfilledEarlierBlocks()); // A/F walk every card
   return Array.from(document.querySelectorAll('#comment-list .citem'));
 }
 function handleShortcut(e) {
@@ -5089,11 +5245,11 @@ function handleShortcut(e) {
     sendCommentCountsToFrame();
     if (isGeneralAnchor(c.anchor_id)) renderDrawer();
     else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id);
-    const el = document.querySelector('#comment-list [data-comment-id="' + cssEsc(c.id) + '"]');
+    const el = railCardEl(c.id); // the redraw above left Earlier cards undrawn
     if (el) el.scrollIntoView({ block: 'nearest' });
     return;
   }
-  const card = highlightedCommentId && document.querySelector('#comment-list [data-comment-id="' + cssEsc(highlightedCommentId) + '"]');
+  const card = highlightedCommentId && railCardEl(highlightedCommentId);
   if (!card) return;
   if (/^[1-9]$/.test(e.key)) {
     const btn = card.querySelectorAll('.decision-btn')[Number(e.key) - 1];
@@ -5452,6 +5608,15 @@ async function init() {
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
     btn.textContent = open ? 'Show less' : 'Show more';
   });
+  // An Earlier feedback block coming on screen is drawn now if the background
+  // has not reached it, and its "Show more" measured again (see fillEarlier).
+  document.getElementById('comment-list').addEventListener('contentvisibilityautostatechange', (e) => {
+    if (e.skipped) return;
+    if ('block' in e.target.dataset) fillEarlier([e.target]);
+    // Handled late (a busy page), the block may be off screen again: unmeasured,
+    // a comment would show "Show more" for nothing; its next coming on screen measures it.
+    else if (e.target.checkVisibility({ contentVisibilityAuto: true })) syncExcerptClamps(e.target, true);
+  }, true);
 
   wireHeader();
   wireTabs();
