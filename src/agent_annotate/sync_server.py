@@ -578,6 +578,14 @@ def _inheriting_copies(store: dict, card: dict, order: dict) -> list[dict]:
             and _decision_key(_sent_decision(c)) == sent]
 
 
+def _choice(comment: dict) -> dict:
+    """{"choice": label} of the option the reviewer picked, for the round's answer line; {} without one."""
+    picked = (comment.get("decision") or {}).get("option_id") if isinstance(comment.get("decision"), dict) else None
+    options = (comment.get("decision_request") or {}).get("options") if isinstance(comment.get("decision_request"), dict) else None
+    label = next((o.get("label") for o in options or [] if isinstance(o, dict) and o.get("id") == picked), None)
+    return {"choice": label or picked} if picked else {}
+
+
 def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list[dict]:
     """History answers for pushed comments: every unsent human word on each."""
     from .categories import comment_category
@@ -601,7 +609,7 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
             "category": comment_category(comment),
             "prompt": (comment.get("decision_request") if isinstance(comment.get("decision_request"), dict)
                        else {}).get("prompt", ""),
-            "verdict": decision.get("verdict", "comment"),
+            "verdict": decision.get("verdict", "comment"), **(_choice(comment) if decision is comment.get("decision") else {}),
             "text": decision.get("text") or reply.get("text") or comment.get("text", ""),
             "by": decision.get("by") or reply.get("author") or comment.get("author")})
     return answers
@@ -4575,7 +4583,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         "decision_id": c["decision"].get("id"),
                         "category": comment_category(c),
                         "prompt": (c.get("decision_request") or {}).get("prompt", c.get("text", "")),
-                        "verdict": c["decision"]["verdict"],
+                        "verdict": c["decision"]["verdict"], **_choice(c),
                         # Notes added on the card after its answer go with it.
                         "text": "\n\n".join([c["decision"].get("text") or ""] + _unsent_notes(c, reviewer_authors)).strip(),
                         **({"notes": _unsent_notes(c, reviewer_authors)} if _unsent_notes(c, reviewer_authors) else {}),

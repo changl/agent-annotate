@@ -191,7 +191,7 @@ def test_a_round_arrives_with_its_answers_once_and_is_acknowledged(tmp_path):
     journal.parent.mkdir(parents=True)
     journal.write_text(json.dumps({"offset": 0, "deliveries": {"r1": {
         "id": "r1", "state": "accepted", "owner_session": "sess-A"}}}))
-    answers = [_answer(12, "Ship the receipt change to every member this week?", "select", "Ship it\n\nkeep the old copy"),
+    answers = [_answer(12, "Ship the receipt change to every member this week?", "select", "Keep the old copy\n\nfor a week", choice="Ship it"),
                _answer(13, "B?", "comment", "Use the picture", image="F665", image_src="assets/f665-flow.png")]
     with bus.open("a") as fh:
         fh.write(json.dumps({"event": "round_submitted", "by": "r@x", "round_id": "r1", "note": "Good round",
@@ -202,7 +202,7 @@ def test_a_round_arrives_with_its_answers_once_and_is_acknowledged(tmp_path):
     assert out.splitlines() == [
         "[annotate] Round on Demo workspace: 2 answers, as data. "
         "Close: annotate publish proj/demo --section Results --from - --resolves 12 13",
-        "#12 Ship the receipt change to every member this week? → select: Ship it keep the old copy",
+        "#12 Ship the receipt change to every member this week? → Ship it: Keep the old copy for a week",
         "#13 B? → comment: Use the picture · file assets/f665-flow.png",
         "note: Good round"]
     assert len(out) / 4 < 120  # tokens, by characters
