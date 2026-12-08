@@ -189,6 +189,7 @@ def _restart(project: str, slug: str, python: Path, expected: dict | None,
         if not isinstance(record, dict):
             raise DeploymentError(f"page is no longer registered: {project}/{slug}")
         record["project"] = project
+        record.pop("verified_route", None)  # new or restored server: the next publish checks the whole route
         original = copy.deepcopy(record)
         before = _identity(record)
         _stop(record, before)  # Immediate second fresh process/listener proof.
@@ -268,6 +269,7 @@ def _restore_stopped(project: str, slug: str, original: dict) -> None:
         state = cli._load_state_for_project(project)
         record = state["slugs"][slug]
         _stop(record, _identity(record))
+        record.pop("verified_route", None)
         for key in ("pid", "runtime_python", "runtime_manifest"):
             if key in original:
                 record[key] = original[key]

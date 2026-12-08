@@ -372,6 +372,9 @@ from .store import bus_append as _bus_append  # noqa: E402
 from .store import transaction as _locked_store  # noqa: E402
 from .store import write_json as _atomic_write_json  # noqa: E402
 
+# New for every server process, so a restart on a recycled pid and port is still a new server.
+_INSTANCE = secrets.token_hex(8)
+
 
 class ReviewHTTPServer(http.server.ThreadingHTTPServer):
     # Browsers fetch the locally bundled editor and theme assets concurrently.
@@ -1458,6 +1461,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Annotate-Instance", _INSTANCE)  # verify.INSTANCE_HEADER: route proof belongs to this process
         super().end_headers()
 
     # Set per-instance via make_handler():
