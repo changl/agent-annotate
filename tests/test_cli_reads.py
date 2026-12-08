@@ -382,6 +382,30 @@ def _posted(served, anchor="s:z"):
     return comment["id"]
 
 
+def test_one_publish_closes_the_round_in_the_version_it_shows(served, monkeypatch, capsys):
+    from agent_annotate import pagegen
+    first, second = _posted(served, "s:a"), _posted(served, "s:b")
+    shown = []
+    monkeypatch.setattr(pagegen, "cmd_new", lambda args: shown.append(args) or setattr(args, "candidate_version", "v2"))
+
+    def status():
+        store = json.loads((served.slug_dir / "comments.json").read_text())
+        return {c["id"]: (c["status"], c.get("resolved_in_version")) for cs in store["anchors"].values() for c in cs}
+
+    # every handle is checked first: a wrong one publishes nothing and closes nothing
+    args = cli.build_parser().parse_args(["publish", "proj/live", "--from", "-", "--resolves", "1", "99"])
+    assert cli.run_command(args) == 2 and not shown
+    assert "nothing was published or resolved" in capsys.readouterr().err
+    assert status() == {first: ("open", None), second: ("open", None)}
+
+    args = cli.build_parser().parse_args(["publish", "proj/live", "--section", "Results", "--from", "-",
+                                          "--resolves", "1", "2"])
+    assert cli.run_command(args) == 0 and len(shown) == 1
+    assert capsys.readouterr().out.strip().splitlines() == ["v2 live · resolved #1–#2"]
+    assert status() == {first: ("resolved_in_version", "v2"), second: ("resolved_in_version", "v2")}
+    assert cli.cmd_publish(cli.build_parser().parse_args(["publish", "proj/live", "--resolves", "1"])) == 2
+
+
 def test_addressing_a_confirmed_item_is_a_noop_not_an_error(served, capsys):
     """"cannot demote user_confirmed" was a failure agents retried; the
     reviewer had already closed the item, so there is nothing to do."""
