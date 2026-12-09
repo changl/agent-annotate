@@ -398,26 +398,35 @@ async function askPoll() {
   return got.data && got.data.etags || null;
 }
 // xbbv: a store read whose tab holds an earlier body asks for only what changed (RFC 3229): the server
-// answers 226 with the changed cards, patched here onto `base`, the body as sent. The page edits its
-// store in place (posts on their way), so it gets a copy and `base` stays as the server sent it.
+// answers 226 with the changed cards, patched here onto `base`, the body as sent (its text after a full
+// read, parsed at the first 226). The page edits its store in place (posts on their way), so after a
+// 226 it gets a copy and `base` stays as the server sent it.
 const DELTA_IM = 'annotate-delta';
+// A key as JSON.parse makes it: an anchor named '__proto__' is an own property, not the prototype.
+function own(o, k, v) {
+  if (k === '__proto__') Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+  else o[k] = v;
+}
 function copyJson(v) {
   if (Array.isArray(v)) return v.map(copyJson);
   if (!v || typeof v !== 'object') return v;
   const out = {};
-  for (const k in v) out[k] = copyJson(v[k]);
+  for (const k of Object.keys(v)) own(out, k, copyJson(v[k]));
   return out;
 }
 function patchStore(old, d) {
   const patch = (was, p, value) => {
     const out = {}, set = p.set || {}, gone = new Set(p.del || []);
     const keys = p.keys || Object.keys(was).filter(k => !gone.has(k)).concat(Object.keys(set).filter(k => !Object.hasOwn(was, k)));
-    for (const k of keys) out[k] = Object.hasOwn(set, k) ? value(k, set[k], was[k]) : was[k];
+    for (const k of keys) own(out, k, Object.hasOwn(set, k) ? value(set[k], was[k]) : was[k]);
     return out;
   };
-  const areas = d.areas || {};
-  return patch(old, { keys: d.keys, set: Object.assign({}, d.set, areas) }, (k, v, was) => !Object.hasOwn(areas, k) ? v
-    : patch(was && typeof was === 'object' ? was : {}, v, (_, list, before) => list.map(c => typeof c === 'number' ? before[c] : c)));
+  const top = patch(old, { keys: d.keys, set: d.set }, v => v);
+  for (const [k, p] of Object.entries(d.areas || {})) {
+    const was = Object.hasOwn(old, k) && old[k] && typeof old[k] === 'object' ? old[k] : {};
+    own(top, k, patch(was, p, (list, before) => list.map(c => typeof c === 'number' ? before[c] : c)));
+  }
+  return top;
 }
 async function pollJson(url, quiet, headers = {}, delta = false) {
   const gate = pollGate;
@@ -442,13 +451,13 @@ async function pollJson(url, quiet, headers = {}, delta = false) {
   let answer = last;
   if (r.status === 226) {
     if (!last?.base || r.headers.get('IM') !== DELTA_IM) return { ok: false, status: r.status };
-    const base = patchStore(last.base, JSON.parse(text));
+    const base = patchStore(typeof last.base === 'string' ? JSON.parse(last.base) : last.base, JSON.parse(text));
     answer = { etag: r.headers.get('ETag'), text: null, data: copyJson(base), base };
   } else if (r.status !== 304) {
     const etag = r.headers.get('ETag');
     const data = current?.text === text ? current.data : JSON.parse(text);
-    // Keep the raw text only when it serves as the validator.
-    answer = delta && etag ? { etag, text: null, data: copyJson(data), base: data } : { etag, text: etag ? null : text, data };
+    // Keep the raw text only when it serves as the validator, or (a store read) as the base of the next 226.
+    answer = { etag, text: etag ? null : text, data, base: delta && etag ? text : null };
   }
   pollLast[url] = { ...answer, asked };
   const same = current?.data === answer.data;

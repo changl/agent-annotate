@@ -3,6 +3,7 @@ import gzip
 import http.client
 import json
 import threading
+import time
 
 import pytest
 
@@ -59,6 +60,16 @@ def get(httpd, path, headers=None):
         conn.close()
 
 
+def full(httpd, path):
+    """A tab's full read: the body is printed after it is sent (off the read's own time)."""
+    status, headers, body = get(httpd, path)
+    for _ in range(200):
+        if headers["ETag"] in httpd.RequestHandlerClass._store_prints:
+            break
+        time.sleep(0.01)
+    return status, headers, body
+
+
 def patch(old, d):
     """shell.js patchStore, for checking what the server sends."""
     def apply(was, p, value):
@@ -73,27 +84,27 @@ def patch(old, d):
 def test_a_poll_after_one_change_carries_only_that_card(page, view):
     root, httpd, _ = page
     url = f"/comments.json?view={view}"
-    status, headers, first = get(httpd, url)
+    status, headers, first = full(httpd, url)
     assert status == 200
     before, etag = json.loads(first), headers["ETag"]
     (root / "comments.json").write_text(json.dumps(_store(c7="Answered")))
     status, headers, body = get(httpd, url, {"If-None-Match": etag, "A-IM": IM})
-    full_status, full_headers, full = get(httpd, url)
-    assert (status, full_status) == (226, 200)
+    whole_status, whole_headers, whole = get(httpd, url)
+    assert (status, whole_status) == (226, 200)
     assert headers["IM"] == IM and "A-IM" in headers["Vary"]
-    assert headers["ETag"] == full_headers["ETag"] != etag  # the next poll validates against the whole body
+    assert headers["ETag"] == whole_headers["ETag"] != etag  # the next poll validates against the whole body
     delta = json.loads(body)
     cards = [c for c in delta["areas"]["anchors"]["set"]["d:q1"] if not isinstance(c, int)]
     assert [c["text"] for c in cards] == ["Answered"] and list(delta["areas"]["anchors"]["set"]) == ["d:q1"]
-    assert len(body) * 20 < len(full)
-    assert json.dumps(patch(before, delta)) == json.dumps(json.loads(full))  # same keys, same order
+    assert len(body) * 20 < len(whole)
+    assert json.dumps(patch(before, delta)) == json.dumps(json.loads(whole))  # same keys, same order
     # Unchanged since: the usual 304.
     assert get(httpd, url, {"If-None-Match": headers["ETag"], "A-IM": IM})[0] == 304
 
 
 def test_anchors_added_removed_and_reordered_patch_to_the_same_store(page):
     root, httpd, _ = page
-    status, headers, first = get(httpd, "/comments.json?view=poll")
+    status, headers, first = full(httpd, "/comments.json?view=poll")
     store = _store()
     store["anchors"] = {"s:new": [_card(900)], **{k: v for k, v in store["anchors"].items() if k != "s:other"}}
     store["anchors"]["d:q1"].insert(0, store["anchors"]["d:q1"].pop())
@@ -101,13 +112,13 @@ def test_anchors_added_removed_and_reordered_patch_to_the_same_store(page):
     (root / "comments.json").write_text(json.dumps(store))
     status, _, body = get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})
     assert status == 226
-    full = get(httpd, "/comments.json?view=poll")[2]
-    assert json.dumps(patch(json.loads(first), json.loads(body))) == json.dumps(json.loads(full))
+    whole = get(httpd, "/comments.json?view=poll")[2]
+    assert json.dumps(patch(json.loads(first), json.loads(body))) == json.dumps(json.loads(whole))
 
 
 def test_the_whole_store_when_the_held_body_is_unknown_or_no_delta_is_asked(page):
     root, httpd, restart = page
-    _, headers, _ = get(httpd, "/comments.json?view=poll")
+    _, headers, _ = full(httpd, "/comments.json?view=poll")
     (root / "comments.json").write_text(json.dumps(_store(c3="Changed")))
     assert get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})[0] == 226
     # A tab that does not ask for a delta (an older page) gets the whole store.
@@ -121,18 +132,40 @@ def test_the_whole_store_when_the_held_body_is_unknown_or_no_delta_is_asked(page
 
 def test_only_the_last_bodies_are_kept(page):
     root, httpd, _ = page
-    _, headers, _ = get(httpd, "/comments.json?view=poll")
-    for i in range(8):
+    _, headers, _ = full(httpd, "/comments.json?view=poll")
+    for i in range(9):
         (root / "comments.json").write_text(json.dumps(_store(c1=f"Edit {i}")))
         status = get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})[0]
-        assert status == (226 if i < 7 else 200), i  # the 8th body sent since pushes the first out
+        assert status == (226 if i < 8 else 200), i  # the 8th body printed since pushes the first out
     assert get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})[0] == 200
+
+
+def test_a_full_read_sends_the_same_body_and_prints_it_after(page, monkeypatch):
+    # The first full read (History, Earlier feedback) costs what it did: no per-card work before the send.
+    root, httpd, _ = page
+    full(httpd, "/comments.json?view=page")  # the tab's first screen, printed: not this read's body
+    sent = threading.Event()
+    real = sync_server._store_parts
+    monkeypatch.setattr(sync_server, "_store_parts", lambda store: (sent.wait(5), real(store))[1])
+    started = time.monotonic()
+    status, headers, body = get(httpd, "/comments.json?view=poll")  # answered while the print waits
+    assert time.monotonic() - started < 3
+    sent.set()
+    assert status == 200 and json.loads(body)["anchors"]["d:q1"][7]["text"].startswith("Card 7")
+    assert body == json.dumps(json.loads(body), ensure_ascii=False, separators=(",", ":")).encode()
+    assert full(httpd, "/comments.json?view=poll")[1]["ETag"] in httpd.RequestHandlerClass._store_prints
 
 
 @pytest.mark.parametrize("store", [
     _store(), {"schema_version": 2, "anchors": {}, "archived": {}},
     {"schema_version": 2, "anchors": {"a": "not a list"}, "archived": {"b": [{"x": "  \U0001f600 \"q\""}]}, "n": None},
 ])
-def test_the_body_is_byte_for_byte_json_dumps(store):
-    assert sync_server._parts_body(sync_server._store_parts(store)) == json.dumps(
-        store, ensure_ascii=False, separators=(",", ":")).encode()
+def test_each_piece_is_exactly_its_json(store):
+    dump = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()  # noqa: E731
+    parts = sync_server._store_parts(store)
+    assert list(parts) == list(store)
+    for key, piece in parts.items():
+        if isinstance(piece, bytes):
+            assert piece == dump(store[key])
+        else:
+            assert piece == {aid: [dump(c) for c in items] for aid, items in store[key].items()}

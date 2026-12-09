@@ -1464,6 +1464,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_responses = {}
     _store_prints = {}  # ETag of a store body sent -> _parts_print of it, the last _PRINTS_KEPT (xbbv)
     _store_prints_lock = threading.Lock()
+    _printed_keys = set()  # store reads (view, encoding, ...) a tab has held a printed body of
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
     _page_marks = {}
@@ -2586,7 +2587,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 variant = (projection, since)
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
-                    representation, parts = cached[1:]
+                    representation, held = cached[1:]
                     break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
                 base = cache.get(("page", agent)) if view == "page" else None
@@ -2599,16 +2600,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     store, marks = base[1]
                     if since:
                         store = {**store, **self._since_fields(since, marks or self._store_cards(signature, store))}
-                    parts = _store_parts(store)
-                    body = _parts_body(parts)
+                    held = {"lock": threading.Lock(), "key": key}  # the body's pieces and print (xbbv), see _held_parts
+                    if key in type(self)._printed_keys:  # a tab may hold this read's last body: pieces, ready for its 226
+                        held["parts"] = _store_parts(store)
+                        body = _parts_body(held["parts"])
+                    else:  # its first full read since the start (History, Earlier feedback): plain; pieces after the send
+                        held["store"] = store
+                        body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
                     packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                     representation = (packed, compressed) if len(packed) < len(body) else (body, False)
-                    cache[key] = (variant, representation, parts)
-                    prints, etag = type(self)._store_prints, '"' + hashlib.sha256(representation[0]).hexdigest() + '"'
-                    with type(self)._store_prints_lock:
-                        prints[etag] = _parts_print(parts)
-                        while len(prints) > _PRINTS_KEPT:
-                            del prints[next(iter(prints))]
+                    cache[key] = (variant, representation, held)
                     break
             try:
                 self._split_store()
@@ -2616,16 +2617,35 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 print(f"  cold split failed: {exc}", flush=True)
         self._respond(200, b"", "application/json", conditional=True, representation=representation,
                       extra_headers={"Vary": "X-Annotate-Store-Mark, A-IM"} if poll else None,
-                      delta=(lambda etag: self._store_delta(parts, etag)) if poll else None)
+                      delta=(lambda etag: self._store_delta(held, etag)) if poll else None)
+        if poll and held.get("etag") and not held.get("printed"):
+            # A tab holds this body now: print it after the send, so the read itself costs what it did.
+            threading.Thread(target=self._held_parts, args=(held,), daemon=True).start()
 
-    def _store_delta(self, parts, etag):
+    def _held_parts(self, held):
+        """The pieces of a body sent (_store_parts), made once; its print is kept for the tabs holding it."""
+        with held["lock"]:
+            if "store" in held:
+                held["parts"] = _store_parts(held.pop("store"))
+            if not held.get("printed"):
+                prints = type(self)._store_prints
+                with type(self)._store_prints_lock:
+                    prints[held["etag"]] = _parts_print(held["parts"])
+                    while len(prints) > _PRINTS_KEPT:
+                        del prints[next(iter(prints))]
+                    type(self)._printed_keys.add(held["key"])
+                held["printed"] = True
+            return held["parts"]
+
+    def _store_delta(self, held, etag):
         """The 226 body for a tab that holds an earlier store body; None to send the whole store."""
-        held = self.headers.get("If-None-Match", "").strip()
-        if DELTA_IM not in self.headers.get("A-IM", "") or held == etag:
+        held["etag"] = etag  # this body goes to a tab, whole or as a 226
+        tab = self.headers.get("If-None-Match", "").strip()
+        if DELTA_IM not in self.headers.get("A-IM", "") or tab == etag:
             return None
         with type(self)._store_prints_lock:
-            old = type(self)._store_prints.get(held)
-        return None if old is None else _parts_delta(parts, old)
+            old = type(self)._store_prints.get(tab)
+        return None if old is None else _parts_delta(self._held_parts(held), old)
 
     def _v2_get_meta(self):
         with _locked_store(self.artifact_dir, write=False):
@@ -5469,6 +5489,7 @@ def make_handler(
     BoundHandler._store_responses = {}
     BoundHandler._store_prints = {}
     BoundHandler._store_prints_lock = threading.Lock()
+    BoundHandler._printed_keys = set()
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
     BoundHandler._cold_declined = {}
