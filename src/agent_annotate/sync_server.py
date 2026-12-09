@@ -321,6 +321,85 @@ def _gzip(body: bytes) -> bytes:
     return packed
 
 
+# xbbv: a store poll from a tab that holds an earlier body (If-None-Match) and says `A-IM: annotate-delta`
+# is answered 226 IM Used (RFC 3229) with only the cards that changed; any other read gets the whole store.
+DELTA_IM = "annotate-delta"
+_PRINTS_KEPT = 8  # store bodies tabs may still hold (0.7 MB each on FLD); a tab holding an older one reads the whole store
+_encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
+def _json(value) -> bytes:
+    return _encode(value).encode()
+
+
+def _store_parts(store: dict) -> dict:
+    """The store's JSON piece by piece, in order: {key: bytes, or for anchors/archived {anchor: [card bytes]}}."""
+    return {key: {aid: [_json(c) for c in items] for aid, items in value.items()}
+            if key in ("anchors", "archived") and isinstance(value, dict) and all(isinstance(v, list) for v in value.values())
+            else _json(value) for key, value in store.items()}
+
+
+def _parts_body(parts: dict) -> bytes:
+    """Exactly json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode(), joined once (24 MB on FLD)."""
+    out = [b"{"]
+    for n, (key, text) in enumerate(parts.items()):
+        out.append((b"," if n else b"") + _json(key) + b":")
+        if isinstance(text, bytes):
+            out.append(text)
+            continue
+        out.append(b"{")
+        for m, (aid, cards) in enumerate(text.items()):
+            out.append((b"," if m else b"") + _json(aid) + b":[")
+            for i, card in enumerate(cards):
+                out += (b",", card) if i else (card,)
+            out.append(b"]")
+        out.append(b"}")
+    out.append(b"}")
+    return b"".join(out)
+
+
+def _parts_print(parts: dict) -> dict:
+    """What a later delta compares with: each piece's hash (this process only, as the prints are)."""
+    return {key: hash(text) if isinstance(text, bytes) else {aid: tuple(map(hash, cards)) for aid, cards in text.items()}
+            for key, text in parts.items()}
+
+
+def _area_delta(new: dict, old: dict) -> bytes | None:
+    """{set: {anchor: [old index or card]}, del?|keys?} turning `old` (printed) into `new`; None when equal.
+    `keys` only when the order is not the old one less `del`, new anchors last."""
+    sets = []
+    for aid, cards in new.items():
+        prints = tuple(map(hash, cards))
+        was = old.get(aid)
+        if was == prints:
+            continue
+        index = {}
+        for i, h in enumerate(was or ()):
+            index.setdefault(h, i)
+        sets.append(_json(aid) + b":[" + b",".join(str(index[h]).encode() if h in index else card
+                                                   for h, card in zip(prints, cards)) + b"]")
+    gone = [aid for aid in old if aid not in new]
+    order = list(new)
+    natural = order == [aid for aid in old if aid in new] + [aid for aid in new if aid not in old]
+    if not sets and not gone and natural:
+        return None
+    tail = (b',"del":' + _json(gone) if gone else b"") if natural else b',"keys":' + _json(order)
+    return b'{"set":{' + b",".join(sets) + b"}" + tail + b"}"
+
+
+def _parts_delta(parts: dict, old: dict) -> bytes:
+    """The 226 body: {keys, set: {key: value}, areas: {area: _area_delta}} (shell.js patchStore applies it)."""
+    sets, areas = [], []
+    for key, text in parts.items():
+        was = old.get(key)
+        if isinstance(text, bytes):
+            if was != hash(text):
+                sets.append(_json(key) + b":" + text)
+        elif (patch := _area_delta(text, was if isinstance(was, dict) else {})) is not None:
+            areas.append(_json(key) + b":" + patch)
+    return b'{"keys":' + _json(list(parts)) + b',"set":{' + b",".join(sets) + b'},"areas":{' + b",".join(areas) + b"}}"
+
+
 def _metadata_stamp(path: Path):
     return _once(("file", str(path)), lambda: _take_metadata_stamp(path))
 
@@ -1383,6 +1462,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
+    _store_prints = {}  # ETag of a store body sent -> _parts_print of it, the last _PRINTS_KEPT (xbbv)
+    _store_prints_lock = threading.Lock()
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
     _page_marks = {}
@@ -2505,7 +2586,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 variant = (projection, since)
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
-                    representation = cached[1]
+                    representation, parts = cached[1:]
                     break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
                 base = cache.get(("page", agent)) if view == "page" else None
@@ -2518,17 +2599,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     store, marks = base[1]
                     if since:
                         store = {**store, **self._since_fields(since, marks or self._store_cards(signature, store))}
-                    body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
+                    parts = _store_parts(store)
+                    body = _parts_body(parts)
                     packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                     representation = (packed, compressed) if len(packed) < len(body) else (body, False)
-                    cache[key] = (variant, representation)
+                    cache[key] = (variant, representation, parts)
+                    prints, etag = type(self)._store_prints, '"' + hashlib.sha256(representation[0]).hexdigest() + '"'
+                    with type(self)._store_prints_lock:
+                        prints[etag] = _parts_print(parts)
+                        while len(prints) > _PRINTS_KEPT:
+                            del prints[next(iter(prints))]
                     break
             try:
                 self._split_store()
             except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
                 print(f"  cold split failed: {exc}", flush=True)
         self._respond(200, b"", "application/json", conditional=True, representation=representation,
-                      extra_headers={"Vary": "X-Annotate-Store-Mark"} if poll else None)
+                      extra_headers={"Vary": "X-Annotate-Store-Mark, A-IM"} if poll else None,
+                      delta=(lambda etag: self._store_delta(parts, etag)) if poll else None)
+
+    def _store_delta(self, parts, etag):
+        """The 226 body for a tab that holds an earlier store body; None to send the whole store."""
+        held = self.headers.get("If-None-Match", "").strip()
+        if DELTA_IM not in self.headers.get("A-IM", "") or held == etag:
+            return None
+        with type(self)._store_prints_lock:
+            old = type(self)._store_prints.get(held)
+        return None if old is None else _parts_delta(parts, old)
 
     def _v2_get_meta(self):
         with _locked_store(self.artifact_dir, write=False):
@@ -5269,7 +5366,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     # ── Helpers ───────────────────────────────────────────────────────
     def _respond(self, code: int, body: bytes, content_type: str = "application/json",
                  cache_control: str = "no-cache", conditional: bool = False, extra_headers: dict | None = None,
-                 representation: tuple[bytes, bool] | None = None):
+                 representation: tuple[bytes, bool] | None = None, delta=None):
         route = self._strip_base(urllib.parse.urlsplit(self.path).path)
         # Agent writes can race a reviewer draft too: their returned card is
         # subject to the same privacy boundary as an agent GET.
@@ -5302,6 +5399,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         validators = [value.strip().removeprefix("W/") for value in self.headers.get("If-None-Match", "").split(",")]
         if self.command in ("GET", "HEAD") and etag and (etag in validators or "*" in validators):
             code = 304
+        elif code == 200 and self.command == "GET" and delta and (patch := delta(etag)) is not None:
+            # 226: what changed since the body this tab holds; the ETag stays the whole body's.
+            code, extra_headers, body, compressed = 226, {**(extra_headers or {}), "IM": DELTA_IM}, patch, False
+            if _accepts_gzip(self.headers.get("Accept-Encoding", "")) and len(packed := _gzip(patch)) < len(patch):
+                body, compressed = packed, True
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -5365,6 +5467,8 @@ def make_handler(
     BoundHandler.trusted_access_origins = trusted_access_origins
     # Cache the current revision per view, encoding and reader, with a separate marked variant.
     BoundHandler._store_responses = {}
+    BoundHandler._store_prints = {}
+    BoundHandler._store_prints_lock = threading.Lock()
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
     BoundHandler._cold_declined = {}
