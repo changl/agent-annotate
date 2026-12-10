@@ -87,6 +87,7 @@ def test_an_open_during_the_start_up_parse_waits_for_it_and_parses_nothing(tmp_p
             assert release.wait(10)
         return real(*args)
     monkeypatch.setattr(cold, "_parse", held)
+    monkeypatch.setattr(cold, "PARSE_WAIT", 10)  # a parse that finishes within the wait (the next test: one that stalls)
     warm = threading.Thread(name="start-up", target=sync_server._warm_start, args=(root, 0))
     warm.start()
     opened = []
@@ -109,6 +110,43 @@ def test_an_open_during_the_start_up_parse_waits_for_it_and_parses_nothing(tmp_p
     key = (str(root), _raw(root)[cold.KEY]["gen"])
     assert cold._FILES[key][2].record is not None  # the open saved this release's record from the shared parse
     assert json.loads(saved.read_bytes())["version"] != "0.0.1"
+
+
+def test_an_open_waits_for_a_stalled_start_up_parse_half_a_second_then_reads_alone(tmp_path, sandbox, monkeypatch):
+    """A start-up parse that stalls (a review held one and the open took 4.7 s) holds the open PARSE_WAIT at most."""
+    root, before_restart, saved = _split_page(tmp_path, sandbox)
+    tab = json.loads(request(before_restart, "/comments.json?view=page")[2])
+    _older_release(root, saved)
+    cold._FILES.clear()
+    httpd, _ = sandbox(root, "proj")
+    started = time.monotonic()
+    assert request(httpd, "/comments.json?view=page")[0] == 200
+    own = time.monotonic() - started  # the open's own read, with no start-up parse
+    _older_release(root, saved)
+    cold._FILES.clear()
+    httpd, _ = sandbox(root, "proj")  # restarted again: no store cached in the handler
+    parsing, release, real, parses = threading.Event(), threading.Event(), cold._parse, []
+
+    def held(*args):
+        parses.append(threading.current_thread().name)
+        if threading.current_thread().name == "start-up":
+            parsing.set()
+            assert release.wait(10)
+        return real(*args)
+    monkeypatch.setattr(cold, "_parse", held)
+    warm = threading.Thread(name="start-up", target=sync_server._warm_start, args=(root, 0))
+    warm.start()
+    try:
+        assert parsing.wait(5)
+        started = time.monotonic()
+        status, _, body = request(httpd, "/comments.json?view=page")
+        took = time.monotonic() - started
+    finally:
+        release.set()
+        warm.join(5)
+    assert status == 200 and json.loads(body) == tab
+    assert len(parses) == 2  # the open parsed on its own beside the held one
+    assert .5 <= took < .5 + own + 1, f"open took {took:.2f} s (own read {own:.2f} s)"
 
 
 def test_a_failed_start_up_parse_leaves_the_open_to_read_as_ever(tmp_path, sandbox, monkeypatch, capsys):
