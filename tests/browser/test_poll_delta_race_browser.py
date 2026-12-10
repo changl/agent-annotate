@@ -3,7 +3,7 @@ import json
 import threading
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright
+from playwright import sync_api
 from single_page import CHROME
 from test_fix_ui_shell import MANUAL_REVIEW_POLL
 from test_keep_drafts import _directory
@@ -40,7 +40,7 @@ def test_reply_visible_on_refresh_during_first_background_print(tmp_path, monkey
         return urlsplit(r.url).path == "/comments.json" and "view=page" in r.url
 
     try:
-        with sync_playwright() as runner:
+        with sync_api.sync_playwright() as runner:  # the suite's shared driver (conftest)
             browser = runner.chromium.launch(headless=True, executable_path=str(CHROME))
             tab = browser.new_page()
             tab.add_init_script(MANUAL_REVIEW_POLL)
@@ -67,6 +67,7 @@ def test_reply_visible_on_refresh_during_first_background_print(tmp_path, monkey
                     full.anchors['s:checks:p1'].find(c => c.id === 'reply-card').replies];
             }""")
             assert shown == full, (shown, full, delta.value.text())
+            browser.close()
     finally:
         release.set()
         httpd.shutdown()
