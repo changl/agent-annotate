@@ -398,7 +398,7 @@ async function askPoll() {
   return got.data && got.data.etags || null;
 }
 // 3ycf: a Send's store reads wait this long; FLD's whole store took 10-12 s on a travelling link.
-const SEND_READ_MS = 30000;
+const SEND_READ_MS = 60000;
 async function pollJson(url, quiet, headers = {}, ms = 10000) {
   const gate = pollGate;
   if (gate) {
@@ -4750,18 +4750,16 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [], ids = []; // `ids`: the cards written to, which a Send without a fresh store names (3ycf)
+  const failed = [];
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
     const target = feedbackTarget(c);
-    ids.push(target.id);
     const r = isUnresolvedDecision(target)
       ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
     if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    ids.push(feedbackTarget(c).id);
     if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
       setDraft(c.id, '');
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
@@ -4772,13 +4770,12 @@ async function prepareDocCore() {
     wrote += IDENTITY ? 1 : 0;
     const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
     if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
-    if (typeof created?.id === 'string') ids.push(created.id);
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
     if (g) g.value = DRAFTS.gf || '';
   }
-  return { ok, items, failed, wrote, ids };
+  return { ok, items, failed, wrote };
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4800,12 +4797,23 @@ function pageRoundPending() {
 // failed call leaves its lines out of History. Returns the lines actually
 // sent and the lines that were not (they stay pending, as their drafts,
 // verdicts and comments are untouched).
-async function submitPage(alsoPending, receipt) {
+// `onWait`: called when Send's own store read takes over a second, so the summary can say why it waits.
+async function submitPage(alsoPending, receipt, onWait) {
   let sentCount = 0, delivered = false, last = null, failure = null;
   const started = performance.now();
   const lines = Array.isArray(receipt) ? receipt : [];
-  // 3ycf: what the summary showed as ready; a Send without a fresh store commits only these.
-  const shown = flattenStore(false).filter(c => isRoundPending(c) || isReopenPending(c) || needsPush(c)).map(c => c.id);
+  // Always an id: a failure report asks the server whether this Send's round landed (3ycf).
+  const sendId = newSendId();
+  // 3ycf: Send's own reads wait up to SEND_READ_MS (background polls keep their short limit).
+  const readFresh = async (read) => {
+    const wait = onWait && setTimeout(onWait, 1000);
+    try { return await read(); } finally { clearTimeout(wait); }
+  };
+  // A read that still fails stops the Send: without it the page cannot tell what is pending. Nothing is lost.
+  const stopUnread = () => {
+    reportSendFailed('read', 0, lines.length, true, sendId, started);
+    return { ok: false, sent: [], failed: lines.slice(), already: [], failure: { stage: 'read', status: 0 }, readFailed: true };
+  };
   // Sending from a known historical version is intentional. Only pause for an unseen publication.
   const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
@@ -4818,22 +4826,18 @@ async function submitPage(alsoPending, receipt) {
     });
     return keys.length ? [{ it, keys }] : [];
   }));
-  // 3ycf: a read that still fails sends with the store the page holds; the server works out what is pending.
-  let readFailed = !await pollStore(undefined, SEND_READ_MS);
-  if (seenPublish && LIVE?.current_version && LIVE.current_version !== seenPublish) {
+  if (!await readFresh(() => pollStore(undefined, SEND_READ_MS))) return stopUnread();
+  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
     if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
     return { refreshRequired: true };
   }
-  // Always an id: a failure report asks the server whether this Send's round landed (3ycf).
-  const sendId = newSendId();
-  const failedIds = new Set(), written = [];
+  const failedIds = new Set();
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
-    written.push(...(r.ids || []));
     wrote += r.wrote;
   }
   // A refreshed projection can omit a card whose draft was in the summary.
@@ -4847,44 +4851,45 @@ async function submitPage(alsoPending, receipt) {
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) readFailed = !await loadStore(SEND_READ_MS) || readFailed; else applyLive();
-  // Without a fresh store the page cannot tell what is pending; the round carries all of it (and pushes).
-  const doRound = readFailed || pageRoundPending() > 0 || alsoPending;
+  if (wrote) { if (!await readFresh(() => loadStore(SEND_READ_MS))) return stopUnread(); } else applyLive();
+  const doRound = pageRoundPending() > 0 || alsoPending;
   // The round carries open comments with new activity (general feedback,
   // replies), so a Send wakes the owner once; push only when there is no round.
   let doPush = !doRound && flattenStore(false).some(needsPush);
   // A line whose own call is not needed goes with the other call.
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
-  const scope = [...new Set([...shown, ...written, ...lines.map(it => it.id).filter(id => id && !id.startsWith('gf:'))])];
   const already = [];
   // A call that got no answer: the server says whether its round landed anyway (3ycf).
   const unanswered = async (stage, staged) => {
     failed.push(...staged);
-    const told = await reportSendFailed(stage, sendStatus, failed.length, readFailed, sendId, started);
+    const told = await reportSendFailed(stage, sendStatus, failed.length, false, sendId, started);
     if (told?.committed) { failed.splice(failed.length - staged.length); sent.push(...staged); markSent(told.comment_ids || []); }
     else failure = { stage, status: sendStatus };
   };
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, { ...receiptPayload(roundLines, sendId), ...(readFailed ? { scope_ids: scope } : {}) }));
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
     if (j && j.delivery === 'noop' && !j.comment_count && !j.edit_count) {
-      // Nothing of it was still waiting (another tab sent it): say so, and stop counting it as ready.
+      // The server had nothing of this reviewer's waiting (another tab sent it in between).
       already.push(...roundLines);
-      markSent(readFailed ? scope : shown);
+      markSent(flattenStore(false).filter(c => isRoundPending(c) || isReopenPending(c) || needsPush(c)).map(c => c.id));
     } else if (j) {
       last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines);
+      markSent(j.comment_ids || []);
     } else await unanswered('round', roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
     const j = await apiPushAll(receiptPayload(pushLines, sendId));
-    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); }
+    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); markSent(j.comment_ids || []); }
     else await unanswered('push', pushLines);
   }
-  if (!doRound && !doPush) sent.push(...roundLines);
+  // 3ycf: the fresh read found nothing of the summary still waiting (a stale summary, sent from another
+  // tab or by the Send before it): say so, never "sent" again.
+  if (!doRound && !doPush) already.push(...roundLines);
   // Drafts that did not save: reported without waiting, the Send's own calls went through.
-  if (failed.length && !failure) reportSendFailed('draft', 0, failed.length, readFailed, sendId, started);
+  if (failed.length && !failure) reportSendFailed('draft', 0, failed.length, false, sendId, started);
   if (last) {
     SESSION_MONITOR = { active: delivered, monitor_count: last.monitor_count || 0, delivery: last.delivery || 'queued', owner: last.monitor_owner || null };
   }
@@ -4908,7 +4913,7 @@ async function submitPage(alsoPending, receipt) {
     } catch {}
   }
   return { ok: !failed.length, sent, failed, already, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back,
-    failure: failure || (failed.length ? { stage: 'draft', status: 0 } : null), readFailed };
+    failure: failure || (failed.length ? { stage: 'draft', status: 0 } : null) };
 }
 // 3ycf: tells the server a Send did not go through, at once and even as the page closes (keepalive), so the
 // owner learns without reading drafts. The server checks this Send's round by its id: one that landed (only
@@ -4922,8 +4927,8 @@ async function reportSendFailed(stage, status, pending, readFailed, attempt, sta
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
-// 3ycf: what the server says is no longer waiting (a no-op Send, or one that landed though its answer was
-// lost) stops counting as ready even when the read-back fails; an ordinary Send's counts follow the read-back.
+// 3ycf: what the server confirmed sent (or no longer waiting) stops counting as ready at once, so the
+// badge and Send do not offer it again while the read-back is still on its way.
 function markSent(ids) {
   const set = new Set(ids), now = new Date().toISOString();
   for (const items of Object.values(STORE.anchors || {})) {

@@ -773,6 +773,7 @@
   function notSentNote(r, n) {
     const f = r?.failure;
     const why = !f ? 'the page hit an error'
+      : f.stage === 'read' ? 'the latest page did not load in time on this connection'
       : f.stage === 'draft' ? 'some answers did not save to the server'
       : f.status ? 'the server answered ' + f.status
       : 'the connection dropped or timed out';
@@ -800,7 +801,8 @@
     const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
     const started = performance.now();
-    try { r = await docs.submitPage(libraryPending, items); } catch (e) {
+    const waiting = () => { $('#round-confirm-sub').textContent = 'Loading the latest page before sending… Your answers are saved on this page.'; };
+    try { r = await docs.submitPage(libraryPending, items, waiting); } catch (e) {
       console.error('[annotate] send', e);
       docs.reportSendFailed('error', 0, items.length, false, null, started);
     }

@@ -431,17 +431,29 @@ def test_a_failure_report_for_a_send_that_landed_writes_nothing(round_server, tm
     assert _send_failures(tmp_path) == []
 
 
-def test_a_send_naming_its_cards_commits_only_those(round_server):
-    # 3ycf review: a Send without a fresh store also committed another tab's answer it never showed.
+def test_a_failure_report_waits_for_its_send_still_being_committed(round_server, tmp_path, monkeypatch):
+    # 3ycf review: the browser gave up while the server was inside the Send; the report must not race the commit.
     directory, httpd = round_server
-    other = dict(_answered_prior(round_pending=True), id="other", anchor_id="d:q2", number=2)
     (directory / "comments.json").write_text(json.dumps(
-        {"schema_version": 2, "anchors": {"d:q1": [_answered_prior(round_pending=True)], "d:q2": [other]}, "archived": {}}))
-    assert _reviewer_post(httpd, "/api/rounds/submit", {"scope_ids": "prior"})[0] == 400
-    status, body = _reviewer_post(httpd, "/api/rounds/submit", {"scope_ids": ["prior"]})
-    assert status == 200 and body["comment_ids"] == ["prior"]
-    store = json.loads((directory / "comments.json").read_text())["anchors"]
-    assert store["d:q2"][0]["decision"]["round_pending"] is True and not store["d:q1"][0]["decision"].get("round_pending")
+        {"schema_version": 2, "anchors": {"d:q1": [_answered_prior(round_pending=True)]}, "archived": {}}))
+    handler, entered, release = httpd.RequestHandlerClass, threading.Event(), threading.Event()
+    load = handler._v2_load
+
+    def paused(self, *args, **kwargs):
+        if self.path.startswith("/api/rounds/submit"):
+            entered.set()
+            release.wait(5)
+        return load(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler, "_v2_load", paused)
+    send = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=5)
+    send.request('POST', '/api/rounds/submit', body=json.dumps({"send_id": "send-0001"}),
+                 headers={'Content-Type': 'application/json'})
+    assert entered.wait(5)
+    send.close()  # the browser's end is gone; the server is still committing
+    threading.Timer(0.5, release.set).start()
+    assert _report_failed_send(httpd, FAILED_SEND) == (200, {"ok": True, "committed": True, "comment_ids": ["prior"]})
+    assert _send_failures(tmp_path) == []
 
 
 @pytest.mark.parametrize("change", ["reworded", "resolved"])

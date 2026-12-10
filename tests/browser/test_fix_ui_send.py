@@ -138,29 +138,36 @@ def test_send_goes_through_when_the_store_read_takes_12_seconds(tmp_path, worksp
         _answer_and_open_send(page)
         _slow_store(page, 12_000)
         page.locator("#round-submit-btn").click()
+        # While Send's own read waits, the summary says why, and that nothing is lost.
+        playwright.expect(page.locator("#round-confirm-sub")).to_have_text(
+            "Loading the latest page before sending… Your answers are saved on this page.")
         page.locator("#round-confirm-backdrop").wait_for(state="hidden", timeout=60_000)
         assert page.evaluate("() => window.__slowReads") >= 1
-        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=30_000)
+        playwright.expect(page.locator("#send-count")).to_have_text("0")
         assert not _comment(workspace, "question-11")["decision"].get("round_pending")
         assert _comment(workspace, "note-1").get("flagged_for_session") is True
         assert len(_rounds(workspace)) == 1 and _send_failures(tmp_path) == []
 
 
-def test_send_goes_with_the_store_the_page_holds_when_its_read_fails(tmp_path, workspace):  # noqa: F811
-    # agent-annotate-3ycf: the server works out what is pending, so a failed read need not stop the Send.
+def test_a_send_whose_read_fails_stops_says_so_and_reports_it(tmp_path, workspace):  # noqa: F811
+    # agent-annotate-3ycf: without the latest page the Send cannot tell what is pending, so it sends nothing.
     _review_note(workspace)
     with browser_page(tmp_path, workspace) as (page, _):
         _answer_and_open_send(page)
         page.route("**/comments.json*", lambda route: route.abort())
         page.locator("#round-submit-btn").click()
-        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
-        assert not _comment(workspace, "question-11")["decision"].get("round_pending")
-        assert _comment(workspace, "note-1").get("flagged_for_session") is True
-        assert len(_rounds(workspace)) == 1 and _send_failures(tmp_path) == []
+        playwright.expect(page.locator("#round-confirm-sub")).to_have_text(
+            "Not sent: the latest page did not load in time on this connection. "
+            "Your answers are saved on this page. Press Send again.")
+        assert _rounds(workspace) == [] and _comment(workspace, "question-11")["decision"]["round_pending"] is True
+        deadline = time.monotonic() + 5
+        while not _send_failures(tmp_path) and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
+        assert [(e["stage"], e["pending"]) for e in _send_failures(tmp_path)] == [("read", 2)]
         page.unroute("**/comments.json*")
-        page.reload()
-        ready(page)
-        playwright.expect(page.locator("#send-count")).to_have_text("0")
+        page.locator("#round-submit-btn").click()
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        assert len(_rounds(workspace)) == 1
 
 
 def _pick(page, card, text):
@@ -183,47 +190,13 @@ def _tab(page, base):
     return other
 
 
-def _publish_v2(directory, tmp_path, base, reworded):
-    from types import SimpleNamespace
-    from urllib.parse import urlsplit
-
-    from test_version_ready import _ready, _stage_round
-    card = {k: _comment(directory, "question-11")[k] for k in ("number", "text", "decision_request")}
-    card.update(anchor_id="d:q11", version="v2")
-    card["decision_request"] = dict(card["decision_request"], evidence=[{"anchor": "s:evidence", "label": "Build result"}],
-                                    **({"prompt": "New release window?"} if reworded else {}))
-    _, draft = _stage_round(directory, tmp_path, cards=[card])
-    assert _ready(SimpleNamespace(server_port=urlsplit(base).port), draft, [card])[0] == 200
-    return next(c["id"] for c in _store(directory)["anchors"]["d:q11"] if c["version"] == "v2")
-
-
-@pytest.mark.parametrize("reworded", [False, True])
-def test_a_send_without_a_fresh_store_sends_only_what_its_summary_showed(tmp_path, workspace, reworded):  # noqa: F811
-    # 3ycf review: a stale tab's Send also sent the answer another tab gave on a reworded v2.
-    with browser_page(tmp_path, workspace) as (page, base):
-        _pick(page, "question-11", "Words written on V1")
-        _open_send(page)
-        newer = _publish_v2(workspace, tmp_path, base, reworded)
-        if reworded:
-            _pick(_tab(page, base), newer, "Words written on V2")
-        page.route("**/comments.json*", lambda route: route.abort())
-        page.locator("#round-submit-btn").click()
-        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
-        # Same words: the answer moved to the v2 copy and goes with it, under the version he sent from.
-        assert [(r["version"], a["comment_id"] == newer, a["text"]) for r in _rounds(workspace) for a in r["answers"]] == [
-            ("v1", not reworded, "Words written on V1")]
-        if reworded:
-            assert _comment(workspace, newer)["decision"]["round_pending"] is True
-
-
-def test_a_second_send_of_an_answer_already_sent_says_so(tmp_path, workspace):  # noqa: F811
-    # 3ycf review: the second tab's Send got a no-op and still said "Waiting for the agent (1)" with 1 ready.
+def test_a_stale_summary_whose_answer_was_sent_elsewhere_says_already_sent(tmp_path, workspace):  # noqa: F811
+    # 3ycf review: a summary opened before another tab sent its answer said "Waiting for the agent (1)" again.
     with browser_page(tmp_path, workspace) as (page, base):
         other = _tab(page, base)
         _pick(page, "question-11", "One answer")
         _open_send(page)
         _open_send(other)
-        page.route("**/comments.json*", lambda route: route.abort())
         other.locator("#round-submit-btn").click()
         other.locator("#round-confirm-backdrop").wait_for(state="hidden")
         page.locator("#round-submit-btn").click()
@@ -266,17 +239,18 @@ def test_a_failed_send_is_reported_before_the_page_reads_back(tmp_path, workspac
         assert _comment(workspace, "question-11")["decision"]["round_pending"] is True
 
 
-def test_the_send_receipt_does_not_wait_for_a_slow_read_back(tmp_path, workspace):  # noqa: F811
-    # 3ycf review: after the round landed, the summary stayed open for the 12 s read-back.
+def test_a_sent_answer_stops_counting_before_the_slow_read_back(tmp_path, workspace):  # noqa: F811
+    # 3ycf reviews: the summary waited for the read-back, then the badge still offered the sent items to Send again.
     _review_note(workspace)
     with browser_page(tmp_path, workspace) as (page, _):
         _answer_and_open_send(page)
-        _slow_store(page, 12_000, after_submit=True)
+        _slow_store(page, 60_000, after_submit=True)  # the read-back lands long after the checks below
         started = time.monotonic()
         page.locator("#round-submit-btn").click()
         page.locator("#round-confirm-backdrop").wait_for(state="hidden", timeout=60_000)
         assert time.monotonic() - started < 6
-        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=30_000)  # when the read-back lands
+        playwright.expect(page.locator("#send-count")).to_have_text("0")
+        playwright.expect(page.locator("#send-btn")).to_be_disabled()
         assert len(_rounds(workspace)) == 1
 
 
