@@ -2605,8 +2605,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         held["parts"] = _store_parts(store)
                         body = _parts_body(held["parts"])
                     else:  # its first full read since the start (History, Earlier feedback): plain; pieces after the send
-                        held["store"] = store
                         body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
+                        # From these bytes, never `store`: once the lock is gone a write may change its nested lists.
+                        held["body"] = body
                     packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                     representation = (packed, compressed) if len(packed) < len(body) else (body, False)
                     cache[key] = (variant, representation, held)
@@ -2618,16 +2619,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         self._respond(200, b"", "application/json", conditional=True, representation=representation,
                       extra_headers={"Vary": "X-Annotate-Store-Mark, A-IM"} if poll else None,
                       delta=(lambda etag: self._store_delta(held, etag)) if poll else None)
-        if poll and held.get("etag") and not held.get("printed"):
-            # A tab holds this body now: print it after the send, so the read itself costs what it did.
+        claim = object()
+        if poll and held.get("etag") and not held.get("printed") and held.setdefault("worker", claim) is claim:
+            # A tab holds this body now: print it after the send (one worker per body), so the read costs what it did.
             threading.Thread(target=self._held_parts, args=(held,), daemon=True).start()
 
-    def _held_parts(self, held):
+    def _held_parts(self, held, printing=True):
         """The pieces of a body sent (_store_parts), made once; its print is kept for the tabs holding it."""
         with held["lock"]:
-            if "store" in held:
-                held["parts"] = _store_parts(held.pop("store"))
-            if not held.get("printed"):
+            if "body" in held:
+                held["parts"] = _store_parts(json.loads(held.pop("body")))
+            if printing and not held.get("printed"):
                 prints = type(self)._store_prints
                 with type(self)._store_prints_lock:
                     prints[held["etag"]] = _parts_print(held["parts"])
@@ -2645,7 +2647,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return None
         with type(self)._store_prints_lock:
             old = type(self)._store_prints.get(tab)
-        return None if old is None else _parts_delta(self._held_parts(held), old)
+        # This body's own print waits until the 226 is sent (the worker after _respond).
+        return None if old is None else _parts_delta(self._held_parts(held, printing=False), old)
 
     def _v2_get_meta(self):
         with _locked_store(self.artifact_dir, write=False):

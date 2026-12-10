@@ -89,6 +89,22 @@ def test_a_change_brings_only_what_changed_and_the_page_matches_a_full_read(tmp_
         assert "After restart." in shown and shown == full and "local-only" not in shown
 
 
+def test_more_changes_than_the_chain_holds_still_match_a_full_read(tmp_path):
+    # The tab keeps the last full text and the 226s since; past 8 it rewrites the text from the patched store.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page)
+        reads = []
+        page.on("response", lambda r: reads.append(r.status) if urlsplit(r.url).path == "/comments.json" else None)
+        for i in range(11):
+            _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": f"Card {i}.", "version": "v1"}]})
+            _poll(page)
+        assert reads == [226] * 11, reads
+        shown, full = page.evaluate(SHOWN_AND_FULL)
+        assert "Card 10." in shown and shown == full
+
+
 def test_an_anchor_named_proto_patches_like_a_full_read(tmp_path):
     # Review of 8963642: '__proto__' is a valid anchor; written into {} by name it set the prototype instead.
     directory = _directory(tmp_path)

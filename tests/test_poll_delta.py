@@ -60,13 +60,18 @@ def get(httpd, path, headers=None):
         conn.close()
 
 
-def full(httpd, path):
-    """A tab's full read: the body is printed after it is sent (off the read's own time)."""
-    status, headers, body = get(httpd, path)
+def printed(httpd, etag):
+    """Wait for a sent body's print, made after the send (off the read's own time)."""
     for _ in range(200):
-        if headers["ETag"] in httpd.RequestHandlerClass._store_prints:
-            break
+        if etag in httpd.RequestHandlerClass._store_prints:
+            return
         time.sleep(0.01)
+
+
+def full(httpd, path):
+    """A tab's full read, printed."""
+    status, headers, body = get(httpd, path)
+    printed(httpd, headers["ETag"])
     return status, headers, body
 
 
@@ -135,8 +140,9 @@ def test_only_the_last_bodies_are_kept(page):
     _, headers, _ = full(httpd, "/comments.json?view=poll")
     for i in range(9):
         (root / "comments.json").write_text(json.dumps(_store(c1=f"Edit {i}")))
-        status = get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})[0]
+        status, sent, _ = get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})
         assert status == (226 if i < 8 else 200), i  # the 8th body printed since pushes the first out
+        printed(httpd, sent["ETag"])
     assert get(httpd, "/comments.json?view=poll", {"If-None-Match": headers["ETag"], "A-IM": IM})[0] == 200
 
 

@@ -398,21 +398,15 @@ async function askPoll() {
   return got.data && got.data.etags || null;
 }
 // xbbv: a store read whose tab holds an earlier body asks for only what changed (RFC 3229): the server
-// answers 226 with the changed cards, patched here onto `base`, the body as sent (its text after a full
-// read, parsed at the first 226). The page edits its store in place (posts on their way), so after a
-// 226 it gets a copy and `base` stays as the server sent it.
+// answers 226 with the changed cards. `base` is the last full body's text and the 226s since: each 226
+// parses that text again and patches it, so the page gets a fresh store it may edit in place (posts on
+// their way), as a full read gives it. After 8 changes the text is rewritten, keeping the chain short.
 const DELTA_IM = 'annotate-delta';
+const DELTA_CHAIN = 8;
 // A key as JSON.parse makes it: an anchor named '__proto__' is an own property, not the prototype.
 function own(o, k, v) {
   if (k === '__proto__') Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
   else o[k] = v;
-}
-function copyJson(v) {
-  if (Array.isArray(v)) return v.map(copyJson);
-  if (!v || typeof v !== 'object') return v;
-  const out = {};
-  for (const k of Object.keys(v)) own(out, k, copyJson(v[k]));
-  return out;
 }
 function patchStore(old, d) {
   const patch = (was, p, value) => {
@@ -451,13 +445,16 @@ async function pollJson(url, quiet, headers = {}, delta = false) {
   let answer = last;
   if (r.status === 226) {
     if (!last?.base || r.headers.get('IM') !== DELTA_IM) return { ok: false, status: r.status };
-    const base = patchStore(typeof last.base === 'string' ? JSON.parse(last.base) : last.base, JSON.parse(text));
-    answer = { etag: r.headers.get('ETag'), text: null, data: copyJson(base), base };
+    const chain = [...last.base.chain, JSON.parse(text)];
+    const data = chain.reduce(patchStore, JSON.parse(last.base.text));
+    // Rewritten before the page has it, so the text stays as the server sent it.
+    const base = chain.length < DELTA_CHAIN ? { text: last.base.text, chain } : { text: JSON.stringify(data), chain: [] };
+    answer = { etag: r.headers.get('ETag'), text: null, data, base };
   } else if (r.status !== 304) {
     const etag = r.headers.get('ETag');
     const data = current?.text === text ? current.data : JSON.parse(text);
     // Keep the raw text only when it serves as the validator, or (a store read) as the base of the next 226.
-    answer = { etag, text: etag ? null : text, data, base: delta && etag ? text : null };
+    answer = { etag, text: etag ? null : text, data, base: delta && etag ? { text, chain: [] } : null };
   }
   pollLast[url] = { ...answer, asked };
   const same = current?.data === answer.data;
