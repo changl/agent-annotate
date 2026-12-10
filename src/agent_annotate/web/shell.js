@@ -4750,16 +4750,18 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [];
+  const failed = [], ids = []; // `ids`: the cards written to, which a Send without a fresh store names (3ycf)
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
     const target = feedbackTarget(c);
+    ids.push(target.id);
     const r = isUnresolvedDecision(target)
       ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
     if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
+    ids.push(feedbackTarget(c).id);
     if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
       setDraft(c.id, '');
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
@@ -4770,12 +4772,13 @@ async function prepareDocCore() {
     wrote += IDENTITY ? 1 : 0;
     const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
     if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
+    if (typeof created?.id === 'string') ids.push(created.id);
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
     if (g) g.value = DRAFTS.gf || '';
   }
-  return { ok, items, failed, wrote };
+  return { ok, items, failed, wrote, ids };
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4799,7 +4802,10 @@ function pageRoundPending() {
 // verdicts and comments are untouched).
 async function submitPage(alsoPending, receipt) {
   let sentCount = 0, delivered = false, last = null, failure = null;
+  const started = performance.now();
   const lines = Array.isArray(receipt) ? receipt : [];
+  // 3ycf: what the summary showed as ready; a Send without a fresh store commits only these.
+  const shown = flattenStore(false).filter(c => isRoundPending(c) || isReopenPending(c) || needsPush(c)).map(c => c.id);
   // Sending from a known historical version is intentional. Only pause for an unseen publication.
   const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
@@ -4818,14 +4824,16 @@ async function submitPage(alsoPending, receipt) {
     if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
     return { refreshRequired: true };
   }
-  const sendId = lines.length ? newSendId() : null;
-  const failedIds = new Set();
+  // Always an id: a failure report asks the server whether this Send's round landed (3ycf).
+  const sendId = newSendId();
+  const failedIds = new Set(), written = [];
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
+    written.push(...(r.ids || []));
     wrote += r.wrote;
   }
   // A refreshed projection can omit a card whose draft was in the summary.
@@ -4848,24 +4856,42 @@ async function submitPage(alsoPending, receipt) {
   // A line whose own call is not needed goes with the other call.
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
+  const scope = [...new Set([...shown, ...written, ...lines.map(it => it.id).filter(id => id && !id.startsWith('gf:'))])];
+  const already = [];
+  // A call that got no answer: the server says whether its round landed anyway (3ycf).
+  const unanswered = async (stage, staged) => {
+    failed.push(...staged);
+    const told = await reportSendFailed(stage, sendStatus, failed.length, readFailed, sendId, started);
+    if (told?.committed) { failed.splice(failed.length - staged.length); sent.push(...staged); markSent(told.comment_ids || []); }
+    else failure = { stage, status: sendStatus };
+  };
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
-    if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else { failed.push(...roundLines); failure = { stage: 'round', status: sendStatus }; }
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, { ...receiptPayload(roundLines, sendId), ...(readFailed ? { scope_ids: scope } : {}) }));
+    if (j && j.delivery === 'noop' && !j.comment_count && !j.edit_count) {
+      // Nothing of it was still waiting (another tab sent it): say so, and stop counting it as ready.
+      already.push(...roundLines);
+      markSent(readFailed ? scope : shown);
+    } else if (j) {
+      last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines);
+    } else await unanswered('round', roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
     const j = await apiPushAll(receiptPayload(pushLines, sendId));
-    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else { failed.push(...pushLines); failure = { stage: 'push', status: sendStatus }; }
+    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); }
+    else await unanswered('push', pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);
+  // Drafts that did not save: reported without waiting, the Send's own calls went through.
+  if (failed.length && !failure) reportSendFailed('draft', 0, failed.length, readFailed, sendId, started);
   if (last) {
     SESSION_MONITOR = { active: delivered, monitor_count: last.monitor_count || 0, delivery: last.delivery || 'queued', owner: last.monitor_owner || null };
   }
   historyDirty = true;
   // uzd.10: the one read-back of this Send; the caller shows it with reload(result.readBack).
+  // 3ycf: not awaited here; the server's answer is the receipt, and the counts follow when the read lands.
   const back = readBack();
-  await Promise.all([back.store, back.read]); // the counts need not hold up the result note
   DOC_CARD.open = {}; // a Send folds every card he opened again
   loadHistory();
   const order = (it) => lines.indexOf(it);
@@ -4881,15 +4907,35 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back,
+  return { ok: !failed.length, sent, failed, already, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back,
     failure: failure || (failed.length ? { stage: 'draft', status: 0 } : null), readFailed };
 }
-// 3ycf: best effort, so the page's owner learns a Send failed without reading drafts; it can fail on the same link.
-function beaconSendFailed(failure, ms, pending, readFailed) {
+// 3ycf: tells the server a Send did not go through, at once and even as the page closes (keepalive), so the
+// owner learns without reading drafts. The server checks this Send's round by its id: one that landed (only
+// its answer was lost) answers { committed: true, comment_ids } and writes nothing. Best effort.
+async function reportSendFailed(stage, status, pending, readFailed, attempt, started) {
   try {
-    navigator.sendBeacon(apiUrl('./api/rounds/send-failed' + authorQuery()), JSON.stringify(
-      { stage: failure?.stage || 'error', status: failure?.status || 0, ms: Math.round(ms), pending, read_failed: !!readFailed }));
-  } catch {}
+    const r = await fetch(apiUrl('./api/rounds/send-failed' + authorQuery()), {
+      method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ attempt: attempt || newSendId(), stage, status: status || 0, ms: Math.round(performance.now() - started),
+        pending: Math.max(1, pending), read_failed: !!readFailed }) });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+// 3ycf: what the server says is no longer waiting (a no-op Send, or one that landed though its answer was
+// lost) stops counting as ready even when the read-back fails; an ordinary Send's counts follow the read-back.
+function markSent(ids) {
+  const set = new Set(ids), now = new Date().toISOString();
+  for (const items of Object.values(STORE.anchors || {})) {
+    for (const c of items) {
+      if (!set.has(c.id)) continue;
+      if (c.decision) delete c.decision.round_pending;
+      delete c.round_pending;
+      for (const r of c.replies || []) if (r.sent_at === null && !isAgentAuthor(r.author)) r.sent_at = now;
+      Object.assign(c, { flagged_for_session: true, flagged_at: now });
+    }
+  }
+  if (set.size) computeNumbers();
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5785,7 +5831,7 @@ window.AnnotateDocs = {
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
   isArchivePlan,
   submitPage,
-  beaconSendFailed,
+  reportSendFailed,
   discardPage,
   pageRoundPending,
   reload: reloadPage,
