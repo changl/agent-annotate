@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_annotate import categories, store, sync_server
+from agent_annotate import categories, copy_state, store, sync_server
 from agent_annotate.categories import publish_plan_revision, save_findings_sets
 
 AGENT = {"X-Annotate-Agent": "agent:test"}
@@ -362,6 +362,99 @@ def test_a_categories_answer_is_one_state_of_sidecars_written_without_the_store_
              for value in (json.loads(first["answer"][1]), json.loads(request(server, "/api/categories")[1]))]
     assert pairs[0] in {("Before", "Before"), ("After", "Before"), ("After", "After")}, pairs
     assert pairs[1] == ("After", "After")
+
+
+def test_a_steady_library_writer_never_holds_an_agent_write_behind_the_counts(server, monkeypatch):
+    """Every categories read finds the Library replaced under it (review 3, steady-writer): it reads again a bounded
+    number of times, letting go of the store lock between reads, so an agent note never waits for them; after the
+    last it answers what it read under the lock, as main does."""
+    load, reads, entered = copy_state.load_copy, [], threading.Event()
+
+    def replaced(directory):
+        reads.append(1)
+        if len(reads) <= 20:  # a new file, as save_copy writes; the writer stops at last (else 26f7e833 never answers)
+            store.write_bytes(directory / "copy.json", json.dumps(
+                {"schema_version": 1, "blocks": [], "groups": [{"id": "test", "label": f"L{len(reads)}"}]}).encode())
+        entered.set()
+        time.sleep(.05)  # still being read
+        return load(directory)
+
+    monkeypatch.setattr(copy_state, "load_copy", replaced)
+    reader, answer = _in_background(server, "/api/categories")
+    try:
+        assert entered.wait(5)
+        begin = time.monotonic()
+        _reply(server, "card", "From the agent")
+        took = time.monotonic() - begin
+    finally:
+        reader.join(20)
+    assert took < .4, took
+    assert answer["answer"][0] == 200 and len(reads) == sync_server._CATEGORY_TRIES + 1, len(reads)
+
+
+def _plan_body_restored(root, label):
+    with store.transaction(root):  # the body alone: the store and its seq stay, the page view's projection changes
+        store.write_bytes(root / "plans/test/versions/v2.html", f'<div class="card" data-anchor-id="s:{label}"></div>'.encode())
+
+
+# A change to state `label`, the route, its handler method, and the build an older read stops in.
+_ORDERED = {
+    "page": (_plan_body_restored, "/comments.json?view=page", "_v2_get_store", lambda handler: (handler, "_store_base")),
+    "categories": (lambda root, label: copy_state.save_copy(root, {"blocks": [], "groups": [{"id": "test", "label": label}]}),
+                   "/api/categories", "_get_categories", lambda handler: (handler, "_categories_built")),
+    "meta": (lambda root, label: store.update_meta(root, lambda meta: meta.update(scratch=label)),
+             "/current.meta.json", "_v2_get_meta", lambda handler: (sync_server.gzip, "compress")),
+}
+
+
+@pytest.mark.parametrize("route", sorted(_ORDERED))
+def test_an_older_read_finishing_last_never_replaces_a_newer_cached_answer(server, monkeypatch, route):
+    """An older read stops in its build while a newer state is read and cached; when the older one finishes it is
+    only served: the next read of the newer state is still answered from the cache (review 3, cache-order)."""
+    handler = server.RequestHandlerClass
+    root = handler.artifact_dir
+    change, path, entry, built = _ORDERED[route]
+    publish_plan_revision(root, "test", "<html>Second version</html>")
+    with store.transaction(root) as tx:  # a Plan question, so the page view reads that Plan's body
+        tx.comments["anchors"]["s:plan"] = [{"id": "prior", "number": 3, "anchor_id": "s:plan", "version": "v1",
+                                             "author": "agent:test", "doc": "plan:test", "category": "plans",
+                                             "status": "open", "text": "Question"}]
+    zipped = {"Accept-Encoding": "gzip"}
+    assert request(server, path, headers=zipped)[0] == 200
+    local, entered, release, builds = threading.local(), threading.Event(), threading.Event(), []
+    top, (owner, name) = getattr(handler, entry), built(handler)
+    build = getattr(owner, name)
+
+    def routed(self, *args, **kwargs):
+        local.older = bool(self.headers.get("X-Test-Gate"))
+        try:
+            return top(self, *args, **kwargs)
+        finally:
+            local.older = False
+
+    def stopped(*args, **kwargs):
+        if getattr(local, "older", False):
+            entered.set()
+            assert release.wait(10)
+        else:
+            builds.append(1)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(handler, entry, routed)
+    monkeypatch.setattr(owner, name, stopped)
+    change(root, "Before")
+    older, answer = _in_background(server, path, headers={**zipped, "X-Test-Gate": "1"})
+    try:
+        assert entered.wait(5)
+        change(root, "After")
+        assert request(server, path, headers=zipped)[0] == 200  # the newer state, built and cached
+    finally:
+        release.set()
+        older.join(20)
+    assert answer["answer"][0] == 200
+    builds.clear()
+    assert request(server, path, headers=zipped)[0] == 200
+    assert builds == []
 
 
 def _finished_within(seconds, *args, **kwargs):
