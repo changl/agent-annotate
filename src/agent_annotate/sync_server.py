@@ -76,6 +76,8 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               decision.round_pending on every deferred
                                               verdict and emits ONE session_push{round:true}
       POST /api/rounds/discard              → clear round_pending flags without pushing
+      POST /api/rounds/send-failed          → the page's beacon after a failed Send: one
+                                              send_failed bus event and one log line
       *                                     → serve public assets/attachments from <slug-dir>
 
     Optional request header X-Annotate-Session: <id> — when present, every bus
@@ -465,6 +467,10 @@ def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -
 def _carry_unsent_feedback(prior: dict, fresh: dict) -> None:
     """A reissued number keeps unsent words; choices stay with their evidence."""
     if type(prior.get("number")) is not int or prior["number"] != fresh.get("number"):
+        return
+    # Words on a resolved or reworded question stay with it and go out with its prompt (agent-annotate-3ycf).
+    if prior.get("status") == "resolved_in_version" or (
+            (prior.get("decision_request") or fresh.get("decision_request")) and not _same_question(prior, fresh)):
         return
     decision = prior.get("decision") or {}
     answer = decision.get("round_pending") and decision.get("verdict") == "comment"
@@ -1358,7 +1364,7 @@ _LOG_ROUTES = frozenset({
     "/", "/content", "/comments.json", "/current.meta.json", "/api/capabilities", "/api/poll", "/api/comments",
     "/api/comments/batch", "/api/seen", "/api/identity", "/api/share-link", "/api/copy", "/api/read-state",
     "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history",
-    "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/push-session"})
+    "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/rounds/send-failed", "/api/push-session"})
 _LOG_PREFIXES = ("/api/comments/", "/api/plans/", "/api/copy/", "/plans/", "/__review_preview/", "/assets/")
 _LOG_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 _LOG_ACTIONS = frozenset({"reopen", "reply", "archive", "answer-later", "accept", "restore", "push", "decision"})
@@ -2047,6 +2053,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_post_rounds_submit(parsed)
         if route_path == "/api/rounds/discard":
             return self._v2_post_rounds_discard(parsed)
+        if route_path == "/api/rounds/send-failed":
+            return self._post_send_failed(parsed)
         if route_path == "/api/push-session":
             return self._v2_post_push_session(parsed)
         if route_path == "/api/seen":
@@ -4613,6 +4621,28 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                       "undecided_count": len(undecided_ids), **skipped},
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
+
+    def _post_send_failed(self, parsed):
+        """POST /api/rounds/send-failed — the page's beacon after a Send that did not go through.
+
+        One event agents see (inbox, hook, monitor) and one log line, so the owner learns the
+        reviewer's answers still wait without reading drafts (agent-annotate-3ycf)."""
+        payload = self._bounded_json_body()
+        if payload is None:
+            return
+        def count(key):
+            value = payload.get(key)
+            return value if type(value) is int and 0 <= value < 10**9 else 0
+        stage = payload.get("stage") if payload.get("stage") in ("round", "push", "draft", "error") else "other"
+        status, ms, pending = count("status"), count("ms"), count("pending")
+        read = "; the page's own read had timed out" if payload.get("read_failed") is True else ""
+        detail = (f"The reviewer's Send did not go through ({stage}, HTTP {status or 'none'}, {ms / 1000:.1f} s{read}); "
+                  f"{pending} item(s) still wait on the page. Ask them to press Send again.")
+        _bus_append(self.bus_dir, self.slug, {"event": "send_failed", "by": self._author(parsed), "stage": stage,
+                                              "status": status, "ms": ms, "pending": pending, "detail": detail})
+        print(f"  send failed {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} stage {stage}"
+              f" status {status or '-'} {ms}ms pending {pending}", flush=True)
+        self._respond(200, b'{"ok":true}')
 
     def _v2_post_rounds_discard(self, parsed):
         """POST /api/rounds/discard — drop the round_pending flags WITHOUT

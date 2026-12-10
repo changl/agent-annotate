@@ -314,6 +314,18 @@ def test_immediate_decision_push_does_not_repeat_a_notice_across_scans(tmp_path)
     assert _run(bus_root, state, "sess-owner").strip() == ""
 
 
+def test_a_failed_send_tells_the_owner_only(tmp_path):
+    # agent-annotate-3ycf: the owner learns the reviewer's answers still wait, without reading drafts.
+    bus_root, state, bus = _estate(tmp_path, owner="sess-owner")
+    bus.write_text(json.dumps({"event": "send_failed", "by": "r@x", "stage": "round", "status": 0,
+                               "ms": 31000, "pending": 7, "detail": "not sent"}) + "\n")
+    assert _run(bus_root, state, "sess-other").strip() == ""
+    out = _run(bus_root, state, "sess-owner")
+    assert out.startswith("SEND FAILED (the reviewer's answers still wait; ask them to Send again): "
+                          "[annotate] Demo workspace: 1 reviewer event(s)")
+    assert _run(bus_root, state, "sess-owner").strip() == ""
+
+
 def test_empty_push_and_ownerless_submission_do_not_create_notices(tmp_path):
     bus_root, state, bus = _estate(tmp_path)
     events = [{"event": "session_push", "author": "r@x", "comment_count": 0, "comment_ids": []},

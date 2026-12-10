@@ -397,7 +397,9 @@ async function askPoll() {
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
   return got.data && got.data.etags || null;
 }
-async function pollJson(url, quiet, headers = {}) {
+// 3ycf: a Send's store reads wait this long; FLD's whole store took 10-12 s on a travelling link.
+const SEND_READ_MS = 30000;
+async function pollJson(url, quiet, headers = {}, ms = 10000) {
   const gate = pollGate;
   if (gate) {
     gate.reads.push(url);
@@ -409,7 +411,7 @@ async function pollJson(url, quiet, headers = {}) {
   if (last?.etag) headers['If-None-Match'] = last.etag;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
   const r = (!last && !Object.keys(headers).length && await headRead(url))
-    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(10000) });
+    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(ms) });
   // Read the empty 304 body: an unread one ends as an aborted request.
   if (!r.ok && (r.status !== 304 || !last?.etag)) return { ok: false, status: r.status };
   const text = await r.text();
@@ -445,11 +447,11 @@ let storeAsked = 0, storeTaken = 0, staleAfter = 0;
 // whole store (`view=poll`) once, and the page keeps it from then on.
 let STORE_VIEW = 'page';
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
-async function pollStore(asked = ++storeAsked) {
+async function pollStore(asked = ++storeAsked, ms) {
   const baseMark = STORE.partial ? STORE.store_mark : null;
   try {
     const got = await pollJson('./comments.json?view=' + STORE_VIEW, false,
-      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {});
+      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, ms);
     if (!got.ok) return false;
     // The 8 s poll and a read after Save can overlap; an older read that
     // answers last would put the card back as it was before the save.
@@ -473,8 +475,8 @@ function applyLive() {
   computeNumbers();
 }
 // Read the store and show all of it: on load, refresh, Send and a version switch.
-async function loadStore() {
-  if (!await pollStore()) return false;
+async function loadStore(ms) {
+  if (!await pollStore(undefined, ms)) return false;
   applyLive();
   return true;
 }
@@ -985,13 +987,17 @@ function pageReadOnly() { return !!(CAPS && CAPS.read_only); }
 function canonicalOptionId(id) {
   return (id === 'comment' || id === 'changes') ? 'changes' : id;
 }
+// The HTTP status of the last failed Send call (0: no answer), for its beacon.
+let sendStatus = 0;
 async function apiRoundSubmit(note, send) {
+  sendStatus = 0;
   try {
     const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {})),
     });
+    sendStatus = r.status;
     if (r.ok) { historyDirty = true; return await r.json(); }
   } catch {}
   return null;
@@ -1019,8 +1025,10 @@ function hasDecisionRequest(c) {
 }
 
 async function apiPushAll(send) {
+  sendStatus = 0;
   try {
     const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
+    sendStatus = r.status;
     if (r.ok) return await r.json();
   } catch {}
   return null;
@@ -4790,7 +4798,7 @@ function pageRoundPending() {
 // sent and the lines that were not (they stay pending, as their drafts,
 // verdicts and comments are untouched).
 async function submitPage(alsoPending, receipt) {
-  let sentCount = 0, delivered = false, last = null;
+  let sentCount = 0, delivered = false, last = null, failure = null;
   const lines = Array.isArray(receipt) ? receipt : [];
   // Sending from a known historical version is intentional. Only pause for an unseen publication.
   const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
@@ -4804,8 +4812,9 @@ async function submitPage(alsoPending, receipt) {
     });
     return keys.length ? [{ it, keys }] : [];
   }));
-  if (!await pollStore()) return null;
-  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
+  // 3ycf: a read that still fails sends with the store the page holds; the server works out what is pending.
+  let readFailed = !await pollStore(undefined, SEND_READ_MS);
+  if (seenPublish && LIVE?.current_version && LIVE.current_version !== seenPublish) {
     if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
     return { refreshRequired: true };
   }
@@ -4830,8 +4839,9 @@ async function submitPage(alsoPending, receipt) {
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await loadStore(); else applyLive();
-  const doRound = pageRoundPending() > 0 || alsoPending;
+  if (wrote) readFailed = !await loadStore(SEND_READ_MS) || readFailed; else applyLive();
+  // Without a fresh store the page cannot tell what is pending; the round carries all of it (and pushes).
+  const doRound = readFailed || pageRoundPending() > 0 || alsoPending;
   // The round carries open comments with new activity (general feedback,
   // replies), so a Send wakes the owner once; push only when there is no round.
   let doPush = !doRound && flattenStore(false).some(needsPush);
@@ -4840,13 +4850,13 @@ async function submitPage(alsoPending, receipt) {
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
     const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
-    if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
+    if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else { failed.push(...roundLines); failure = { stage: 'round', status: sendStatus }; }
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
     const j = await apiPushAll(receiptPayload(pushLines, sendId));
-    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
+    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else { failed.push(...pushLines); failure = { stage: 'push', status: sendStatus }; }
   }
   if (!doRound && !doPush) sent.push(...roundLines);
   if (last) {
@@ -4871,7 +4881,15 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back,
+    failure: failure || (failed.length ? { stage: 'draft', status: 0 } : null), readFailed };
+}
+// 3ycf: best effort, so the page's owner learns a Send failed without reading drafts; it can fail on the same link.
+function beaconSendFailed(failure, ms, pending, readFailed) {
+  try {
+    navigator.sendBeacon(apiUrl('./api/rounds/send-failed' + authorQuery()), JSON.stringify(
+      { stage: failure?.stage || 'error', status: failure?.status || 0, ms: Math.round(ms), pending, read_failed: !!readFailed }));
+  } catch {}
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5359,7 +5377,7 @@ async function loadDocState(doc) {
 // too, shows it, even one that landed before the failure. An earlier read cannot.
 function readBack() {
   const done = storeAsked;
-  const store = loadStore().then(ok => {
+  const store = loadStore(SEND_READ_MS).then(ok => {
     if (!ok) { if (storeTaken > done) applyLive(); else staleAfter = done; } // reloadPage shows it
     return ok;
   });
@@ -5767,6 +5785,7 @@ window.AnnotateDocs = {
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
   isArchivePlan,
   submitPage,
+  beaconSendFailed,
   discardPage,
   pageRoundPending,
   reload: reloadPage,

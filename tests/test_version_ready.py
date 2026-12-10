@@ -380,6 +380,42 @@ def test_carrying_a_text_answer_keeps_already_sent_replies_from_the_same_second(
     assert "PRIVATE" not in json.dumps(fresh["agent_snapshot"])
 
 
+def test_a_failed_send_leaves_an_event_agents_see_and_a_log_line(round_server, tmp_path, capsys):
+    # agent-annotate-3ycf: the page's beacon (text/plain) after a Send that did not go through.
+    conn = http.client.HTTPConnection('127.0.0.1', round_server[1].server_port, timeout=5)
+    conn.request('POST', '/api/rounds/send-failed', headers={'Content-Type': 'text/plain;charset=UTF-8'},
+                 body=json.dumps({"stage": "round", "status": 0, "ms": 31234, "pending": 7, "read_failed": True}))
+    assert conn.getresponse().status == 200
+    conn.close()
+    events = [json.loads(line) for line in (tmp_path / "bus" / "review.ndjson").read_text().splitlines()]
+    [failed] = [e for e in events if e["event"] == "send_failed"]
+    assert not failed.get("deferred")
+    assert (failed["stage"], failed["status"], failed["ms"], failed["pending"]) == ("round", 0, 31234, 7)
+    assert "stage round status - 31234ms pending 7" in capsys.readouterr().out
+    assert cli._inbox_visible(failed, "sess")
+    assert any(line.startswith("send_failed The reviewer's Send did not go through") and "7 item(s) still wait" in line
+               for line in cli._compact_inbox([failed], {"schema_version": 2, "anchors": {}}, {}, [], "review"))
+
+
+@pytest.mark.parametrize("change", ["reworded", "resolved"])
+def test_words_on_a_reworded_or_resolved_question_stay_with_it(round_server, tmp_path, change):
+    # agent-annotate-3ycf: FLD's words on the v1314 question went out with the v1317 prompt.
+    prior = _answered_prior(round_pending=True, **({"prompt": "Ship the old build?"} if change == "reworded" else {}))
+    prior["decision"] = {"id": "d1", "verdict": "comment", "text": "Not this one", "round_pending": True,
+                         "by": "anonymous", "ts": "2026-11-10T01:00:00Z"}
+    prior["replies"] = [{"author": "anonymous", "ts": prior["decision"]["ts"],
+                         "text": "💬 Answer in words: Not this one", "sent_at": None}]
+    if change == "resolved":
+        prior.update(status="resolved_in_version", resolved_in_version="v1")
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert old["decision"] == prior["decision"] and old["replies"] == prior["replies"]
+    assert not fresh.get("decision") and not fresh.get("replies")
+    assert _reviewer_post(round_server[1], "/api/rounds/submit")[0] == 200
+    answers = sync_server._receipts(round_server[0] / "rounds.ndjson")[-1]["answers"]
+    assert [(a["comment_id"], a["prompt"], a["text"]) for a in answers] == [
+        ("prior", prior["decision_request"]["prompt"], "Not this one")]
+
+
 def test_server_card_failure_keeps_previous_round_and_store(round_server, tmp_path):
     directory, httpd = round_server
     _, draft = _stage_round(directory, tmp_path, cards=[_card(), _card(2)])

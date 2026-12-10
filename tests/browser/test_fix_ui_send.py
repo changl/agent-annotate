@@ -4,7 +4,7 @@ import json
 import time
 
 import pytest
-from single_page import browser_page, feedback, go, section
+from single_page import browser_page, feedback, go, ready, section
 from test_card_layout import CHROME
 from test_single_page_acceptance import workspace  # noqa: F401
 from test_workspace_intent import _page
@@ -51,10 +51,21 @@ def _rounds(directory):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def _pushes(tmp_path):
+def _events(tmp_path, name):
     path = tmp_path / "bus" / "items-model.ndjson"
     events = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    return [e for e in events if e.get("event") == "session_push"]
+    return [e for e in events if e.get("event") == name]
+
+
+def _pushes(tmp_path):
+    return _events(tmp_path, "session_push")
+
+
+def _send_failures(tmp_path):
+    return _events(tmp_path, "send_failed")
+
+
+NOT_SENT = "Not sent: the connection dropped or timed out. Your answers are saved on this page. Press Send again."
 
 
 def _review_note(directory):
@@ -101,6 +112,46 @@ def test_ui2_the_round_carries_the_comment_so_a_send_wakes_the_owner_once(tmp_pa
         labels = [line["label"] for line in rounds[0]["receipt"]]
         assert "#11 · When should we release?" in labels and any("Check the build date." in label for label in labels)
         playwright.expect(page.locator("#send-note")).to_have_text("Waiting for the agent (2)")
+        assert _send_failures(tmp_path) == []
+
+
+def test_send_goes_through_when_the_store_read_takes_12_seconds(tmp_path, workspace):  # noqa: F811
+    # agent-annotate-3ycf: Send re-reads the store first; on Chang's link that took 10-12 s, past the 10 s limit.
+    _review_note(workspace)
+    with browser_page(tmp_path, workspace) as (page, _):
+        _answer_and_open_send(page)
+        slow = []
+
+        def late(route):
+            slow.append(route.request.url)
+            page.wait_for_timeout(12_000)  # yields to Playwright, unlike time.sleep
+            route.continue_()
+
+        page.route("**/comments.json*", late)
+        page.locator("#round-submit-btn").click()
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden", timeout=60_000)
+        assert slow
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=30_000)
+        assert not _comment(workspace, "question-11")["decision"].get("round_pending")
+        assert _comment(workspace, "note-1").get("flagged_for_session") is True
+        assert len(_rounds(workspace)) == 1 and _send_failures(tmp_path) == []
+
+
+def test_send_goes_with_the_store_the_page_holds_when_its_read_fails(tmp_path, workspace):  # noqa: F811
+    # agent-annotate-3ycf: the server works out what is pending, so a failed read need not stop the Send.
+    _review_note(workspace)
+    with browser_page(tmp_path, workspace) as (page, _):
+        _answer_and_open_send(page)
+        page.route("**/comments.json*", lambda route: route.abort())
+        page.locator("#round-submit-btn").click()
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        assert not _comment(workspace, "question-11")["decision"].get("round_pending")
+        assert _comment(workspace, "note-1").get("flagged_for_session") is True
+        assert len(_rounds(workspace)) == 1 and _send_failures(tmp_path) == []
+        page.unroute("**/comments.json*")
+        page.reload()
+        ready(page)
+        playwright.expect(page.locator("#send-count")).to_have_text("0")
 
 
 def test_ui2_push_failure_keeps_the_comment_pending_and_a_retry_sends_it(tmp_path, workspace):  # noqa: F811
@@ -110,7 +161,7 @@ def test_ui2_push_failure_keeps_the_comment_pending_and_a_retry_sends_it(tmp_pat
         page.locator("#send-btn").click()
         page.route("**/api/push-session*", lambda route: route.abort())
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_have_text("Failed to submit — try again.")
+        playwright.expect(page.locator("#round-confirm-sub")).to_have_text(NOT_SENT)
         playwright.expect(page.locator("#send-count")).to_have_text("1")
         assert not _comment(workspace, "note-1").get("flagged_for_session")
         assert _rounds(workspace) == []
@@ -128,11 +179,17 @@ def test_ui2_round_failure_keeps_the_verdict_and_the_comment_pending(tmp_path, w
         _answer_and_open_send(page)
         page.route("**/api/rounds/submit*", lambda route: route.abort())
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_have_text("Failed to submit — try again.")
+        playwright.expect(page.locator("#round-confirm-sub")).to_have_text(NOT_SENT)
         playwright.expect(page.locator("#send-count")).to_have_text("2")
         assert _comment(workspace, "question-11")["decision"]["round_pending"] is True
         assert not _comment(workspace, "note-1").get("flagged_for_session")
         assert _rounds(workspace) == [] and _pushes(tmp_path) == []
+        # agent-annotate-3ycf: the failure leaves a trace the owner sees, not a draft.
+        deadline = time.monotonic() + 5
+        while not _send_failures(tmp_path) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        [failed] = _send_failures(tmp_path)
+        assert (failed["stage"], failed["status"], failed["pending"]) == ("round", 0, 2) and not failed.get("deferred")
 
 
 def test_ui2_nothing_sent_says_failed_and_records_nothing(tmp_path, workspace):  # noqa: F811
@@ -142,7 +199,7 @@ def test_ui2_nothing_sent_says_failed_and_records_nothing(tmp_path, workspace): 
         page.route("**/api/rounds/submit*", lambda route: route.abort())
         page.route("**/api/push-session*", lambda route: route.abort())
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_have_text("Failed to submit — try again.")
+        playwright.expect(page.locator("#round-confirm-sub")).to_have_text(NOT_SENT)
         playwright.expect(page.locator("#send-count")).to_have_text("2")
         assert page.locator("#round-submit-btn").is_enabled()
         assert _rounds(workspace) == []

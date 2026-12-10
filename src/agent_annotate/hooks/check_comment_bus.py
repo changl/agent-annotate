@@ -503,6 +503,8 @@ def _slug_line(project: str, slug: str, count: int, events: list, cards: dict,
     line = "".join(parts)
     if round_submitted:
         line = "ROUND SUBMITTED: " + line
+    elif any(ev.get("event") == "send_failed" for ev in events):
+        line = "SEND FAILED (the reviewer's answers still wait; ask them to Send again): " + line
 
     return line
 
@@ -608,10 +610,10 @@ def _scan(session_id: str, cursors: list | None = None) -> list:
                     continue
                 if not _is_reviewer_event(ev):
                     continue
-                if ev.get("event") == "round_submitted":
+                if ev.get("event") in ("round_submitted", "send_failed"):
                     if not owned_by_me and not hook_all:
                         continue  # An ownerless review stays queued, not broadcast.
-                    round_submitted = True
+                    round_submitted = round_submitted or ev["event"] == "round_submitted"
                 elif ev.get("event") == "session_push":
                     pushed = ev.get("comment_ids", [])
                     if isinstance(pushed, list) and pushed and all(cid in announced_ids for cid in pushed):
