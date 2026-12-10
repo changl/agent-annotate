@@ -92,6 +92,45 @@ def test_a_failed_re_exec_starts_the_server_as_before(monkeypatch):
     assert len([line for line in done.stderr.splitlines() if "re-exec failed" in line]) == 1, done.stderr
 
 
+class _Execed(Exception):
+    pass
+
+
+def _no_exec(*_):
+    raise _Execed
+
+
+def test_a_marker_with_this_pid_never_drops_a_callers_own_value(monkeypatch):
+    """A leftover marker that happens to name this pid, beside a caller's MallocLargeCache=1, keeps the 1."""
+    from agent_annotate.server_malloc import use_server_allocator
+
+    monkeypatch.setattr(os, "execve", _no_exec)
+    monkeypatch.setenv("MallocLargeCache", "1")
+    monkeypatch.setenv("AGENT_ANNOTATE_MALLOC_DEFAULT", str(os.getpid()))
+    use_server_allocator()
+    assert os.environ.get("MallocLargeCache") == "1"
+
+
+def test_a_host_that_imports_store_stress_is_never_re_execed(tmp_path, monkeypatch):
+    """Only running the stress tool as a script switches allocator; a Python host calling its main() keeps running."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "store_stress", Path(__file__).resolve().parents[1] / "scripts" / "store_stress.py")
+    stress = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stress)
+    reached = []
+    monkeypatch.setattr(stress, "run", lambda *a: reached.append(a) or {
+        "backend": "sqlite", "writes": 0, "lost": [], "failures": [], "differences": None, "seconds": 0.0})
+    monkeypatch.setattr(os, "execve", _no_exec)
+    monkeypatch.delenv("MallocLargeCache", raising=False)
+    monkeypatch.delenv("AGENT_ANNOTATE_MALLOC_DEFAULT", raising=False)
+    monkeypatch.setenv("ANNOTATE_STATE_DIR", str(tmp_path / "state"))
+    assert stress.main(["--json", "--writes", "1"]) == 0
+    assert reached
+
+
 def test_server_memory_stays_flat_over_agent_writes(tmp_path, monkeypatch):
     monkeypatch.delenv("MallocLargeCache", raising=False)  # a caller's value would win over the default
     monkeypatch.setattr(cli, "LOG_DIR", tmp_path / "logs")
