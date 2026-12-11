@@ -603,6 +603,11 @@ def test_r4_4_process_identity_ignores_locale_and_time_zone(tmp_path):
     assert proc.stdout.strip() == ours and ours.startswith(scratch._boot_id() + "|") and scratch._boot_id()
 
 
+def test_confirm_1_boot_id_is_a_boot_uuid_not_a_clock_reading():
+    # kern.boottime moves when the clock is set, so a live run would look gone; a per-boot UUID does not.
+    assert re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", scratch._boot_id())
+
+
 def test_r4_4_a_reclaim_in_another_time_zone_keeps_a_live_run(tmp_path):
     base = tmp_path / "scratch"
     bench = _spawn("h = s.lease_for_process('bench', cap=100 * 4096, total=1000 * 4096)\n"

@@ -240,15 +240,16 @@ _BOOT: list[str] = []
 
 
 def _boot_id() -> str:
-    """This boot's identity, so a start time from before a reboot never matches."""
+    """This boot's UUID, so a start time from before a reboot never matches.
+
+    Not kern.boottime: XNU shifts it whenever the clock is set, which would make a live run look gone.
+    """
     if not _BOOT:
         boot = ""
         try:
             if sys.platform == "darwin":
-                out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=10,
-                                     env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).stdout
-                match = re.search(r"sec = (\d+)", out)
-                boot = match[1] if match else ""
+                boot = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True,
+                                      timeout=10).stdout.strip()
             else:
                 boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         except (OSError, subprocess.SubprocessError):
