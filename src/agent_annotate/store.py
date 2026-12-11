@@ -829,6 +829,7 @@ def connect(path):
     import sqlite3
     conn = sqlite3.connect(str(path), timeout=5, isolation_level=None, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA journal_size_limit=67108864")  # 64 MiB: a checkpointed WAL shrinks back, here and in scratch copies
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")

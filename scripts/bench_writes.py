@@ -56,13 +56,15 @@ def request(server, method, path, payload=None, headers=None):
 
 
 def prepare(root, source=None):
-    page = (root / "page").resolve()
-    root.mkdir(parents=True, exist_ok=True)  # bus and fake Orca stay in the test sandbox
+    root.mkdir(parents=True, exist_ok=True)  # the fake Orca stays in the test sandbox
+    # Page, images and bus all go in one capped scratch lease, released after this fixture.
+    run = scratch.lease_for_process(f"bench-writes-{root.name}")
     if source:
-        # Dereference assets into a capped scratch lease; never retain links to live data.
-        page = scratch.copy_page(source, f"bench-writes-{root.name}", ignore=shutil.ignore_patterns("*.lock", "*.log"))
+        # Dereference assets into the lease; never retain links to live data.
+        page = run.copytree(source, "page", ignore=shutil.ignore_patterns("*.lock", "*.log"))
     else:
-        page.mkdir(parents=True)
+        page = run.path / "page"
+        page.mkdir()
         (page / "comments.json").write_text('{"schema_version":2,"anchors":{},"archived":{}}')
         (page / "current.meta.json").write_text('{"current":"v1","history":[{"version":"v1"}]}')
     meta = json.loads((page / "current.meta.json").read_text())
@@ -88,17 +90,17 @@ def prepare(root, source=None):
     (page / "comments.json").write_text(json.dumps(store))
     _, tokens = seal_review(page, html, version, store)
     publish_plan_revision(page, "benchmark", "<html><body>Plan</body></html>", title="Benchmark")
-    return page, version, tokens
+    return run, page, version, tokens
 
 
 def measure(root, source, samples, delay, contention_only=False, bus_source=None, contention_path="/api/categories"):
-    page, version, tokens = prepare(root, source)
+    run, page, version, tokens = prepare(root, source)
     profile = cProfile.Profile()
-    base = make_handler(page, slug=root.name, bus_dir=root / root.name, v2_mode=True,
+    bus_dir = run.path / root.name
+    base = make_handler(page, slug=root.name, bus_dir=bus_dir, v2_mode=True,
                         local_author="bench@example.test", skill_dir=WEB_DIR)
     if bus_source:
-        base.bus_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(bus_source, base.bus_dir / f"{root.name}.ndjson")
+        run.copyfile(bus_source, f"{root.name}/{root.name}.ndjson")
 
     class Handler(base):
         profiling = False
@@ -124,7 +126,7 @@ def measure(root, source, samples, delay, contention_only=False, bus_source=None
     target = {"pid": os.getpid(), "process_start": proc[0], "agent": Path(proc[1]).name,
               "handle": "term_fake", "incarnation": "fake", "worktree": "fake"}
     record = {"slug_dir": str(page), "port": server.server_port,
-              "bus_file": str(root / root.name / f"{root.name}.ndjson"),
+              "bus_file": str(bus_dir / f"{root.name}.ndjson"),
               "owner_session": "benchmark", "owner_target": target, "workspace_primary": True}
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     (STATE_DIR / f"{root.name}.json").write_text(json.dumps({"slugs": {root.name: record}}))

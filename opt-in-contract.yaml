@@ -24,15 +24,30 @@ managed_paths:
 
 retention_budget:
   scratch:
-    per_run_cap_bytes: 6442450944              # 6 GiB: one FLD page copy (3.4 GB) plus growth
-    total_cap_bytes: 21474836480               # 20 GiB: leased caps plus unowned bytes in the root
+    per_run_cap_bytes: 5368709120              # 5 GiB: one FLD page copy (3.4 GB) plus growth
+    headroom_bytes: 1073741824                 # 1 GiB reserved per run on top of its cap, for bounded overshoot
+    total_cap_bytes: 21474836480               # 20 GiB: three runs of cap + headroom, plus every other byte in the root
     free_space_floor_bytes: 42949672960        # 40 GiB: admission refused if leased runs could pass it
+    policy_file: <root>/.policy.json           # total, floor and headroom saved on first use; other values refused
     shell_lease_ttl_seconds: 14400             # leases with no owner pid expire after 4 h
-    process_lease_ttl_seconds: 86400           # bounds a process lease whose pid is reused
-    lifecycle: leased -> released -> deleting -> gone, under the root lock
-    reclaim_on: [release, owner pid exit, ttl expiry, over cap, interrupted delete]
-    never_deleted: [paths outside the root, entries without a valid lease record]
-    enforcement: copies bounded as written; later growth checked every 2 s by bench watchdogs and at every admission
+    process_lease_ttl_seconds: 86400           # last resort if the owner check cannot tell
+    watchdog_interval_seconds: 2.0             # one check of a 13k-file FLD copy costs ~0.1 s CPU; 1 s would take ~11% of a core
+    sigkill_grace_seconds: 2.0
+    lifecycle: leased -> released -> deleting -> gone, under the root lock; deletes also take the run's copy lock
+    reclaim_on: [release, owner and recorded children gone, ttl expiry, over cap, interrupted delete]
+    delete_only_after: every recorded writer (owner and children, pid plus start time) has exited, SIGINT then SIGKILL
+    never_deleted: [paths outside the root, entries without a valid lease record, a dir that replaced its run]
+    enforcement:
+      copies: exact, bounded block by block as written (scripts/scratch.py Lease.copytree and copyfile)
+      later_writes: checked by the process watchdog every 2 s and at every admission
+      on_breach: SIGINT to the bench and its children, SIGKILL after 2 s, then the run is deleted
+    accepted_overshoot:
+      bound: a run may pass its cap by what its writers write in up to 2 s plus the 2 s grace
+      covered_by: the 1 GiB per-run headroom inside the 20 GiB total, and the 40 GiB floor at admission
+      why_not_kernel_quota: macOS has no per-directory quota for an unprivileged user; a disk image per run would skew bench latency
+      decision: Checker/Approver ruling on P0-ANNOTATE-001, 2026-12-10 (option A, hardened); an APFS quota volume is an optional later addition
+      review_finding: independent GPT 6.2 Sol high review flagged write-time enforcement as P0; accepted by that ruling, not fixed
+    sqlite: page.db connections set PRAGMA journal_size_limit=67108864 (64 MiB) so a checkpointed WAL shrinks back
     threat_model: cooperating agents of one user; not a hostile process of the same user
   test_sandbox: removed at interpreter exit (atexit)
   worktrees: scripts/sweep.py sessions --apply removes merged, bead-closed, clean worktrees only
