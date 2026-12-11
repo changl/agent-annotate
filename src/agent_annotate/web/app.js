@@ -742,9 +742,11 @@
     list.scrollTop = scroll;
     syncCounts();
   }
+  // d41: Refresh has not shown the new version yet; a Send now would go out under it.
+  function frameLoading() { return !!document.getElementById('content-frame')?.dataset.loading; }
   function syncCounts() {
     const p = plan();
-    $('#round-submit-btn').disabled = p.total === 0 || sending;
+    $('#round-submit-btn').disabled = p.total === 0 || sending || frameLoading();
     $('#sum-send-n').textContent = String(p.total);
     p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.pageRoundPending() : 0;
@@ -771,7 +773,7 @@
   // ── Sending ────────────────────────────────────────────────────────────
   async function submit() {
     const p = plan();
-    if (p.total === 0 || sending) return;
+    if (p.total === 0 || sending || frameLoading()) return;
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
@@ -792,13 +794,6 @@
     try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
     submitBtn.innerHTML = submitHtml;
     sending = false;
-    if (r?.refreshRequired) {
-      btns.forEach(b => { b.disabled = false; });
-      const action = AA.view === 'review' ? 'Close this summary and use Refresh'
-        : 'Use Open Review in this summary, then Refresh';
-      $('#round-confirm-sub').textContent = 'Review has a newer version. ' + action + ' before sending.';
-      return;
-    }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
@@ -808,12 +803,20 @@
       $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
       return;
     }
+    if (!r.any && !failed) {
+      // d41: another tab had sent all of it already; the server kept one copy and History shows that Send.
+      close();
+      setNote('Already sent from another tab', 'is-success');
+      await docs.reload(r.readBack);
+      AA.changed();
+      return;
+    }
     const n = sent.length;
     const result = r.delivered ? '✅ Sent to session (' + n + ')' :
       'Waiting for the agent (' + n + ')';
-    // The Review version on screen, as the round records it, so History
-    // places this Send right before the server's record arrives.
-    lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
+    // The Review version the server filed this Send under, so History
+    // places it right before the server's record arrives.
+    lastSend = { ts: new Date().toISOString(), version: r.version || docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
     if (failed) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');

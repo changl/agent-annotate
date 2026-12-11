@@ -56,7 +56,6 @@ function docOf(c) {
 
 let STORE = { schema_version: 2, anchors: {}, archived: {} };
 let META = { current: null, history: [], content_stamps: {} };
-let reviewSnapshotVersion = null;
 let SEEN = {}; // { version: {ts, whole_hash} }
 let READ = {}; // { commentId: {ts, sig} } — this viewer's per-comment read state
 let NUM_MAP = {}; // { commentId: n } — canonical item number shared by rail, body and pin
@@ -199,16 +198,34 @@ function readDrafts(doc) {
 }
 // Two tabs on one page share the key: a write changes only its own entry in
 // what is stored, so one tab never erases what the other typed.
-function setDraft(key, value, drafts = DRAFTS) {
+// d41: a draft that Send posts (general feedback, a reply, a card's comment
+// box) keeps one identity, 'id:<key>', stored beside it, so tabs that restored
+// it post it once. Clearing the draft drops its identity.
+function draftIdKey(key) { return !/^(pop$|sending:|note:|edit:|id:)/.test(key) && 'id:' + key; }
+// A draft saved before drafts had an identity gets one from its key and text, the same in every tab.
+function draftId(key) {
+  if (DRAFTS['id:' + key] || !DRAFTS[key]) return DRAFTS['id:' + key];
+  let h = 0x811c9dc5;
+  for (const ch of key + '\n' + DRAFTS[key]) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0;
+  return 'legacy-' + h.toString(16).padStart(8, '0');
+}
+// `sent`: the text a Send just posted. Another tab may have changed the
+// shared draft since; then its text stays stored for that tab.
+function setDraft(key, value, drafts = DRAFTS, sent) {
   if ((drafts[key] || '') === (value || '')) return;
-  if (value) drafts[key] = value;
-  else delete drafts[key];
-  try {
-    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
-    const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else delete stored[key];
-    localStorage.setItem(k, JSON.stringify(stored));
-  } catch {}
+  const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch {}
+  if (sent !== undefined && stored && (stored[key] || '').trim() !== sent) stored = null;
+  const idKey = draftIdKey(key);
+  // The stored identity, not this tab's: a draft another tab has sent and cleared starts a new one.
+  const id = idKey && value ? (stored || drafts)[idKey] || newSendId() : null;
+  for (const o of [drafts, stored]) {
+    if (!o) continue;
+    if (value) o[key] = value; else delete o[key];
+    if (id) o[idKey] = id; else if (idKey) delete o[idKey];
+  }
+  try { if (stored) localStorage.setItem(k, JSON.stringify(stored)); } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
 function typeDraft(key, value) {
@@ -585,7 +602,7 @@ function omitted() {
 }
 function draftCardIds() {
   const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
-    : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
+    : k === 'gf' || k === 'pop' || k.startsWith('sending:') || k.startsWith('id:') ? '' : k;
   return Object.keys(DRAFTS).filter(k => String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
@@ -857,12 +874,13 @@ function findCommentById(id) {
 
 // `extra` carries a Library/Findings comment's category; a Plans comment
 // names its plan document.
-async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
+async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId || undefined,
         anchor_id: anchorId,
         anchor_label: anchorLabel,
         text,
@@ -896,13 +914,14 @@ async function apiPutComment(id, patch) {
   return null;
 }
 
-async function apiReply(id, text) {
+async function apiReply(id, text, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
+        draft_id: draftId || undefined,
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
@@ -947,12 +966,13 @@ async function apiRestore(id) {
 
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
-async function apiDecision(id, verdict, text, optionId, win = window) {
+async function apiDecision(id, verdict, text, optionId, win = window, draftId) {
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId || undefined,
         verdict,
         text: text || undefined,
         option_id: optionId,
@@ -1018,9 +1038,10 @@ function hasDecisionRequest(c) {
     c.status !== 'archived' && c.status !== 'resolved_in_version');
 }
 
-async function apiPushAll(send) {
+async function apiPushAll(send, version) {
   try {
-    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
+    const body = JSON.stringify(Object.assign(version ? { version } : {}, send || {}));
+    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     if (r.ok) return await r.json();
   } catch {}
   return null;
@@ -1690,7 +1711,6 @@ function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
-  if (DOC === 'review') reviewSnapshotVersion = projectedVersion();
   loadIframe(v);
   // final/: the version is part of the page's hash (#view=plans&v=v5), since
   // one URL holds several documents.
@@ -1710,8 +1730,12 @@ function loadIframe(v) {
   const frame = document.getElementById('content-frame');
   frame.dataset.doc = DOC;
   frame.dataset.version = v;
+  // d41: Send waits while the document on screen is still the previous version's.
+  frame.dataset.loading = '1';
   const doc = DOC;
   frame.onload = () => {
+    delete frame.dataset.loading;
+    if (window.AA) window.AA.changed();
     if (doc !== 'review') return;
     if (DOC === 'review') updateProjectTitle();
   };
@@ -1964,8 +1988,8 @@ function feedbackTarget(c) {
 }
 // Clear a card's comment draft everywhere it is shown (rail, summary, body
 // strip), so a re-render cannot read the old text back out of a box.
-function clearSayDraft(id) {
-  setDraft('say:' + id, '');
+function clearSayDraft(id, sent) {
+  setDraft('say:' + id, '', DRAFTS, sent);
   document.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = ''; });
   mirrorSay(id);
 }
@@ -4742,32 +4766,34 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [];
+  const failed = [], posted = []; // `posted`: the comments the drafts went to
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
-    const target = feedbackTarget(c);
+    const target = feedbackTarget(c), text = sayDraft(c), id = draftId('say:' + c.id);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
-    if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+      ? await apiDecision(target.id, 'comment', text, undefined, window, id) : await apiReply(target.id, text, id);
+    if (r) { posted.push(target.id); clearSayDraft(c.id, text); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
-      setDraft(c.id, '');
+    const target = feedbackTarget(c), text = replyDraft(c);
+    if (await apiReply(target.id, text, draftId(c.id))) {
+      posted.push(target.id);
+      setDraft(c.id, '', DRAFTS, text);
       document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
     } else { ok = false; failed.push(c.id); }
   }
   const gf = gfDraft();
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
-    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
-    if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
+    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION, null, null, draftId('gf')) : null;
+    if (created) { posted.push(created.id); setDraft('gf', '', DRAFTS, gf); } else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
     if (g) g.value = DRAFTS.gf || '';
   }
-  return { ok, items, failed, wrote };
+  return { ok, items, failed, wrote, posted };
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4792,8 +4818,9 @@ function pageRoundPending() {
 async function submitPage(alsoPending, receipt) {
   let sentCount = 0, delivered = false, last = null;
   const lines = Array.isArray(receipt) ? receipt : [];
-  // Sending from a known historical version is intentional. Only pause for an unseen publication.
-  const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
+  // d41 (Chang #286): a Send goes out under the Review version on screen, even
+  // when a newer one is up; that version's page then shows it as sent.
+  const version = DOCS.includes('review') ? withDoc('review', () => CURRENT_VERSION) : undefined;
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
     if (!it.id || !DOCS.includes(it.cat)) return [];
     const keys = withDoc(it.cat, () => {
@@ -4805,19 +4832,25 @@ async function submitPage(alsoPending, receipt) {
     return keys.length ? [{ it, keys }] : [];
   }));
   if (!await pollStore()) return null;
-  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
-    if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
-    return { refreshRequired: true };
+  // Now an older version is on screen: read the whole store from here on, as opening one
+  // does, so a card the newer version dropped still takes the text typed on it.
+  if (STORE.partial && version && LIVE.current_version && LIVE.current_version !== version) {
+    STORE_VIEW = 'poll';
+    if (!await pollStore()) return null;
   }
   const sendId = lines.length ? newSendId() : null;
   const failedIds = new Set();
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
+  // On an older version, only what this summary listed goes (another tab's newer-version feedback waits
+  // for its own Send). Always named: a publication can land before the server reads this Send.
+  const confirmed = version ? lines.map(it => it.id).filter(Boolean) : null;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
     wrote += r.wrote;
+    if (confirmed) confirmed.push(...r.posted);
   }
   // A refreshed projection can omit a card whose draft was in the summary.
   for (const { it, keys } of shownDrafts) {
@@ -4831,6 +4864,15 @@ async function submitPage(alsoPending, receipt) {
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
   if (wrote) await loadStore(); else applyLive();
+  if (confirmed) {
+    // The answers and notes on those cards (and their reissued copies) as read now; another tab's saved since stay.
+    const ids = new Set(confirmed);
+    const roots = new Set(flattenStore(false).filter(c => ids.has(c.id)).map(c => c.origin_id || c.id));
+    for (const c of flattenStore(false).filter(c => roots.has(c.origin_id || c.id))) {
+      if (c.decision?.round_pending && c.decision.id) confirmed.push(c.decision.id);
+      for (const r of c.replies || []) if (r.id && !r.sent_at) confirmed.push(r.id);
+    }
+  }
   const doRound = pageRoundPending() > 0 || alsoPending;
   // The round carries open comments with new activity (general feedback,
   // replies), so a Send wakes the owner once; push only when there is no round.
@@ -4839,13 +4881,13 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), confirmed ? { confirmed } : {})));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId));
+    const j = await apiPushAll(Object.assign(receiptPayload(pushLines, sendId), confirmed ? { confirmed } : {}), version);
     if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);
@@ -4871,7 +4913,8 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  // The server says which version it filed the Send under (a retry can complete an earlier attempt's).
+  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, version: last?.version || version, readBack: back };
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5344,7 +5387,6 @@ function projectedVersion() {
 async function loadDocState(doc) {
   return withDocAsync(doc, async () => {
     await loadMeta();
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
     const want = window.AA ? window.AA.versionFor(doc) : null;
     if (!CURRENT_VERSION) CURRENT_VERSION = (want && (META.history || []).some(h => h.version === want)) ? want : projectedVersion();
     await loadSeen();
@@ -5396,11 +5438,9 @@ async function activateDoc(doc, version, switching) {
   if (!CURRENT_VERSION) {
     await loadMeta();
     CURRENT_VERSION = projectedVersion();
-    if (doc === 'review') reviewSnapshotVersion = CURRENT_VERSION;
   }
   if (version && version !== CURRENT_VERSION && (META.history || []).some(h => h.version === version)) {
     CURRENT_VERSION = version;
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
   }
   const frame = document.getElementById('content-frame');
   if (frame.dataset.doc !== doc || frame.dataset.version !== CURRENT_VERSION || frame.dataset.plan !== String(PLAN_ID)) {

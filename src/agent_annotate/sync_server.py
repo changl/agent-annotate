@@ -50,13 +50,15 @@ USAGE (directory layout, version-pivot, comment lifecycle)
       GET  /comments.json                   → entire v2 comment store
       GET  /api/comments?status=&version=   → filtered comments
       PUT  /api/comments/<id>               → set status / response_text / decision_request
-      POST /api/comments/<id>/reply         → append a thread reply
+      POST /api/comments/<id>/reply         → append a thread reply; {"draft_id"}: the same
+                                              draft and text again (another tab, or a
+                                              reissued copy of the card) returns the saved one
       POST /api/comments/<id>/archive       → move comment to archived
       POST /api/comments/<id>/answer-later  → {"on": bool}: set an unanswered question
                                               aside (page state; no bus event)
       POST /api/comments/<id>/decision      → answer a posed decision_request
                                               (accept/reject/changes/comment/select);
-                                              pushes to session.
+                                              pushes to session. {"draft_id"} as for a reply.
                                               Re-posting on an already-decided
                                               comment REVISES it: the prior
                                               decision moves to decision_history,
@@ -64,7 +66,8 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               carry the reversal explicitly.
       POST /api/comments                    → v2 whole-store POST OR
                                               v2-compatible single-comment create
-                                              (may carry decision_request; v2.19)
+                                              (may carry decision_request; v2.19);
+                                              {"draft_id"} as for a reply
       GET  /api/capabilities                → {"version","batch","rounds","decision_schema",
                                                "verdicts"}
       GET  /api/board                       → {"board","ready","counts","checked_at"}: the
@@ -74,7 +77,14 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               creates/updates many decision cards at once
       POST /api/rounds/submit               → close a review round: clears
                                               decision.round_pending on every deferred
-                                              verdict and emits ONE session_push{round:true}
+                                              verdict and emits ONE session_push{round:true};
+                                              History files it under {"version"}, the Review
+                                              version on screen (else the current one);
+                                              {"confirmed": [comment ids]} sends only those
+                                              (and their reissued copies), as an older
+                                              version's Send summary listed them
+      POST /api/push-session                → the same for open comments when no round is
+                                              pending; {"version"}, {"confirmed"} likewise
       POST /api/rounds/discard              → clear round_pending flags without pushing
       *                                     → serve public assets/attachments from <slug-dir>
 
@@ -607,6 +617,64 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
     return answers
 
 
+def _activity(answer: dict):
+    """What one round answer sent: a decision (its id), a reopen, or a comment's words. A new version
+    that reissues a card moves its unsent answer and notes to a new id under the same number."""
+    if answer.get("decision_id"):
+        return answer["decision_id"]
+    if answer.get("verdict") == "reopen":
+        return ("reopen", answer.get("comment_id"), answer.get("ts"))
+    return ("words", answer.get("number") or answer.get("comment_id"), answer.get("verdict"), answer.get("text"), answer.get("by"))
+
+
+def _confirmed(payload: dict, store, current) -> Any:
+    """d41: a Send names what its summary confirmed: comment ids, and the ids of the answers and notes
+    on those cards when the browser read them. From a version older than `current` (also when the
+    publication lands after the browser built the request) it sends those cards and their reissued
+    copies only; on a copy, only an answer it names (a reissue carries the answer's id). So another
+    tab's unconfirmed feedback is not filed under the older version; _hold_notes keeps unnamed notes
+    back. None: everything goes. False: a bad list."""
+    ids = payload.get("confirmed")
+    if ids is None or payload.get("version") in (None, current):
+        return None
+    if not isinstance(ids, list) or len(ids) > 5000 or not all(isinstance(i, str) for i in ids):
+        return False
+    ids = set(ids)
+    roots = {c.get("origin_id") or c.get("id") for items in store.get("anchors", {}).values() for c in items if c.get("id") in ids}
+
+    def keep(c):
+        decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+        if decision.get("round_pending") and decision.get("id") and c.get("id") not in ids:
+            return decision["id"] in ids
+        return c.get("id") in ids or (c.get("origin_id") or c.get("id")) in roots
+    return keep
+
+
+def _unsent_note_ids(comment: dict) -> list[str]:
+    """The ids of the reviewer's unsent notes on this card (older notes have none)."""
+    return [r["id"] for r in _reviewer_notes(comment) if r.get("id") and _note_unsent(comment, r)]
+
+
+def _hold_notes(cards, known):
+    """d41: takes each unsent reviewer note whose id is not in `known` off these cards, so a Send that
+    did not include it neither carries nor marks it. Call the result to put them back before a save
+    (an unsaved write leaves no changed cache)."""
+    known, held = set(known), []
+    for c in cards:
+        replies = c.get("replies")
+        if isinstance(replies, list):
+            rest = [r for r in replies if not (isinstance(r, dict) and r.get("id") and r["id"] not in known
+                                               and human(r.get("author")) and _note_unsent(c, r))]
+            if len(rest) < len(replies):
+                held.append((c, replies))
+                c["replies"] = rest
+
+    def restore():
+        for c, replies in held:
+            c["replies"] = replies
+    return restore
+
+
 def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     """Server-side mirror of shell.js needsPush().
 
@@ -1131,6 +1199,13 @@ def _new_id() -> str:
 
 _VERSION_ID = re.compile(r"v[0-9]{1,10}\Z", re.ASCII)
 _AGENT_ID = re.compile(r"agent:[^\x00-\x1f\x7f]{1,128}\Z")
+_DRAFT_ID = re.compile(r"[A-Za-z0-9-]{8,64}\Z", re.ASCII)
+
+
+def _draft_id(payload: dict) -> str | None:
+    """The browser draft a post came from (one id per draft, shared by the page's tabs), if it named one."""
+    draft = payload.get("draft_id")
+    return draft if isinstance(draft, str) and _DRAFT_ID.fullmatch(draft) else None
 
 
 def _contained_path(artifact_dir: Path, relative: str, subtree: str | None = None) -> Path:
@@ -3102,21 +3177,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         identity = self._identity()
         author = identity["email"] or "anonymous"
+        draft = _draft_id(payload)
 
         try:
             with _locked_store(self.artifact_dir):
                 meta = self._read_meta()
                 store = self._v2_load()
-                comment = self._new_comment_from_payload(payload, identity, meta, store)
-                _assign_item_number(store, comment, comment.get("number"))
-                store["anchors"].setdefault(anchor_id, []).append(comment)
-                self._v2_save(store)
+                # d41: the page's tabs share drafts. The same draft posted again (another tab, or
+                # after a new version) is the comment already saved; an edited copy is new text.
+                same = draft and next((c for items in store["anchors"].values() for c in items
+                                       if c.get("draft_id") == draft and c.get("author") == author
+                                       and c.get("text") == text), None)
+                if not same:
+                    comment = self._new_comment_from_payload(payload, identity, meta, store)
+                    if draft:
+                        comment["draft_id"] = draft
+                    _assign_item_number(store, comment, comment.get("number"))
+                    store["anchors"].setdefault(anchor_id, []).append(comment)
+                    self._v2_save(store)
         except DecisionRequestError as exc:
             self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             return
         except (OSError, ValueError) as exc:
             self._respond(500, json.dumps({"error": f"write error: {exc}"}).encode())
             return
+        if same:
+            print(f"  POST /api/comments → {same['id']} already saved from this draft", flush=True)
+            return self._respond(200, json.dumps(same, ensure_ascii=False).encode(), "application/json")
 
         version = comment["version"]
         session = self._session_fields()
@@ -3764,8 +3851,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "author_name": identity["name"] or (payload.get("author_name") if identity["authenticated"] else None),
             "text": text,
             "ts": _now_iso(),
-            **({} if author.startswith("agent:") else {"sent_at": None}),
+            # d41: the id lets a Send name the notes it carries (_confirmed, _hold_notes).
+            **({} if author.startswith("agent:") else {"sent_at": None, "id": uuid.uuid4().hex}),
         }
+        draft = _draft_id(payload)
+        if draft:
+            reply["draft_id"] = draft
 
         with _locked_store(self.artifact_dir):
             store = self._v2_load()
@@ -3775,6 +3866,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             answered_by_reply = None
             for anchor_id, items in store["anchors"].items():
                 for c in items:
+                    if c.get("id") == comment_id and draft:
+                        # d41: one draft posted again, by another tab or onto a reissued copy of
+                        # this card, is the reply already saved; an edited copy is new text.
+                        from .cold import anchor_items
+                        root = c.get("origin_id") or c["id"]
+                        same = next((k for k in anchor_items(store, anchor_id, lambda k: (k.get("origin_id") or k["id"]) == root)
+                                     if any(isinstance(r, dict) and r.get("draft_id") == draft and r.get("author") == author
+                                            and r.get("text") == text for r in k.get("replies") or [])), None)
+                        if same:
+                            print(f"  POST /api/comments/{comment_id}/reply → already saved from this draft", flush=True)
+                            return self._respond(200, json.dumps(same, ensure_ascii=False).encode(), "application/json")
                     if c.get("id") == comment_id:
                         remember(c, author)
                         c.setdefault("replies", []).append(reply)
@@ -4041,7 +4143,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send = {}
+        send, version, payload = {}, None, {}
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -4050,35 +4152,66 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            version = payload.get("version")  # d41: the Review version on screen
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
             if self._refuse_moved_write("/api/push-session"):
                 return
+            if version is not None and not self._published_version(version):
+                return self._respond(400, b'{"error":"unknown review version"}')
             store = self._v2_load()
+            keep = _confirmed(payload, store, self._read_meta().get("current"))
+            if keep is False:
+                return self._respond(400, b'{"error":"invalid confirmed ids"}')
+            restore = _hold_notes([c for items in store.get("anchors", {}).values() for c in items],
+                                  payload["confirmed"]) if keep else (lambda: None)
             flagged_count = 0
             flagged_ids = []
             feedback = []
             now = _now_iso()
-            for anchor_id, items in store.get("anchors", {}).items():
-                for c in items:
-                    if _comment_needs_push(c, self._reviewer_authors(author)):
-                        feedback.append(json.loads(json.dumps(c)))  # as delivered, before notes are marked sent
-                        c["flagged_for_session"] = True
-                        c["flagged_at"] = now
-                        c["flagged_by"] = author
-                        flagged_count += 1
-                        flagged_ids.append(c.get("id"))
+            authors = self._reviewer_authors(author)
+            pushed = [c for items in store.get("anchors", {}).values() for c in items
+                      if _comment_needs_push(c, authors) and (not keep or keep(c))]
+            # d41: as in rounds/submit, comments an earlier Send put in the outbox before it died
+            # short of History went out then; all of them again is that Send's retry.
+            retry = None
+            for rid, earlier, event in self._outbox_rounds(pushed):
+                was = {_activity(a) for a in event.get("answers") or []}
+                done = [c for c in pushed if _activity(_push_answers([c], authors)[0]) in was]
+                if not done or self._filed(rid):
+                    continue
+                if len(done) == len(pushed):
+                    retry = rid, earlier
+                    break
+                at = event.get("ts") or now
+                from .review_history import save_round
+                save_round(self.artifact_dir, {"id": rid, "ts": at, "by": event.get("by"), "version": earlier, "note": None,
+                                              "answers": event.get("answers") or [], "edits": [], "snapshot": True,
+                                              "delivery": self._compute_delivery()["delivery"]})
+                for c in done:
+                    commit(c, rid)
+                    _mark_notes_sent(c, at, authors)
+                    c.update(flagged_for_session=True, flagged_at=at, flagged_by=author)
+                pushed = [c for c in pushed if all(c is not d for d in done)]
+            for c in pushed:
+                feedback.append(json.loads(json.dumps(c)))  # as delivered, before notes are marked sent
+                c["flagged_for_session"] = True
+                c["flagged_at"] = now
+                c["flagged_by"] = author
+                flagged_count += 1
+                flagged_ids.append(c.get("id"))
             delivery = self._compute_delivery()
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=send)
+                version = self._queue_feedback_delivery(delivery, feedback, author, send=send, version=version, retry=retry)
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
                             commit(c, delivery["delivery_id"])
                             _mark_notes_sent(c, now, self._reviewer_authors(author))
+                restore()
                 self._v2_save(store)
             else:
                 delivery["delivery"] = "noop"
@@ -4088,6 +4221,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             **delivery,
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
+            **({"version": version} if flagged_ids else {}),
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -4141,8 +4275,67 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         }, ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
-    def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
-        """Explicit Send feedback uses the same durable owner outbox as Finish review."""
+    def _published_version(self, version) -> bool:
+        return (isinstance(version, str) and bool(_VERSION_ID.fullmatch(version))
+                and version in {h.get("version") for h in self._read_meta().get("history", [])})
+
+    def _outbox_rounds(self, comments) -> list:
+        """Sends in the outbox that name any of `comments` (by id, the card it reissues, or its
+        answer): [(round id, the version it was sent from, its round_submitted event)]. The caller
+        matches their activities with what is still pending (a Send that died before History left
+        them pending) and checks History with _filed.
+
+        shortcut: reads the bus's last 1 MB only; a retry made after more traffic than that is a new delivery.
+        """
+        needles = {json.dumps(k).encode() for c in comments
+                   for k in (c.get("id"), c.get("origin_id"), (c.get("decision") if isinstance(c.get("decision"), dict) else {}).get("id"))
+                   if isinstance(k, str)}
+        if not needles:
+            return []
+        try:
+            with open(self.bus_dir / f"{self.slug}.ndjson", "rb") as bus:
+                bus.seek(max(0, bus.seek(0, os.SEEK_END) - (1 << 20)))
+                data = bus.read()
+        except (OSError, TypeError):
+            return []
+        found = {}
+        for m in re.finditer(rb'"event": "round_submitted"', data):
+            end = data.find(b"\n", m.start())
+            line = data[data.rfind(b"\n", 0, m.start()) + 1:end if end >= 0 else len(data)]
+            if not any(n in line for n in needles):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            rid = event.get("round_id")
+            # Only a round whose outbox entry was written went out.
+            if isinstance(rid, str) and f'"delivery_id": "{rid}"'.encode() in data:
+                found[rid] = event
+        if not found:
+            return []
+        history = self._read_meta().get("history") or []
+        out = []
+        for rid, event in found.items():
+            version = event.get("version")
+            if not isinstance(version, str):  # 2.41 and older: the version current when it was sent
+                version = next((h.get("version") for h in reversed(history) if str(h.get("ts")) < str(event.get("ts"))),
+                               history[0].get("version") if history else None)
+            out.append((rid, version, event))
+        return out
+
+    def _filed(self, rid) -> bool:
+        """History holds this round (a line can only hold an id if it contains its text)."""
+        try:
+            return rid.encode() in (self.artifact_dir / "rounds.ndjson").read_bytes()
+        except OSError:
+            return False
+
+    def _queue_feedback_delivery(self, delivery, comments, author, send=None, version=None, retry=None, **extra):
+        """Explicit Send feedback uses the same durable owner outbox as Finish review.
+
+        History files it under `version` (the Review version on screen), else the current one;
+        `retry`, (round id, version), is an earlier attempt this one repeats. Returns the version."""
         from .consolidate import refuse_if_moved
         refuse_if_moved(self.artifact_dir)  # nothing reaches the bus from a frozen page
         owner = self._read_meta().get("owner") or {}
@@ -4150,9 +4343,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                      if key not in ("flagged_at", "flagged_by", "flagged_for_session")}
                                     for c in comments], "author": author, "owner": owner.get("owner_session")}
         delivery["delivery_id"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:24]
+        if retry:
+            delivery["delivery_id"], version = retry
+        version = version or self._read_meta().get("current")
         comment_ids = [c["id"] for c in comments]
         _bus_append(self.bus_dir, self.slug, {
-            "event": "round_submitted", "by": author, "round_id": delivery["delivery_id"],
+            "event": "round_submitted", "by": author, "round_id": delivery["delivery_id"], "version": version,
             "comment_ids": comment_ids, "answers": _push_answers(comments, self._reviewer_authors(author)),
         })
         from .delivery import outbox_lock
@@ -4165,9 +4361,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             })
         from .review_history import save_round
         save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": _now_iso(), "by": author,
-                                      "version": self._read_meta().get("current"), "note": None,
+                                      "version": version, "note": None,
                                       "answers": _push_answers(comments, self._reviewer_authors(author)), "edits": [], "snapshot": True,
                                       "delivery": delivery["delivery"], **(send or {})})
+        return version
 
     def _wake_feedback_owner(self):
         def wake():
@@ -4283,6 +4480,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             anchor_id, c = found
             now = _now_iso()
             old_status = c.get("status")
+            draft = _draft_id(payload)
+            if draft:
+                # d41: one typed answer posted again, by another tab or onto a reissued copy of this
+                # card, is the answer already saved (as for a reply); edited text is a new answer.
+                from .cold import anchor_items
+                root = c.get("origin_id") or c["id"]
+                same = next((k for k in anchor_items(store, anchor_id, lambda k: (k.get("origin_id") or k["id"]) == root)
+                             if any(isinstance(d, dict) and d.get("draft_id") == draft and d.get("by") == author
+                                    and d.get("text") == text for d in [k.get("decision"), *(k.get("decision_history") or [])])), None)
+                if same:
+                    return defer(200, json.dumps({**same, "delivery": "noop", "delivery_id": None,
+                                                  "monitor_count": 0, "monitor_owner": None}).encode())
 
             remember(c, author)
             prior_decision = c.get("decision")
@@ -4310,6 +4519,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             latency_s = _decision_latency_s(c, now)
             c.pop("answer_later", None)
             c["decision"] = {"id": uuid.uuid4().hex, "verdict": verdict, "text": text, "ts": now, "by": author}
+            if draft:
+                c["decision"]["draft_id"] = draft
             c["decision"]["catalog_eligible"] = identity["authenticated"]
             c["decision"]["evidence"] = evidence
             if (identity["authenticated"] and verdict in {"accept", "select"}
@@ -4439,6 +4650,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             receipts = _receipts(self.artifact_dir / "rounds.ndjson")
             submitted_answers = {(a.get("comment_id"), a.get("by"), a.get("ts"), a.get("verdict"), a.get("decision_id")): (r.get("ts"), r.get("id"))
                                  for r in receipts for a in r.get("answers", []) if a.get("ts")}
+            # d41: a new version that reissues a card moves its unsent answer to a new card id; the
+            # answer's id still finds the round that filed it.
+            filed_answers = {a["decision_id"]: (r, a) for r in receipts for a in r.get("answers", []) if a.get("decision_id")}
+            recovered_round = None
             submitted_edits = {e.get("revision_id") for r in receipts for e in r.get("edits", [])
                                if e.get("by") in reviewer_authors}
             # A copy.json that does not validate holds back only Library
@@ -4452,22 +4667,30 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 library_skipped = f"Library edits not sent: copy.json is invalid ({exc})"
                 library_blocks = []
             skipped = {"library_skipped": library_skipped} if library_skipped else {}
+            keep = _confirmed(payload, store, self._read_meta().get("current"))
+            if keep is False:
+                return defer(400, b'{"error":"invalid confirmed ids"}')
             recovered = False
             for items in store.get("anchors", {}).values():
                 for c in items:
                     d = c.get("decision") if isinstance(c.get("decision"), dict) else {}
-                    if (d.get("round_pending") and d.get("by") in reviewer_authors
-                            and (c["id"], d.get("by"), d.get("ts"), d.get("verdict"), d.get("id")) in submitted_answers):
-                        sent_at, delivery_id = submitted_answers[(c["id"], d.get("by"), d.get("ts"), d.get("verdict"), d.get("id"))]
+                    key = (c["id"], d.get("by"), d.get("ts"), d.get("verdict"), d.get("id"))
+                    receipt, answer = filed_answers.get(d.get("id")) or ({}, {})
+                    if d.get("round_pending") and d.get("by") in reviewer_authors and (key in submitted_answers or receipt):
+                        sent_at, delivery_id = submitted_answers.get(key) or (receipt.get("ts"), receipt.get("id"))
                         copies = _unanswered_copies(store, c, self._version_order())
                         commit(c, delivery_id)
                         d.pop("round_pending", None)
                         promote(self.artifact_dir, store, c)
+                        # Notes saved since that round (rounds with note_ids name theirs) go in this Send.
+                        restore = _hold_notes([c] if "note_ids" in answer else [], answer.get("note_ids") or [])
                         _mark_notes_sent(c, sent_at, reviewer_authors)
+                        restore()
                         c.update(flagged_for_session=True, flagged_at=sent_at, flagged_by=author)
                         for later in copies:
                             _share_answer(c, later)
                         recovered = True
+                        recovered_round = recovered_round or delivery_id
                     reopen = (c.get("reopened") or [{}])[-1]
                     if (c.get("round_pending") and reopen.get("by") in reviewer_authors
                             and (c["id"], reopen.get("by"), reopen.get("ts"), "reopen", None) in submitted_answers):
@@ -4476,11 +4699,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         c.pop("round_pending", None)
                         c.update(flagged_for_session=True, flagged_at=sent_at, flagged_by=author)
                         recovered = True
+                        recovered_round = recovered_round or delivery_id
             if recovered:
                 self._v2_save(store)
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
+            restore = _hold_notes([c for items in store.get("anchors", {}).values() for c in items],
+                                  payload["confirmed"]) if keep else (lambda: None)
             pending = []
             reopens = []
             # status: "approved" is the reviewer's approval of base_revision as
@@ -4507,6 +4733,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                             and c.get("status") not in ("addressed_by_agent", "resolved_in_version")
                             and not _is_set_aside(c)):
                         undecided_ids.append(c.get("id"))
+                    if keep and not keep(c):
+                        continue
                     if isinstance(decision, dict) and decision.get("round_pending") and decision.get("by") in reviewer_authors:
                         pending.append(c)
                         if decision.get("verdict") in verdict_counts:
@@ -4525,32 +4753,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             # chrome skips its push when it sends a round, so they go even
             # when nothing else is pending here.
             pushed = [c for items in store.get("anchors", {}).values() for c in items
-                      if _comment_needs_push(c, reviewer_authors) and c["id"] not in comment_ids]
+                      if _comment_needs_push(c, reviewer_authors) and c["id"] not in comment_ids and (not keep or keep(c))]
             comment_ids += [c["id"] for c in pushed]
-            if not comment_ids and not edits and not note:
-                if cleared_archived:
-                    self._v2_save(store)
-                return defer(200, json.dumps({"ok": True, "delivery": "noop", "comment_count": 0,
-                                              "comment_ids": [], "verdict_counts": verdict_counts,
-                                              "undecided_count": len(undecided_ids),
-                                              "edits": [], "edit_count": 0,
-                                              "undecided_ids": undecided_ids, **skipped}).encode())
-            owner = self._read_meta().get("owner") or {}
-            version = payload.get("version") or self._read_meta().get("current")
-            if version and (not isinstance(version, str) or not _VERSION_ID.fullmatch(version)
-                            or version not in {h.get("version") for h in self._read_meta().get("history", [])}):
-                return defer(400, b'{"error":"unknown review version"}')
-            fingerprint = {"answers": [(c["id"], c["decision"]) for c in pending],
-                           "edits": edits, "reopens": [(c["id"], c["reopened"][-1]) for c in reopens],
-                           "pushed": [{k: v for k, v in c.items() if k not in ("flagged_at", "flagged_by", "flagged_for_session")}
-                                      for c in pushed],
-                           "note": note, "owner": owner.get("owner_session"),
-                           "version": version}
-            delivery = self._compute_delivery()
-            delivery["delivery_id"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:24]
-            event = {"comment_ids": comment_ids, "verdict_counts": verdict_counts,
-                     "undecided_ids": undecided_ids, "note": note, "edits": edits, "edit_count": len(edits), **self._session_fields()}
-            answers = [{"comment_id": c["id"], "number": c.get("number"),
+
+            def pending_answer(c):
+                return {"comment_id": c["id"], "number": c.get("number"),
                         "decision_id": c["decision"].get("id"),
                         "category": comment_category(c),
                         "prompt": (c.get("decision_request") or {}).get("prompt", c.get("text", "")),
@@ -4558,8 +4765,98 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         # Notes added on the card after its answer go with it.
                         "text": "\n\n".join([c["decision"].get("text") or ""] + _unsent_notes(c, reviewer_authors)).strip(),
                         **({"notes": _unsent_notes(c, reviewer_authors)} if _unsent_notes(c, reviewer_authors) else {}),
+                        "note_ids": _unsent_note_ids(c),  # d41: recovery tells these from notes saved later
                         "by": c["decision"].get("by"), "ts": c["decision"].get("ts"),
-                        "evidence": c["decision"].get("evidence")} for c in pending]
+                        "evidence": c["decision"].get("evidence")}
+
+            def settle(pending, reopens, pushed, edits, rid, at):
+                for c in pending + reopens + pushed:
+                    commit(c, rid)
+                for c in pending:
+                    c["decision"].pop("round_pending", None)
+                    promote(self.artifact_dir, store, c)
+                    _mark_notes_sent(c, at, reviewer_authors)
+                    c.update(flagged_for_session=True, flagged_at=at, flagged_by=author)
+                    for later in sharing[c["id"]]:
+                        _share_answer(c, later)
+                for c in reopens:
+                    c.pop("round_pending", None)
+                    c.update(flagged_for_session=True, flagged_at=at, flagged_by=author)
+                for c in pushed:
+                    _mark_notes_sent(c, at, reviewer_authors)
+                    c.update(flagged_for_session=True, flagged_at=at, flagged_by=author)
+                if edits:
+                    submit_revisions(self.artifact_dir, {edit["revision_id"] for edit in edits}, reviewer_authors)
+
+            # d41: what a Send put in the outbox before it died short of History went out then, even
+            # when a new version reissued its card or activity came since (either changes this round's
+            # id). All of it again is that Send's retry; part of it is filed as that Send, the rest goes.
+            retry = None
+            for rid, earlier, event in self._outbox_rounds(pending + reopens + pushed):
+                was = {_activity(a): a for a in event.get("answers") or []}
+                done = ([c for c in pending if _activity(pending_answer(c)) in was],
+                        [c for c in reopens if ("reopen", c["id"], c["reopened"][-1].get("ts")) in was],
+                        [c for c in pushed if _activity(_push_answers([c], reviewer_authors)[0]) in was],
+                        [e for e in edits if e["revision_id"] in {x.get("revision_id") for x in event.get("edits") or []}])
+                if not any(done) or self._filed(rid):
+                    continue
+                # Notes saved on an answered card after that Send (rounds with note_ids name theirs) go now, as their own.
+                sent = {id(c): was[_activity(pending_answer(c))] for c in done[0]}
+                fresh = [c for c in done[0] if "note_ids" in sent[id(c)] and set(_unsent_note_ids(c)) - set(sent[id(c)]["note_ids"])]
+                same_note = note in (None, event.get("note"))
+                if same_note and not fresh and list(map(len, done)) == [len(pending), len(reopens), len(pushed), len(edits)]:
+                    retry, note = (rid, earlier), event.get("note")
+                    break
+                restores = [_hold_notes([c], sent[id(c)]["note_ids"]) for c in fresh]
+                settle(*done, rid, event.get("ts") or now)
+                for held in restores:
+                    held()
+                from .review_history import save_round
+                save_round(self.artifact_dir, {"id": rid, "ts": event.get("ts") or now, "by": event.get("by"), "version": earlier,
+                                              "note": event.get("note"), "answers": event.get("answers") or [],
+                                              "edits": event.get("edits") or [], "snapshot": True,
+                                              "delivery": self._compute_delivery()["delivery"]})
+                gone = {id(x) for x in sum(done, [])}
+                pending, reopens, pushed, edits = ([x for x in xs if id(x) not in gone] for xs in (pending, reopens, pushed, edits))
+                pushed += fresh
+                note = None if same_note else note
+                comment_ids = list(dict.fromkeys(c["id"] for c in pending + reopens)) + [c["id"] for c in pushed]
+                for c in done[0]:
+                    if c["decision"]["verdict"] in verdict_counts:
+                        verdict_counts[c["decision"]["verdict"]] -= 1
+            if not comment_ids and not edits and not note:
+                restore()
+                if cleared_archived:
+                    self._v2_save(store)
+                # d41: History filed these answers before the process died: that round is this Send's.
+                filed = {"delivery_id": recovered_round, "version": next(
+                    r.get("version") for r in receipts if r.get("id") == recovered_round)} if recovered_round else {}
+                if filed:
+                    self._wake_feedback_owner()
+                return defer(200, json.dumps({"ok": True, "delivery": "noop", "comment_count": 0,
+                                              "comment_ids": [], "verdict_counts": verdict_counts,
+                                              "undecided_count": len(undecided_ids),
+                                              "edits": [], "edit_count": 0,
+                                              "undecided_ids": undecided_ids, **skipped, **filed}).encode())
+            owner = self._read_meta().get("owner") or {}
+            version = payload.get("version") or self._read_meta().get("current")
+            if version and not self._published_version(version):
+                return defer(400, b'{"error":"unknown review version"}')
+            fingerprint = {"answers": [(c["id"], c["decision"]) for c in pending],
+                           "edits": edits, "reopens": [(c["id"], c["reopened"][-1]) for c in reopens],
+                           "pushed": [{k: v for k, v in c.items() if k not in ("flagged_at", "flagged_by", "flagged_for_session")}
+                                      for c in pushed],
+                           "note": note, "owner": owner.get("owner_session")}
+
+            def round_id(v):  # keep this formula: releases on either side of a switch must agree on it
+                return hashlib.sha256(json.dumps({**fingerprint, "version": v}, sort_keys=True).encode()).hexdigest()[:24]
+            delivery = self._compute_delivery()
+            delivery["delivery_id"] = round_id(version)
+            if retry:  # one delivery, filed under the version it was sent from
+                delivery["delivery_id"], version = retry
+            event = {"comment_ids": comment_ids, "verdict_counts": verdict_counts,
+                     "undecided_ids": undecided_ids, "note": note, "edits": edits, "edit_count": len(edits), **self._session_fields()}
+            answers = [pending_answer(c) for c in pending]
             def unsent_reopen_text(c):
                 # A reopen, an agent re-fix, then another reopen before Send:
                 # every reopen since the last delivered one goes out.
@@ -4589,26 +4886,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": now, "by": author,
                                           "version": version, "note": note, "answers": answers, "edits": edits, "snapshot": True,
                                           "delivery": delivery["delivery"], **send})
-            for c in pending + reopens + pushed:
-                commit(c, delivery["delivery_id"])
-            for c in pending:
-                c["decision"].pop("round_pending", None)
-                promote(self.artifact_dir, store, c)
-                _mark_notes_sent(c, now, self._reviewer_authors(author))
-                c.update(flagged_for_session=True, flagged_at=now, flagged_by=author)
-                for later in sharing[c["id"]]:
-                    _share_answer(c, later)
-            for c in reopens:
-                c.pop("round_pending", None)
-                c.update(flagged_for_session=True, flagged_at=now, flagged_by=author)
-            for c in pushed:
-                _mark_notes_sent(c, now, self._reviewer_authors(author))
-                c.update(flagged_for_session=True, flagged_at=now, flagged_by=author)
-            if edits:
-                submit_revisions(self.artifact_dir, {edit["revision_id"] for edit in edits}, reviewer_authors)
+            settle(pending, reopens, pushed, edits, delivery["delivery_id"], now)
+            restore()
             self._v2_save(store)
 
-        self._respond(200, json.dumps({"ok": True, **delivery,
+        self._respond(200, json.dumps({"ok": True, **delivery, "version": version,
                                       "comment_count": len(comment_ids), **event,
                                       "undecided_count": len(undecided_ids), **skipped},
                                      ensure_ascii=False).encode(), "application/json")

@@ -5,6 +5,7 @@ import http.client
 import itertools
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -842,7 +843,9 @@ def test_round2_8_an_item_named_batch_takes_a_reply_when_cold(tmp_path, sandbox)
     assert request(a, "/comments.json?view=page")[0] == 200 and "batch" not in _ids(_raw(root_a))
     for s in (a, b):
         assert request(s, "/api/comments/batch/reply", "POST", {"text": "Reply"})[0] == 200
-    assert json.dumps(store.read_comments(root_a)) == json.dumps(store.read_comments(root_b))
+    texts = [json.dumps(store.read_comments(root)) for root in (root_a, root_b)]
+    texts = [re.sub(r'"id": "[0-9a-f]{32}"', '"id": "reply"', text) for text in texts]  # each reply's own random id
+    assert texts[0] == texts[1]
 
 
 def test_round2_9_readers_over_many_pages_report_unreadable_not_empty(tmp_path, monkeypatch):

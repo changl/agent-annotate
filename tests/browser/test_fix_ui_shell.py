@@ -466,7 +466,12 @@ def _try_send(page):
         || !document.getElementById('round-submit-btn').disabled""")
 
 
-def test_full_store_startup_publish_keeps_new_questions_behind_refresh(tmp_path, versions):
+def _round_versions(directory):
+    path = directory / "rounds.ndjson"
+    return [json.loads(line)["version"] for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_full_store_startup_publish_sends_the_shown_question_under_its_version(tmp_path, versions):
     _stage_review(tmp_path, versions, "v3")
     path = versions / "comments.json"
     store = json.loads(path.read_text())
@@ -494,15 +499,16 @@ def test_full_store_startup_publish_keeps_new_questions_behind_refresh(tmp_path,
         box = new_question if visible else page.locator('#comment-list [data-decision-say-ta="reissued-v2"]')
         box.fill("Draft typed on the shown question")
         _try_send(page)
+        # d41 (Chang #286): the new question waits behind Refresh; the Send goes out under v2.
+        expect(page.locator("#round-confirm-backdrop")).to_be_hidden()
         cards = json.loads(path.read_text())["anchors"]["d:q31"]
         decisions = {card["id"]: (card.get("decision") or {}).get("text") for card in cards}
-        assert not visible and all(text is None for text in decisions.values()), (visible, decisions)
-        expect(page.locator("#round-confirm-backdrop")).to_be_visible()
-        expect(page.locator("#round-confirm-sub")).to_contain_text("Refresh")
+        assert not visible and decisions == {"reissued-v2": "Draft typed on the shown question", "reissued-v3": None}
+        assert _round_versions(versions) == ["v2"]
         expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v3")
 
 
-def test_startup_withdrawal_pauses_send_and_keeps_the_shown_draft(tmp_path, versions):
+def test_startup_withdrawal_sends_the_shown_draft_under_its_version(tmp_path, versions):
     for version in ("v3", "v4"):
         _stage_review(tmp_path, versions, version)
     path = versions / "comments.json"
@@ -540,48 +546,33 @@ def test_startup_withdrawal_pauses_send_and_keeps_the_shown_draft(tmp_path, vers
         page.evaluate("() => window.AA.rail.reveal()")
         text = "Unsaved text from the displayed v3 question"
         page.locator('#comment-list [data-decision-say-ta="reissued-v3"]').fill(text)
-        posts = []
-        page.on("request", lambda req: posts.append(urlsplit(req.url).path) if req.method == "POST" else None)
         _try_send(page)
-        assert "/api/rounds/submit" not in posts, posts
-        expect(page.locator("#round-confirm-backdrop")).to_be_visible()
-        expect(page.locator("#round-confirm-sub")).to_contain_text("Refresh")
+        # d41 (Chang #286): sent from v3, under v3; the withdrawn question takes the text as a reply.
+        expect(page.locator("#round-confirm-backdrop")).to_be_hidden()
         expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v4")
-        assert page.evaluate("JSON.parse(localStorage.getItem('annotate:drafts:/:review'))['say:reissued-v3']") == text
-        page.locator("#round-cancel-btn").click()
+        card = json.loads(path.read_text())["anchors"]["d:q31"][0]
+        assert [reply["text"] for reply in card["replies"]].count(text) == 1
+        assert _round_versions(versions) == ["v3"]
+        assert "say:reissued-v3" not in page.evaluate("JSON.parse(localStorage.getItem('annotate:drafts:/:review'))")
         page.locator("#aa-fresh").click()
         expect(page.locator("#content-frame")).to_have_attribute("data-version", "v4")
-        saved = page.locator('#comment-list .decision-stranded [data-decision-say-ta="reissued-v3"]')
-        expect(saved).to_have_value(text)
-        _try_send(page)
-        expect(page.locator("#round-confirm-backdrop")).to_be_hidden()
-        card = json.loads(path.read_text())["anchors"]["d:q31"][0]
-        assert any(reply["text"] == text for reply in card["replies"])
+        expect(page.locator("#send-btn")).to_be_disabled()
 
 
-def test_stale_review_send_from_plans_points_to_review_refresh(tmp_path, versions):
+def test_send_from_plans_after_a_review_publish_goes_under_the_review_version_shown(tmp_path, versions):
     publish_plan_revision(versions, "launch", '<html><body><h1>Launch</h1></body></html>', title="Launch")
     _stage_review(tmp_path, versions, "v3")
     with opened(tmp_path, versions, init=[MANUAL_REVIEW_POLL]) as (page, _, _):
+        shown = page.evaluate("() => window.AnnotateDocs.version('review')")
         go(page, "plans", plan="launch")
         with transaction(versions):
             activate(versions, "v3")
         _try_send(page)
-
-        modal = page.locator("#round-confirm-backdrop")
-        expect(modal).to_be_visible()
-        expect(page.locator("#round-confirm-sub")).to_contain_text("Open Review")
-        modal.locator('[data-sum-open="review"]').click()
-        expect(page.locator("#content-frame")).to_have_attribute("data-doc", "review")
-        expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v3")
-        page.locator("#aa-fresh").click()
-        expect(page.locator("#content-frame")).to_have_attribute("data-version", "v3")
-
-        go(page, "plans", plan="launch")
-        _try_send(page)
-        expect(modal).to_be_hidden()
+        # d41 (Chang #286): no Refresh first; the round is filed under the Review version on screen.
+        expect(page.locator("#round-confirm-backdrop")).to_be_hidden()
         store = json.loads((versions / "comments.json").read_text())
         assert not store["anchors"]["s:checks:p1"][0]["decision"].get("round_pending")
+        assert shown != "v3" and _round_versions(versions) == [shown]
 
 
 # ── UI-28: the version hint, and pages with one tab ────────────────────────
