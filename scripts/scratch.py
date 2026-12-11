@@ -229,6 +229,15 @@ def lease(label: str, cap: int = DEFAULT_RUN_CAP, *, pid: int | None = None, ttl
     return Lease(base, name, cap)
 
 
+def held(run: Path | str) -> Lease:
+    """The live lease whose run dir is `run`; for tools that take a destination from the caller."""
+    base, run = root().resolve(), Path(run).resolve()
+    record = _records(base).get(run.name) if run.parent == base else None
+    if not record or not _live(record, time.time()):
+        raise ScratchError(f"{run} is not a live scratch run; lease one: python3 scripts/scratch.py lease <label>")
+    return Lease(base, run.name, record["cap"])
+
+
 def lease_for_process(label: str, cap: int = DEFAULT_RUN_CAP, *, interval: float = 2.0, **kwargs) -> Lease:
     """A lease tied to this process: released at exit, reclaimed by the next lease if the process is killed.
 

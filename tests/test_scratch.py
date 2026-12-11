@@ -166,6 +166,19 @@ def test_cli_lease_copy_status_release(tmp_path, monkeypatch, capsys):
     assert scratch.main(["release", str(run)]) == 0 and not run.exists()
 
 
+def test_tools_that_take_a_destination_need_a_live_lease(tmp_path, monkeypatch):
+    base = tmp_path / "scratch"
+    monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(base))
+    live = scratch.lease("rehearsal", cap=500, pid=os.getpid(), base=base, total=10_000)
+    assert scratch.held(live.path).cap == 500
+    for bad in (tmp_path / "anywhere", base, base / "missing"):
+        with pytest.raises(scratch.ScratchError, match="not a live scratch run"):
+            scratch.held(bad)
+    live.release()
+    with pytest.raises(scratch.ScratchError):
+        scratch.held(live.path)
+
+
 def test_opt_in_contract_names_the_scratch_root_and_caps():
     text = (Path(__file__).resolve().parents[1] / "opt-in-contract.yaml").read_text()
     for key in ("managed_paths", "retention_budget", "cost_budget", "admission_lane", "merge_route",

@@ -2,7 +2,8 @@
 """Stage 5f rehearsal of page.db on copies of a Mac's pages. Never touches a live page.
 
     store_rehearsal.py copy DEST [SLUG ...]   clone every registered page (or the named ones), its bus,
-                                              cursors and delivery journal into DEST; live servers keep running
+                                              cursors and delivery journal into DEST; live servers keep running.
+                                              DEST must be a lease: `scratch.py lease rehearsal --cap 18G`
     store_rehearsal.py adopt DEST             pages copied from another Mac: DEST/raw-state (its state
                                               directory) and DEST/pages/<project, spaces as _>/<slug>
     store_rehearsal.py run DEST [--port 18700] [SLUG ...]
@@ -28,12 +29,15 @@ import sys
 import time
 from pathlib import Path
 
+import scratch  # scripts/scratch.py
+
 LIVE_STATE = Path.home() / ".claude/annotate-state/state"
 SRC = Path(__file__).resolve().parents[1] / "src"
 _OWNER = ("owner_session", "owner_agent", "owner_label", "owner_claimed_at", "owner_target", "owner_pid")
 
 
 def copy(dest: Path, only: set[str]) -> None:
+    run = scratch.held(dest)  # DEST must be a scratch lease, so the copies count against its caps
     (dest / "state").mkdir(parents=True, exist_ok=True)
     for registry in sorted(LIVE_STATE.glob("*.json")):
         try:
@@ -49,6 +53,9 @@ def copy(dest: Path, only: set[str]) -> None:
             target = dest / "pages" / project / slug
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():  # APFS clone: no extra space, the live directory is only read
+                # Clones share blocks only until written (db import, replay); count them at full size.
+                if scratch.size(Path(record["slug_dir"])) > run.cap - run.used():
+                    raise scratch.CapExceeded(f"{project}/{slug} would pass the {run.cap}-byte run cap of {dest}")
                 subprocess.run(["cp", "-cR", record["slug_dir"], str(target)], check=True)
             bus = Path(record.get("bus_file") or Path.home() / f".claude/annotate-bus/{project}/{slug}.ndjson")
             if bus.is_file():
