@@ -50,9 +50,15 @@ def copy(dest: Path, only: set[str]) -> None:
         if not slugs:
             continue
         for slug, record in slugs.items():
-            if not (dest / "pages" / project / slug).exists():
+            target = dest / "pages" / project / slug
+            if not target.exists():
                 # A real copy, bounded as it writes and with links dereferenced, so replay never reaches the live page.
-                run.copytree(record["slug_dir"], f"pages/{project}/{slug}")
+                # It is staged and renamed into place only once complete, so a retry never reuses a partial copy.
+                staging = dest / "pages" / project / f".{slug}.partial"
+                if staging.is_dir() and not staging.is_symlink():
+                    scratch._rmtree(staging)  # a previous attempt's partial copy, inside this lease
+                run.copytree(record["slug_dir"], f"pages/{project}/.{slug}.partial")
+                os.rename(staging, target)
             bus = Path(record.get("bus_file") or Path.home() / f".claude/annotate-bus/{project}/{slug}.ndjson")
             if bus.is_file():
                 run.copyfile(bus, f"bus/{project}/{bus.name}")
@@ -237,7 +243,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=18700)
     args = ap.parse_args(argv)
     dest = Path(args.dest).resolve()
-    scratch.watch(scratch.held(dest))  # DEST must be a lease; its cap is watched while this runs
+    scratch.attach(dest)  # DEST must be a lease; this process owns it exclusively and its cap is watched
     if args.action == "copy":
         copy(dest, set(args.slugs))
         return 0
@@ -249,7 +255,8 @@ def main(argv=None) -> int:
         raise SystemExit("sandbox ports are 18700-18799")
     env = _env(dest)
     failed = 0
-    pages = sorted(p for p in (dest / "pages").glob("*/*") if p.is_dir() and (not args.slugs or p.name in args.slugs))
+    pages = sorted(p for p in (dest / "pages").glob("*/*")
+                   if p.is_dir() and not p.name.endswith(".partial") and (not args.slugs or p.name in args.slugs))
     for index, page in enumerate(pages):
         project = page.parent.name
         if not (dest / "state" / f"{project}.json").exists():  # adopted: spaces were stored as _

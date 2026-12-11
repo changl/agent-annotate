@@ -36,15 +36,16 @@ Every copy of a real page goes under one capped root, `/private/tmp/agent-annota
 
 | Command | Prints |
 |---|---|
-| `scratch.py lease perf --copy <page dir> [--cap 5G] [--ttl 14400]` | the run dir; the copy is in `<run>/page` |
+| `scratch.py lease perf --copy <page dir> [--cap 4608M] [--ttl 14400]` | the run dir; the copy is in `<run>/page` |
 | `scratch.py release <run dir>` | `{"freed": <bytes>}` |
 | `scratch.py reclaim` | the runs deleted, with why |
 | `scratch.py status` | root, policy, each run's state and bytes, and any malformed records |
 
-- **Per-run cap** (default 5 GiB): copies are bounded block by block as they are written. Writes a run makes later are checked every 2 s by the bench's watchdog and at every lease; a run over its cap gets SIGINT for the bench and its child processes, SIGKILL after 2 s, then is deleted. So a run can pass its cap by at most what it writes in about 4 s; each run reserves 1 GiB of headroom for that.
-- **Total cap** (default 20 GiB): a lease is refused unless every leased run's cap plus headroom (or its size, if larger), every other byte in the root, and its own cap plus headroom fit. It is also refused if the disk could drop under 40 GiB free. The total, floor and headroom are saved in `<root>/.policy.json` on first use; a caller asking for other values is refused.
-- **Cleanup**: leased → released → deleting → gone, each step under `<root>/.lock`; a delete also waits for the run's copy lock and first stops every recorded writer. Release deletes at once. A run whose process and children are gone, whose ttl passed, or whose delete was cut short is finished by the next lease. Entries without a valid lease record, and a directory that replaced a run, are never touched.
-- **Rehearsals**: `store_rehearsal.py copy|adopt|run DEST` needs DEST to be a lease; every page, bus and journal copy goes through the bounded copier.
+- **Per-run cap** (default 4.5 GiB): copies are bounded block by block as they are written, and never write through a link inside the run. A bench that takes a lease leads its own process group. Writes the run makes later are checked every 2 s by its watchdog (which takes no shared lock) and at every lease; a run over its cap, or one whose check fails, gets SIGINT for its whole process group, SIGKILL after 2 s, then is deleted. So a run can pass its cap by at most what it writes in about 4.25 s; each run reserves 2 GiB of headroom, enough for writers up to 400 MiB/s.
+- **Total cap** (default 20 GiB): a lease is refused unless every leased run's cap plus headroom (or its size, if larger), every byte in the root no lease owns, and its own cap plus headroom fit. It is also refused if the disk could drop under 40 GiB free. The total, floor and headroom are checked and saved in `<root>/.policy.json` on first use; a caller asking for other values is refused.
+- **Cleanup**: leased → released → deleting → gone, each step under `<root>/.lock`; a delete also waits for the run's copy lock and first stops every member of the run's process group. Release deletes at once. A run whose process group is empty, whose ttl passed, or whose delete was cut short is finished by the next lease. Entries without a valid lease record, and a directory or link that replaced a run, are never touched.
+- **Shell leases** (`scratch.py lease`) have no watchdog: they last until their ttl or release and are checked against their cap at every lease. A tool that writes into one for a while attaches to it first (one process at a time).
+- **Rehearsals**: `store_rehearsal.py copy|adopt|run DEST` attaches to DEST, which must be a lease; every page, bus and journal copy goes through the bounded copier, and a page is renamed into place only once its copy is complete.
 
 The page benches (`bench_writes`, `bench_send_e2e`, `bench_server_session`, `bench_browser_polls`, `bench_http_cache`) copy through it and release at exit.
 

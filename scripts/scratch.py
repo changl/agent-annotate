@@ -4,37 +4,45 @@ Why: hand-made copies of a 3.4 GB page under /private/tmp/polldelta reached
 97 GiB and filled the M1 Max. Every copy now goes through a lease here:
 
 - one root (ANNOTATE_SCRATCH_ROOT, default /private/tmp/agent-annotate-scratch):
-  a real directory owned by this user, never a symlink. Its total cap and
-  free-space floor are saved in <root>/.policy.json the first time it is used;
-  a later caller asking for different values is refused.
-- a per-run cap: copies through Lease.copytree/copyfile are bounded as they
-  are written (bytes rounded up to whole 4 KiB blocks), so a copy never puts
-  more than the cap in a run. Writes a run makes later are checked by the
-  process watchdog every 2 s and at every admission, and a run over its cap is
-  deleted. That later check is periodic: macOS gives an unprivileged user no
-  per-directory quota.
+  a real directory owned by this user, never a symlink. Its total cap, free-space
+  floor and per-run headroom are validated and saved in <root>/.policy.json the
+  first time it is used; a later caller asking for other values is refused.
+- a per-run cap: Lease.copytree/copyfile write through directory descriptors
+  (no destination symlink is ever followed) and are bounded as they write, so a
+  copy never puts more than the cap in a run. Writes a run makes later are
+  checked every 2 s by the watchdog and at every admission; a run over its cap
+  is stopped (its whole process group: SIGINT, then SIGKILL after 2 s) and
+  deleted. That later check is periodic (the Checker's option A: macOS gives an
+  unprivileged user no per-directory quota), so each run also reserves headroom
+  sized for writers up to MAX_WRITE_RATE over the detection window.
 - a total cap: a lease is admitted only if, for every leased run, the larger of
-  its cap and its measured size, plus every other byte in the root, plus its
-  own cap fit the total.
+  its cap plus headroom and its measured size, plus every byte in the root that
+  no lease owns, plus its own cap, headroom and record fit the total.
 - a free-space floor (40 GiB): a lease is refused if the volume could fall below
-  it once every leased run reaches its cap.
+  it once every leased run reaches its cap plus headroom.
 - states leased -> released -> deleting -> gone, every change under <root>/.lock;
   deleters also take the run's copy lock, so nothing is deleted under a copy.
-  Releasing deletes at once. A run whose owner process is gone (pid dead, or
-  reused by another process), whose ttl passed, or whose delete was cut short is
-  finished by the next lease or reclaim. Only a run dir whose inode matches its
-  valid lease record is deleted: nothing outside the root, nothing without a
-  record, and nothing that replaced a run. Malformed records are reported and
-  their bytes still count against the total.
+  A process lease owns a process group: the lease stays live while any member
+  runs, and a delete stops every member first. Releasing deletes at once. A run
+  whose group is gone, whose ttl passed, or whose delete was cut short is
+  finished by the next lease or reclaim. Only a run dir whose type, device and
+  inode match its valid lease record is deleted: nothing outside the root,
+  nothing without a record, nothing that replaced a run. Malformed records are
+  reported, never acted on, and their bytes count against the total.
 
 Threat model: cooperating agents and scripts run by this one user. It bounds
 mistakes (forgotten copies, crashed runs, oversized pages), not a hostile
-process of the same user, which could delete anything anyway.
+process of the same user, which could delete anything anyway. Writers that
+leave their process group on purpose (setsid, start_new_session) are not
+contained.
 
 Shell use (an agent that needs a copy), from any checkout:
     python3 scripts/scratch.py lease perf --copy <page dir>   # prints the run dir
     python3 scripts/scratch.py release <run dir>
     python3 scripts/scratch.py status
+A shell lease has no watchdog: it is held until its ttl (default 4 h) or release
+and is checked against its cap at every admission. A tool that writes into it
+for a while must attach() first (store_rehearsal.py does).
 It lives in scripts/, not the package, so benches measuring an older revision
 (PYTHONPATH=<old>/src) still get the caps. Standard library only.
 """
@@ -60,20 +68,24 @@ from contextlib import contextmanager
 from pathlib import Path
 
 GIB = 1024 ** 3
+MIB = 1024 ** 2
 BLOCK = 4096
 DEFAULT_ROOT = Path("/private/tmp/agent-annotate-scratch" if sys.platform == "darwin" else "/tmp/agent-annotate-scratch")
-DEFAULT_RUN_CAP = 5 * GIB     # one FLD page copy (3.4 GB) plus server growth
-HEADROOM = 1 * GIB            # charged per run on top of its cap, for writes between watchdog checks
-DEFAULT_TOTAL_CAP = 20 * GIB  # three runs of cap + headroom
-DEFAULT_FLOOR = 40 * GIB      # the M1 Max's free-space floor
-DEFAULT_TTL = 4 * 3600        # shell leases have no live owner pid
-PROCESS_TTL = 24 * 3600       # last resort if the owner check cannot tell
+DEFAULT_RUN_CAP = 4608 * MIB  # 4.5 GiB: one FLD page copy (3.4 GiB) plus server growth
 INTERVAL = 2.0                # watchdog check, seconds; one check walks a 13k-file FLD copy in ~0.1 s CPU
+SCAN_BUDGET = 0.25            # seconds one check may take
 GRACE = 2.0                   # seconds between SIGINT and SIGKILL
+MAX_WRITE_RATE = 400 * MIB    # supported writer throughput, bytes/s; page servers write far less
+HEADROOM = 2 * GIB            # >= MAX_WRITE_RATE * (INTERVAL + SCAN_BUDGET + GRACE) = 1.66 GiB
+DEFAULT_TOTAL_CAP = 20 * GIB  # three runs of cap + headroom (19.5 GiB)
+DEFAULT_FLOOR = 40 * GIB      # the M1 Max's free-space floor
+DEFAULT_TTL = 4 * 3600        # shell leases have no owner process
+PROCESS_TTL = 24 * 3600       # last resort if the owner check cannot tell
 STATES = ("leased", "released", "deleting")
+COPY_OPTIONS = ("ignore", "dirs_exist_ok")  # anything else (symlinks=True, copy_function) would skip the meter
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]*-[0-9a-f]{8}")
-_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._ -]*")
 _MAX_RECORD = 64 * 1024
+_PID_MAX = 2 ** 31
 
 
 class ScratchError(RuntimeError):
@@ -85,6 +97,8 @@ class CapExceeded(ScratchError):
 
 
 def _abs(path: Path | str) -> Path:
+    if ".." in Path(path).parts:  # alias/../x names something else on disk than it does lexically
+        raise ScratchError(f"{path}: '..' is not allowed in scratch paths")
     return Path(os.path.normpath(os.path.abspath(path)))
 
 
@@ -94,7 +108,12 @@ def root() -> Path:
 
 def _env_int(name: str, default: int) -> int:
     value = os.environ.get(name)
-    return default if value is None or value == "" else int(value)
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise ScratchError(f"{name}={value!r} is not a whole number of bytes") from None
 
 
 def _blocks(n: int) -> int:
@@ -102,8 +121,9 @@ def _blocks(n: int) -> int:
 
 
 def _entry_bytes(info: os.stat_result) -> int:
-    # Allocation where the filesystem reports it (sparse files, clones), length otherwise.
-    return max(info.st_size if not stat.S_ISDIR(info.st_mode) else 0, getattr(info, "st_blocks", 0) * 512)
+    # Every entry costs at least a block (the copier charges the same); allocation for sparse files and clones.
+    data = 0 if stat.S_ISDIR(info.st_mode) else _blocks(info.st_size)
+    return max(BLOCK, data, getattr(info, "st_blocks", 0) * 512)
 
 
 def size(path: Path) -> int:
@@ -164,7 +184,7 @@ def _write(base: Path, name: str, record: dict) -> None:
 
 
 def _read_json(path: Path):
-    """A small regular file's JSON, or None. Never follows a symlink or blocks on a FIFO."""
+    """A small regular file's JSON, or None. Never follows a symlink, blocks on a FIFO, or raises on odd JSON."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -175,7 +195,7 @@ def _read_json(path: Path):
             return None
         try:
             return json.loads(fh.read(_MAX_RECORD))
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
 
@@ -184,9 +204,12 @@ def _policy(base: Path, total: int | None, min_free: int | None, headroom: int |
     asked = {"total_cap": _env_int("ANNOTATE_SCRATCH_TOTAL_CAP", DEFAULT_TOTAL_CAP) if total is None else total,
              "floor": _env_int("ANNOTATE_SCRATCH_FLOOR", DEFAULT_FLOOR) if min_free is None else min_free,
              "headroom": _env_int("ANNOTATE_SCRATCH_HEADROOM", HEADROOM) if headroom is None else headroom}
+    if not (all(type(v) is int for v in asked.values()) and asked["total_cap"] > 0
+            and asked["floor"] >= 0 and 0 <= asked["headroom"] < asked["total_cap"]):
+        raise ScratchError(f"invalid scratch policy {asked}: total must be above 0, floor and headroom 0 or more")
     saved = _read_json(base / ".policy.json")
     if not (isinstance(saved, dict) and all(type(saved.get(k)) is int and saved[k] >= 0 for k in asked)):
-        if (base / ".policy.json").exists() or os.path.islink(base / ".policy.json"):
+        if os.path.lexists(base / ".policy.json"):
             raise ScratchError(f"{base}/.policy.json is unreadable; fix or remove it while no runs are leased")
         _write(base, ".policy.json", asked)
         saved = asked
@@ -196,14 +219,18 @@ def _policy(base: Path, total: int | None, min_free: int | None, headroom: int |
     return saved["total_cap"], saved["floor"], saved["headroom"]
 
 
-def _processes() -> dict[int, tuple[int, str]]:
-    """pid -> (ppid, start time) for every process, from one ps call."""
+# --- processes ---------------------------------------------------------------------------------
+
+def _processes() -> dict[int, tuple[int, str]] | None:
+    """pid -> (process group, start time) for every process, or None if ps cannot run."""
     try:
-        with subprocess.Popen(["ps", "-A", "-o", "pid=,ppid=,lstart="], stdout=subprocess.PIPE,
+        with subprocess.Popen(["ps", "-A", "-o", "pid=,pgid=,lstart="], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True) as ps:
             stdout = ps.communicate(timeout=10)[0]
     except (OSError, subprocess.SubprocessError):
-        return {}
+        return None
+    if ps.returncode != 0:
+        return None
     table = {}
     for line in stdout.splitlines():
         parts = line.split(None, 2)
@@ -213,75 +240,90 @@ def _processes() -> dict[int, tuple[int, str]]:
 
 
 def _start(pid: int) -> str | None:
-    """The process's start time, to tell a reused pid from the owner."""
-    return _processes().get(pid, (0, None))[1]
+    table = _processes()
+    return None if table is None or pid not in table else table[pid][1]
 
 
-def _descendants(pid: int, table: dict[int, tuple[int, str]]) -> list[list]:
-    """[pid, start] of every process below pid."""
-    children: dict[int, list[int]] = {}
-    for child, (parent, _) in table.items():
-        children.setdefault(parent, []).append(child)
-    out, stack = [], list(children.get(pid, []))
-    while stack:
-        child = stack.pop()
-        out.append([child, table[child][1]])
-        stack.extend(children.get(child, []))
-    return sorted(out)
-
-
-def _alive(pid: int, start: str | None) -> bool:
+def _same(pid: int, start: str | None) -> bool | None:
+    """True if pid is still the recorded process, False if it is gone or reused, None if unknown."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
-    return start is None or _start(pid) in (None, start)
+    table = _processes()
+    if table is None or start is None:
+        return None
+    if pid not in table:
+        return False
+    return table[pid][1] == start
+
+
+def _members(record: dict) -> list[list] | None:
+    """[pid, start] of every process in the lease's group, or None if that cannot be known.
+
+    A process group id is not reused while any member lives, so members are the lease's own unless
+    the recorded leader is alive with a different start time (the id was reused after the group died).
+    """
+    pgid = record.get("pgid")
+    if not pgid:
+        return []
+    table = _processes()
+    if table is None:
+        return None
+    leader = table.get(pgid)
+    if leader is not None and record.get("pid_start") is not None and leader[1] != record["pid_start"]:
+        return []
+    return sorted([pid, start] for pid, (group, start) in table.items() if group == pgid)
 
 
 def _stop(procs: list[list], grace: float = GRACE) -> bool:
-    """SIGINT, then SIGKILL after grace, each process still the one recorded; True once all are gone."""
-    procs = [p for p in procs if p[0] != os.getpid() and _alive(*p)]
+    """SIGINT, then SIGKILL after grace; each process is re-checked just before each signal. True once all are gone."""
+    procs = [p for p in procs if p[0] != os.getpid()]
     for sig in (signal.SIGINT, signal.SIGKILL):
-        for pid, _ in procs:
-            try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                pass
+        for pid, start in procs:
+            if _same(pid, start):  # only a confirmed match is signalled; unknown is never signalled
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline:
-            procs = [p for p in procs if _alive(*p)]
+        while True:
+            procs = [p for p in procs if _same(*p) is not False]
             if not procs:
                 return True
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.05)
-    return not [p for p in procs if _alive(*p)]
+    return False
 
+
+# --- records -----------------------------------------------------------------------------------
 
 def _finite(value) -> bool:
-    return value is None or (type(value) in (int, float) and math.isfinite(value))
+    if value is None:
+        return True
+    if type(value) is int:
+        return abs(value) < 2 ** 63
+    return type(value) is float and math.isfinite(value)
 
 
-def _proc(value) -> bool:
-    return (isinstance(value, list) and len(value) == 2 and type(value[0]) is int and 0 < value[0] < 2 ** 31
-            and isinstance(value[1], str))
+def _pid(value) -> bool:
+    return value is None or (type(value) is int and 0 < value < _PID_MAX)
 
 
 def _valid(name: str, record) -> bool:
-    return (isinstance(record, dict) and _NAME.fullmatch(name) is not None
-            and record.get("state") in STATES
-            and type(record.get("cap")) is int and record["cap"] > 0
-            and (record.get("pid") is None or (type(record["pid"]) is int and 0 < record["pid"] < 2 ** 31))
-            and (record.get("pid_start") is None or isinstance(record["pid_start"], str))
-            and isinstance(record.get("writers", []), list) and all(map(_proc, record.get("writers", [])))
-            and _finite(record.get("expires_at"))
-            and type(record.get("ino")) is int and type(record.get("dev")) is int)
-
-
-def _writers(record: dict) -> list[list]:
-    """The owner and every child process it recorded."""
-    owner = [[record["pid"], record.get("pid_start")]] if record.get("pid") else []
-    return owner + record.get("writers", [])
+    try:
+        return (isinstance(record, dict) and _NAME.fullmatch(name) is not None
+                and record.get("state") in STATES
+                and type(record.get("cap")) is int and 0 < record["cap"] < 2 ** 63
+                and _pid(record.get("pid")) and _pid(record.get("pgid"))
+                and (record.get("pid_start") is None or isinstance(record["pid_start"], str))
+                and _finite(record.get("expires_at"))
+                and type(record.get("ino")) is int and type(record.get("dev")) is int)
+    except Exception:  # one odd record must never stop the others' cleanup
+        return False
 
 
 def _records(base: Path) -> tuple[dict[str, dict], list[str]]:
@@ -302,9 +344,13 @@ def _live(record: dict, now: float) -> bool:
         return False
     if record.get("expires_at") is not None and record["expires_at"] < now:
         return False
-    # A process lease stays live while its owner or any child it recorded still runs.
-    return record.get("pid") is None or any(_alive(*p) for p in _writers(record))
+    if record.get("pgid") is None:
+        return True  # a shell lease: held until its ttl or release
+    members = _members(record)
+    return members is None or bool(members)  # unknown counts as live: never delete on a guess
 
+
+# --- deleting ----------------------------------------------------------------------------------
 
 def _rmtree(path: Path) -> None:
     def retry(func, target, _exc):  # copied pages can hold read-only or Finder-locked entries
@@ -326,29 +372,32 @@ def _rmtree(path: Path) -> None:
 def _delete(base: Path, name: str, record: dict, *, wait: bool = False) -> int:
     """-> deleting -> gone, holding the run's copy lock. Caller holds the root lock.
 
-    Every recorded writer (owner and children, never this process) is stopped first.
-    Raises OSError (the record is kept, the next reclaim retries) if a writer will not exit,
-    a copy is running, or what sits at the run's path is not the directory the lease created.
+    Every member of the lease's process group (never this process) is stopped first.
+    Raises OSError (the record is kept, the next reclaim retries) if the group cannot be listed
+    or will not exit, a copy is running, or what sits at the run's path is not the directory
+    the lease created (a symlink or another directory is left in place).
     """
     run = base / name
-    if not _stop(_writers(record)):
+    members = _members(record)
+    if members is None:
+        raise OSError(f"{run}: cannot list its processes; left in place")
+    if not _stop(members):
         raise OSError(f"{run}: a writer did not exit; left in place")
     with _flock(base / f".{name}.copy", blocking=wait):
+        try:
+            info = os.lstat(run)
+        except FileNotFoundError:
+            info = None
+        if info is not None and not (stat.S_ISDIR(info.st_mode)
+                                     and (info.st_ino, info.st_dev) == (record["ino"], record["dev"])):
+            raise OSError(f"{run} is not the directory this lease created; left in place")
         if record["state"] != "deleting":
             try:
                 _write(base, f"{name}.lease.json", {**record, "state": "deleting"})
             except OSError:
                 pass  # a full disk must not block the delete that frees it; the old record still authorizes it
-        try:
-            info = os.lstat(run)
-        except FileNotFoundError:
-            info = None
         freed = 0
-        if info is not None and stat.S_ISLNK(info.st_mode):
-            run.unlink()  # removes only the link
-        elif info is not None:
-            if not stat.S_ISDIR(info.st_mode) or (info.st_ino, info.st_dev) != (record["ino"], record["dev"]):
-                raise OSError(f"{run} is not the directory this lease created; left in place")
+        if info is not None:
             freed = size(run)
             _rmtree(run)
         (base / f"{name}.lease.json").unlink(missing_ok=True)
@@ -375,16 +424,40 @@ def _reclaim_locked(base: Path) -> list[dict]:
 
 
 def reclaim(base: Path | None = None) -> list[dict]:
-    base = base or root()
+    base = _abs(base) if base else root()
     with _locked(base):
         return _reclaim_locked(base)
 
 
-def _check_dest(dest: str) -> Path:
-    parts = Path(dest).parts
-    if not parts or any(not _PART.fullmatch(p) or p in (".", "..") for p in parts):
+# --- copying -----------------------------------------------------------------------------------
+
+def _check_name(part: str) -> str:
+    if part in ("", ".", "..") or "/" in part or "\0" in part:
+        raise ScratchError(f"copy destination must be plain names inside the run, not {part!r}")
+    return part
+
+
+def _check_dest(dest: str) -> list[str]:
+    if not dest or dest.startswith("/"):
         raise ScratchError(f"copy destination must be plain names inside the run, not {dest!r}")
-    return Path(*parts)
+    return [_check_name(p) for p in dest.split("/")]
+
+
+def _open_dir(name: str, dir_fd: int, *, create: bool, exist_ok: bool, charge) -> int:
+    """A subdirectory's descriptor, never through a symlink; created (and charged) if missing."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if not create:
+            raise
+        charge(BLOCK)
+        os.mkdir(name, 0o700, dir_fd=dir_fd)
+    else:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ScratchError(f"{name} in the run is a link or not a directory; refusing to write through it")
+        if not exist_ok:
+            raise FileExistsError(name)
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
 
 
 class Lease:
@@ -406,59 +479,122 @@ class Lease:
 
     @contextmanager
     def _writing(self):
-        """The run's copy lock (deleters take it too) and the budget left, in whole blocks."""
+        """Under the run's copy lock (deleters take it too): the verified run dir descriptor and the budget left."""
         with _flock(self.base / f".{self.name}.copy"):
-            if not _valid(self.name, _read_json(self.base / f"{self.name}.lease.json")) or not self.path.is_dir():
+            record = _read_json(self.base / f"{self.name}.lease.json")
+            if not _valid(self.name, record) or record["state"] != "leased":
                 raise ScratchError(f"{self.path} is no longer leased")
-            yield [self.cap - self.used()]
+            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if (info.st_ino, info.st_dev) != (record["ino"], record["dev"]):
+                    raise ScratchError(f"{self.path} is not the directory this lease created")
+                budget = [self.cap - self.used()]
 
-    def _copy_file(self, src, dst, budget: list[int], label) -> str:
-        fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO opens without blocking, then is refused
-        with os.fdopen(fd, "rb") as fin:
-            if not stat.S_ISREG(os.fstat(fin.fileno()).st_mode):
+                def charge(n: int, label=self.path) -> None:
+                    if n > budget[0]:
+                        raise CapExceeded(f"copying {label} into {self.path} would pass the {self.cap}-byte run cap")
+                    budget[0] -= n
+                yield fd, charge
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _copy_file(src, name: str, dir_fd: int, charge) -> None:
+        sfd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO opens without blocking, then is refused
+        try:
+            info = os.fstat(sfd)
+            if not stat.S_ISREG(info.st_mode):
                 raise ScratchError(f"{src} is not a regular file")
-            os.set_blocking(fd, True)
-            if os.path.lexists(dst):  # a re-run replaces its own earlier copy (dst is always inside the run)
-                os.unlink(dst)
-            self._charge(budget, BLOCK, label)  # the entry itself, so a tree of empty files is not free
-            with open(dst, "xb") as fout:
-                while chunk := fin.read(1 << 20):
-                    self._charge(budget, _blocks(len(chunk)), label)
-                    fout.write(chunk)
-        shutil.copymode(src, dst)  # not copystat: no Finder-lock flags that would block the delete
-        return dst
+            os.set_blocking(sfd, True)
+            try:
+                old = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                old = None
+            if old is not None:
+                if not stat.S_ISREG(old.st_mode):
+                    raise ScratchError(f"{name} in the run is a link or not a file; refusing to replace it")
+                os.unlink(name, dir_fd=dir_fd)  # a re-run replaces its own earlier copy
+            dfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+            try:
+                written = 0
+                while chunk := os.read(sfd, 1 << 20):
+                    charge(_blocks(written + len(chunk)) - _blocks(written))
+                    written += len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(dfd, view):]
+                charge(max(BLOCK - _blocks(written), 0))  # every entry costs at least a block, as size() counts it
+                os.fchmod(dfd, stat.S_IMODE(info.st_mode))  # not the flags: a Finder lock would block the delete
+                os.utime(dfd, ns=(info.st_atime_ns, info.st_mtime_ns))
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
 
-    def copytree(self, source: Path | str, dest: str = "page", **kwargs) -> Path:
-        """shutil.copytree into <run>/<dest>, bounded as it writes: it stops before the block that would pass the cap."""
-        target = self.path / _check_dest(dest)
-        ignore = kwargs.pop("ignore", None)
-        with self._writing() as budget:
-            def charge_dir(src, names):  # called once per directory, before copytree creates it
-                self._charge(budget, BLOCK, source)
-                return ignore(src, names) if ignore else set()
-            for _ in self._missing_parents(target):
-                self._charge(budget, BLOCK, source)
-            # CapExceeded is not an OSError, so copytree stops at once instead of collecting it.
-            shutil.copytree(source, target, ignore=charge_dir,
-                            copy_function=lambda s, d: self._copy_file(s, d, budget, source), **kwargs)
-        return target
+    def _copy_dir(self, src: str, dir_fd: int, charge, ignore, seen: frozenset) -> None:
+        names = os.listdir(src)
+        skip = set(ignore(src, names)) if ignore else set()
+        for name in names:
+            if name in skip:
+                continue
+            path = os.path.join(src, name)
+            info = os.stat(path)  # source links are followed, as copytree(symlinks=False) does
+            if stat.S_ISDIR(info.st_mode):
+                if (info.st_dev, info.st_ino) in seen:
+                    raise ScratchError(f"{path} loops back to a directory being copied")
+                child = _open_dir(name, dir_fd, create=True, exist_ok=True, charge=charge)
+                try:
+                    self._copy_dir(path, child, charge, ignore, seen | {(info.st_dev, info.st_ino)})
+                    os.fchmod(child, stat.S_IMODE(info.st_mode))
+                    os.utime(child, ns=(info.st_atime_ns, info.st_mtime_ns))
+                finally:
+                    os.close(child)
+            else:
+                self._copy_file(path, name, dir_fd, charge)
+
+    def _parent(self, parts: list[str], run_fd: int, charge) -> int:
+        fd = os.dup(run_fd)
+        for part in parts:
+            try:
+                nxt = _open_dir(part, fd, create=True, exist_ok=True, charge=charge)
+            finally:
+                os.close(fd)
+            fd = nxt
+        return fd
+
+    def copytree(self, source: Path | str, dest: str = "page", *, ignore=None, dirs_exist_ok: bool = False,
+                 **other) -> Path:
+        """Copy a directory into <run>/<dest>, bounded as it writes and never through a link in the run."""
+        if other:
+            raise ScratchError(f"copytree options {sorted(other)} are not metered; allowed: {COPY_OPTIONS}")
+        parts = _check_dest(dest)
+        top = os.stat(source)
+        if not stat.S_ISDIR(top.st_mode):
+            raise ScratchError(f"{source} is not a directory")
+        with self._writing() as (run_fd, charge):
+            parent = self._parent(parts[:-1], run_fd, charge)
+            try:
+                target = _open_dir(parts[-1], parent, create=True, exist_ok=dirs_exist_ok, charge=charge)
+                try:
+                    self._copy_dir(os.fspath(source), target, charge, ignore, frozenset({(top.st_dev, top.st_ino)}))
+                    os.fchmod(target, stat.S_IMODE(top.st_mode))
+                    os.utime(target, ns=(top.st_atime_ns, top.st_mtime_ns))
+                finally:
+                    os.close(target)
+            finally:
+                os.close(parent)
+        return self.path.joinpath(*parts)
 
     def copyfile(self, source: Path | str, dest: str) -> Path:
-        target = self.path / _check_dest(dest)
-        with self._writing() as budget:
-            for _ in self._missing_parents(target):
-                self._charge(budget, BLOCK, source)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            self._copy_file(source, target, budget, source)
-        return target
-
-    def _missing_parents(self, target: Path) -> list[Path]:
-        return [p for p in target.parents if p.is_relative_to(self.path) and p != self.path and not p.exists()]
-
-    def _charge(self, budget: list[int], n: int, label) -> None:
-        if n > budget[0]:
-            raise CapExceeded(f"copying {label} into {self.path} would pass the {self.cap}-byte run cap")
-        budget[0] -= n
+        parts = _check_dest(dest)
+        with self._writing() as (run_fd, charge):
+            parent = self._parent(parts[:-1], run_fd, charge)
+            try:
+                self._copy_file(os.fspath(source), parts[-1], parent, charge)
+            finally:
+                os.close(parent)
+        return self.path.joinpath(*parts)
 
     def release(self) -> int:
         """leased -> released -> deleting -> gone, under the lock; waits for a running copy. Returns bytes freed."""
@@ -474,13 +610,20 @@ class Lease:
             return _delete(self.base, self.name, record, wait=True)
 
 
+# --- admission ---------------------------------------------------------------------------------
+
 def lease(label: str, cap: int = DEFAULT_RUN_CAP, *, pid: int | None = None, ttl: float | None = None,
           base: Path | None = None, total: int | None = None, min_free: int | None = None,
           headroom: int | None = None) -> Lease:
-    """Admit a run if it fits the root's total cap and keeps the volume above its floor."""
+    """Admit a run if it fits the root's total cap and keeps the volume above its floor.
+
+    pid makes it a process lease owning pid's process group (pid must lead it); otherwise a shell lease.
+    """
     base = _abs(base) if base else root()
     if ttl is not None and not (type(ttl) in (int, float) and math.isfinite(ttl) and ttl > 0):
         raise ScratchError(f"ttl must be a finite number of seconds above 0, not {ttl}")
+    if pid is not None and os.getpgid(pid) != pid:
+        raise ScratchError(f"process {pid} does not lead its process group; a process lease owns that group")
     slug = re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-")[:40] or "run"
     with _locked(base):
         total, min_free, headroom = _policy(base, total, min_free, headroom)
@@ -489,13 +632,15 @@ def lease(label: str, cap: int = DEFAULT_RUN_CAP, *, pid: int | None = None, ttl
         _reclaim_locked(base)
         records, _ = _records(base)
         runs = {n: size(base / n) for n in records}
-        # Each surviving run is charged its cap plus headroom, or its size if larger; every other byte in the root too.
-        other = max(size(base) - sum(runs.values()), 0)
+        # Bytes no valid lease owns, counted entry by entry (records, policy, strays, suspect runs).
+        other = sum(size(Path(e.path)) if e.is_dir(follow_symlinks=False) else _entry_bytes(e.stat(follow_symlinks=False))
+                    for e in os.scandir(base) if e.name not in records)
         reserved = sum(max(r["cap"] + headroom, runs[n]) for n, r in records.items()) + other
-        if reserved + cap + headroom > total:
+        asked = cap + headroom + 2 * BLOCK  # the run, its headroom, its record and its copy lock
+        if reserved + asked > total:
             raise CapExceeded(f"scratch total cap {total} bytes: {reserved} reserved or in use, "
                               f"{cap} + {headroom} headroom asked")
-        growth = sum(max(r["cap"] + headroom - runs[n], 0) for n, r in records.items()) + cap + headroom
+        growth = sum(max(r["cap"] + headroom - runs[n], 0) for n, r in records.items()) + asked
         free = shutil.disk_usage(base).free
         if free - growth < min_free:
             raise CapExceeded(f"{free} bytes free; {growth} more could be written, leaving less than the "
@@ -512,8 +657,9 @@ def lease(label: str, cap: int = DEFAULT_RUN_CAP, *, pid: int | None = None, ttl
         now = time.time()
         # A crash between mkdir and here leaves an empty, unrecorded dir: counted, never deleted.
         _write(base, f"{name}.lease.json", {
-            "state": "leased", "cap": cap, "pid": pid, "pid_start": _start(pid) if pid else None, "label": label,
-            "created_at": now, "expires_at": now + ttl if ttl else None, "ino": info.st_ino, "dev": info.st_dev})
+            "state": "leased", "cap": cap, "pid": pid, "pgid": pid, "pid_start": _start(pid) if pid else None,
+            "label": label, "created_at": now, "expires_at": now + ttl if ttl else None,
+            "ino": info.st_ino, "dev": info.st_dev})
     return Lease(base, name, cap)
 
 
@@ -527,34 +673,44 @@ def held(run: Path | str) -> Lease:
     return Lease(base, run.name, record["cap"])
 
 
+# --- process leases and the watchdog -----------------------------------------------------------
+
 _PROCESS_LEASES: list[Lease] = []
 
 
-def _record_writers(held_lease: Lease, writers: list[list]) -> None:
-    with _locked(held_lease.base):
-        path = held_lease.base / f"{held_lease.name}.lease.json"
-        record = _read_json(path)
-        if _valid(held_lease.name, record) and record["state"] == "leased":
-            _write(held_lease.base, path.name, {**record, "writers": writers})
+def _own_group() -> int:
+    """Make this process lead its own process group, so every child and grandchild can be stopped together."""
+    if os.getpgrp() != os.getpid():
+        try:
+            os.setpgid(0, 0)
+        except OSError as exc:
+            raise ScratchError(f"cannot start a process group for the writers: {exc}") from None
+    return os.getpgrp()
+
+
+def _stop_my_group(grace: float) -> None:
+    table = _processes()
+    if table is not None:
+        _stop([[pid, start] for pid, (group, start) in table.items() if group == os.getpgrp()], grace)
 
 
 def lease_for_process(label: str, cap: int = DEFAULT_RUN_CAP, *, interval: float = INTERVAL, grace: float = GRACE,
                       **kwargs) -> Lease:
-    """A lease tied to this process and every child it starts.
+    """A lease owned by this process and its process group (this process becomes the group leader).
 
-    A watchdog runs every `interval` seconds. It records this process's children (pid and start
-    time) in the lease, so a lease stays live while any of them runs and a delete stops them
-    first. On a cap breach it sends SIGINT to the children and to this process (KeyboardInterrupt
-    in the main thread), then SIGKILL to whatever is still running `grace` seconds later. At exit
-    the children are stopped, then the run is released. If the process is killed, the next lease
-    stops any recorded child that is still running and deletes the run.
+    Every child and grandchild started afterwards is in the group unless it leaves on purpose. The lease
+    stays live while any member runs; a delete stops them all first. A watchdog checks the cap every
+    `interval` seconds without taking any shared lock; on a breach, or if the check itself fails, the
+    whole group gets SIGINT, then SIGKILL `grace` seconds later. At exit the other members are stopped
+    and the run is released. If the group is killed, the next lease deletes the run.
     """
+    _own_group()
     kwargs.setdefault("ttl", PROCESS_TTL)
     held_lease = lease(label, cap, pid=os.getpid(), **kwargs)
     _PROCESS_LEASES.append(held_lease)
 
     def finish():
-        _stop(_descendants(os.getpid(), _processes()), grace)
+        _stop_my_group(grace)
         held_lease.release()
 
     atexit.register(finish)
@@ -562,29 +718,55 @@ def lease_for_process(label: str, cap: int = DEFAULT_RUN_CAP, *, interval: float
     return held_lease
 
 
+def attach(run: Path | str, *, interval: float = INTERVAL, grace: float = GRACE) -> Lease:
+    """Take exclusive ownership of a shell lease for this process's lifetime (for tools given a run dir).
+
+    Refused while another live process holds it. The watchdog runs as for lease_for_process; at exit the
+    other group members are stopped and the lease goes back to a shell lease with its ttl.
+    """
+    pgid = _own_group()
+    target = held(run)
+    path = target.base / f"{target.name}.lease.json"
+    with _locked(target.base):
+        record = _read_json(path)
+        if not _valid(target.name, record) or record["state"] != "leased":
+            raise ScratchError(f"{target.path} is no longer leased")
+        if record.get("pgid") and _members(record) != []:
+            raise ScratchError(f"{target.path} is in use by process group {record['pgid']}")
+        _write(target.base, path.name, {**record, "pid": os.getpid(), "pgid": pgid, "pid_start": _start(os.getpid())})
+
+    def detach():
+        _stop_my_group(grace)
+        with _locked(target.base):
+            current = _read_json(path)
+            if _valid(target.name, current) and current.get("pgid") == pgid:
+                _write(target.base, path.name, {**current, "pid": None, "pgid": None, "pid_start": None})
+
+    atexit.register(detach)
+    watch(target, interval, grace)
+    return target
+
+
 def watch(held_lease: Lease, interval: float = INTERVAL, grace: float = GRACE) -> None:
-    """Start the cap watchdog for a lease this process writes into (see lease_for_process)."""
+    """Start the cap watchdog for a lease this process group writes into. It never takes a shared lock."""
+    record = held_lease.base / f"{held_lease.name}.lease.json"
+
+    def stop_group(reason: str) -> None:
+        print(f"scratch: {held_lease.path}: {reason}; stopping process group {os.getpgrp()}", file=sys.stderr)
+        os.killpg(os.getpgrp(), signal.SIGINT)  # this process too: KeyboardInterrupt in the main thread
+        time.sleep(grace)
+        os.killpg(os.getpgrp(), signal.SIGKILL)  # whatever ignored SIGINT; the next lease deletes the run
 
     def run():
-        record, known = held_lease.base / f"{held_lease.name}.lease.json", []
-        while record.exists():
-            kids = _descendants(os.getpid(), _processes())
-            if kids != known:
-                known = kids
-                _record_writers(held_lease, kids)
-            if held_lease.used() > held_lease.cap:
-                print(f"scratch: {held_lease.path} passed its {held_lease.cap}-byte cap; stopping", file=sys.stderr)
-                for pid, _ in kids:
-                    try:
-                        os.kill(pid, signal.SIGINT)
-                    except ProcessLookupError:
-                        pass
-                os.kill(os.getpid(), signal.SIGINT)  # a real signal wakes a blocked main; interrupt_main() does not
-                time.sleep(grace)
-                for pid, start in _descendants(os.getpid(), _processes()):
-                    if _alive(pid, start):
-                        os.kill(pid, signal.SIGKILL)
-                os.kill(os.getpid(), signal.SIGKILL)  # SIGINT was ignored or caught; the next lease deletes the run
+        while True:
+            try:
+                if not record.exists():
+                    return
+                used = held_lease.used()
+                if used > held_lease.cap:
+                    stop_group(f"{used} bytes passed its {held_lease.cap}-byte cap")
+            except Exception as exc:  # fail closed: a check that cannot run stops the writers
+                stop_group(f"cap check failed ({exc!r})")
             time.sleep(interval)
 
     threading.Thread(target=run, daemon=True, name="scratch-cap").start()
@@ -599,7 +781,7 @@ def release_process_leases() -> int:
 
 
 def copy_page(source: Path | str, label: str, cap: int = DEFAULT_RUN_CAP, **copytree_kwargs) -> Path:
-    """The bench scripts' page copy: a process lease plus a capped copytree into it."""
+    """The bench scripts' page copy: a process lease plus a capped copy into it."""
     return lease_for_process(label, cap).copytree(source, "page", **copytree_kwargs)
 
 
@@ -628,11 +810,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("lease", help="lease a run dir and print it")
     p.add_argument("label")
-    p.add_argument("--cap", type=_bytes, default=DEFAULT_RUN_CAP, help="run cap, e.g. 6G")
+    p.add_argument("--cap", type=_bytes, default=DEFAULT_RUN_CAP, help="run cap, e.g. 4G")
     p.add_argument("--ttl", type=float, default=DEFAULT_TTL, help="seconds until reclaimable")
     p.add_argument("--copy", type=Path, help="page dir to copy into <run>/page")
     p = sub.add_parser("release", help="release and delete a run dir")
-    p.add_argument("run", type=Path)
+    p.add_argument("run")
     sub.add_parser("reclaim", help="delete released, dead, expired and over-cap runs")
     sub.add_parser("status", help="print usage as JSON")
     args = parser.parse_args(argv)

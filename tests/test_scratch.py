@@ -1,6 +1,8 @@
 """scripts/scratch.py: the per-run cap, the total cap and leased -> released -> deleting cleanup.
 
-Sizes are in 4 KiB blocks (K): the scratch code counts allocation, and every file and record takes one.
+Sizes are in 4 KiB blocks (K): every file, directory and record costs at least one.
+Process leases make their process the leader of its own process group, so they are only
+taken in child processes here, never in the test process itself.
 """
 
 import importlib.util
@@ -58,15 +60,24 @@ def _env(base: Path) -> dict:
     return {**os.environ, "ANNOTATE_SCRATCH_ROOT": str(base)}
 
 
-def _python(code: str, base: Path):
-    return subprocess.run([sys.executable, "-c", _LOAD + code], capture_output=True, text=True, timeout=60, env=_env(base))
+def _python(code: str, base: Path, timeout: float = 60):
+    return subprocess.run([sys.executable, "-c", _LOAD + code], capture_output=True, text=True, timeout=timeout,
+                          env=_env(base))
 
 
-def _gone(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
+def _spawn(code: str, base: Path):
+    return subprocess.Popen([sys.executable, "-c", _LOAD + code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=_env(base))
+
+
+def _gone(pid: int, wait: float = 5) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
     return False
 
 
@@ -75,38 +86,36 @@ def _gone(pid: int) -> bool:
 def test_per_run_cap_bounds_the_copy_as_it_writes_and_release_reclaims(tmp_path):
     base = tmp_path / "scratch"
     source = _page(tmp_path / "src", files=5, each=3 * K)
-    held = scratch.lease("perf", cap=12 * K, base=base, total=100 * K)
+    held = scratch.lease("perf", cap=12 * K, base=base, total=1000 * K)
     with pytest.raises(scratch.CapExceeded, match="run cap"):
         held.copytree(source)
     assert held.used() <= held.cap  # never more than the cap on disk, even mid-copy
     assert held.release() > 0 and not held.path.exists() and list(base.glob("*.lease.json")) == []
-    fits = scratch.lease("perf", cap=40 * K, base=base, total=100 * K)
-    assert scratch.size(fits.copytree(source)) >= 15 * K and fits.check() <= 40 * K
+    fits = scratch.lease("perf", cap=80 * K, base=base, total=1000 * K)
+    assert scratch.size(fits.copytree(source)) >= 15 * K and fits.check() <= 80 * K
 
 
-def test_a_file_that_grows_during_the_copy_is_still_bounded(tmp_path):
+def test_a_file_that_grows_after_the_copy_began_is_still_bounded(tmp_path, monkeypatch):
+    """The source passes any size check made before copying, then grows while it is read."""
     base = tmp_path / "scratch"
     source = tmp_path / "src"
     source.mkdir()
-    big = source / "growing.bin"
-    big.write_bytes(b"x" * 10)
-    held = scratch.lease("perf", cap=1024 * K, base=base, total=4096 * K)
-    stop = threading.Event()
+    grower = source / "growing.bin"
+    grower.write_bytes(b"x" * (2 * K))
+    held = scratch.lease("perf", cap=64 * K, base=base, total=1000 * K)
+    real_read, grown = os.read, []
 
-    def grow():
-        with big.open("ab") as fh:
-            while not stop.is_set():
-                fh.write(b"y" * 65536)
-    writer = threading.Thread(target=grow)
-    writer.start()
-    try:
-        time.sleep(0.2)
-        with pytest.raises(scratch.CapExceeded):
-            held.copytree(source)
-    finally:
-        stop.set()
-        writer.join()
-    assert held.used() <= held.cap
+    def read(fd, n):
+        if not grown:  # the copy has opened the source and started reading: now it grows
+            grown.append(True)
+            with grower.open("ab") as fh:
+                fh.write(b"y" * (1024 * K))
+        return real_read(fd, n)
+    monkeypatch.setattr(scratch.os, "read", read)
+    with pytest.raises(scratch.CapExceeded):
+        held.copytree(source)
+    monkeypatch.setattr(scratch.os, "read", real_read)
+    assert grown and held.used() <= held.cap
 
 
 def test_empty_files_and_directories_are_charged(tmp_path):
@@ -115,20 +124,48 @@ def test_empty_files_and_directories_are_charged(tmp_path):
     for n in range(20):
         (source / f"d{n}").mkdir(parents=True)
         (source / f"d{n}" / "empty").touch()
-    held = scratch.lease("perf", cap=16 * K, base=base, total=100 * K)
+    held = scratch.lease("perf", cap=32 * K, base=base, total=1000 * K)  # 20 x (dir + file) + page + run = 42 blocks
     with pytest.raises(scratch.CapExceeded):
         held.copytree(source)
+    assert held.used() <= held.cap
 
 
-def test_copy_destinations_stay_inside_the_run(tmp_path):
+def test_unmetered_copy_options_are_refused(tmp_path):
     base = tmp_path / "scratch"
     source = _page(tmp_path / "src", files=1, each=10)
     held = scratch.lease("perf", cap=100 * K, base=base, total=1000 * K)
-    for dest in ("/tmp/escape", "../escape", "a/../../escape", "..", ".", ""):
+    for option in ({"symlinks": True}, {"copy_function": print}):
+        with pytest.raises(scratch.ScratchError, match="not metered"):
+            held.copytree(source, **option)
+
+
+def test_copy_destinations_stay_inside_the_run_and_allow_real_names(tmp_path):
+    base = tmp_path / "scratch"
+    source = _page(tmp_path / "src", files=1, each=10)
+    held = scratch.lease("perf", cap=100 * K, base=base, total=1000 * K)
+    for dest in ("/tmp/escape", "../escape", "a/../../escape", "..", ".", "", "a//b", "a\0b"):
         with pytest.raises(scratch.ScratchError, match="plain names"):
             held.copytree(source, dest)
     assert not (base / "escape").exists() and not (tmp_path / "escape").exists()
-    assert (held.copytree(source, "pages/Some Project/slug") / "f0.bin").is_file()
+    assert (held.copytree(source, "pages/R&D/한국 page") / "f0.bin").is_file()
+
+
+def test_the_copier_never_writes_through_a_link_in_the_run(tmp_path):
+    base = tmp_path / "scratch"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "important").write_text("keep")
+    source = _page(tmp_path / "src", files=1, each=10)
+    held = scratch.lease("perf", cap=100 * K, base=base, total=1000 * K)
+    (held.path / "state").symlink_to(outside)
+    with pytest.raises(scratch.ScratchError, match="link"):
+        held.copyfile(source / "f0.bin", "state/important")
+    with pytest.raises(scratch.ScratchError, match="link"):
+        held.copytree(source, "state", dirs_exist_ok=True)
+    (held.path / "f.bin").symlink_to(outside / "important")
+    with pytest.raises(scratch.ScratchError, match="link"):
+        held.copyfile(source / "f0.bin", "f.bin")
+    assert (outside / "important").read_text() == "keep" and sorted(p.name for p in outside.iterdir()) == ["important"]
 
 
 def test_a_fifo_in_the_source_is_refused_without_hanging(tmp_path):
@@ -140,18 +177,28 @@ def test_a_fifo_in_the_source_is_refused_without_hanging(tmp_path):
         held.copytree(source)
 
 
+def test_copies_keep_modification_times(tmp_path):
+    base = tmp_path / "scratch"
+    source = _page(tmp_path / "src", files=1, each=10)
+    os.utime(source / "f0.bin", (1_700_000_000, 1_700_000_000))
+    held = scratch.lease("perf", cap=100 * K, base=base, total=1000 * K)
+    page = held.copytree(source)
+    assert (page / "f0.bin").stat().st_mtime == 1_700_000_000
+    assert page.stat().st_mtime_ns == source.stat().st_mtime_ns
+
+
 def test_a_run_that_grows_past_its_cap_is_revoked_by_the_next_admission(tmp_path):
     base = tmp_path / "scratch"
-    held = scratch.lease("grow", cap=10 * K, pid=os.getpid(), base=base, total=100 * K)
+    held = scratch.lease("grow", cap=10 * K, ttl=600, base=base, total=1000 * K)
     (held.path / "wal").write_bytes(b"x" * 15 * K)
     with pytest.raises(scratch.CapExceeded):
         held.check()
-    other = scratch.lease("next", cap=10 * K, base=base, total=100 * K)
+    other = scratch.lease("next", cap=10 * K, base=base, total=1000 * K)
     assert not held.path.exists() and not (base / f"{held.name}.lease.json").exists()
     assert other.path.is_dir()
 
 
-# --- watchdog and writers --------------------------------------------------------------------
+# --- watchdog and process groups -----------------------------------------------------------------
 
 def test_process_watchdog_stops_an_over_cap_run_and_exit_deletes_it(tmp_path):
     base = tmp_path / "scratch"
@@ -164,111 +211,202 @@ def test_process_watchdog_stops_an_over_cap_run_and_exit_deletes_it(tmp_path):
     assert run.parent == base and not run.exists() and list(base.glob("*.lease.json")) == []
 
 
-def test_watchdog_kills_a_child_writer_that_ignores_sigint(tmp_path):
-    """The bench and a wedged child server: both stopped within the grace, then the run is reclaimed."""
+def test_watchdog_kills_a_reparented_grandchild_that_ignores_sigint(tmp_path):
+    """A bench, its server (dies on SIGINT) and the server's writer (ignores SIGINT, reparented): all stopped."""
     base = tmp_path / "scratch"
-    child = ("import signal, time, sys; signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
-             "f = open(sys.argv[1], 'ab')\n"
-             "while True:\n    f.write(b'x' * 65536); f.flush(); time.sleep(0.01)\n")
+    writer = ("import signal, time, sys; signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+              "f = open(sys.argv[1], 'ab')\n"
+              "while True:\n    f.write(b'x' * 65536); f.flush(); time.sleep(0.01)\n")
+    server = ("import subprocess, sys, time\n"
+              f"w = subprocess.Popen([sys.executable, '-c', {writer!r}, sys.argv[1]])\n"
+              "print(w.pid, flush=True)\ntime.sleep(60)\n")
     proc = _python("import signal; signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
-                   "held = s.lease_for_process('bench', cap=256 * 4096, interval=0.05, grace=0.3, total=1000 * 4096)\n"
-                   f"c = subprocess.Popen([sys.executable, '-c', {child!r}, str(held.path / 'db')])\n"
-                   "print(held.path, c.pid, flush=True)\n"
+                   "held = s.lease_for_process('bench', cap=256 * 4096, interval=0.05, grace=0.5, total=1000 * 4096)\n"
+                   "print(held.path, flush=True)\n"
+                   f"subprocess.Popen([sys.executable, '-c', {server!r}, str(held.path / 'db')])\n"
                    "time.sleep(30)\n", base)
-    assert proc.returncode == -signal.SIGKILL
-    run, child_pid = proc.stdout.split()
-    deadline = time.monotonic() + 5
-    while not _gone(int(child_pid)) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert _gone(int(child_pid))
+    assert proc.returncode == -signal.SIGKILL, proc.stderr
+    run, writer_pid = proc.stdout.split()
+    assert _gone(int(writer_pid))
     scratch.lease("next", cap=K, base=base, total=1000 * K)
-    assert not Path(run).exists() and list(base.glob("*.lease.json")) == [next(base.glob("next-*.lease.json"))]
+    assert not Path(run).exists()
 
 
-def test_a_recorded_child_keeps_the_lease_live_and_is_stopped_before_the_delete(tmp_path):
+def test_the_watchdog_does_not_wait_for_the_root_lock(tmp_path):
     base = tmp_path / "scratch"
-    proc = subprocess.Popen([sys.executable, "-c", _LOAD +
-                             "held = s.lease_for_process('bench', cap=100 * 4096, interval=0.05, total=1000 * 4096)\n"
-                             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                             "print(held.path, c.pid, flush=True)\ntime.sleep(60)\n"],
-                            stdout=subprocess.PIPE, text=True, env=_env(base))
-    run, child_pid = proc.stdout.readline().split()
-    run, child_pid = Path(run), int(child_pid)
-    deadline = time.monotonic() + 5
-    while not _record(base, run.name).get("writers") and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert [w[0] for w in _record(base, run.name)["writers"]] == [child_pid]
-    proc.kill()  # the bench dies; its child keeps running
-    proc.wait()
+    bench = _spawn("held = s.lease_for_process('bench', cap=16 * 4096, interval=0.05, grace=0.3, total=1000 * 4096)\n"
+                   "print(held.path, flush=True)\n"
+                   "sys.stdin = None; time.sleep(1)\n"
+                   "(held.path / 'grow').write_bytes(b'x' * 64 * 4096)\n"
+                   "time.sleep(30)\n", base)
+    bench.stdout.readline()
+    holder = _spawn(f"import fcntl\nfd = os.open({str(base / '.lock')!r}, os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX)\n"
+                    "print('locked', flush=True)\ntime.sleep(20)\n", base)
+    assert holder.stdout.readline().strip() == "locked"
+    try:
+        started = time.monotonic()
+        bench.wait(timeout=10)  # breach at ~1 s; SIGKILL 0.3 s later even though release cannot get the lock
+        assert time.monotonic() - started < 6
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_a_running_group_member_keeps_the_lease_live_and_is_stopped_before_the_delete(tmp_path):
+    base = tmp_path / "scratch"
+    bench = _spawn("held = s.lease_for_process('bench', cap=100 * 4096, interval=0.05, total=1000 * 4096)\n"
+                   "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                   "print(held.path, c.pid, flush=True)\ntime.sleep(60)\n", base)
+    run, child = bench.stdout.readline().split()
+    run, child = Path(run), int(child)
+    bench.kill()  # the bench dies; its child keeps running in the group
+    bench.wait()
     scratch.reclaim(base)
-    assert run.is_dir() and not _gone(child_pid)  # still live: a recorded writer runs
+    assert run.is_dir() and not _gone(child, wait=0.2)  # still live: a group member runs
     _set(base, run.name, state="released")
     done = scratch.reclaim(base)
     assert [d["name"] for d in done] == [run.name] and "error" not in done[0]
-    assert _gone(child_pid) and not run.exists()
+    assert _gone(child) and not run.exists()
 
 
 def test_a_killed_owner_is_reclaimed_by_the_next_lease(tmp_path):
     base = tmp_path / "scratch"
-    proc = subprocess.Popen([sys.executable, "-c", _LOAD +
-                             "h = s.lease_for_process('bench', cap=100 * 4096, total=1000 * 4096)\n"
-                             "(h.path / 'data').write_bytes(b'x' * 500)\nprint(h.path, flush=True)\ntime.sleep(60)\n"],
-                            stdout=subprocess.PIPE, text=True, env=_env(base))
-    run = Path(proc.stdout.readline().strip())
-    proc.kill()
-    proc.wait()
+    bench = _spawn("h = s.lease_for_process('bench', cap=100 * 4096, total=1000 * 4096)\n"
+                   "(h.path / 'data').write_bytes(b'x' * 500)\nprint(h.path, flush=True)\ntime.sleep(60)\n", base)
+    run = Path(bench.stdout.readline().strip())
+    bench.kill()
+    bench.wait()
     assert run.is_dir()  # SIGKILL skips atexit
     scratch.lease("next", cap=K, base=base, total=1000 * K)
     assert not run.exists() and not (base / f"{run.name}.lease.json").exists()
 
 
-def test_a_reused_pid_does_not_keep_a_lease_alive(tmp_path):
+def test_a_reused_pid_neither_keeps_a_lease_alive_nor_gets_signalled(tmp_path):
     base = tmp_path / "scratch"
-    held = scratch.lease("x", cap=K, pid=os.getpid(), base=base, total=100 * K)
-    _set(base, held.name, pid_start="Thu Jan  1 00:00:00 1970")  # this pid, but not the process that leased it
-    assert [d["name"] for d in scratch.reclaim(base)] == [held.name] and not held.path.exists()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        held = scratch.lease("x", cap=K, base=base, total=100 * K)
+        # The record names a live group leader, but with another start time: the id was reused.
+        _set(base, held.name, pid=other.pid, pgid=other.pid, pid_start="Thu Jan  1 00:00:00 1970")
+        assert [d["name"] for d in scratch.reclaim(base)] == [held.name] and not held.path.exists()
+        assert other.poll() is None  # never signalled
+        assert scratch._stop([[other.pid, None]], grace=0.1) is False and other.poll() is None  # unknown: no signal
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_process_lease_must_lead_its_group(tmp_path):
+    proc = _python("c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                   "try:\n"
+                   f"    s.lease('x', cap=4096, pid=c.pid, base={str(tmp_path / 'scratch')!r}, total=100 * 4096)\n"
+                   "finally:\n    c.kill()\n", tmp_path / "scratch")
+    assert proc.returncode != 0 and "does not lead" in proc.stderr
+
+
+def test_attach_is_exclusive_and_hands_the_lease_back(tmp_path):
+    base = tmp_path / "scratch"
+    held = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=base, total=1000 * K)
+    first = _spawn(f"s.attach({str(held.path)!r})\nprint('attached', flush=True)\ntime.sleep(1.5)\n", base)
+    assert first.stdout.readline().strip() == "attached"
+    second = _python(f"s.attach({str(held.path)!r})\n", base)
+    assert second.returncode != 0 and "in use" in second.stderr
+    first.wait(timeout=10)
+    record = _record(base, held.name)
+    assert record["pid"] is None and record["pgid"] is None and held.path.is_dir()
 
 
 # --- total cap, policy and floor ---------------------------------------------------------------
 
 def test_total_cap_refuses_admission_until_a_run_is_released(tmp_path):
     base = tmp_path / "scratch"
-    a = scratch.lease("a", cap=40 * K, pid=os.getpid(), base=base, total=100 * K)
-    b = scratch.lease("b", cap=40 * K, pid=os.getpid(), base=base, total=100 * K)
-    with pytest.raises(scratch.CapExceeded, match="total cap 409600 bytes"):
-        scratch.lease("c", cap=40 * K, base=base, total=100 * K)
+    a = scratch.lease("a", cap=40 * K, ttl=600, base=base, total=110 * K)
+    b = scratch.lease("b", cap=40 * K, ttl=600, base=base, total=110 * K)
+    with pytest.raises(scratch.CapExceeded, match="total cap 450560 bytes"):
+        scratch.lease("c", cap=40 * K, base=base, total=110 * K)
     assert sorted(p.name for p in base.iterdir() if p.is_dir()) == sorted([a.name, b.name])  # refusal wrote nothing
     with pytest.raises(scratch.CapExceeded, match="between 1 and the total cap"):
-        scratch.lease("huge", cap=200 * K, base=base, total=100 * K)
+        scratch.lease("huge", cap=200 * K, base=base, total=110 * K)
     a.release()
-    c = scratch.lease("c", cap=40 * K, base=base, total=100 * K)
+    c = scratch.lease("c", cap=40 * K, base=base, total=110 * K)
     assert c.path.is_dir() and b.path.is_dir()
 
 
 def test_headroom_is_reserved_for_every_run(tmp_path):
     base = tmp_path / "scratch"
-    scratch.lease("a", cap=30 * K, pid=os.getpid(), base=base, total=100 * K, headroom=10 * K)
-    scratch.lease("b", cap=30 * K, pid=os.getpid(), base=base, total=100 * K, headroom=10 * K)
-    with pytest.raises(scratch.CapExceeded, match="headroom"):  # 2 x 40K + records + 40K > 100K
-        scratch.lease("c", cap=10 * K, base=base, total=100 * K, headroom=10 * K)
+    scratch.lease("a", cap=30 * K, ttl=600, base=base, total=104 * K, headroom=10 * K)
+    scratch.lease("b", cap=30 * K, ttl=600, base=base, total=104 * K, headroom=10 * K)
+    with pytest.raises(scratch.CapExceeded, match="headroom"):
+        scratch.lease("c", cap=10 * K, base=base, total=104 * K, headroom=10 * K)
+
+
+def test_headroom_covers_the_documented_detection_window():
+    window = scratch.INTERVAL + scratch.SCAN_BUDGET + scratch.GRACE
+    assert scratch.HEADROOM >= scratch.MAX_WRITE_RATE * window
+    assert 3 * (scratch.DEFAULT_RUN_CAP + scratch.HEADROOM) <= scratch.DEFAULT_TOTAL_CAP
 
 
 def test_concurrent_processes_never_overbook_the_total(tmp_path):
     base = tmp_path / "scratch"
     code = ("try:\n"
-            "    h = s.lease('race', cap=30 * 4096, total=110 * 4096, ttl=60)\n"
+            "    h = s.lease('race', cap=30 * 4096, total=125 * 4096, ttl=60)\n"
             "    print('ok', h.name)\n"
             "except s.CapExceeded:\n"
             "    print('refused')\n")
-    procs = [subprocess.Popen([sys.executable, "-c", _LOAD + code], stdout=subprocess.PIPE, text=True, env=_env(base))
-             for _ in range(8)]
+    procs = [_spawn(code, base) for _ in range(8)]
     results = [p.communicate(timeout=60)[0].split()[0] for p in procs]
-    assert results.count("ok") == 3 and results.count("refused") == 5  # 3 x 30K + records fits 110K; 4 do not
+    # Each asks 30 + 2 blocks; the 3rd sees 60 + 4 others (64 + 32 <= 125), the 4th 90 + 5 (127 > 125).
+    assert results.count("ok") == 3 and results.count("refused") == 5
     assert len(list(base.glob("*.lease.json"))) == 3
 
 
-def test_the_root_keeps_one_policy(tmp_path):
+def test_real_writers_and_a_reclaimer_racing_never_pass_the_total(tmp_path):
+    """Processes lease, copy real bytes and release while another reclaims in a loop; usage is sampled throughout."""
     base = tmp_path / "scratch"
+    total = 400 * K
+    source = _page(tmp_path / "src", files=6, each=8 * K)
+    stray = base / "left-by-hand"
+    stray.mkdir(parents=True)
+    (stray / "keep").write_text("unowned")
+    writer = (f"for _ in range(4):\n"
+              f"    try:\n"
+              f"        h = s.lease('w', cap=72 * 4096, total={total}, ttl=60)\n"
+              f"    except s.CapExceeded:\n"
+              f"        time.sleep(0.02); continue\n"
+              f"    try:\n"
+              f"        h.copytree({str(source)!r})\n"
+              f"    except s.ScratchError:\n"
+              f"        pass\n"
+              f"    h.release()\n")
+    reclaimer = "end = time.time() + 3\nwhile time.time() < end:\n    s.reclaim()\n"
+    peak, stop = [0], threading.Event()
+
+    def sample():
+        while not stop.is_set():
+            peak[0] = max(peak[0], scratch.size(base))
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    try:
+        procs = [_spawn(writer, base) for _ in range(6)] + [_spawn(reclaimer, base)]
+        for p in procs:
+            p.communicate(timeout=120)
+            assert p.returncode == 0
+    finally:
+        stop.set()
+        sampler.join()
+    assert 0 < peak[0] <= total
+    assert (stray / "keep").read_text() == "unowned" and list(base.glob("*.lease.json")) == []
+
+
+def test_the_root_keeps_one_valid_policy(tmp_path, monkeypatch):
+    base = tmp_path / "scratch"
+    monkeypatch.setenv("ANNOTATE_SCRATCH_HEADROOM", str(-10 * 1024 ** 3))
+    with pytest.raises(scratch.ScratchError, match="invalid scratch policy"):
+        scratch.lease("a", cap=K, base=base, total=100 * K)
+    monkeypatch.setenv("ANNOTATE_SCRATCH_HEADROOM", "0")
+    with pytest.raises(scratch.ScratchError, match="invalid scratch policy"):
+        scratch.lease("a", cap=K, base=base, total=100 * K, min_free=-1)
+    assert not (base / ".policy.json").exists()
     scratch.lease("a", cap=K, base=base, total=100 * K)
     with pytest.raises(scratch.ScratchError, match="keeps"):
         scratch.lease("b", cap=K, base=base, total=1000 * K)
@@ -279,9 +417,9 @@ def test_unowned_bytes_count_against_the_total(tmp_path):
     base = tmp_path / "scratch"
     base.mkdir()
     (base / "left-by-hand").mkdir()
-    (base / "left-by-hand" / "copy").write_bytes(b"x" * 50 * K)
+    (base / "left-by-hand" / "copy").write_bytes(b"x" * 60 * K)  # 61 blocks + policy + lock + 42 asked > 100
     with pytest.raises(scratch.CapExceeded, match="reserved or in use"):
-        scratch.lease("a", cap=60 * K, base=base, total=100 * K)
+        scratch.lease("a", cap=40 * K, base=base, total=100 * K)
     assert (base / "left-by-hand" / "copy").exists()  # counted, never deleted
 
 
@@ -300,13 +438,13 @@ def test_ttls_must_be_finite_and_positive(tmp_path):
 
 def test_released_deleting_dead_and_expired_runs_are_reclaimed_but_live_and_unknown_are_not(tmp_path):
     base = tmp_path / "scratch"
-    # Lease all five while live (each lease() reclaims), then age four of them.
-    live, dead, expired, released, crashed = (scratch.lease(n, cap=K, pid=os.getpid(), base=base, total=1000 * K)
+    live, dead, expired, released, crashed = (scratch.lease(n, cap=K, ttl=600, base=base, total=1000 * K)
                                               for n in ("live", "dead", "old", "rel", "crash"))
     for held in (dead, expired, released, crashed):
         (held.path / "data").write_bytes(b"x" * 50)
-    _set(base, dead.name, pid=_dead_pid())
-    _set(base, expired.name, pid=None, expires_at=time.time() - 1)
+    gone = _dead_pid()
+    _set(base, dead.name, pid=gone, pgid=gone)
+    _set(base, expired.name, expires_at=time.time() - 1)
     # A release interrupted after "released", and a delete interrupted mid-way.
     _set(base, released.name, state="released")
     _set(base, crashed.name, state="deleting")
@@ -322,35 +460,34 @@ def test_released_deleting_dead_and_expired_runs_are_reclaimed_but_live_and_unkn
     assert sorted(p.name for p in base.glob("*.lease.json")) == [f"{live.name}.lease.json"]
 
 
-def test_a_directory_that_replaced_a_run_is_never_deleted(tmp_path):
+def test_whatever_replaced_a_run_is_never_deleted(tmp_path):
     base = tmp_path / "scratch"
-    held = scratch.lease("x", cap=K, base=base, total=100 * K)
-    held.path.rename(base / "moved-aside")
-    held.path.mkdir()
-    (held.path / "recovered").write_text("precious")
-    _set(base, held.name, state="released")
+    outside = _page(tmp_path / "outside", files=1, each=10)
+    by_dir = scratch.lease("x", cap=K, base=base, total=100 * K)
+    by_link = scratch.lease("y", cap=K, base=base, total=100 * K)
+    by_dir.path.rename(base / "moved-aside")
+    by_dir.path.mkdir()
+    (by_dir.path / "recovered").write_text("precious")
+    by_link.path.rmdir()
+    by_link.path.symlink_to(outside)
+    for held in (by_dir, by_link):
+        _set(base, held.name, state="released")
     done = scratch.reclaim(base)
-    assert "not the directory this lease created" in done[0]["error"]
-    assert (held.path / "recovered").read_text() == "precious" and (base / f"{held.name}.lease.json").exists()
+    assert len(done) == 2 and all("not the directory this lease created" in d["error"] for d in done)
+    assert (by_dir.path / "recovered").read_text() == "precious" and by_link.path.is_symlink()
+    assert len(list(outside.iterdir())) == 1
 
 
-def test_release_waits_for_a_running_copy(tmp_path):
+def test_release_waits_for_a_copy_running_in_another_process(tmp_path):
     base = tmp_path / "scratch"
     held = scratch.lease("x", cap=K, base=base, total=100 * K)
-    locked, finished = threading.Event(), []
-
-    def copying():
-        with scratch._flock(base / f".{held.name}.copy"):
-            locked.set()
-            time.sleep(0.5)
-            finished.append(time.monotonic())
-
-    thread = threading.Thread(target=copying)
-    thread.start()
-    locked.wait()
+    copier = _spawn(f"import fcntl\nfd = os.open({str(base / f'.{held.name}.copy')!r}, os.O_RDWR | os.O_CREAT)\n"
+                    "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('copying', flush=True)\ntime.sleep(0.7)\n", base)
+    assert copier.stdout.readline().strip() == "copying"
+    started = time.monotonic()
     held.release()
-    assert time.monotonic() >= finished[0] and not held.path.exists()
-    thread.join()
+    assert time.monotonic() - started >= 0.4 and not held.path.exists()
+    copier.wait(timeout=10)
 
 
 def test_read_only_and_locked_copies_are_still_deleted(tmp_path):
@@ -383,21 +520,13 @@ def test_release_deletes_even_when_the_record_cannot_be_written(tmp_path, monkey
 def test_state_changes_wait_for_the_root_lock(tmp_path):
     base = tmp_path / "scratch"
     held = scratch.lease("x", cap=K, base=base, total=100 * K)
-    locked, finished = threading.Event(), []
-
-    def hold():
-        with scratch._locked(base):
-            locked.set()
-            time.sleep(0.5)
-            finished.append(time.monotonic())
-
-    thread = threading.Thread(target=hold)
-    thread.start()
-    locked.wait()
+    holder = _spawn(f"import fcntl\nfd = os.open({str(base / '.lock')!r}, os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX)\n"
+                    "print('locked', flush=True)\ntime.sleep(0.7)\n", base)
+    assert holder.stdout.readline().strip() == "locked"
+    started = time.monotonic()
     held.release()
-    released_at = time.monotonic()
-    thread.join()
-    assert released_at >= finished[0] and not held.path.exists()
+    assert time.monotonic() - started >= 0.4 and not held.path.exists()
+    holder.wait(timeout=10)
 
 
 # --- never outside the root, never without a valid record --------------------------------------
@@ -405,24 +534,29 @@ def test_state_changes_wait_for_the_root_lock(tmp_path):
 def test_malformed_or_symlinked_records_are_reported_never_acted_on(tmp_path):
     base = tmp_path / "scratch"
     base.mkdir()
+    ok = {"cap": 1, "ino": 1, "dev": 1}
     victims = {"keep-0000beef": "{torn", "list-0000beef": "[]", "bare-0000beef": '{"state":"leased"}',
-               "huge-0000beef": json.dumps({"state": "released", "cap": 1, "pid": 2 ** 70, "ino": 1, "dev": 1}),
-               "nan-0000beef": '{"state": "leased", "cap": 1, "expires_at": NaN, "ino": 1, "dev": 1}'}
+               "huge-0000beef": json.dumps({"state": "released", "pid": 2 ** 70, **ok}),
+               "nan-0000beef": '{"state": "leased", "cap": 1, "expires_at": NaN, "ino": 1, "dev": 1}',
+               "big-0000beef": json.dumps({"state": "leased", "expires_at": 10 ** 400, **ok}),
+               "deep-0000beef": "[" * 100_000 + "]" * 100_000}
     for name, text in victims.items():
         (base / name).mkdir()
         (base / name / "data").write_text("precious")
         (base / f"{name}.lease.json").write_text(text)
     os.mkfifo(base / "pipe-0000beef.lease.json")  # must not block the reader
     outside = _page(tmp_path / "outside", files=1, each=10)
-    (tmp_path / "forged.json").write_text(json.dumps({"state": "released", "cap": 10, "ino": 1, "dev": 1}))
+    (tmp_path / "forged.json").write_text(json.dumps({"state": "released", **ok}))
     (base / "evil-0000beef.lease.json").symlink_to(tmp_path / "forged.json")
     (base / "evil-0000beef").symlink_to(outside)
     (base / ".lease.json").write_text(json.dumps({"state": "released", "cap": 10}))
-    assert scratch.reclaim(base) == []
+    released = scratch.lease("rel", cap=K, base=base, total=10 ** 9)  # a valid run next to them
+    _set(base, released.name, state="released")
+    assert [d["name"] for d in scratch.reclaim(base)] == [released.name] and not released.path.exists()
     for name in victims:
         assert (base / name / "data").read_text() == "precious"
     assert len(list(outside.iterdir())) == 1 and base.is_dir()
-    assert len(scratch.status(base)["suspect_records"]) == 8
+    assert len(scratch.status(base)["suspect_records"]) == 10
 
 
 def test_a_symlinked_root_is_refused(tmp_path):
@@ -437,8 +571,12 @@ def test_cli_release_refuses_paths_that_are_not_runs(tmp_path, monkeypatch):
     base = tmp_path / "scratch"
     monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(base))
     live = scratch.lease("live", cap=10, base=base, total=100 * K)
+    nested = tmp_path / "other" / "nested"
+    nested.mkdir(parents=True)
     (base / "alias-0000beef").symlink_to(live.path)
-    for bad in (tmp_path / "outside", base / "alias-0000beef", base / ".." / "scratch", base):
+    (base / "jump").symlink_to(nested)
+    for bad in (tmp_path / "outside", base / "alias-0000beef", f"{base}/../scratch/{live.name}", base,
+                f"{base}/jump/../{live.name}"):
         assert scratch.main(["release", str(bad)]) == 2
     assert live.path.is_dir()
 
@@ -446,7 +584,7 @@ def test_cli_release_refuses_paths_that_are_not_runs(tmp_path, monkeypatch):
 def test_tools_that_take_a_destination_need_a_live_lease(tmp_path, monkeypatch):
     base = tmp_path / "scratch"
     monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(base))
-    live = scratch.lease("rehearsal", cap=10 * K, pid=os.getpid(), base=base, total=100 * K)
+    live = scratch.lease("rehearsal", cap=10 * K, ttl=600, base=base, total=100 * K)
     assert scratch.held(live.path).cap == 10 * K
     for bad in (tmp_path / "anywhere", base, base / "missing-0000beef"):
         with pytest.raises(scratch.ScratchError, match="not a live scratch run"):
@@ -456,7 +594,28 @@ def test_tools_that_take_a_destination_need_a_live_lease(tmp_path, monkeypatch):
         scratch.held(live.path)
 
 
-# --- shell use and the contract ----------------------------------------------------------------
+# --- rehearsal, shell use and the contract -------------------------------------------------------
+
+def test_rehearsal_copy_publishes_only_complete_pages(tmp_path, monkeypatch):
+    base = tmp_path / "scratch"
+    monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(base))
+    spec = importlib.util.spec_from_file_location("annotate_store_rehearsal", _SCRIPTS / "store_rehearsal.py")
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    live_state = tmp_path / "live-state"
+    live_state.mkdir()
+    page = _page(tmp_path / "live-page", files=3, each=40 * K)
+    (live_state / "R&D.json").write_text(json.dumps({"slugs": {"pg": {"slug_dir": str(page)}}}))
+    monkeypatch.setattr(rehearsal, "LIVE_STATE", live_state)
+    dest = scratch.lease("rehearsal", cap=110 * K, ttl=600, base=base, total=1000 * K).path
+    with pytest.raises(rehearsal.scratch.CapExceeded):
+        rehearsal.copy(dest, set())
+    assert not (dest / "pages" / "R&D" / "pg").exists()  # the partial copy was not published
+    (page / "f2.bin").unlink()
+    rehearsal.copy(dest, set())
+    assert sorted(p.name for p in (dest / "pages" / "R&D").iterdir()) == ["pg"]
+    assert sorted(p.name for p in (dest / "pages" / "R&D" / "pg").iterdir()) == ["f0.bin", "f1.bin"]
+
 
 def test_cli_lease_copy_status_release(tmp_path, monkeypatch, capsys):
     base = tmp_path / "scratch"
@@ -491,8 +650,11 @@ def test_opt_in_contract_matches_the_code():
     for field, value in (("per_run_cap_bytes", scratch.DEFAULT_RUN_CAP), ("headroom_bytes", scratch.HEADROOM),
                          ("total_cap_bytes", scratch.DEFAULT_TOTAL_CAP), ("free_space_floor_bytes", scratch.DEFAULT_FLOOR),
                          ("shell_lease_ttl_seconds", scratch.DEFAULT_TTL), ("process_lease_ttl_seconds", scratch.PROCESS_TTL),
-                         ("watchdog_interval_seconds", scratch.INTERVAL), ("sigkill_grace_seconds", scratch.GRACE)):
+                         ("watchdog_interval_seconds", scratch.INTERVAL), ("scan_budget_seconds", scratch.SCAN_BUDGET),
+                         ("sigkill_grace_seconds", scratch.GRACE), ("max_write_rate_bytes_per_second", scratch.MAX_WRITE_RATE)):
         assert f"{field}: {value}" in text, field
+    for residual in ("#10", "#11", "#12", "#13"):
+        assert f"review_round_3: '{residual}" in text, residual
     # A '#' after a space starts a YAML comment; every value that holds one must be quoted.
     for line in text.splitlines():
         value = line.split(":", 1)[1] if ":" in line and not line.lstrip().startswith("#") else ""
