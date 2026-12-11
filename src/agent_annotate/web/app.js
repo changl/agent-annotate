@@ -769,6 +769,17 @@
   }
 
   // ── Sending ────────────────────────────────────────────────────────────
+  // 3ycf: what happened, and that the answers are kept here, never a bare "Failed to submit".
+  function notSentNote(r, n) {
+    const f = r?.failure;
+    const why = !f ? 'the page hit an error'
+      : f.stage === 'read' ? 'the latest page did not load in time on this connection'
+      : f.stage === 'draft' ? 'some answers did not save to the server'
+      : f.status ? 'the server answered ' + f.status
+      : 'the connection dropped or timed out';
+    return (n ? n + (n === 1 ? ' item was' : ' items were') + ' not sent: ' : 'Not sent: ') + why
+      + '. Your answers are saved on this page. Press Send again.';
+  }
   async function submit() {
     const p = plan();
     if (p.total === 0 || sending) return;
@@ -789,7 +800,12 @@
     });
     const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
-    try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
+    const started = performance.now();
+    const waiting = () => { $('#round-confirm-sub').textContent = 'Loading the latest page before sending… Your answers are saved on this page.'; };
+    try { r = await docs.submitPage(libraryPending, items, waiting); } catch (e) {
+      console.error('[annotate] send', e);
+      docs.reportSendFailed('error', 0, items.length, false, null, started);
+    }
     submitBtn.innerHTML = submitHtml;
     sending = false;
     if (r?.refreshRequired) {
@@ -802,10 +818,18 @@
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
+    // 3ycf: the server's answer is the receipt; the counts follow when the slower read-back lands.
+    const settle = async () => { AA.changed(); if (r) { await docs.reload(r.readBack); AA.changed(); } };
+    if (!sent.length && !failed && r?.already?.length) {
+      close();
+      setNote('Already sent (' + r.already.length + ')', 'is-success');
+      await settle();
+      return;
+    }
     if (!sent.length) {
       btns.forEach(b => { b.disabled = false; });
-      if (r) { await docs.reload(r.readBack); AA.changed(); }
-      $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
+      $('#round-confirm-sub').textContent = notSentNote(r, 0);
+      await settle();
       return;
     }
     const n = sent.length;
@@ -817,18 +841,19 @@
     if (failed) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      await docs.reload(r.readBack);
-      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
       btns.forEach(b => { b.disabled = false; });
-      render();
-      $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.';
+      const show = () => { render(); $('#round-confirm-sub').textContent = notSentNote(r, failed); };
+      show();
+      await settle();
+      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
+      if (open) show();
       if (AA.rail.tab === 'history') AA.rail.renderHistory();
       AA.changed();
       return;
     }
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
-    await docs.reload(r.readBack);  // submitPage read the page back already
+    await settle();
     AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
     if (AA.rail.tab === 'history') AA.rail.renderHistory();
     AA.changed();

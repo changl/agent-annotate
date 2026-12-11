@@ -223,9 +223,12 @@ def test_a_poll_asked_before_a_failed_read_back_cannot_clear_its_recovery(tmp_pa
         page.locator(f"#round-{action}-btn").click()
         expect(page.locator("#round-confirm-backdrop")).to_be_hidden()
         page.wait_for_timeout(350)
-        assert posted and len(fault) == 2 and _pending(page) == 1
+        # A Send clears what the server acknowledged at once (3ycf); a Discard's counts wait for a good read.
+        shown = 0 if action == "submit" else 1
+        assert posted and len(fault) == 2 and _pending(page) == shown
         page.evaluate("() => window.releaseOld()")
         page.wait_for_timeout(350)
+        assert _pending(page) == shown  # the poll asked before the action does not bring the old state back
         with page.expect_response(lambda r: urlsplit(r.url).path == "/comments.json" and r.status in (200, 304), timeout=4500):
             _poll(page)
         assert _pending(page) == 0
