@@ -15,8 +15,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
+import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
 
 
 def stats(pid):
@@ -35,8 +37,7 @@ def main():
     parser.add_argument("--idle-seconds", type=float, default=60)
     args = parser.parse_args()
     root = conftest._SANDBOX.resolve()
-    page = root / "page"
-    shutil.copytree(args.source, page, ignore=shutil.ignore_patterns("*.lock", "*.log"))
+    page = scratch.copy_page(args.source, "bench-server-session", ignore=shutil.ignore_patterns("*.lock", "*.log"))
     meta = json.loads((page / "current.meta.json").read_text())
     meta.pop("owner", None)
     (page / "current.meta.json").write_text(json.dumps(meta))

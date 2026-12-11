@@ -2,7 +2,8 @@
 """Stage 5f rehearsal of page.db on copies of a Mac's pages. Never touches a live page.
 
     store_rehearsal.py copy DEST [SLUG ...]   clone every registered page (or the named ones), its bus,
-                                              cursors and delivery journal into DEST; live servers keep running
+                                              cursors and delivery journal into DEST; live servers keep running.
+                                              DEST must be a lease: `scratch.py lease rehearsal --cap 17G`
     store_rehearsal.py adopt DEST             pages copied from another Mac: DEST/raw-state (its state
                                               directory) and DEST/pages/<project, spaces as _>/<slug>
     store_rehearsal.py run DEST [--port 18700] [SLUG ...]
@@ -22,11 +23,13 @@ import argparse
 import http.client
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import scratch  # noqa: E402  scripts/scratch.py
 
 LIVE_STATE = Path.home() / ".claude/annotate-state/state"
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -34,7 +37,7 @@ _OWNER = ("owner_session", "owner_agent", "owner_label", "owner_claimed_at", "ow
 
 
 def copy(dest: Path, only: set[str]) -> None:
-    (dest / "state").mkdir(parents=True, exist_ok=True)
+    run = scratch.held(dest)  # every byte goes through the lease's bounded copier, never through a link in DEST
     for registry in sorted(LIVE_STATE.glob("*.json")):
         try:
             data = json.loads(registry.read_text())
@@ -46,36 +49,34 @@ def copy(dest: Path, only: set[str]) -> None:
         if not slugs:
             continue
         for slug, record in slugs.items():
-            target = dest / "pages" / project / slug
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():  # APFS clone: no extra space, the live directory is only read
-                subprocess.run(["cp", "-cR", record["slug_dir"], str(target)], check=True)
+            if not run.exists(f"pages/{project}/{slug}"):
+                # A real copy, bounded as it writes and with links dereferenced, so replay never reaches the live page.
+                # Staged and renamed into place only once complete, so a retry never reuses a partial copy.
+                run.copytree(record["slug_dir"], f"pages/{project}/{slug}", stage=True)
             bus = Path(record.get("bus_file") or Path.home() / f".claude/annotate-bus/{project}/{slug}.ndjson")
             if bus.is_file():
-                (dest / "bus" / project).mkdir(parents=True, exist_ok=True)
-                shutil.copy2(bus, dest / "bus" / project / bus.name)
+                run.copyfile(bus, f"bus/{project}/{bus.name}")
             for root in ("bus-offsets", "hook-offsets", "monitor-offsets"):
                 for path in [*(LIVE_STATE / root).glob(f"{project}/{slug}.offset*"),
                              *(LIVE_STATE / root).glob(f"*/{project}/{slug}.offset*")]:
-                    (dest / "state" / path.relative_to(LIVE_STATE)).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(path, dest / "state" / path.relative_to(LIVE_STATE))
+                    run.copyfile(path, f"state/{path.relative_to(LIVE_STATE)}")
             journal = LIVE_STATE / "deliveries" / project / f"{slug}.json"
             if journal.is_file():
-                (dest / "state/deliveries" / project).mkdir(parents=True, exist_ok=True)
-                shutil.copy2(journal, dest / "state/deliveries" / project / journal.name)
+                run.copyfile(journal, f"state/deliveries/{project}/{journal.name}")
             print(f"copied {project}/{slug}")
         data["slugs"] = {s: {**{k: v for k, v in r.items() if k not in _OWNER},
                              "slug_dir": str(dest / "pages" / project / s), "transport": "local",
                              "bus_file": str(dest / "bus" / project / f"{s}.ndjson")} for s, r in slugs.items()}
-        (dest / "state" / registry.name).write_text(json.dumps(data, indent=2))
+        run.write(f"state/{registry.name}", json.dumps(data, indent=2).encode())
 
 
 def adopt(dest: Path) -> None:
     """Registry, cursors and journals of another Mac's copied pages, pointed at DEST."""
-    raw, state = dest / "raw-state", dest / "state"
+    raw = dest / "raw-state"
+    run = scratch.held(dest)
     for folder in ("bus-offsets", "hook-offsets", "monitor-offsets", "deliveries"):
         if (raw / folder).is_dir():
-            shutil.copytree(raw / folder, state / folder, dirs_exist_ok=True)
+            run.copytree(raw / folder, f"state/{folder}", dirs_exist_ok=True)
     for registry in sorted(raw.glob("*.json")):
         try:
             data = json.loads(registry.read_text())
@@ -92,7 +93,7 @@ def adopt(dest: Path) -> None:
         data["slugs"] = {s: {**{k: v for k, v in r.items() if k not in _OWNER}, "slug_dir": str(pages / s),
                              "transport": "local", "bus_file": str(dest / "bus" / project / f"{s}.ndjson")}
                          for s, r in slugs.items()}
-        (state / registry.name).write_text(json.dumps(data, indent=2))
+        run.write(f"state/{registry.name}", json.dumps(data, indent=2).encode())
         print(f"adopted {project}: {', '.join(slugs)}")
 
 
@@ -158,6 +159,8 @@ def rehearse(dest: Path, env: dict, project: str, slug: str, port: int) -> str:
     if not directory.is_dir():
         directory = dest / "pages" / project.replace(" ", "_") / slug
     bus = dest / "bus" / project / f"{slug}.ndjson"
+    if directory.is_symlink() or not directory.resolve().is_relative_to(dest):
+        return f"{slug} FAILED: {directory} is a link or leaves {dest}; replay only touches real copies"
     for leftover in directory.glob("page.db*"):
         leftover.unlink()
     started = time.monotonic()
@@ -233,19 +236,21 @@ def main(argv=None) -> int:
     ap.add_argument("slugs", nargs="*")
     ap.add_argument("--port", type=int, default=18700)
     args = ap.parse_args(argv)
-    dest = Path(args.dest).resolve()
+    # DEST must be a lease; this process owns it exclusively and its cap is watched. Its verified path is used,
+    # with the same /tmp -> /private/tmp handling as the scratch root.
+    dest = scratch.attach(args.dest).path
     if args.action == "copy":
         copy(dest, set(args.slugs))
         return 0
     if args.action == "adopt":
-        (dest / "state").mkdir(exist_ok=True)
         adopt(dest)
         return 0
     if not 18700 <= args.port <= 18799:
         raise SystemExit("sandbox ports are 18700-18799")
     env = _env(dest)
     failed = 0
-    pages = sorted(p for p in (dest / "pages").glob("*/*") if p.is_dir() and (not args.slugs or p.name in args.slugs))
+    pages = sorted(p for p in (dest / "pages").glob("*/*")
+                   if p.is_dir() and not p.name.endswith(".partial") and (not args.slugs or p.name in args.slugs))
     for index, page in enumerate(pages):
         project = page.parent.name
         if not (dest / "state" / f"{project}.json").exists():  # adopted: spaces were stored as _

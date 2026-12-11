@@ -35,6 +35,7 @@ TESTS = (
     "tests/test_measurement.py",
     "tests/test_meta_stamp_safety.py",
     "tests/test_bench.py",
+    "tests/test_scratch.py",
     "tests/test_mcp_server_build.py",
     "tests/test_review_access.py",
     "tests/test_signin.py",

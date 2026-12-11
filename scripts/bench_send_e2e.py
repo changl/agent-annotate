@@ -28,9 +28,11 @@ from agent_annotate.server_malloc import use_server_allocator
 if __name__ == "__main__":
     use_server_allocator()  # the production page server's allocator; before the sandbox, which a re-exec would leak
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "browser"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402  (tests/conftest.py: the sandbox, ahead of tests/browser's)
+import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
 
 from agent_annotate import delivery  # noqa: E402
 from agent_annotate.paths import STATE_DIR, WEB_DIR  # noqa: E402
@@ -41,8 +43,9 @@ RESOURCES = """() => performance.getEntriesByType('resource').map(e => [e.name.r
 
 
 def prepare(root, source):
-    page = (root / "page").resolve()
-    shutil.copytree(source, page, ignore=shutil.ignore_patterns("*.lock", "*.log", "*.off-*", ".plans-backfill-backups"))
+    root.mkdir(parents=True, exist_ok=True)  # bus and fake Orca stay in the test sandbox
+    page = scratch.copy_page(source, "bench-send-e2e",
+                             ignore=shutil.ignore_patterns("*.lock", "*.log", "*.off-*", ".plans-backfill-backups"))
     meta = json.loads((page / "current.meta.json").read_text())
     meta.pop("owner", None)
     (page / "current.meta.json").write_text(json.dumps(meta))

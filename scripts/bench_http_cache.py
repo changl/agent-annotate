@@ -6,7 +6,6 @@ is copied before serving; no publish, registry, monitor, or transport is started
 
 import argparse
 import json
-import shutil
 import statistics
 import sys
 import threading
@@ -17,11 +16,13 @@ from agent_annotate.server_malloc import use_server_allocator
 if __name__ == "__main__":
     use_server_allocator()  # the production page server's allocator; before the sandbox, which a re-exec would leak
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402  sandbox all state before package imports
 
 root = conftest._SANDBOX
 
+import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
 from browser_pick import SYSTEM_CHROME, pick_browser  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
@@ -34,8 +35,7 @@ parser.add_argument("--output", required=True)
 parser.add_argument("--browser", type=Path, default=pick_browser() or SYSTEM_CHROME)
 args = parser.parse_args()
 source = args.source
-page_dir = root / "page"
-shutil.copytree(source, page_dir)
+page_dir = scratch.copy_page(source, "bench-http-cache")
 prefix = "/annotate/reviews/annotate-conformity-20260927"
 server = ReviewHTTPServer(
     ("127.0.0.1", 0),

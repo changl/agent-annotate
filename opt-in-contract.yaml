@@ -1,0 +1,112 @@
+# agent-annotate per-project opt-in contract (Phase 0, directive P0-ANNOTATE-001, 2026-12-10).
+# Single writer: the agent-annotate Lead. Values marked UNSPECIFIED have not been set by Chang;
+# fleet automation must treat them as "not opted in" rather than guess.
+# tests/test_scratch.py checks the scratch fields below against scripts/scratch.py.
+project: agent-annotate
+repo: https://github.com/changl/agent-annotate
+contract_version: 1
+
+managed_paths:
+  checkouts:
+    - ~/projects/agent-annotate/codex          # main checkout
+    - ~/orca/workspaces/codex/annotate-*       # Orca worker worktrees
+  scratch:
+    root_darwin: /private/tmp/agent-annotate-scratch  # scripts/scratch.py; override ANNOTATE_SCRATCH_ROOT
+    root_linux: /tmp/agent-annotate-scratch
+    test_sandbox: $TMPDIR/agent-annotate-tests-*     # tests/conftest.py, removed at interpreter exit
+  live_estate:                                 # owned by the installed release; tests never write here
+    - ~/.claude/annotate-state
+    - ~/.claude/annotate-bus
+    - ~/.local/share/annotate-rollout
+    - ~/.local/share/annotate-sweeps
+  retired:
+    - /private/tmp/polldelta                   # no writer remains; do not recreate
+
+retention_budget:
+  scratch:
+    per_run_cap_bytes: 4831838208              # 4.5 GiB: one FLD page copy (3.4 GiB) plus growth
+    headroom_bytes: 2147483648                 # 2 GiB reserved per run on top of its cap, for bounded overshoot
+    total_cap_bytes: 21474836480               # 20 GiB: three runs of cap + headroom (19.5 GiB), plus every other byte in the root
+    free_space_floor_bytes: 42949672960        # 40 GiB: admission refused if leased runs could pass it
+    policy_file: <root>/.policy.json           # total, floor and headroom validated and saved on first use; other values refused
+    shell_lease_ttl_seconds: 14400             # shell leases have no owner process; held until ttl or release
+    process_lease_ttl_seconds: 86400           # last resort if the owner check cannot tell
+    watchdog_interval_seconds: 2.0             # one check of a 13k-file FLD copy costs ~0.1 s CPU; 1 s would take ~11% of a core
+    scan_budget_seconds: 0.25
+    sigkill_grace_seconds: 2.0
+    max_write_rate_bytes_per_second: 419430400  # 400 MiB/s: the writer throughput the headroom is sized for
+    metadata_per_run_bytes: 16384              # record, a record being rewritten, copy lock, revocation mark; reserved at admission
+    process_identity: pid + boot id + start time read with LC_ALL=C TZ=UTC (locale and time zone never change it)
+    lifecycle: leased -> released -> deleting -> gone, under the root lock; deletes also take the run's copy lock
+    reclaim_on: [release, owner process group empty, ttl expiry, over cap, interrupted delete]
+    delete_only_after: every writer of the lease (its process group minus processes already in it when leased) has exited and a second look finds none (SIGINT, then SIGKILL; each pid re-checked before each signal); if they will not exit, ownership is kept and the run is left for the next admission
+    never_deleted: [paths outside the root, entries without a valid lease record, a dir or link that replaced its run]
+    enforcement:
+      copies: exact, bounded block by block as written, through directory descriptors that never follow a link in the run
+      later_writes: checked by the watchdog every 2 s (no shared lock taken) and at every admission
+      on_breach: the run is marked revoked, its writers get SIGINT (before anything is logged), SIGKILL 2 s later on its own timer, then the run is deleted, never handed back; a failed check counts as a breach
+      process_group: a bench taking a lease leads its own process group, so children and reparented grandchildren are stopped together; processes already in that group (e.g. tee in `bench | tee`) are left alone; a writer that calls setsid on purpose is not contained
+      shell_leases: operator ttl only, no watchdog, checked against the cap at every admission; tools that write into one for a while must attach (exclusive), as store_rehearsal does
+    accepted_overshoot:
+      bound: a run may pass its cap by what its writers write in up to 4.25 s (2 s interval, 0.25 s scan, 2 s grace)
+      covered_by: the 2 GiB per-run headroom (400 MiB/s x 4.25 s = 1.66 GiB) inside the 20 GiB total, and the 40 GiB floor at admission
+      why_not_kernel_quota: macOS has no per-directory quota for an unprivileged user; a disk image per run would skew bench latency
+      decision: Checker/Approver ruling on P0-ANNOTATE-001, 2026-12-10 (option A, hardened); an APFS quota volume is an optional later addition
+      review_finding: independent GPT 6.2 Sol high review flagged write-time enforcement as P0; accepted by that ruling, not fixed
+    sqlite: page.db connections set PRAGMA journal_size_limit=67108864 (64 MiB) so a checkpointed WAL shrinks back
+    threat_model: cooperating agents of one user; not a hostile process of the same user
+    accepted_residuals:                        # Checker/Approver ruling 2026-12-10: out of Phase 0 scope, tracked as beads
+      - review_round_3: '#10 a release killed mid-delete on a 100%-full disk can lose the release marker; the shell lease then waits for its ttl'
+        mitigation: the 40 GiB floor at admission; a Phase 1 reaper
+        follow_up: agent-annotate-gs4q
+      - review_round_3: '#11 cross-Mac rehearsal pages arrive in DEST by a hand rsync before adopt, and one browser test exports a synthetic page outside scratch'
+        follow_up: agent-annotate-h1hl
+      - review_round_3: '#12 a registry staged by hand in DEST/state can point store_rehearsal run at the original page (pre-existing)'
+        follow_up: agent-annotate-5w2k
+      - review_round_3: '#13 benches measuring an older revision open SQLite without journal_size_limit'
+        mitigation: the watchdog and per-run headroom
+        follow_up: agent-annotate-d0fx
+      - review_round_4: '#1 the watchdog is a thread of the bench; a bench killed with SIGKILL leaves surviving writers unwatched until the next admission'
+        mitigation: dead-group reclaim at the next lease; external supervision is the Phase 1 fleet-disk-reaper
+        follow_up: Phase 1 fleet-disk-reaper
+      - review_round_4: '#2 the scan time is not bounded from outside the scan (signalling no longer waits on stderr)'
+        mitigation: SCAN_BUDGET is sized into the headroom; external supervision is the Phase 1 fleet-disk-reaper
+        follow_up: Phase 1 fleet-disk-reaper
+      - review_round_4: '#10 three browser tests copy the small examples/demo fixture into pytest tmp dirs without a cap'
+        follow_up: agent-annotate-pvdc
+  test_sandbox: removed at interpreter exit (atexit)
+  worktrees: scripts/sweep.py sessions --apply removes merged, bead-closed, clean worktrees only
+
+cost_budget:
+  tokens_per_change: UNSPECIFIED
+  dollars_per_day: UNSPECIFIED
+  rule: measure agent tokens, time and failures before and after any agent-facing change
+
+admission_lane:
+  board: Beads agent_annotate (bd where, claim, close with proof)
+  executor: Orca workers on M1Max
+  overflow: M5Max or M1Max16 only with Chang's explicit yes per change
+  browser_runs: M1Max16, never M5Max
+  fleet_automation: not admitted until the Checker/Approver issues APPROVED - ADVANCE
+
+merge_route:
+  target: main via GitHub pull request (merge commit)
+  required_checks: [fast PR gate (scripts/ci.py), full suite (wm-test), independent Codex gpt-6.2-sol high review with 0 P0 and 0 P1]
+  merger: changl                               # observed on recent merges; agents do not merge
+
+release_authority:
+  approver: Chang, explicit yes per release
+  trigger: a push to main that changes pyproject.toml, or a v* tag, runs .github/workflows/release.yml and publishes
+  consequence: merging a version bump is the release decision; only Chang approves that merge
+  build: scripts/release.py build
+  rollout_command: scripts/rollout.py apply VERSION --mac M1
+  rollout_other_macs:
+    flag: --approval
+    value: 'card #N with Chang''s yes'
+    m1max16_also_needs: --worktree SELECTOR
+
+recovery_owner:
+  owner: agent-annotate Lead
+  code_rollback: git revert -m 1 of the merge commit on main
+  release_rollback: scripts/rollout.py rollback --mac M1
+  scratch_recovery: python3 scripts/scratch.py reclaim
