@@ -56,6 +56,71 @@ def test_an_unchanged_poll_is_one_request_and_a_change_reads_only_what_moved(tmp
         assert reads[0] == "/api/poll" and "/comments.json" in reads and "/api/session-monitor" not in reads, reads
 
 
+SHOWN_AND_FULL = """async () => {
+    await AnnotateDocs.reload();  // Refresh: the page takes what the polls brought
+    const cards = s => JSON.stringify({ anchors: s.anchors, archived: s.archived });
+    const full = await (await fetch('./comments.json?view=page', { cache: 'no-store' })).json();
+    return [cards(AnnotateDocs.store()), cards(full)];
+}"""
+
+
+def test_a_change_brings_only_what_changed_and_the_page_matches_a_full_read(tmp_path):
+    # xbbv: a poll after one change is a 226 with the changed card; a restart falls back to the whole store.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, restart):
+        _manual(page)
+        _poll(page)
+        reads = []
+        page.on("response", lambda r: reads.append(r.status) if urlsplit(r.url).path == "/comments.json" else None)
+        for text in ("New card.", "Second card."):
+            _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": text, "version": "v1"}]})
+            _poll(page)
+            assert reads[-1] == 226, reads
+            shown, full = page.evaluate(SHOWN_AND_FULL)
+            assert text in shown and shown == full
+            # The page edits its store in place (a post on its way); the next delta starts from the server's body.
+            page.evaluate("AnnotateDocs.store().anchors['s:checks'].push({ id: 'local-only', anchor_id: 's:checks' })")
+        restart()
+        _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": "After restart.", "version": "v1"}]})
+        reads.clear()
+        _poll(page)
+        assert reads and reads[0] == 200, reads  # the new server never sent the body this tab holds
+        shown, full = page.evaluate(SHOWN_AND_FULL)
+        assert "After restart." in shown and shown == full and "local-only" not in shown
+
+
+def test_more_changes_than_the_chain_holds_still_match_a_full_read(tmp_path):
+    # The tab keeps the last full text and the 226s since; past 8 it rewrites the text from the patched store.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page)
+        reads = []
+        page.on("response", lambda r: reads.append(r.status) if urlsplit(r.url).path == "/comments.json" else None)
+        for i in range(11):
+            _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": f"Card {i}.", "version": "v1"}]})
+            _poll(page)
+        assert reads == [226] * 11, reads
+        shown, full = page.evaluate(SHOWN_AND_FULL)
+        assert "Card 10." in shown and shown == full
+
+
+def test_an_anchor_named_proto_patches_like_a_full_read(tmp_path):
+    # Review of 8963642: '__proto__' is a valid anchor; written into {} by name it set the prototype instead.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page)
+        reads = []
+        page.on("response", lambda r: reads.append(r.status) if urlsplit(r.url).path == "/comments.json" else None)
+        for text in ("Legacy anchor.", "Second on it."):
+            _agent(base, "api/comments/batch", {"items": [{"anchor_id": "__proto__", "text": text, "version": "v1"}]})
+            _poll(page)
+            assert reads[-1] == 226, reads
+            shown, full = page.evaluate(SHOWN_AND_FULL)
+            assert text in shown and shown == full and '"__proto__"' in full
+
+
 def test_an_older_server_without_the_one_poll_gets_every_read(tmp_path):
     directory = _directory(tmp_path)
     with _session(tmp_path, directory) as (page, _, _):
@@ -226,7 +291,7 @@ def test_a_poll_asked_before_a_failed_read_back_cannot_clear_its_recovery(tmp_pa
         assert posted and len(fault) == 2 and _pending(page) == 1
         page.evaluate("() => window.releaseOld()")
         page.wait_for_timeout(350)
-        with page.expect_response(lambda r: urlsplit(r.url).path == "/comments.json" and r.status in (200, 304), timeout=4500):
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/comments.json" and r.status in (200, 226, 304), timeout=4500):
             _poll(page)
         assert _pending(page) == 0
 
@@ -263,7 +328,7 @@ def test_a_poll_asked_after_the_action_clears_the_recovery_when_its_read_back_fa
         page.evaluate(HOLD_ONE_GET, "/api/poll")
         page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_function("() => !!window.releaseOld")
-        fresh = lambda r: urlsplit(r.url).path == "/comments.json" and r.status == 200  # noqa: E731
+        fresh = lambda r: urlsplit(r.url).path == "/comments.json" and r.status in (200, 226)  # noqa: E731
         if lands == "before":
             passing.append(1)
             with page.expect_response(fresh, timeout=4500):
