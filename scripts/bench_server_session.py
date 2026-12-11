@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
 import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps

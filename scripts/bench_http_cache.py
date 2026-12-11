@@ -16,6 +16,7 @@ from agent_annotate.server_malloc import use_server_allocator
 if __name__ == "__main__":
     use_server_allocator()  # the production page server's allocator; before the sandbox, which a re-exec would leak
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402  sandbox all state before package imports
 

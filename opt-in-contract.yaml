@@ -1,7 +1,7 @@
 # agent-annotate per-project opt-in contract (Phase 0, directive P0-ANNOTATE-001, 2026-12-10).
 # Single writer: the agent-annotate Lead. Values marked UNSPECIFIED have not been set by Chang;
 # fleet automation must treat them as "not opted in" rather than guess.
-# tests/test_scratch.py checks that the scratch root and caps here match scripts/scratch.py.
+# tests/test_scratch.py checks the scratch fields below against scripts/scratch.py.
 project: agent-annotate
 repo: https://github.com/changl/agent-annotate
 contract_version: 1
@@ -11,8 +11,9 @@ managed_paths:
     - ~/projects/agent-annotate/codex          # main checkout
     - ~/orca/workspaces/codex/annotate-*       # Orca worker worktrees
   scratch:
-    root: /private/tmp/agent-annotate-scratch  # scripts/scratch.py; override ANNOTATE_SCRATCH_ROOT
-    test_sandbox: $TMPDIR/agent-annotate-tests-*  # tests/conftest.py, removed at interpreter exit
+    root_darwin: /private/tmp/agent-annotate-scratch  # scripts/scratch.py; override ANNOTATE_SCRATCH_ROOT
+    root_linux: /tmp/agent-annotate-scratch
+    test_sandbox: $TMPDIR/agent-annotate-tests-*     # tests/conftest.py, removed at interpreter exit
   live_estate:                                 # owned by the installed release; tests never write here
     - ~/.claude/annotate-state
     - ~/.claude/annotate-bus
@@ -24,12 +25,16 @@ managed_paths:
 retention_budget:
   scratch:
     per_run_cap_bytes: 6442450944              # 6 GiB: one FLD page copy (3.4 GB) plus growth
-    total_cap_bytes: 21474836480               # 20 GiB, enforced by admission over live leases' caps
+    total_cap_bytes: 21474836480               # 20 GiB: leased caps plus unowned bytes in the root
+    free_space_floor_bytes: 42949672960        # 40 GiB: admission refused if leased runs could pass it
     shell_lease_ttl_seconds: 14400             # leases with no owner pid expire after 4 h
-    lifecycle: leased -> released -> deleting -> gone, under <root>/.lock
+    process_lease_ttl_seconds: 86400           # bounds a process lease whose pid is reused
+    lifecycle: leased -> released -> deleting -> gone, under the root lock
     reclaim_on: [release, owner pid exit, ttl expiry, over cap, interrupted delete]
+    never_deleted: [paths outside the root, entries without a valid lease record]
+    enforcement: copies bounded as written; later growth checked every 2 s by bench watchdogs and at every admission
+    threat_model: cooperating agents of one user; not a hostile process of the same user
   test_sandbox: removed at interpreter exit (atexit)
-  disk_floor_m1max_gb: 40                      # free-space floor named in the PR 270 briefs
   worktrees: scripts/sweep.py sessions --apply removes merged, bead-closed, clean worktrees only
 
 cost_budget:
@@ -38,7 +43,7 @@ cost_budget:
   rule: measure agent tokens, time and failures before and after any agent-facing change
 
 admission_lane:
-  board: Beads agent_annotate (bd where -> claim -> close with proof)
+  board: Beads agent_annotate (bd where, claim, close with proof)
   executor: Orca workers on M1Max
   overflow: M5Max or M1Max16 only with Chang's explicit yes per change
   browser_runs: M1Max16, never M5Max
@@ -46,15 +51,22 @@ admission_lane:
 
 merge_route:
   target: main via GitHub pull request (merge commit)
-  required: full test suite green, independent Codex gpt-6.2-sol high review with 0 P0 / 0 P1
+  required_checks: [fast PR gate (scripts/ci.py), full suite (wm-test), independent Codex gpt-6.2-sol high review with 0 P0 and 0 P1]
   merger: changl                               # observed on recent merges; agents do not merge
 
 release_authority:
-  approver: Chang (explicit yes per release)
+  approver: Chang, explicit yes per release
+  trigger: a push to main that changes pyproject.toml, or a v* tag, runs .github/workflows/release.yml and publishes
+  consequence: merging a version bump is the release decision; only Chang approves that merge
   build: scripts/release.py build
-  rollout: scripts/rollout.py apply <version> --mac M1; other Macs need --approval "card #N"
+  rollout_command: scripts/rollout.py apply VERSION --mac M1
+  rollout_other_macs:
+    flag: --approval
+    value: 'card #N with Chang''s yes'
+    m1max16_also_needs: --worktree SELECTOR
 
 recovery_owner:
   owner: agent-annotate Lead
-  rollback: git revert of the merge commit on main; rollout.py rollback for installed releases
+  code_rollback: git revert -m 1 of the merge commit on main
+  release_rollback: scripts/rollout.py rollback --mac M1
   scratch_recovery: python3 scripts/scratch.py reclaim

@@ -25,6 +25,7 @@ from agent_annotate.server_malloc import use_server_allocator
 if __name__ == "__main__":
     use_server_allocator()  # the production page server's allocator; before the sandbox, which a re-exec would leak
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scratch.py, also under python -m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
 import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
@@ -265,6 +266,7 @@ def main():
             result = measure(conftest._SANDBOX / f"fixture-{n}", source, args.samples, args.orca_delay,
                              args.contention_only, args.bus_source, args.contention_path)
         results.append(result)
+        scratch.release_process_leases()  # this fixture's server has stopped; free its copy before the next
         args.output.write_text(json.dumps(results, indent=2))
         print(json.dumps({"fixture": result["source"], "writes": {k: v for k, v in result["routes"].items() if not k.startswith(("GET", "conditional"))}}), flush=True)
 

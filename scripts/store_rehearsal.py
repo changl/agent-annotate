@@ -29,7 +29,8 @@ import sys
 import time
 from pathlib import Path
 
-import scratch  # scripts/scratch.py
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import scratch  # noqa: E402  scripts/scratch.py
 
 LIVE_STATE = Path.home() / ".claude/annotate-state/state"
 SRC = Path(__file__).resolve().parents[1] / "src"
