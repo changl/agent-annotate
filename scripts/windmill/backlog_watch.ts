@@ -9,6 +9,7 @@
 // Sends from changbot@agentmail.to only; never from an FLD account or Chang's Gmail (Chang, 2026-11-30).
 const STATE = "f/ops/backlog_watch_state";
 const HOST = "f/ops/host_backlog"; // scripts/host_backlog.py on the M1 Max: page Sends and Orca queues Docker cannot see
+const BREAKER = "f/ops/run_breaker_state"; // scripts/windmill/run_breaker.ts: paths over their runs-per-hour limit, trips
 const KEY = "f/ops/agentmail_changbot"; // AgentMail key of changbot@agentmail.to, copied from FLD Supabase Vault "agentmail"
 const FROM = "changbot@agentmail.to";
 const TO = "changl@gmail.com";
@@ -50,6 +51,25 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
+// The run breaker's last live state: one line per trip of the last 24 h, or not yet mailed (each its own problem, so a repeat trip is
+// mailed too), with what it did, whether that worked and how to undo it; else the over-limit count.
+// A missing or dry-run state says nothing: the breaker's own failures show as its schedule's failure streak.
+export function breakerProblems(raw: unknown): Record<string, string> {
+  let s: { live?: boolean; over?: Record<string, { count: number; limit: number }>;
+    trips?: { id: string; key: string; at: number; count: number; limit: number; action: string; undo: string; status: string }[] } = {};
+  try { s = (typeof raw === "string" ? JSON.parse(raw) : raw) ?? {}; } catch { /* unreadable reads as nothing */ }
+  const out: Record<string, string> = {};
+  if (!s.live) return out;
+  const name = (key: string) => (key.startsWith("schedule:") ? `schedule ${key.slice(9)}` : key);
+  for (const [key, o] of Object.entries(s.over ?? {}))
+    out[`over:${key}`] = `${name(key)} ran ${o.count} times in the last hour (run breaker limit ${o.limit})`;
+  for (const t of s.trips ?? []) {
+    delete out[`over:${t.key}`];
+    out[`breaker:${t.id}`] = `Run breaker tripped ${name(t.key)} at ${new Date(t.at).toISOString()} (${t.count} runs in an hour, limit ${t.limit}): ${t.action} (${t.status}); ${t.undo}`;
+  }
+  return out;
+}
+
 export function decide(state: State, current: Record<string, string>, now: number) {
   const seen: Record<string, number> = {};
   for (const k of Object.keys(current)) seen[k] = (state.seen?.[k] ?? 0) + 1;
@@ -62,7 +82,8 @@ export function decide(state: State, current: Record<string, string>, now: numbe
     const subject = `Work is piling up: ${confirmed.length} problem${confirmed.length > 1 ? "s" : ""}`; // the lines name the Mac
     const body = [`Found ${new Date(now).toISOString()}:`, ...lines, "",
       `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
-      "Pages and Orca: a Send, a coordinator's mail or a worker's question untouched for 30 min, or a worker Orca marks stuck.",
+      "Pages and Orca: a Send or a coordinator's mail untouched for 30 min; a worker's question unanswered, or a worker Orca marks stuck, for 60 min (its coordinator is reminded at 30).",
+      "Run breaker: a path over its runs-per-hour limit in the last hour, or a trip in the last 24 h (f/ops/run_breaker).",
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
       "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
@@ -131,7 +152,9 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
     [s.path, await call(`w/${ws}/jobs/completed/list?schedule_path=${encodeURIComponent(s.path)}&per_page=${LIMITS.failStreak + 7}`)])));
   let host: unknown = null;
   try { host = await call(`w/${ws}/variables/get_value/${HOST}`); } catch { /* missing reads as quiet */ }
-  const current: Record<string, string> = { ...problems(queue, runs, now), ...hostProblems(host, now) };
+  let breaker: unknown = null;
+  try { breaker = await call(`w/${ws}/variables/get_value/${BREAKER}`); } catch { /* missing: no breaker problems */ }
+  const current: Record<string, string> = { ...problems(queue, runs, now), ...hostProblems(host, now), ...breakerProblems(breaker) };
   for (const p of OURS.filter((p) => !schedules.some((s: any) => s.path === p))) // renamed or deleted: say so
     current[`missing:${p}`] = `Schedule ${p} is gone, so its failures are no longer mailed (f/ops/backlog_watch OURS)`;
   // Failed root runs of our schedules, enabled or not; a job of a disabled schedule can still be run by hand.

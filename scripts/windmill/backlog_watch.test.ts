@@ -1,6 +1,7 @@
 // bun test scripts/windmill
 import { expect, test } from "bun:test";
-import { decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
+import { breakerProblems, decide, failureMail, hostProblems, newFailures, problems } from "./backlog_watch";
+import { decide as breakerDecide } from "./run_breaker";
 
 const now = Date.parse("2026-11-26T07:30:00Z");
 const ago = (min: number) => new Date(now - min * 60000).toISOString();
@@ -115,4 +116,37 @@ test("a failure mail leads with the error's first line and carries any backlog m
   expect(m.body).toContain("u/chang/mac_daily_update failed: " + notice);
   expect(m.body).toContain("http://w/run/r4?workspace=chang");
   expect(m.body).toContain("Work is piling up: 1 problem\n- f/a");
+});
+
+const loopAt = (t: number, gap = 5) => Array.from({ length: 12 }, (_, i) => ({ script_path: "f/uat/on_merge",
+  created_at: new Date(t - gap * i * 60000).toISOString(), args: { repos: [] } }));
+
+test("names the run breaker's trips and over-limit paths from its saved live state", () => {
+  const { next } = breakerDecide(loopAt(now), [], {}, now, true);
+  const id = next.trips![0].id;
+  const out = breakerProblems(JSON.stringify({ ...next, over: { ...next.over, "schedule:f/x": { count: 9, limit: 8 } } }));
+  expect(Object.keys(out).sort()).toEqual([`breaker:${id}`, "over:schedule:f/x"]);
+  expect(out[`breaker:${id}`]).toContain("named f/uat/on_merge in variable f/ops/run_breaker_off");
+  expect(out["over:schedule:f/x"]).toBe("schedule f/x ran 9 times in the last hour (run breaker limit 8)");
+  expect(breakerProblems({ ...next, live: false })).toEqual({}); // a dry or older state says nothing
+  expect(breakerProblems(null)).toEqual({});
+  expect(breakerProblems("not json")).toEqual({});
+});
+
+// Review blocker 5: a second and third trip of one path each reach the backlog mail.
+test("every trip of a path is mailed, not only the latest", () => {
+  const first = breakerDecide(loopAt(now), [], {}, now, true).next;
+  const c1 = decide({}, breakerProblems(first), now + 60000);
+  const c2 = decide(c1.next, breakerProblems(first), now + 11 * 60000);
+  expect(c2.mail?.body).toContain(`at ${new Date(now).toISOString()}`);
+  const t2 = now + 45 * 60000, t3 = now + 75 * 60000;
+  const second = breakerDecide(loopAt(t2, 3).slice(0, 9), [], first, t2, true).next;
+  const c3 = decide(c2.next, breakerProblems(second), t2 + 60000);
+  const c4 = decide(c3.next, breakerProblems(second), t2 + 11 * 60000);
+  expect(c4.mail?.body).toContain(`at ${new Date(t2).toISOString()}`);
+  const third = breakerDecide(loopAt(t3, 3).slice(0, 9), [], second, t3, true).next;
+  expect(third.trips).toHaveLength(3);
+  const c5 = decide(c4.next, breakerProblems(third), t3 + 60000);
+  const c6 = decide(c5.next, breakerProblems(third), t3 + 11 * 60000);
+  expect(c6.mail?.body).toContain(`at ${new Date(t3).toISOString()} (9 runs in an hour, limit 8)`);
 });
