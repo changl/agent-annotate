@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
+import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
 from browser_pick import SYSTEM_CHROME, pick_browser  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
@@ -35,8 +36,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=180)
     args = parser.parse_args()
     root = conftest._SANDBOX
-    directory = root / "page"
-    shutil.copytree(args.source, directory, ignore=shutil.ignore_patterns("*.lock", "*.log"))
+    directory = scratch.copy_page(args.source, "bench-browser-polls", ignore=shutil.ignore_patterns("*.lock", "*.log"))
     meta_path = directory / "current.meta.json"
     meta = json.loads(meta_path.read_text())
     source_meta_bytes = meta_path.stat().st_size

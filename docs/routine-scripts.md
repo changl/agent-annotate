@@ -30,6 +30,23 @@ Rollback reinstalls the old wheel and restores the skills tarball. It restarts o
 
 `release.py build` copies `rollout.py` into the release and lists it in `SHA256SUMS`.
 
+## Page copies for benches and reviews: `scripts/scratch.py`
+
+Every copy of a real page goes under one capped root, `/private/tmp/agent-annotate-scratch` (`ANNOTATE_SCRATCH_ROOT`). Hand-made copies in `/private/tmp/polldelta` once reached 97 GiB.
+
+| Command | Prints |
+|---|---|
+| `scratch.py lease perf --copy <page dir> [--cap 6G] [--ttl 14400]` | the run dir; the copy is in `<run>/page` |
+| `scratch.py release <run dir>` | `{"freed": <bytes>}` |
+| `scratch.py reclaim` | the runs deleted, with why |
+| `scratch.py status` | root, caps, and each run's state and bytes |
+
+- **Per-run cap** (default 6 GiB): a copy stops before the file that would pass it. A run that grows past it later is deleted at the next lease; bench scripts also check every 2 s and stop.
+- **Total cap** (default 20 GiB, `ANNOTATE_SCRATCH_TOTAL_CAP`): a lease is refused unless every live run's cap plus its own fits.
+- **Cleanup**: leased → released → deleting → gone, each step under `<root>/.lock`. Release deletes at once. A run whose process died, whose ttl passed, or whose delete was cut short is finished by the next lease. Entries without a lease record are never touched.
+
+The page benches (`bench_writes`, `bench_send_e2e`, `bench_server_session`, `bench_browser_polls`, `bench_http_cache`) copy through it and release at exit.
+
 ## Hourly housekeeping: `scripts/sweep.py`
 
 | Command | Prints |

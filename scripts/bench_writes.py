@@ -27,6 +27,7 @@ if __name__ == "__main__":
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import conftest  # noqa: E402
+import scratch  # noqa: E402  scripts/scratch.py, so a baseline PYTHONPATH still gets the caps
 
 from agent_annotate import delivery  # noqa: E402
 from agent_annotate.approval_catalog import seal_review  # noqa: E402
@@ -55,9 +56,10 @@ def request(server, method, path, payload=None, headers=None):
 
 def prepare(root, source=None):
     page = (root / "page").resolve()
+    root.mkdir(parents=True, exist_ok=True)  # bus and fake Orca stay in the test sandbox
     if source:
-        # Dereference assets into the sandbox; never retain links to live data.
-        shutil.copytree(source, page, ignore=shutil.ignore_patterns("*.lock", "*.log"))
+        # Dereference assets into a capped scratch lease; never retain links to live data.
+        page = scratch.copy_page(source, f"bench-writes-{root.name}", ignore=shutil.ignore_patterns("*.lock", "*.log"))
     else:
         page.mkdir(parents=True)
         (page / "comments.json").write_text('{"schema_version":2,"anchors":{},"archived":{}}')

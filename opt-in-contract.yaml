@@ -1,0 +1,60 @@
+# agent-annotate per-project opt-in contract (Phase 0, directive P0-ANNOTATE-001, 2026-12-10).
+# Single writer: the agent-annotate Lead. Values marked UNSPECIFIED have not been set by Chang;
+# fleet automation must treat them as "not opted in" rather than guess.
+# tests/test_scratch.py checks that the scratch root and caps here match scripts/scratch.py.
+project: agent-annotate
+repo: https://github.com/changl/agent-annotate
+contract_version: 1
+
+managed_paths:
+  checkouts:
+    - ~/projects/agent-annotate/codex          # main checkout
+    - ~/orca/workspaces/codex/annotate-*       # Orca worker worktrees
+  scratch:
+    root: /private/tmp/agent-annotate-scratch  # scripts/scratch.py; override ANNOTATE_SCRATCH_ROOT
+    test_sandbox: $TMPDIR/agent-annotate-tests-*  # tests/conftest.py, removed at interpreter exit
+  live_estate:                                 # owned by the installed release; tests never write here
+    - ~/.claude/annotate-state
+    - ~/.claude/annotate-bus
+    - ~/.local/share/annotate-rollout
+    - ~/.local/share/annotate-sweeps
+  retired:
+    - /private/tmp/polldelta                   # no writer remains; do not recreate
+
+retention_budget:
+  scratch:
+    per_run_cap_bytes: 6442450944              # 6 GiB: one FLD page copy (3.4 GB) plus growth
+    total_cap_bytes: 21474836480               # 20 GiB, enforced by admission over live leases' caps
+    shell_lease_ttl_seconds: 14400             # leases with no owner pid expire after 4 h
+    lifecycle: leased -> released -> deleting -> gone, under <root>/.lock
+    reclaim_on: [release, owner pid exit, ttl expiry, over cap, interrupted delete]
+  test_sandbox: removed at interpreter exit (atexit)
+  disk_floor_m1max_gb: 40                      # free-space floor named in the PR 270 briefs
+  worktrees: scripts/sweep.py sessions --apply removes merged, bead-closed, clean worktrees only
+
+cost_budget:
+  tokens_per_change: UNSPECIFIED
+  dollars_per_day: UNSPECIFIED
+  rule: measure agent tokens, time and failures before and after any agent-facing change
+
+admission_lane:
+  board: Beads agent_annotate (bd where -> claim -> close with proof)
+  executor: Orca workers on M1Max
+  overflow: M5Max or M1Max16 only with Chang's explicit yes per change
+  browser_runs: M1Max16, never M5Max
+  fleet_automation: not admitted until the Checker/Approver issues APPROVED - ADVANCE
+
+merge_route:
+  target: main via GitHub pull request (merge commit)
+  required: full test suite green, independent Codex gpt-6.2-sol high review with 0 P0 / 0 P1
+  merger: changl                               # observed on recent merges; agents do not merge
+
+release_authority:
+  approver: Chang (explicit yes per release)
+  build: scripts/release.py build
+  rollout: scripts/rollout.py apply <version> --mac M1; other Macs need --approval "card #N"
+
+recovery_owner:
+  owner: agent-annotate Lead
+  rollback: git revert of the merge commit on main; rollout.py rollback for installed releases
+  scratch_recovery: python3 scripts/scratch.py reclaim
