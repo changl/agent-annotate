@@ -37,6 +37,7 @@ test("mails once a problem lasts two checks, again only for something new, a rem
   r = decide(r.next, one, now + 300e3);
   expect(r.mail?.subject).toBe("Work is piling up: 1 problem");
   expect(r.mail?.body).toContain("- f/a: 3 waiting for a worker, the oldest 9 min (new)");
+  expect(r.mail?.body).toContain("for 60 min (its coordinator is reminded at 30)"); // FLD-yc3zl: matches host_backlog.py
   r = decide(r.next, one, now + 600e3);
   expect(r.mail).toBeNull(); // unchanged: no repeat
   const two = { ...one, "wait:f/x": "f/x: 1 waiting for a worker, the oldest 6 min" };
@@ -67,6 +68,40 @@ test("no all-clear while a new problem is still being confirmed", () => {
   expect(r.mail).toBeNull();
   r = decide(decide(r.next, a, now + 1800e3).next, {}, now + 2100e3); // a returns, is mailed, then clears
   expect(r.mail?.subject).toBe("Queues and Macs are clear again");
+});
+
+test("a worker's question or Orca flag is mailed when the host reports it, once, never again with other news", () => {
+  // review-pr207 #2 and #3: a second confirmation moved the 60-min mail to 70 min, and the same question came back
+  // in each later mail for something else and in the 6-hour reminder.
+  const question = { "question:q1": "A worker has waited 60 min for an answer" };
+  let r = decide({}, question, now);
+  expect(r.mail?.body).toContain("- A worker has waited 60 min for an answer (new)");
+  expect(decide({}, { "worker:ctx_a": "An Orca worker is stuck" }, now).mail?.subject).toBe("Work is piling up: 1 problem");
+  const more = { ...question, "wait:f/a": "f/a: 1 waiting for a worker, the oldest 6 min" };
+  r = decide(r.next, more, now + 600e3);
+  expect(r.mail).toBeNull();
+  r = decide(r.next, more, now + 1200e3);
+  expect(r.mail?.subject).toBe("Work is piling up: 1 problem");
+  expect(r.mail?.body).not.toContain("waited 60 min");
+  r = decide(r.next, more, now + 1200e3 + 6 * 3600e3);
+  expect(r.mail?.body).toContain("- f/a: 1 waiting for a worker, the oldest 6 min"); // 6 h reminder
+  expect(r.mail?.body).not.toContain("waited 60 min");
+  r = decide(r.next, question, now + 13 * 3600e3);
+  expect(r.mail).toBeNull(); // only the question left, already mailed: no reminder
+  expect(decide(r.next, {}, now + 13 * 3600e3 + 600e3).mail?.subject).toBe("Queues and Macs are clear again");
+});
+
+test("a question or flag already mailed is not mailed as new after the host could not look", () => {
+  // review-pr207-2 #3: two unreadable or quiet host reports dropped both from the mailed list, and recovery mailed both.
+  const h = { "question:q1": "Q1 still open", "worker:ctx1": "Worker still flagged" };
+  for (const gap of [{ "orca:unreadable": "The host check could not read Orca: TimeoutError" }, hostProblems(undefined, now)]) {
+    let r = decide({}, h, now);
+    expect(r.mail?.subject).toBe("Work is piling up: 2 problems");
+    r = decide(decide(r.next, gap, now + 600e3).next, gap, now + 1200e3);
+    expect(r.mail?.body).not.toContain("Q1 still open"); // the outage itself is mailed, not the old items
+    r = decide(r.next, h, now + 1800e3);
+    expect(r.mail).toBeNull();
+  }
 });
 
 test("passes on the host check's problems, and says when it goes quiet", () => {
