@@ -35,15 +35,17 @@ retention_budget:
     scan_budget_seconds: 0.25
     sigkill_grace_seconds: 2.0
     max_write_rate_bytes_per_second: 419430400  # 400 MiB/s: the writer throughput the headroom is sized for
+    metadata_per_run_bytes: 16384              # record, a record being rewritten, copy lock, revocation mark; reserved at admission
+    process_identity: pid + boot id + start time read with LC_ALL=C TZ=UTC (locale and time zone never change it)
     lifecycle: leased -> released -> deleting -> gone, under the root lock; deletes also take the run's copy lock
     reclaim_on: [release, owner process group empty, ttl expiry, over cap, interrupted delete]
-    delete_only_after: every member of the lease's process group has exited (SIGINT, then SIGKILL; each pid re-checked by start time before each signal)
+    delete_only_after: every writer of the lease (its process group minus processes already in it when leased) has exited and a second look finds none (SIGINT, then SIGKILL; each pid re-checked before each signal); if they will not exit, ownership is kept and the run is left for the next admission
     never_deleted: [paths outside the root, entries without a valid lease record, a dir or link that replaced its run]
     enforcement:
       copies: exact, bounded block by block as written, through directory descriptors that never follow a link in the run
       later_writes: checked by the watchdog every 2 s (no shared lock taken) and at every admission
-      on_breach: SIGINT to the lease's whole process group, SIGKILL after 2 s, then the run is deleted; a failed check counts as a breach
-      process_group: a bench taking a lease leads its own process group, so children and reparented grandchildren are stopped together; a writer that calls setsid on purpose is not contained
+      on_breach: the run is marked revoked, its writers get SIGINT (before anything is logged), SIGKILL 2 s later on its own timer, then the run is deleted, never handed back; a failed check counts as a breach
+      process_group: a bench taking a lease leads its own process group, so children and reparented grandchildren are stopped together; processes already in that group (e.g. tee in `bench | tee`) are left alone; a writer that calls setsid on purpose is not contained
       shell_leases: operator ttl only, no watchdog, checked against the cap at every admission; tools that write into one for a while must attach (exclusive), as store_rehearsal does
     accepted_overshoot:
       bound: a run may pass its cap by what its writers write in up to 4.25 s (2 s interval, 0.25 s scan, 2 s grace)
@@ -64,6 +66,14 @@ retention_budget:
       - review_round_3: '#13 benches measuring an older revision open SQLite without journal_size_limit'
         mitigation: the watchdog and per-run headroom
         follow_up: agent-annotate-d0fx
+      - review_round_4: '#1 the watchdog is a thread of the bench; a bench killed with SIGKILL leaves surviving writers unwatched until the next admission'
+        mitigation: dead-group reclaim at the next lease; external supervision is the Phase 1 fleet-disk-reaper
+        follow_up: Phase 1 fleet-disk-reaper
+      - review_round_4: '#2 the scan time is not bounded from outside the scan (signalling no longer waits on stderr)'
+        mitigation: SCAN_BUDGET is sized into the headroom; external supervision is the Phase 1 fleet-disk-reaper
+        follow_up: Phase 1 fleet-disk-reaper
+      - review_round_4: '#10 three browser tests copy the small examples/demo fixture into pytest tmp dirs without a cap'
+        follow_up: agent-annotate-pvdc
   test_sandbox: removed at interpreter exit (atexit)
   worktrees: scripts/sweep.py sessions --apply removes merged, bead-closed, clean worktrees only
 

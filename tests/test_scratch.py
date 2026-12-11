@@ -60,14 +60,14 @@ def _env(base: Path) -> dict:
     return {**os.environ, "ANNOTATE_SCRATCH_ROOT": str(base)}
 
 
-def _python(code: str, base: Path, timeout: float = 60):
+def _python(code: str, base: Path, timeout: float = 60, **env):
     return subprocess.run([sys.executable, "-c", _LOAD + code], capture_output=True, text=True, timeout=timeout,
-                          env=_env(base))
+                          env={**_env(base), **env})
 
 
-def _spawn(code: str, base: Path):
+def _spawn(code: str, base: Path, **kwargs):
     return subprocess.Popen([sys.executable, "-c", _LOAD + code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=_env(base))
+                            text=True, env=_env(base), **kwargs)
 
 
 def _gone(pid: int, wait: float = 5) -> bool:
@@ -594,6 +594,193 @@ def test_tools_that_take_a_destination_need_a_live_lease(tmp_path, monkeypatch):
         scratch.held(live.path)
 
 
+# --- final review (review-r4.md) regressions: each fails on b9d6f37 ---------------------------------
+
+def test_r4_4_process_identity_ignores_locale_and_time_zone(tmp_path):
+    base = tmp_path / "scratch"
+    ours = scratch._start(os.getpid())
+    proc = _python(f"print(s._start({os.getpid()}))", base, TZ="Asia/Seoul", LC_ALL="ko_KR.UTF-8", LANG="ko_KR.UTF-8")
+    assert proc.stdout.strip() == ours and ours.startswith(scratch._boot_id() + "|") and scratch._boot_id()
+
+
+def test_r4_4_a_reclaim_in_another_time_zone_keeps_a_live_run(tmp_path):
+    base = tmp_path / "scratch"
+    bench = _spawn("h = s.lease_for_process('bench', cap=100 * 4096, total=1000 * 4096)\n"
+                   "print(h.path, flush=True)\ntime.sleep(30)\n", base, start_new_session=True)
+    run = Path(bench.stdout.readline().strip())
+    try:
+        proc = _python("print(s.reclaim())", base, TZ="Asia/Seoul", LC_ALL="ko_KR.UTF-8")
+        assert proc.returncode == 0 and run.is_dir(), proc.stdout + proc.stderr
+    finally:
+        bench.kill()
+        bench.wait()
+
+
+def test_r4_5_a_copy_with_no_budget_left_creates_nothing(tmp_path):
+    base = tmp_path / "scratch"
+    source = _page(tmp_path / "src", files=1, each=10)
+    held = scratch.lease("tight", cap=K, base=base, total=1000 * K)  # the run dir alone uses the one block
+    with pytest.raises(scratch.CapExceeded):
+        held.copyfile(source / "f0.bin", "f0.bin")
+    assert list(held.path.iterdir()) == [] and held.used() <= held.cap
+
+
+def test_r4_6_two_runs_filled_to_cap_never_pass_the_total(tmp_path):
+    base = tmp_path / "scratch"
+    total, cap = 85 * K, 40 * K
+    runs = [scratch.lease("a", cap=cap, ttl=600, base=base, total=total)]
+    try:
+        runs.append(scratch.lease("b", cap=cap, ttl=600, base=base, total=total))
+    except scratch.CapExceeded:
+        pass  # its metadata does not fit beside the first run
+    for n, held in enumerate(runs):
+        with pytest.raises(scratch.CapExceeded):
+            held.copytree(_page(tmp_path / f"src{n}", files=50, each=K))  # fill to the cap
+    assert scratch.size(base) <= total
+
+
+def test_r4_7_rehearsal_refuses_a_symlinked_pages_dir(tmp_path, monkeypatch):
+    base = tmp_path / "scratch"
+    monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(base))
+    rehearsal = _rehearsal_module()
+    archive = tmp_path / "archive"
+    (archive / "R&D" / ".pg.partial").mkdir(parents=True)
+    (archive / "R&D" / ".pg.partial" / "precious").write_text("keep")
+    live_state = tmp_path / "live-state"
+    live_state.mkdir()
+    (live_state / "R&D.json").write_text(json.dumps({"slugs": {"pg": {"slug_dir": str(_page(tmp_path / "pg", 1, 10))}}}))
+    monkeypatch.setattr(rehearsal, "LIVE_STATE", live_state)
+    dest = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=base, total=1000 * K).path
+    (dest / "pages").symlink_to(archive)
+    with pytest.raises(rehearsal.scratch.ScratchError, match="link"):
+        rehearsal.copy(dest, set())
+    assert (archive / "R&D" / ".pg.partial" / "precious").read_text() == "keep"
+
+
+def test_r4_8_attach_refuses_a_directory_that_replaced_the_run(tmp_path):
+    base = tmp_path / "scratch"
+    held = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=base, total=1000 * K)
+    held.path.rename(base / "moved-aside")
+    held.path.mkdir()
+    proc = _python(f"s.attach({str(held.path)!r})", base)
+    assert proc.returncode != 0 and "not the directory this lease created" in proc.stderr
+
+
+def test_r4_9_an_unreadable_subtree_does_not_block_cleanup(tmp_path):
+    base = tmp_path / "scratch"
+    first = scratch.lease("x", cap=100 * K, ttl=600, base=base, total=1000 * K)
+    second = scratch.lease("y", cap=100 * K, ttl=600, base=base, total=1000 * K)
+    (first.path / "sub").mkdir()
+    (first.path / "sub" / "data").write_bytes(b"x" * K)
+    (first.path / "sub").chmod(0o000)
+    for held in (first, second):
+        _set(base, held.name, state="released")
+    done = {d["name"]: d for d in scratch.reclaim(base)}
+    assert set(done) == {first.name, second.name} and not any("error" in d for d in done.values())
+    assert not first.path.exists() and not second.path.exists()
+
+
+def test_r4_11_a_pipeline_sibling_in_the_group_survives_the_bench(tmp_path):
+    base = tmp_path / "scratch"
+    bench = _spawn("sib = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                   "print(sib.pid, flush=True)\n"
+                   "h = s.lease_for_process('bench', cap=100 * 4096, total=1000 * 4096)\n", base, start_new_session=True)
+    sibling = int(bench.stdout.readline())
+    try:
+        bench.wait(timeout=30)
+        assert bench.returncode == 0 and not _gone(sibling, wait=0.5)  # like `bench | tee`: tee keeps running
+    finally:
+        os.kill(sibling, signal.SIGKILL)
+
+
+def test_r4_12_a_failed_replacement_keeps_the_good_copy(tmp_path):
+    base = tmp_path / "scratch"
+    source = _page(tmp_path / "src", files=1, each=10 * K)
+    held = scratch.lease("x", cap=15 * K, base=base, total=1000 * K)
+    held.copyfile(source / "f0.bin", "bus.ndjson")
+    with pytest.raises(scratch.CapExceeded):
+        held.copyfile(source / "f0.bin", "bus.ndjson")  # old and new cannot both fit
+    assert (held.path / "bus.ndjson").read_bytes() == b"x" * 10 * K
+    assert sorted(p.name for p in held.path.iterdir()) == ["bus.ndjson"]
+
+
+def test_r4_13_a_breached_attachment_is_released_not_handed_back(tmp_path):
+    base = tmp_path / "scratch"
+    held = scratch.lease("rehearsal", cap=64 * K, ttl=600, base=base, total=1000 * K)
+    proc = _python(f"h = s.attach({str(held.path)!r}, interval=0.05)\n"
+                   "big = h.path / 'wal'\n"
+                   "big.write_bytes(b'x' * 128 * 4096)\n"
+                   "try:\n    time.sleep(30)\n"
+                   "except KeyboardInterrupt:\n    big.unlink()  # back under the cap before exit\n", base)
+    assert proc.returncode in (0, 1, -signal.SIGINT, -signal.SIGKILL), proc.stderr
+    scratch.lease("next", cap=K, base=base, total=1000 * K)
+    assert not held.path.exists()  # deleted, though it shrank below its cap
+
+
+def test_r4_14_a_tmp_root_override_names_the_same_root(tmp_path, monkeypatch):
+    if not os.path.islink("/tmp"):
+        pytest.skip("/tmp is not a link here")
+    name = f"aa-scratch-test-{os.getpid()}-{time.time_ns()}"
+    monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", f"/tmp/{name}")
+    try:
+        held = scratch.lease("x", cap=K, ttl=600, total=1000 * K)
+        assert scratch.held(Path(held.path).resolve()).name == held.name
+        assert scratch.held(f"/tmp/{name}/{held.name}").name == held.name
+        held.release()
+    finally:
+        import shutil
+        shutil.rmtree(os.path.realpath(f"/tmp/{name}"), ignore_errors=True)
+
+
+def test_r4_15_the_documented_rehearsal_lease_fits_the_default_policy():
+    doc = (_SCRIPTS / "store_rehearsal.py").read_text()
+    cap = scratch._bytes(re.search(r"scratch\.py lease rehearsal --cap (\S+?)`", doc)[1])
+    assert cap + scratch.HEADROOM + scratch.META + 4 * K <= scratch.DEFAULT_TOTAL_CAP
+
+
+def test_r4_2_a_blocked_stderr_does_not_delay_the_stop(tmp_path):
+    base = tmp_path / "scratch"
+    started = time.monotonic()
+    proc = _python("import threading\n"
+                   "class Stuck:\n"
+                   "    def write(self, _):\n        threading.Event().wait()\n"
+                   "    def flush(self):\n        threading.Event().wait()\n"
+                   "sys.stderr = Stuck()\n"
+                   "h = s.lease_for_process('bench', cap=16 * 4096, interval=0.05, grace=0.5, total=1000 * 4096)\n"
+                   "print(h.path, flush=True)\n"
+                   "(h.path / 'grow').write_bytes(b'x' * 64 * 4096)\n"
+                   "time.sleep(30)\n", base, timeout=25)
+    assert proc.returncode in (-signal.SIGINT, -signal.SIGKILL) and time.monotonic() - started < 15
+
+
+def test_r4_3_ownership_is_kept_when_the_writers_do_not_stop(tmp_path):
+    base = tmp_path / "scratch"
+    held = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=base, total=1000 * K)
+    proc = _python(f"h = s.attach({str(held.path)!r})\n"
+                   "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                   "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                   "print(c.pid, flush=True)\n"
+                   "time.sleep(0.3)\n"
+                   "s._stop = lambda *a, **k: False  # the writer will not exit\n", base)
+    child = int(proc.stdout.split()[0])
+    try:
+        assert not _gone(child, wait=0.2)  # the writer is still running after the tool exited
+        record = _record(base, held.name)
+        assert record["pgid"] is not None and record["pid"] is not None  # not handed back as a shell lease
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _rehearsal_module():
+    spec = importlib.util.spec_from_file_location("annotate_store_rehearsal", _SCRIPTS / "store_rehearsal.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # --- rehearsal, shell use and the contract -------------------------------------------------------
 
 def test_rehearsal_copy_publishes_only_complete_pages(tmp_path, monkeypatch):
@@ -655,6 +842,9 @@ def test_opt_in_contract_matches_the_code():
         assert f"{field}: {value}" in text, field
     for residual in ("#10", "#11", "#12", "#13"):
         assert f"review_round_3: '{residual}" in text, residual
+    for residual in ("#1", "#2", "#10"):
+        assert f"review_round_4: '{residual} " in text, residual
+    assert f"metadata_per_run_bytes: {scratch.META}" in text
     # A '#' after a space starts a YAML comment; every value that holds one must be quoted.
     for line in text.splitlines():
         value = line.split(":", 1)[1] if ":" in line and not line.lstrip().startswith("#") else ""
