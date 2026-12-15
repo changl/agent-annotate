@@ -141,26 +141,46 @@ def selected_page(entries: list[tuple[str, str, dict]]) -> tuple[str, str, dict]
                                           item[0], item[1]), default=None)
 
 
+def _members(entries):
+    from .consolidate import inactive
+    return [(p, s, r, membership(r)) for p, s, r in entries
+            if not r.get("standalone") and not r.get("exception") and not inactive(r)]
+
+
+def _root_tab(record: dict, repos: list[str], root: str) -> bool:
+    # A folder alias grants discovery, not ownership of every page below it.
+    return (not repos and not record.get("workspace_folders")
+            and (not record.get("workspace_root") or record["workspace_root"] == root)
+            and _within(record.get("slug_dir"), root))
+
+
 def candidates(path: Path, project: str | None = None, *, caller: Path | None = None,
                entries: list[tuple[str, str, dict]] | None = None) -> list[tuple[str, str, dict]]:
     if entries is None:
         from .cli import _registry_entries
         entries = _registry_entries()
-    from .consolidate import inactive
     key = project_key(path) or (project_key(caller) if caller is not None else None)
-    # A consolidated page lives on as its target's tab, not as a project page.
-    entries = [(name, slug, record, membership(record)) for name, slug, record in entries
-               if not record.get("standalone") and not record.get("exception") and not inactive(record)]
-    roots = [root for _, _, _, (repos, folders) in entries for root in folders if (
-             _within(path, root) or (caller is not None and _within(caller, root)) or (key and key in repos))]
-    found = []
-    for name, slug, record, (repos, folders) in entries:
+    members = _members(entries)
+    # Rank membership before activity. Worktrees need no path in common.
+    matches = {(p, s) for p, s, _, (repos, _) in members if key and key in repos}
+    if not matches:
+        ranked = []
+        for p, s, record, (_, folders) in members:
+            # A tab's implicit slug directory must not outrank its project root.
+            declared = bool(record.get("workspace_primary") or record.get("workspace_root")
+                            or record.get("workspace_folders"))
+            for root in folders:
+                if _within(path, root) or (caller is not None and _within(caller, root)):
+                    ranked.append(((declared, len(Path(root).resolve().parts)), (p, s)))
+        best = max((rank for rank, _ in ranked), default=None)
+        matches = {page for rank, page in ranked if rank == best}
+    if not matches:
         # A generic legacy registry label is not a repository identity.
-        label_match = not key and not roots and project and name == project and not repos
-        if label_match or (key and key in repos) or any(_within(record.get("slug_dir"), root) for root in roots) or any(
-                _within(path, root) or (caller is not None and _within(caller, root)) for root in folders):
-            found.append((name, slug, record))
-    return found
+        return [(p, s, r) for p, s, r, (repos, _) in members if not key and project and p == project and not repos]
+    roots = {r["workspace_root"] for p, s, r, _ in members if (p, s) in matches and r.get("workspace_root")}
+    return [(p, s, r) for p, s, r, (repos, _) in members
+            if (p, s) in matches or (not r.get("workspace_primary")
+                                    and any(_root_tab(r, repos, root) for root in roots))]
 
 
 def duplicate_page(path: Path, project: str | None = None, *, caller: Path | None = None) -> dict | None:
@@ -315,6 +335,7 @@ def cmd_workspace(args) -> int:
     from .cli import (
         _flock,
         _load_state_for_project,
+        _registry_entries,
         _resolve_scoped_slug,
         _save_state_for_project,
         _state_lock_path,
@@ -325,15 +346,19 @@ def cmd_workspace(args) -> int:
         if not selected:
             return 2
         project, slug, record = selected
-        entries = candidates(Path.cwd(), project)
+        cwd = Path.cwd()
+        key = project_key(cwd)
         root = Path(args.root).expanduser().resolve() if getattr(args, "root", None) else None
-        if root:
-            from .cli import _registry_entries
-            if not root.is_dir() or not _within(record["slug_dir"], root):
-                raise ValueError("workspace root must contain the selected page")
-            entries.extend((p, s, r) for p, s, r in _registry_entries()
-                           if not r.get("standalone") and not r.get("exception") and _within(r.get("slug_dir"), root))
-        entries = list({(p, s): (p, s, r) for p, s, r in [*entries, selected]}.values())
+        if root and (not root.is_dir() or not _within(record["slug_dir"], root)):
+            raise ValueError("workspace root must contain the selected page")
+        # Only demote peers of the membership being added, never ancestor matches.
+        entries = [selected]
+        for p, s, r, (repos, folders) in _members(_registry_entries()):
+            if (p, s) == (project, slug):
+                continue
+            peer = key in repos if key else not repos and str(root or cwd) in folders
+            if peer or (root and _root_tab(r, repos, str(root))):
+                entries.append((p, s, r))
         for name in sorted({p for p, _, _ in entries}):
             with _flock(_state_lock_path(name)):
                 state = _load_state_for_project(name)
@@ -341,16 +366,16 @@ def cmd_workspace(args) -> int:
                     if p == name and s in state["slugs"]:
                         state["slugs"][s]["workspace_primary"] = (p, s) == (project, slug)
                         if (p, s) == (project, slug):
-                            add_membership(state["slugs"][s], Path.cwd(), root)
+                            add_membership(state["slugs"][s], cwd, root)
                             state["slugs"][s]["workspace_selected_at"] = time.time()
                             # Keep old readers working without replacing the first repo.
-                            state["slugs"][s].setdefault("workspace_key", project_key(Path.cwd()))
+                            state["slugs"][s].setdefault("workspace_key", key)
                             if root:
                                 state["slugs"][s]["workspace_root"] = str(root)
                             state["slugs"][s]["standalone"] = False
                             state["slugs"][s].pop("exception", None)
                 _save_state_for_project(name, state)
-        data = workspace_data(root or Path.cwd(), project)
+        data = workspace_data(cwd if key else root or cwd, project)
     else:
         data = workspace_data(Path.cwd(), args.project)
     selected = data["workspace"]

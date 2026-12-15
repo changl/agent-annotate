@@ -47,21 +47,73 @@ def estate(tmp_path, monkeypatch):
     return SimpleNamespace(root=root, repo=first, page=directory, state=state_dir, record=record)
 
 
+def linked_worktree(checkout, worktree):
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "--allow-empty", "-m", "fixture"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-b", "task", str(worktree)],
+                   check=True, capture_output=True)
+    return worktree
+
+
 def test_clone_worktree_orca_and_nested_repo_paths_match(estate):
     clone = estate.root / "clone"
     subprocess.run(["git", "clone", str(estate.repo), str(clone)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(clone), "config", "remote.origin.url",
                     "git@example.test:team/one.git"], check=True)
-    subprocess.run(["git", "-C", str(estate.repo), "-c", "user.name=Test", "-c", "user.email=test@example.test",
-                    "commit", "--allow-empty", "-m", "fixture"], check=True, capture_output=True)
-    worktree = estate.root / "orca" / "workspaces" / "codex" / "task"
-    subprocess.run(["git", "-C", str(estate.repo), "worktree", "add", "-b", "task", str(worktree)],
-                   check=True, capture_output=True)
+    worktree = linked_worktree(estate.repo, estate.root / "orca" / "workspaces" / "codex" / "task")
     nested = worktree / "src" / "deep"
     nested.mkdir(parents=True)
     for directory in (estate.repo, clone, worktree, nested):
         assert workspace.workspace_data(directory)["workspace"]["slug"] == "project/main"
         assert "2 waiting on you" in session_start.notice(directory)
+
+
+@pytest.fixture
+def neighbors(estate):
+    other = repo(estate.root / "projects" / "other", "https://example.test/team/other.git")
+    folder = estate.root / "projects" / "one"
+    folder.mkdir()
+    estate.page.rename(folder / "page")
+    records = {
+        "main": {**estate.record, "slug_dir": str(folder / "page"), "workspace_primary": False,
+                 "workspace_root": str(folder)},
+        "other": {"slug_dir": str(other / "page"), "url": "https://reviews.example/other/",
+                  "workspace_repos": [workspace.project_key(other)], "workspace_primary": True,
+                  "workspace_folders": [str(estate.root), str(folder.parent)], "workspace_selected_at": 4102444800},
+    }
+    (other / "page").mkdir()
+    (estate.state / "project.json").write_text(json.dumps({"project": "project", "slugs": records}))
+    return other, folder, records
+
+
+def test_repo_and_deepest_folder_beat_shared_ancestors(estate, neighbors, monkeypatch, capsys):
+    other, folder, records = neighbors
+    worktrees = estate.root / "worktrees"
+    for directory, slug in [(estate.repo, "main"), (folder, "main"), (other, "other"),
+                            (linked_worktree(estate.repo, worktrees / "one"), "main"),
+                            (linked_worktree(other, worktrees / "two"), "other")]:
+        monkeypatch.chdir(directory)
+        assert records[slug]["url"] in session_start.notice(directory)
+        assert workspace.cmd_workspace(SimpleNamespace(select=None, project="one", json=True)) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["workspace"]["slug"] == "project/" + slug
+        assert data["pages"] == [data["workspace"]]
+
+
+@pytest.mark.parametrize("explicit_root", [False, True])
+def test_select_leaves_neighbor_primary_unchanged(estate, neighbors, monkeypatch, capsys, explicit_root):
+    other, _, records = neighbors
+    root = str(estate.root) if explicit_root else None
+    assert workspace.cmd_workspace(SimpleNamespace(select="project/main", project=None, root=root, json=True)) == 0
+    saved = json.loads((estate.state / "project.json").read_text())["slugs"]
+    assert saved["main"]["workspace_primary"] is True
+    assert saved["other"] == records["other"]
+    assert json.loads(capsys.readouterr().out)["workspace"]["slug"] == "project/main"
+
+    monkeypatch.chdir(linked_worktree(other, estate.root / "worktrees" / "two"))
+    assert workspace.cmd_workspace(SimpleNamespace(select="project/other", project=None, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["workspace"]["slug"] == "project/other"
+    assert json.loads((estate.state / "project.json").read_text())["slugs"]["main"] == saved["main"]
 
 
 def test_select_adds_second_repo_and_folder_without_losing_legacy_membership(estate, monkeypatch, capsys):
