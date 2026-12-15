@@ -15,6 +15,10 @@ db import, db diff, start a sandbox server (ports 18700-18799), replay a
 round (a reviewer answer or note, then Send), check the round reached
 page.db, the files, the inbox and the history with db diff 0, stop the
 server, db off, and check the page still serves on JSON. One line per page.
+
+Requires readable child argv and loopback HTTP keep-alive for identity probes.
+These checks guard against accidental port reuse. A hostile local process
+could impersonate the listener.
 """
 
 from __future__ import annotations
@@ -28,13 +32,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scratch  # noqa: E402  scripts/scratch.py
 
-LIVE_STATE = Path.home() / ".claude/annotate-state/state"
 SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
+from agent_annotate import cli  # noqa: E402
+
+LIVE_STATE = Path.home() / ".claude/annotate-state/state"
+PORTS = range(18700, 18800)
 _OWNER = ("owner_session", "owner_agent", "owner_label", "owner_claimed_at", "owner_target", "owner_pid")
 
 
@@ -133,31 +143,44 @@ def _annotate(env, *args) -> tuple[int, str]:
     return done.returncode, (done.stdout + done.stderr).strip()
 
 
-def _call(port, method, path, payload=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-    try:
+def _call(server, identity, method, path, payload=None):
+    port = identity["port"]
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=60)) as connection:
+        # Bind each request to the socket we checked. A POST closes it, so the next request probes again.
+        connection.request("GET", "/api/capabilities", headers={"X-Annotate-Identity": "1"})
+        probe = connection.getresponse()
+        if (probe.status != 200 or probe.will_close or json.loads(probe.read(1024 * 1024 + 1)) != identity
+                or server.poll() is not None):
+            raise RuntimeError(f"rehearsal server identity changed on port {port}")
+        connection.auto_open = False
         connection.request(method, path, json.dumps(payload) if payload is not None else None,
                            {"Content-Type": "application/json"} if payload is not None else {})
         response = connection.getresponse()
         body = response.read()
         return response.status, body
-    finally:
-        connection.close()
 
 
+@contextmanager
 def _serve(env, directory: Path, slug: str, bus_dir: Path, port: int):
+    if port not in PORTS or not cli._port_is_free(port):
+        raise RuntimeError(f"rehearsal port {port} is unavailable")
     server = subprocess.Popen([sys.executable, "-m", "agent_annotate.sync_server", "--slug-dir", str(directory),
                                "--slug", slug, "--bus-dir", str(bus_dir), "--port", str(port), "--strict-port",
                                "--local-author", "rehearsal@example.test"],
                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            if _call(port, "GET", "/api/capabilities")[0] == 200:
-                return server
-        except OSError:
-            time.sleep(0.1)
-    server.kill()
-    raise RuntimeError(f"server on {port} did not start")
+    try:
+        if not cli._wait_listening(port, server.pid, seconds=10):
+            raise RuntimeError(f"rehearsal server on {port} did not start")
+        identity = cli._server_capabilities(port)
+        # macOS framework Python re-execs with a different argv[0]. Match the module and every argument.
+        argv = cli._process_argv(server.pid)
+        if (not identity or identity["pid"] != server.pid or identity["slug_dir"] != str(directory.resolve())
+                or not argv or argv[1:] != server.args[1:] or server.poll() is not None):
+            raise RuntimeError(f"rehearsal server identity mismatch on port {port}")
+        yield partial(_call, server, identity)
+    finally:
+        server.terminate()
+        server.wait(10)
 
 
 def _open_card(directory: Path) -> str | None:
@@ -184,36 +207,32 @@ def rehearse(env: dict, project: str, directory: Path, bus_dir: Path, port: int)
     if code:
         return f"{slug} FAILED diff: {diff}"
     size = (directory / "page.db").stat().st_size
-    server = _serve(env, directory, slug, bus_dir, port)
     if (directory / "archived.json").exists() or (directory / "consolidated.json").exists():
-        try:  # read-only page: writes are refused exactly as on JSON
-            refused = _call(port, "POST", "/api/comments", {"anchor_id": "s:x", "text": "x"})[0] == 410
-            served = _call(port, "GET", "/api/comments")[0] == 200
-        finally:
-            server.terminate()
-            server.wait(10)
+        with _serve(env, directory, slug, bus_dir, port) as call:
+            refused = call("POST", "/api/comments", {"anchor_id": "s:x", "text": "x"})[0] == 410
+            served = call("GET", "/api/comments")[0] == 200
         code, off = _annotate(env, "db", "off", f"{project}/{slug}")
         ok = refused and served and code == 0
         return (f"{slug} {'ok' if ok else 'FAILED'} · import {seconds:.1f} s · {size / 1e6:.1f} MB · "
                 f"{diff.split(' · ', 1)[1]} · read-only page: write refused (410), reads served · db off")
-    try:
+    with _serve(env, directory, slug, bus_dir, port) as call:
         card = _open_card(directory)
         note = f"Rehearsal note {time.time_ns()}"
         if card:
-            status, _ = _call(port, "POST", f"/api/comments/{card}/decision", {"verdict": "accept", "defer_push": True})
+            status, _ = call("POST", f"/api/comments/{card}/decision", {"verdict": "accept", "defer_push": True})
             replay = f"answered {card}"
         else:
             anchor = next(iter(json.loads((directory / "comments.json").read_text()).get("anchors") or {}), "s:rehearsal")
-            status, _ = _call(port, "POST", "/api/comments", {"anchor_id": anchor, "text": note})
+            status, _ = call("POST", "/api/comments", {"anchor_id": anchor, "text": note})
             replay = "note"
         if status not in (200, 201):
             return f"{slug} FAILED replay ({replay}): HTTP {status}"
-        status, body = _call(port, "POST", "/api/rounds/submit", {})
+        status, body = call("POST", "/api/rounds/submit", {})
         if status != 200:
             return f"{slug} FAILED send: HTTP {status} {body[:200]!r}"
         sent = json.loads(body).get("delivery_id") or json.loads(body).get("round_id")
         rounds = [json.loads(line).get("id") for line in (directory / "rounds.ndjson").read_text().split("\n") if line.strip()]
-        history_status, history = _call(port, "GET", "/api/history")
+        history_status, history = call("GET", "/api/history")
         code, after = _annotate(env, "db", "diff", f"{project}/{slug}")
         _, inbox = _annotate(env, "inbox", f"{project}/{slug}", "--unread", "--json")
         try:
@@ -224,17 +243,10 @@ def rehearse(env: dict, project: str, directory: Path, bus_dir: Path, port: int)
                   "round in history": history_status == 200 and bool(sent) and sent in history.decode(),
                   "round in inbox": "round_submitted" in events,
                   "db diff 0 after the round": code == 0}
-    finally:
-        server.terminate()
-        server.wait(10)
     code, off = _annotate(env, "db", "off", f"{project}/{slug}")
     checks["db off"] = code == 0 and "back on json" in off
-    server = _serve(env, directory, slug, bus_dir, port)
-    try:
-        checks["serves on json"] = _call(port, "GET", "/api/comments")[0] == 200 and not (directory / "page.db").exists()
-    finally:
-        server.terminate()
-        server.wait(10)
+    with _serve(env, directory, slug, bus_dir, port) as call:
+        checks["serves on json"] = call("GET", "/api/comments")[0] == 200 and not (directory / "page.db").exists()
     failed = [name if ok or name != "db diff 0 after the round" else f"{name} ({after})"
               for name, ok in checks.items() if not ok]
     return (f"{slug} {'ok' if not failed else 'FAILED ' + ', '.join(failed)} · import {seconds:.1f} s · "
@@ -258,7 +270,7 @@ def main(argv=None) -> int:
     if args.action == "adopt":
         adopt(dest)
         return 0
-    if not 18700 <= args.port <= 18799:
+    if args.port not in PORTS:
         raise SystemExit("sandbox ports are 18700-18799")
     _check_tree(dest)
     failed = 0
@@ -280,7 +292,8 @@ def main(argv=None) -> int:
                               "transport": "local"} for p in pages}
             run.write(f"{state.name}/{project}.json", json.dumps({"project": project, "slugs": slugs}).encode())
             for page in pages:
-                line = rehearse(env, project, page, bus, args.port + index % 100)
+                port = PORTS[(args.port - PORTS.start + index) % len(PORTS)]
+                line = rehearse(env, project, page, bus, port)
                 failed += "FAILED" in line
                 print(line, flush=True)
                 index += 1

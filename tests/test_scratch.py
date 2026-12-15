@@ -5,6 +5,7 @@ Process leases make their process the leader of its own process group, so they a
 taken in child processes here, never in the test process itself.
 """
 
+import http.server
 import importlib.util
 import json
 import os
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -788,6 +790,69 @@ def _rehearsal_module():
 
 
 # --- rehearsal, shell use and the contract -------------------------------------------------------
+
+def test_rehearsal_wraps_after_last_port(tmp_path, monkeypatch):
+    rehearsal = _rehearsal_module()
+    run = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=tmp_path / "scratch")
+    monkeypatch.setattr(rehearsal.scratch, "attach", lambda _: run)
+    for name in ("p/one", "p/two", "q/three"):
+        (run.path / "pages" / name).mkdir(parents=True)
+    replay = Mock(return_value="ok")
+    monkeypatch.setattr(rehearsal, "rehearse", replay)
+    assert rehearsal.main(["run", str(run.path), "--port", "18799"]) == 0
+    assert [call.args[-1] for call in replay.call_args_list] == [18799, 18700, 18701]
+
+
+@pytest.mark.parametrize("mismatch", ["pid", "directory", "argv", "exited"])
+def test_rehearsal_checks_child_and_page_before_replay(tmp_path, monkeypatch, mismatch):
+    rehearsal = _rehearsal_module()
+    child = Mock(pid=123)
+    child.poll.return_value = 1 if mismatch == "exited" else None
+
+    def spawn(args, **kwargs):
+        child.args = args
+        return child
+
+    monkeypatch.setattr(rehearsal.subprocess, "Popen", spawn)
+    monkeypatch.setattr(rehearsal.cli, "_port_is_free", lambda port: True)
+    monkeypatch.setattr(rehearsal.cli, "_wait_listening", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rehearsal.cli, "_process_argv", lambda pid: child.args[:-1] if mismatch == "argv" else child.args)
+    monkeypatch.setattr(rehearsal.cli, "_server_capabilities", lambda port: {
+        "pid": 456 if mismatch == "pid" else child.pid, "port": port,
+        "slug_dir": str(tmp_path / "other" if mismatch == "directory" else tmp_path)})
+    with pytest.raises(RuntimeError, match="identity mismatch"):
+        with rehearsal._serve({}, tmp_path, tmp_path.name, tmp_path / "bus", 18799):
+            pytest.fail("unverified child accepted")
+    child.terminate.assert_called_once()
+    child.wait.assert_called_once()
+
+
+def test_rehearsal_never_posts_to_a_replacement_returning_http_200(tmp_path):
+    from test_port_identity import listener
+
+    rehearsal = _rehearsal_module()
+    requests = []
+
+    class Replacement(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            requests.append((self.command, self.path, self.headers.get("X-Annotate-Identity")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET
+
+    with listener(Replacement) as port:
+        identity = {"pid": 123, "port": port, "slug_dir": str(tmp_path)}
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        with pytest.raises(RuntimeError, match="identity changed"):
+            rehearsal._call(child, identity, "POST", "/api/rounds/submit", {})
+    assert requests == [("GET", "/api/capabilities", "1")]
+
 
 def test_rehearsal_run_ignores_staged_registries(tmp_path):
     base = tmp_path / "scratch"
