@@ -136,6 +136,15 @@ def test_explicit_root_selects_canonical_page_without_claiming_or_joining_worksh
     data = workspace.workspace_data(successor)
     assert data["workspace"]["slug"] == "reviews/main"
     assert {page["slug"] for page in data["pages"]} == {"reviews/main", "reviews/content"}
+    assert workspace.workspace_data(directories["content"])["workspace"]["slug"] == "reviews/main"
+
+
+def test_repo_match_does_not_adopt_an_independent_primary_as_a_tab(tmp_path, monkeypatch):
+    repo, root, _, records, _ = _root_estate(tmp_path, monkeypatch)
+    records["main"].update(workspace_key=workspace.project_key(repo), workspace_root=str(root))
+    records["content"]["workspace_selected_at"] = 4102444800
+    monkeypatch.setattr(cli, "_registry_entries", lambda: [("reviews", s, r) for s, r in records.items()])
+    assert [page["slug"] for page in workspace.workspace_data(repo)["pages"]] == ["reviews/main"]
 
 
 @pytest.mark.parametrize("symlink", [False, True])
