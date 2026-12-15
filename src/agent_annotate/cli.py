@@ -1694,6 +1694,11 @@ def _publish(args) -> int:
                 # lock. Verify it too — never return an unchecked URL.
                 raise _AlreadyRunning(existing)
 
+            # Restarting a declared tab must not promote it or claim it for the publisher.
+            from .workspace import OWNER_FIELDS, add_membership, membership, workspace_owner_record
+            prior = workspace_owner_record(existing) if existing and not reason else {}
+            shared_tab = bool(prior.get("workspace_owner") and Path(prior["slug_dir"]).resolve() == slug_dir)
+
             # Pick port (use config base; auto-bump; allow override)
             if args.port:
                 port = args.port
@@ -1780,15 +1785,14 @@ def _publish(args) -> int:
                 "started_at": _now_iso(),
                 "transport_details": transport_details,
                 "transport_error": transport_error,
-                "workspace_key": project_key(slug_dir) or project_key(Path.cwd()),
-                "workspace_primary": not bool(reason),
+                "workspace_key": prior.get("workspace_key") if shared_tab else project_key(slug_dir) or project_key(Path.cwd()),
+                "workspace_primary": not (reason or shared_tab),
                 "standalone": bool(reason),
                 **({"exception": exception} if exception else {}),
-                **_owner_fields(),
+                **({key: prior.get(key) for key in OWNER_FIELDS} if shared_tab else _owner_fields()),
                 "runtime_python": sys.executable,
                 "runtime_manifest": runtime_manifest(),
             }
-            from .workspace import add_membership, membership
             if existing:
                 for field in ("workspace_key", "workspace_root", "workspace_repos", "workspace_folders",
                               "workspace_selected_at", "db_hold", "db_reason"):
