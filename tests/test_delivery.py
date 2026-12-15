@@ -15,6 +15,8 @@ _PROJECT = "proj"
 _SLUG = "demo"
 _OWNER = "session-owner"
 _START = "Mon Sep 28 12:00:00 2026"
+_LOCAL_SCOPE = {"hostIds": ["local"], "omittedHostIds": ["runtime:remote"],
+                "omittedHostSelectors": [{"hostId": "runtime:remote", "selector": "remote"}]}
 
 
 def _target():
@@ -93,7 +95,7 @@ def estate(tmp_path, monkeypatch):
     def fake_orca(*args):
         fixture["calls"].append(args)
         if args == ("worktree", "list", "--environment", "local", "--limit", "1000"):
-            return {"worktrees": [{"id": terminal["worktreeId"], "hostId": "local"}]}
+            return {"hostScope": _LOCAL_SCOPE, "worktrees": [{"id": terminal["worktreeId"], "hostId": "local"}]}
         if args[:2] == ("terminal", "show"):
             return {"terminal": copy.deepcopy(terminal)}
         if args[:2] == ("terminal", "wait"):
@@ -377,7 +379,21 @@ def test_worktree_probe_cannot_block_rebind_or_wake(estate, monkeypatch, tmp_pat
     assert "worktree unverified" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("page", [{"worktrees": [], "truncated": True}, {"worktrees": [{}]}, {}])
+@pytest.mark.parametrize("page", [
+    {"hostScope": _LOCAL_SCOPE, "worktrees": [], "truncated": True},
+    {"hostScope": _LOCAL_SCOPE, "worktrees": [{}]},
+    {},
+    {"worktrees": []},
+    {"worktrees": [], "hostScope": {}},
+    {"worktrees": [], "hostScope": {"hostIds": "local", "omittedHostIds": []}},
+    {"worktrees": [], "hostScope": {"hostIds": ["local"]}},
+    {"worktrees": [], "hostScope": {"hostIds": ["local"], "omittedHostIds": None}},
+    {"worktrees": [], "hostScope": {"hostIds": ["local"], "omittedHostIds": [None]}},
+    {"worktrees": [], "hostScope": {**_LOCAL_SCOPE, "omittedHostSelectors": [{"hostId": "local"}]}},
+    {"worktrees": [], "hostScope": {"hostIds": ["runtime:remote"], "omittedHostIds": []}},
+    {"worktrees": [], "hostScope": {"hostIds": ["runtime:remote"], "omittedHostIds": ["local"]}},
+    {"worktrees": [], "hostScope": {"hostIds": ["local"], "omittedHostIds": ["local"]}},
+])
 def test_partial_worktree_evidence_is_unverified_once_per_pass(estate, monkeypatch, page):
     entries = [(_PROJECT, slug, {**estate["record"], "owner_target": _target()}) for slug in ("one", "two")]
     reads = []
@@ -400,7 +416,8 @@ def test_revive_checks_missing_worktree_after_hook_rebind(estate, monkeypatch, t
     def orca(*args):
         if args[:2] == ("worktree", "list"):
             reads.append(args)
-            return {"worktrees": [{"id": old["worktree"], "hostId": "runtime:another"}]}
+            return {"hostScope": {"hostIds": ["local", "runtime:another"], "omittedHostIds": []},
+                    "worktrees": [{"id": old["worktree"], "hostId": "runtime:another"}]}
         if args[:2] == ("orchestration", "run-list"):
             return {"runs": []}
         return terminal(*args)

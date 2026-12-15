@@ -401,6 +401,15 @@ def run_recovery_warnings(entries, exited_pages=()):
         try:
             page = _orca(*args, "--limit", str(limit))
             rows = page[field]
+            if field == "worktrees":
+                # The local runtime can return a partial set of hosts.
+                scope = page["hostScope"]
+                covered, omitted = scope["hostIds"], scope["omittedHostIds"]
+                if (not isinstance(covered, list) or "local" not in covered
+                        or not isinstance(omitted, list) or "local" in omitted
+                        or any(not isinstance(host, str) or not host for host in covered + omitted)
+                        or any(row["hostId"] == "local" for row in scope.get("omittedHostSelectors", []))):
+                    return None
             if not page.get("nextCursor") and not page.get("truncated") and isinstance(rows, list):
                 return rows
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
