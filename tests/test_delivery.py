@@ -92,6 +92,8 @@ def estate(tmp_path, monkeypatch):
 
     def fake_orca(*args):
         fixture["calls"].append(args)
+        if args == ("worktree", "list", "--environment", "local", "--limit", "1000"):
+            return {"worktrees": [{"id": terminal["worktreeId"], "hostId": "local"}]}
         if args[:2] == ("terminal", "show"):
             return {"terminal": copy.deepcopy(terminal)}
         if args[:2] == ("terminal", "wait"):
@@ -282,7 +284,7 @@ def test_revive_checks_only_the_previous_terminals_run(estate, monkeypatch, tmp_
     reads = []
 
     def orca(*args):
-        if args[0] == "terminal":
+        if args[0] in ("terminal", "worktree"):
             return terminal(*args)
         reads.append(args)
         if args == ("orchestration", "run-list", "--environment", "local", "--full", "--limit", "100"):
@@ -331,8 +333,8 @@ def test_partial_or_ambiguous_run_evidence_never_selects_a_run(estate, monkeypat
     reads = []
     monkeypatch.setattr(delivery, "_orca", lambda *args: reads.append(args[:2]) or page)
     _revive(monkeypatch)
-    assert reads == [("orchestration", "run-list")]
-    assert "unverified" in capsys.readouterr().err
+    assert [read for read in reads if read[0] == "orchestration"] == [("orchestration", "run-list")]
+    assert "Orca Run ownership unverified" in capsys.readouterr().err
     assert not delivery._markers()
 
 
@@ -343,7 +345,109 @@ def test_revive_reports_missing_owner_worktree_even_when_page_is_alive(estate, m
     _revive(monkeypatch)
     assert "missing worktree" in capsys.readouterr().err
     assert cli._load_state_for_project(_PROJECT)["slugs"][_SLUG] == record
-    assert estate["calls"] == []
+    assert [call[:2] for call in estate["calls"]] == [("worktree", "list")]
+
+
+def test_worktree_probe_cannot_block_rebind_or_wake(estate, monkeypatch, tmp_path, capsys):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    stale = tmp_path / "disconnected"
+    old["worktree"] = estate["terminal"]["worktreeId"] = f"repo::{stale}"
+    _write_registry(estate, record)
+    stat = delivery.os.stat
+
+    def guarded_stat(path, *args, **kwargs):
+        assert str(path) != str(stale), "recovery must not touch a potentially hung mount"
+        return stat(path, *args, **kwargs)
+
+    terminal = delivery._orca
+
+    def orca(*args):
+        if args[:2] == ("worktree", "list"):
+            assert len(_sends(estate)) == 1
+            raise subprocess.TimeoutExpired(args, 15)
+        if args[:2] == ("orchestration", "run-list"):
+            return {"runs": []}
+        return terminal(*args)
+
+    monkeypatch.setattr(delivery.os, "stat", guarded_stat)
+    monkeypatch.setattr(delivery, "_orca", orca)
+    _revive(monkeypatch)
+    assert _marker(estate)["state"] == "sent"
+    assert [call[3] for call in _sends(estate)] == ["term_after-restart"]
+    assert "worktree unverified" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("page", [{"worktrees": [], "truncated": True}, {"worktrees": [{}]}, {}])
+def test_partial_worktree_evidence_is_unverified_once_per_pass(estate, monkeypatch, page):
+    entries = [(_PROJECT, slug, {**estate["record"], "owner_target": _target()}) for slug in ("one", "two")]
+    reads = []
+    monkeypatch.setattr(delivery, "_orca", lambda *args: reads.append(args[:2]) or page)
+    warnings = list(delivery.run_recovery_warnings(entries, {(p, s) for p, s, _ in entries}))
+    assert reads == [("worktree", "list")]
+    assert warnings == [(_PROJECT, slug, "worktree unverified") for slug in ("one", "two")]
+
+
+@pytest.mark.parametrize("via", ["start", "prompt"])
+def test_revive_checks_missing_worktree_after_hook_rebind(estate, monkeypatch, tmp_path, capsys, via):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    old["worktree"] = estate["terminal"]["worktreeId"] = f"repo::{tmp_path}/gone"
+    _write_registry(estate, record)
+    new = delivery.resumed_target(_OWNER, "claude")
+    monkeypatch.setattr(delivery, "capture_target", lambda *args: new)
+    terminal = delivery._orca
+    reads = []
+
+    def orca(*args):
+        if args[:2] == ("worktree", "list"):
+            reads.append(args)
+            return {"worktrees": [{"id": old["worktree"], "hostId": "runtime:another"}]}
+        if args[:2] == ("orchestration", "run-list"):
+            return {"runs": []}
+        return terminal(*args)
+
+    monkeypatch.setattr(delivery, "_orca", orca)
+    assert delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via=via)
+    assert not reads
+    _revive(monkeypatch)
+    _revive(monkeypatch)
+    assert "missing worktree" in capsys.readouterr().err
+    assert len(reads) == 2
+    assert len(_sends(estate)) == (1 if via == "start" else 0)
+
+
+@pytest.mark.parametrize("same_session", [True, False])
+def test_two_rebinds_only_follow_the_same_sessions_run(estate, monkeypatch, capsys, same_session):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    old["handle"] = "term_a"
+    _write_registry(estate, record)
+    monkeypatch.setattr(delivery, "_target_exited", lambda target: target["handle"] != "term_c")
+    for pid, handle in enumerate(("term_b", "term_c"), 4343):
+        if handle == "term_c" and not same_session:
+            record["owner_recovery"]["session"] = "prior-owner"
+            _write_registry(estate, record)
+        new = {**old, "pid": pid, "handle": handle}
+        monkeypatch.setattr(delivery, "capture_target", lambda *args: new)
+        assert delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record})
+
+    run = {"id": "run_original", "coordinator_handle": "term_a"}
+    terminal = delivery._orca
+
+    def orca(*args):
+        if args[:2] == ("orchestration", "run-list"):
+            return {"runs": [run, {"id": "run_unrelated", "coordinator_handle": "term_c"}]}
+        if args[:2] == ("orchestration", "run-show"):
+            assert args[args.index("--id") + 1] == run["id"]
+            return {"run": run}
+        return terminal(*args)
+
+    monkeypatch.setattr(delivery, "_orca", orca)
+    _revive(monkeypatch)
+    err = capsys.readouterr().err
+    if same_session:
+        assert "run_original still points to previous terminal term_a, page resumed on term_c" in err
+    else:
+        assert not err
+    assert not _sends(estate)
 
 
 @pytest.mark.parametrize("queued", [True, False])

@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -279,21 +278,23 @@ def _target_exited(target: dict | None) -> bool:
         return False
 
 
-def _worktree_warning(worktree: str | None) -> str | None:
-    path = Path(str(worktree).partition("::")[2])
-    if not path.is_absolute():
-        return "worktree unverified"
-    try:
-        if not stat.S_ISDIR(path.stat().st_mode):
-            return f"missing worktree {path}"
-    except (FileNotFoundError, NotADirectoryError):
-        return f"missing worktree {path}"
-    except (OSError, ValueError):
-        return f"worktree unverified {path}"
-    return None
+def _previous_handles(record: dict) -> tuple[str, ...] | None:
+    """Only follow a chain that still ends at this session's registered terminal."""
+    recovery = record.get("owner_recovery")
+    target = record["owner_target"]
+    if (not isinstance(recovery, dict) or not record.get("owner_session")
+            or recovery.get("session") != record["owner_session"] or target.get("session") != record["owner_session"]
+            or not isinstance(target.get("handle"), str) or not target["handle"]
+            or recovery.get("handle") != target["handle"]):
+        return None
+    previous = recovery.get("previous")
+    if not isinstance(previous, list):
+        previous = [previous]  # older registries stored just one handle
+    return tuple(h for h in previous if isinstance(h, str) and h)
 
 
-def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", processes=None) -> bool:
+def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", processes=None,
+                           exited_pages=None) -> bool:
     """Rebind a resumed session only after its recorded process provably ended.
 
     Return whether a matching live target was found, even if another writer won
@@ -332,8 +333,8 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
                 exited[key] = _target_exited(old)
             if not exited[key]:
                 continue
-            if via == "watchdog" and (warning := _worktree_warning(old.get("worktree"))):
-                print(f"WARN: incomplete recovery {project}/{slug}: {warning}", file=sys.stderr)
+            if exited_pages is not None:
+                exited_pages.add((project, slug))
             agent = old.get("agent")
             if agent not in ("claude", "codex"):
                 continue
@@ -358,10 +359,11 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
                 if (not current or current.get("owner_session") != session
                         or current.get("owner_target") != old or not _target_exited(old)):
                     continue
-                current["owner_target"] = target
-                # Keep the old handle private to the registry, including when a hook beats revive.
-                current["owner_recovery"] = {"session": session, "previous": old.get("handle"),
+                # A second restart can leave the Run on the first terminal.
+                previous = [h for h in _previous_handles(current) or () if h != old.get("handle")]
+                current["owner_recovery"] = {"session": session, "previous": [*previous, old.get("handle")],
                                              "handle": target["handle"]}
+                current["owner_target"] = target
                 _save_state_for_project(project, state)
                 if current.get("slug_dir"):
                     _write_owner_meta(Path(current["slug_dir"]), current)
@@ -392,27 +394,42 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
     return resumed
 
 
-def run_recovery_warnings(entries):
-    """Check the previous coordinator independently of page delivery, once per watchdog pass."""
+def run_recovery_warnings(entries, exited_pages=()):
+    """Use bounded Orca evidence after delivery. Never probe a possibly disconnected mount."""
     @functools.cache
-    def runs():
+    def listing(field, limit, *args):
         try:
-            page = _orca("orchestration", "run-list", "--environment", "local", "--full", "--limit", "100")
-            # A partial listing cannot establish a unique match.
-            if not page.get("nextCursor") and not page.get("truncated") and isinstance(page.get("runs"), list):
-                return page["runs"]
-        except (OSError, ValueError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            page = _orca(*args, "--limit", str(limit))
+            rows = page[field]
+            if not page.get("nextCursor") and not page.get("truncated") and isinstance(rows, list):
+                return rows
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
             pass
+        return None
+
+    def worktree_warning(worktree):
+        if not isinstance(worktree, str) or not worktree:
+            return "worktree unverified"
+        rows = listing("worktrees", 1000, "worktree", "list", "--environment", "local")
+        if rows is None or any(not isinstance(r, dict) or not r.get("id") or not r.get("hostId") for r in rows):
+            return "worktree unverified"
+        if not any(r["hostId"] == "local" and r["id"] == worktree for r in rows):
+            if len(rows) >= 1000:
+                return "worktree unverified"
+            return f"missing worktree in Orca local listing: {worktree} (disk unverified)"
         return None
 
     @functools.cache
     def run_warning(previous, handle):
-        detail = f"Orca Run ownership unverified for previous terminal {previous}"
+        previous = tuple(h for h in previous if h != handle)
+        if not previous:
+            return None
+        detail = f"Orca Run ownership unverified for previous terminal {', '.join(previous)}"
         try:
-            rows = runs()
+            rows = listing("runs", 100, "orchestration", "run-list", "--environment", "local", "--full")
             if rows is None:
                 return detail
-            matches = [r["id"] for r in rows if r["coordinator_handle"] == previous]
+            matches = [r["id"] for r in rows if r["coordinator_handle"] in previous]
             if not matches:
                 return None  # No Run linked to that terminal. Never infer one from the new pane.
             if len(matches) != 1 or not re.fullmatch(r"run_[A-Za-z0-9_-]+", matches[0]):
@@ -425,8 +442,8 @@ def run_recovery_warnings(entries):
                 return detail
             if coordinator == handle:
                 return None
-            if coordinator == previous:
-                return f"Orca Run {run_id} still points to previous terminal {previous}, page resumed on {handle}"
+            if coordinator in previous:
+                return f"Orca Run {run_id} still points to previous terminal {coordinator}, page resumed on {handle}"
             return f"Orca Run {run_id} has another coordinator {coordinator}, page resumed on {handle}"
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
             return detail
@@ -435,16 +452,15 @@ def run_recovery_warnings(entries):
         target = record.get("owner_target")
         if not isinstance(target, dict) or record.get("archived") or record.get("consolidated_into"):
             continue
-        recovery = record.get("owner_recovery")
-        if (not isinstance(recovery, dict) or recovery.get("session") != record.get("owner_session")
-                or target.get("session") != record.get("owner_session")):
+        previous = _previous_handles(record)
+        if previous is not None or (project, slug) in exited_pages:
+            if warning := worktree_warning(target.get("worktree")):
+                yield project, slug, warning
+        if previous is None:
             continue
-        previous, handle = recovery.get("previous"), target.get("handle")
-        if not isinstance(handle, str) or not handle or handle != recovery.get("handle") or previous == handle:
-            continue
-        if not isinstance(previous, str) or not previous:
+        if not previous:
             yield project, slug, "Orca Run ownership unverified, previous terminal unknown"
-        elif warning := run_warning(previous, handle):
+        elif warning := run_warning(previous, target["handle"]):
             yield project, slug, warning
 
 

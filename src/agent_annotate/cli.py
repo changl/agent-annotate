@@ -4028,8 +4028,9 @@ def cmd_revive(args) -> int:
             by_session.setdefault(record.get("owner_session"), {})[(project, slug)] = record
         # One process pass for every exited owner's search, read only if one is needed.
         processes = functools.cache(_process_table)
+        exited_pages = set()
         for session, records in by_session.items():
-            refresh_session_owners(session, records, via="watchdog", processes=processes)
+            refresh_session_owners(session, records, via="watchdog", processes=processes, exited_pages=exited_pages)
     for project, slug, _record in entries:
         try:
             outcome, detail = _revive_one(project, slug, live, args.dry_run, live_host)
@@ -4052,7 +4053,7 @@ def cmd_revive(args) -> int:
         for row in wake_resumed():
             pages = ", ".join("/".join(page) for page in row["pages"])
             print(f"{_now_iso() + ' ' if args.quiet else '  '}{'resumed':<12} {pages}  wake-up {row['state']}")
-        for project, slug, warning in run_recovery_warnings(entries):
+        for project, slug, warning in run_recovery_warnings(entries, exited_pages):
             print(f"WARN: incomplete recovery {project}/{slug}: {warning}", file=sys.stderr)
     return 1 if failed else 0
 
