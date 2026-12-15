@@ -4103,7 +4103,12 @@ def cmd_update(args) -> int:
 
 
 def cmd_deliver(args) -> int:
-    from .delivery import dispatch_record
+    from .delivery import dispatch_record, pickup
+    if getattr(args, "pickup", None) is not None:
+        instructions = pickup(args.pickup, _session_id(), _session_agent())
+        if instructions:
+            print(instructions)
+        return 0
     resolved = _resolve_scoped_slug(args.slug, getattr(args, "project", None))
     if not resolved:
         return 2
@@ -5969,7 +5974,9 @@ def build_parser(*, all_commands=False):
     sp_sync.set_defaults(func=cmd_sync_skills)
 
     sp_delivery = sub.add_parser("deliver", help="inspect/retry pending completed-round delivery to the page owner")
-    sp_delivery.add_argument("slug")
+    target = sp_delivery.add_mutually_exclusive_group(required=True)
+    target.add_argument("slug", nargs="?")
+    target.add_argument("--pickup", metavar="REQUEST", help="resolve an Orca notice for its current page owner")
     sp_delivery.add_argument("--project", default=None)
     sp_delivery.add_argument("--dry-run", action="store_true")
     sp_delivery.set_defaults(func=cmd_deliver)

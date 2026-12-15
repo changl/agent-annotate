@@ -126,12 +126,21 @@ def test_tab_round_routes_to_canonical_current_owner_once_without_disclosing_sha
     assert delivery.dispatch_record(child, "tab", "tab")["deliveries"][0]["state"] == "accepted"
     assert delivery.dispatch_record(child, "tab", "tab")["deliveries"][0]["state"] == "accepted"
     assert len(sends) == 1 and sends[0][sends[0].index("--from") + 1] == "new-terminal"
-    prompt = sends[0][sends[0].index("--body") + 1]
+    assert "Main workspace" not in str(sends) and "reviews.example" not in str(sends) and "tab/tab" not in str(sends)
+    monkeypatch.setattr(delivery, "capture_target", lambda *_: linked.target)
+    monkeypatch.setattr(delivery, "_resumed_pids", lambda *_: [])
+    request = sends[0][sends[0].index("--retry-request") + 1]
+    prompt = delivery.pickup(request, "new-session", "codex")
     assert "Round submitted on Main workspace https://reviews.example/main/" in prompt
     assert "Child worksheet" not in prompt
     assert "annotate inbox tab/tab --unread" in prompt
     assert "#review=" not in prompt and review_access.read_key(linked.root / "main") not in prompt
     assert page_url(child).startswith("https://reviews.example/tab/#review=")
+    # A detached tab may still have a copy of the canonical owner on disk.
+    child.update(owner_session="new-session", owner_target=linked.target)
+    cli._save_state_for_project("tab", {"project": "tab", "slugs": {"tab": child}})
+    project_state.save_project(linked.records["main"]["slug_dir"], {"modules": [], "tabs": []})
+    assert delivery.pickup(request, "new-session", "codex") == ""
 
 
 @pytest.mark.parametrize("claim", ["main/main", "tab/tab"])

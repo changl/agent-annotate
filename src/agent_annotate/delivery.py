@@ -33,11 +33,6 @@ class _MailWithheld(RuntimeError):
 
 
 def _orca(*args: str) -> dict:
-    if args[:2] == ("orchestration", "send"):
-        # Orca 1.4.310 has no send-time coordinator check. Both run:ID and a
-        # former coordinator's handle can route to its successor. A parent
-        # Dispatch also takes precedence over the sender's child Run.
-        raise _MailWithheld("Orca cannot verify the owner at enqueue time. Mail withheld. Read the Annotate inbox")
     executable = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
     if not executable:
         raise RuntimeError("Orca CLI unavailable")
@@ -47,6 +42,11 @@ def _orca(*args: str) -> dict:
                             timeout=15, cwd=Path.home())
     data = json.loads(result.stdout)
     if result.returncode or not data.get("ok"):
+        error = data.get("error")
+        if (args[:2] == ("orchestration", "send") and isinstance(error, dict)
+                and error.get("code") == "dispatch_run_mismatch"):
+            raise _MailWithheld("Orca refused mail to the child Run from its parent Dispatch "
+                                "(dispatch_run_mismatch). Read the Annotate inbox")
         raise RuntimeError(str(data.get("error") or "Orca command failed"))
     return data["result"]
 
@@ -409,7 +409,7 @@ def _update_marker(marker: Path, change, *, block: bool = True) -> dict | None:
 
 
 def _same_process(a: dict, b: dict) -> bool:
-    return all(a.get(k) == b.get(k) for k in ("session", "pid", "process_start", "handle", "incarnation"))
+    return all(a.get(k) == b.get(k) for k in ("session", "pid", "process_start", "handle", "incarnation", "agent", "worktree"))
 
 
 def _age(stamp: str) -> float:
@@ -486,18 +486,28 @@ def _owner_run(handle: str) -> str:
 _MAIL_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired)
 
 
+def _request_id(key: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-annotate:{key}"))
+
+
 def _prepare_mail(row: dict, key: str) -> dict | None:
+    if row["target"].get("session") in (None, "", "unknown", "shared"):
+        row["detail"] = "No known owner session. Mail withheld"
+        return None
     try:
         run_id = _owner_run(row["target"]["handle"])
     except _MAIL_ERRORS as exc:
         row["detail"] = f"Cannot verify owner Run. {str(exc)[:200]}"
         return None
-    request = str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-annotate:{key}"))
-    return {"runId": run_id, "requestId": request}
+    if row.get("blocked_route") == [run_id, row["target"]["handle"]]:
+        return None
+    return {"runId": run_id, "requestId": _request_id(key)}
 
 
 def _record_mail(row: dict, result: dict) -> bool:
     nested = result.get("message")
+    if isinstance(nested, dict) and nested.get("to_handle") not in (None, "run:" + row["receipt"]["runId"]):
+        return False
     message = nested.get("id") if isinstance(nested, dict) else result.get("messageId")
     if not isinstance(message, str) or not message.strip():
         return False
@@ -526,18 +536,20 @@ def _recover_mail(row: dict) -> None:
     row.update(state="uncertain", detail="Send outcome unproven. Automatic resend suppressed")
 
 
-def _send_mail(row: dict, subject: str, body: str) -> None:
+def _send_mail(row: dict) -> None:
     receipt = row["receipt"]
     run, request = receipt["runId"], receipt["requestId"]
+    # Run mail survives a coordinator change. Only the local owner lookup may identify pages.
+    body = f"Run annotate deliver --pickup {request} locally. If there is no output, take no action."
     try:
         result = _orca("orchestration", "send", "--run", run, "--from", row["target"]["handle"],
                        "--to", "run:" + run, "--type", "status", "--thread-id", "annotate:" + request,
-                       "--subject", subject, "--body", body, "--retry-request", request, "--full")
+                       "--subject", "Annotate round", "--body", body, "--retry-request", request, "--full")
         if _record_mail(row, result):
             return
     except _MailWithheld as exc:
         # Flush the reservation rollback even if the previous pass had the same detail.
-        row.update(state="pending", detail=str(exc), updated_at=_now())
+        row.update(state="pending", detail=str(exc), updated_at=_now(), blocked_route=[run, row["target"]["handle"]])
         del row["receipt"], row["attempted_at"]
         return
     except _MAIL_ERRORS:
@@ -613,7 +625,7 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
             stack.enter_context(journal_lock(project, slug))
         for project in sorted(projects):
             stack.enter_context(_flock(_state_lock_path(project)))
-        owned = []
+        owned, parents = [], {}
         for project, slug in row["pages"]:
             current = _load_state_for_project(project).get("slugs", {}).get(slug) or {}
             # A linked tab follows its canonical page's owner, as delivery does.
@@ -623,6 +635,8 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
                     and not current.get("archived") and not current.get("consolidated_into")
                     and _same_process(effective.get("owner_target") or {}, target)):
                 owned.append([project, slug])
+                if parent := effective.get("workspace_owner"):
+                    parents[f"{project}/{slug}"] = [parent["project"], parent["slug"]]
         if not owned:
             row.update(state="superseded", detail="Every page moved to another owner before the wake-up")
             return 0
@@ -653,13 +667,9 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
                 if _outbox_waiting(current, project, slug, target["session"]):
                     row["detail"] = f"A Send on {project}/{slug} is in the outbox; wake-up deferred"
                     return 0
-            row.update(state="attempting", attempted_at=_now(), receipt=receipt)
+            row.update(state="attempting", attempted_at=_now(), receipt=receipt, parents=parents)
             _atomic(marker, row)
-        pages = ", ".join(f"{project}/{slug}" for project, slug in owned)
-        prompt = (f"[annotate] This session was resumed after a restart and owns {pages} again. "
-                  "Re-arm any wait loop or monitor you were running, then read "
-                  "annotate inbox <page> --unread for each page.")
-        _send_mail(row, "Annotate round monitor restart", prompt)
+        _send_mail(row)
     return int(row["state"] != "pending")
 
 
@@ -807,7 +817,7 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
             _recover_mail(row)
         if row["state"] != "pending":
             continue
-        if not row.get("owner_session") or row["owner_session"] == "unknown":
+        if not row.get("owner_session") or row["owner_session"] in ("unknown", "shared"):
             row["detail"] = "No known owner session at submission. Feedback remains in the inbox"
             continue
         if (row["owner_session"] != record.get("owner_session")
@@ -835,26 +845,14 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
         if not ready:
             row["detail"] = detail
             continue
-        # No reviewer text in this prompt: the owner reads trusted routing
-        # metadata here, then treats inbox content as reviewer data.
-        from .page_names import page_name
-        from .urls import page_url, redact_review_key
-        workspace_owner = record.get("workspace_owner") or {}
-        url = redact_review_key(workspace_owner.get("url") or page_url(record))
-        name = workspace_owner.get("name") or page_name(record)
-        prompt = (f"[annotate] Round submitted on {name}{f' {url}' if url else ''}. "
-                  f"Read annotate inbox {project}/{slug} --unread. "
-                  "Act on every answer and note; show results on the page; "
-                  "withdraw questions that no longer apply; "
-                  "reply in chat with one line and the URL.")
-        from .board_followups import check_clause
-        prompt += check_clause(record, project, slug)
         receipt = _prepare_mail(row, f"round:{project}/{slug}:{row['id']}")
         if not receipt:
             continue
-        row.update(state="attempting", attempted_at=_now(), receipt=receipt)
+        parent = record.get("workspace_owner")
+        parents = {f"{project}/{slug}": [parent["project"], parent["slug"]]} if parent else {}
+        row.update(state="attempting", attempted_at=_now(), receipt=receipt, parents=parents)
         _atomic(journal, state)
-        _send_mail(row, f"Annotate round {row['id']}", prompt)
+        _send_mail(row)
         row["updated_at"] = _now()
         _atomic(journal, state)
 
@@ -863,6 +861,70 @@ def _current_owner(project: str, slug: str) -> dict:
     from .cli import _load_state_for_project
     from .workspace import workspace_owner_record
     return workspace_owner_record(_load_state_for_project(project).get("slugs", {}).get(slug) or {})
+
+
+def _round_instructions(record: dict, project: str, slug: str) -> str:
+    from .board_followups import check_clause
+    from .page_names import page_name
+    from .urls import page_url, redact_review_key
+    workspace_owner = record.get("workspace_owner") or {}
+    url = redact_review_key(workspace_owner.get("url") or page_url(record))
+    name = workspace_owner.get("name") or page_name(record)
+    return (f"[annotate] Round submitted on {name}{f' {url}' if url else ''}. "
+            f"Read annotate inbox {project}/{slug} --unread. "
+            "Act on every answer and note; show results on the page; "
+            "withdraw questions that no longer apply; "
+            "reply in chat with one line and the URL." + check_clause(record, project, slug))
+
+
+def pickup(request: str, session: str, agent: str) -> str:
+    """Resolve an opaque Run notice locally. Only an inbox read acknowledges a round."""
+    if (not re.fullmatch(r"[0-9a-f-]{36}", request) or not re.fullmatch(r"[A-Za-z0-9][\w-]*", session)
+            or session in ("unknown", "shared")):
+        return ""
+    try:
+        caller = capture_target(session, agent)
+        if not caller or not _target_ready(caller)[0]:
+            return ""
+        if any(pid != caller["pid"] for pid in _resumed_pids(session, caller["agent"])):
+            return ""
+        def matches(row):
+            receipt = row.get("receipt") or {}
+            return (row.get("state") in ("attempting", "accepted", "uncertain")
+                    and receipt.get("requestId") == request and receipt.get("runId") == _owner_run(caller["handle"]))
+
+        def owned(row, project, slug):
+            record = _current_owner(project, slug)
+            target = record.get("owner_target") or {}
+            parent = record.get("workspace_owner")
+            membership = [parent["project"], parent["slug"]] if parent else None
+            if (record.get("owner_session") == session and not record.get("archived")
+                    and not record.get("consolidated_into") and _same_process(target, caller)
+                    and row.get("parents", {}).get(f"{project}/{slug}") == membership):
+                return record
+            return None
+
+        for marker in _markers():
+            if _request_id(f"resume:{session}:{marker.stem}") != request:
+                continue
+            row = json.loads(marker.read_text())
+            if matches(row) and _same_process(row["target"], caller):
+                pages = ", ".join(f"{p}/{s}" for p, s in row["pages"] if owned(row, p, s))
+                if pages:
+                    return (f"[annotate] This session was resumed after a restart and owns {pages} again. "
+                            "Re-arm any wait loop or monitor you were running, then read "
+                            "annotate inbox <page> --unread for each page.")
+            return ""
+        for path in (STATE_DIR / "deliveries").glob("*/*.json"):
+            project, slug = path.parent.name, path.stem
+            for row in _journal_rows(project, slug):
+                if (matches(row) and row.get("owner_session") == session
+                        and _request_id(f"round:{project}/{slug}:{row['id']}") == request):
+                    record = owned(row, project, slug)
+                    return _round_instructions(record, project, slug) if record else ""
+    except _MAIL_ERRORS:
+        pass
+    return ""
 
 
 def delivery_status(project: str, slug: str) -> dict:
@@ -897,7 +959,7 @@ def delivery_status(project: str, slug: str) -> dict:
 def acknowledge(project: str, slug: str, session: str, ids: list[str]) -> list[str]:
     """Owner inbox reads acknowledge receipt, never completion of requested work."""
     path = STATE_DIR / "deliveries" / project / f"{slug}.json"
-    if not session or session == "unknown" or not ids or not path.exists():
+    if not session or session in ("unknown", "shared") or not ids or not path.exists():
         return []
     acknowledged = []
     with path.with_suffix(".lock").open("a") as lock:
