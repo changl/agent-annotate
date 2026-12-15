@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 from review_fixtures import checked, complete
 
-from agent_annotate import cli, delivery, pagegen, review_access, transports, workspace
+from agent_annotate import cli, delivery, pagegen, paths, project_state, review_access, transports, workspace
+from agent_annotate.hooks import session_start
 from agent_annotate.sync_server import make_handler
 from agent_annotate.urls import page_url
 
@@ -114,6 +115,58 @@ def _initial(estate):
     assert record["transport"] == "funnel"
     assert len(estate.routes) == len(estate.starts) == 1
     return record
+
+
+@pytest.mark.parametrize("membership", ["repo", "folder"])
+def test_declared_tab_stays_with_primary_in_second_repo(estate, membership, monkeypatch):
+    primary = _initial(estate)
+    directory = estate.directory.parent / "tab"
+    source = estate.root / "initial.md"
+    pagegen.generate(source, directory, version="v1")
+    complete(directory)
+    args = _publish_args(directory, "canonical")
+    args.standalone = True
+    assert cli.cmd_publish(args) == 0
+    state = cli._load_state_for_project("canonical")
+    tab = state["slugs"]["tab"]
+    tab.pop("exception")
+    tab.update(standalone=False, workspace_selected_at=4102444800)
+    if membership == "folder":
+        tab.update(workspace_key=None, workspace_repos=[], workspace_folders=[str(directory)])
+    independent = {"slug_dir": str(directory.parent / "neighbor"), "url": "https://reviews.example/neighbor/",
+                   "workspace_primary": True, "workspace_key": "git:example.test/team/neighbor"}
+    state["slugs"]["neighbor"] = independent
+    cli._save_state_for_project("canonical", state)
+    project_state.save_project(estate.directory, {"modules": [], "tabs": [
+        {"id": name, "label": name, "url": record["url"]} for name, record in [("tab", tab), ("neighbor", independent)]
+    ]})
+    second = estate.root / "second"
+    subprocess.run(["git", "init", str(second)], check=True, capture_output=True)
+    monkeypatch.chdir(second)
+    root = str(estate.directory.parent) if membership == "folder" else None
+    assert workspace.cmd_workspace(SimpleNamespace(select="canonical/workspace", project=None, root=root, json=True)) == 0
+    saved = cli._load_state_for_project("canonical")["slugs"]
+    assert saved["neighbor"] == independent
+    assert [s for _, s, _ in workspace.workspace_tab_records(saved["workspace"])] == ["tab"]
+    data = workspace.workspace_data(second)
+    assert {p["slug"] for p in data["pages"]} == {"canonical/tab", "canonical/workspace"}
+    assert data["workspace"]["slug"] == "canonical/workspace"
+    with monkeypatch.context() as patch:
+        patch.setattr(paths, "STATE_DIR", cli.STATE_DIR)
+        patch.setattr(cli, "_registry_entries", lambda: pytest.fail("SessionStart must use its own snapshot"))
+        for cwd in (directory, estate.repo, second):
+            assert page_url(primary) in session_start.notice(cwd)
+    assert workspace.duplicate_page(Path(independent["slug_dir"])) == saved["workspace"]
+    assert workspace.duplicate_page(directory.parent / "new") == saved["workspace"]
+    assert cli.cmd_publish(_publish_args(directory, "canonical")) == 0
+    assert pagegen.cmd_new(_new_args(directory, source, "canonical", ask=False)) == 0
+    after = cli._load_state_for_project("canonical")["slugs"]
+    assert after["neighbor"] == independent
+    assert after["workspace"]["workspace_primary"] and not after["tab"]["workspace_primary"]
+    project_state.save_project(estate.directory, {"modules": [], "tabs": []})
+    assert workspace.duplicate_page(directory) == after["workspace"]
+    assert cli.cmd_publish(_publish_args(directory, "canonical")) == 2
+    assert pagegen.cmd_new(_new_args(directory, source, "canonical", version="v3", ask=False)) == 2
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
