@@ -133,8 +133,8 @@ def activity(record: dict) -> float:
 
 
 def selected_page(entries: list[tuple[str, str, dict]]) -> tuple[str, str, dict] | None:
-    # Root-linked document tabs have no own membership; they never displace
-    # their project page. Explicitly listed pages compete by activity.
+    # A declared tab may retain its own membership and more recent activity.
+    entries = [item for item in entries if not item[2].get("_workspace_tab")]
     entries = [item for item in entries if item[2].get("workspace_primary") or any(
         item[2].get(field) for field in ("workspace_key", "workspace_repos", "workspace_folders"))] or entries
     return max(entries, key=lambda item: (activity(item[2]), bool(item[2].get("workspace_primary")),
@@ -152,6 +152,26 @@ def _root_tab(record: dict, repos: list[str], root: str) -> bool:
     return (not repos and not record.get("workspace_folders")
             and (not record.get("workspace_root") or record["workspace_root"] == root)
             and _within(record.get("slug_dir"), root))
+
+
+def _tab_links(entries, members, matches, path):
+    """Expand matched primaries, or resolve a tab back to one unambiguous parent."""
+    primaries = {(p, s): r for p, s, r, _ in members if r.get("workspace_primary")}
+    direct = matches & primaries.keys()
+    children = {}
+    if not direct:
+        # A tab's own folder can outrank the project root. Repo-only tabs
+        # stored outside Git may have no folder membership at all.
+        children = {(p, s): r for p, s, r, _ in members if not r.get("workspace_primary")
+                    and ((p, s) in matches or (not matches and _within(path, r.get("slug_dir"))))}
+    links = {}
+    for page, primary in primaries.items():
+        if page not in direct and not any(_shared_scope(primary, child) for child in children.values()):
+            continue
+        tabs = {(p, s) for p, s, r in workspace_tab_records(primary, entries=entries) if not r.get("exception")}
+        if page in direct or tabs & children.keys():
+            links[page] = tabs
+    return links if direct or len(links) == 1 else {}
 
 
 def candidates(path: Path, project: str | None = None, *, caller: Path | None = None,
@@ -174,13 +194,21 @@ def candidates(path: Path, project: str | None = None, *, caller: Path | None = 
                     ranked.append(((declared, len(Path(root).resolve().parts)), (p, s)))
         best = max((rank for rank, _ in ranked), default=None)
         matches = {page for rank, page in ranked if rank == best}
+    links = _tab_links(entries, members, matches, path)
+    declared_tabs = set().union(*links.values())
+    matches.update(links)
+    matches.difference_update(declared_tabs)
     if not matches:
         # A generic legacy registry label is not a repository identity.
         return [(p, s, r) for p, s, r, (repos, _) in members if not key and project and p == project and not repos]
     roots = {r["workspace_root"] for p, s, r, _ in members if (p, s) in matches and r.get("workspace_root")}
-    return [(p, s, r) for p, s, r, (repos, _) in members
-            if (p, s) in matches or (not r.get("workspace_primary")
-                                    and any(_root_tab(r, repos, root) for root in roots))]
+    found = []
+    for p, s, r, (repos, _) in members:
+        if (p, s) in declared_tabs:
+            found.append((p, s, {**r, "_workspace_tab": True}))
+        elif (p, s) in matches or (not r.get("workspace_primary") and any(_root_tab(r, repos, root) for root in roots)):
+            found.append((p, s, r))
+    return found
 
 
 def duplicate_page(path: Path, project: str | None = None, *, caller: Path | None = None) -> dict | None:
@@ -239,9 +267,8 @@ def _shared_scope(primary: dict, child: dict) -> bool:
     return bool(root and _within(primary.get("slug_dir"), root) and _within(child.get("slug_dir"), root))
 
 
-def workspace_tab_records(primary: dict) -> list[tuple[str, str, dict]]:
+def workspace_tab_records(primary: dict, *, entries=None) -> list[tuple[str, str, dict]]:
     """Exact registered, same-origin tabs inside the declared workspace; no keys or writes."""
-    from .cli import _registry_entries
     from .consolidate import inactive
     from .project_state import load_project
     origin = _url_identity(_record_url(primary))
@@ -251,7 +278,10 @@ def workspace_tab_records(primary: dict) -> list[tuple[str, str, dict]]:
         tabs = load_project(primary["slug_dir"]).get("tabs", [])
     except (OSError, ValueError):
         return []
-    entries = [item for item in _registry_entries() if not inactive(item[2])]
+    if entries is None:
+        from .cli import _registry_entries
+        entries = _registry_entries()
+    entries = [item for item in entries if not inactive(item[2])]
     primary_names = {primary.get("slug")} - {None}
     primary_names.update(name for project, slug, record in entries
                          if record.get("slug_dir") == primary.get("slug_dir")
