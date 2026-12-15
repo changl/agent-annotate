@@ -3301,7 +3301,7 @@ def cmd_claim(args) -> int:
                 if not current or current.get("slug_dir") != selected.get("slug_dir"):
                     raise ValueError("workspace registration changed before claim; no ownership written")
             for p, s, selected in entries:
-                if prior and prior != fields["owner_session"]:
+                if prior and fields["owner_session"] not in (prior, "unknown"):
                     _inherit_read_position(p, s, prior, fields["owner_session"])
                 states[p]["slugs"][s].update(fields)
                 if selected.get("slug_dir"):
@@ -3339,14 +3339,15 @@ def _inherit_read_position(project: str, slug: str, previous: str, owner: str) -
     source = _offset_file(project, slug, previous)
     destination = _offset_file(project, slug, owner)
     try:
-        offset = max(0, int(source.read_text(encoding="utf-8").strip()))
+        # The unknown session shares a cursor with bystanders. Its reads cannot transfer to an owner.
+        offset = 0 if previous == "unknown" else max(0, int(source.read_text(encoding="utf-8").strip()))
     except (OSError, ValueError):
         offset = _legacy_offset(project, slug)
     positions = [(destination, offset),
                  (HOOK_OFFSET_ROOT / _safe_component(owner) / project / f"{slug}.offset", offset)]
     for category in CATEGORY_IDS:
         try:
-            value = max(0, int(_category_offset_file(source, category).read_text(encoding="utf-8").strip()))
+            value = 0 if previous == "unknown" else max(0, int(_category_offset_file(source, category).read_text(encoding="utf-8").strip()))
         except (OSError, ValueError):
             value = offset
         positions.append((_category_offset_file(destination, category), value))

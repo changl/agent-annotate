@@ -81,6 +81,7 @@ def estate(tmp_path, monkeypatch):
         "writable": True,
     }
     fixture = {
+        "cli_transport": delivery._orca,
         "state_dir": state_dir,
         "bus": bus,
         "record": {"bus_file": str(bus), "owner_session": _OWNER, "owner_target": _target()},
@@ -107,6 +108,8 @@ def estate(tmp_path, monkeypatch):
             assert "--full" in args
             return {"run": fixture.get("shown", run)}
         if args[:2] == ("orchestration", "request-show"):
+            if fixture.get("lookup_error"):
+                raise TimeoutError()
             return {"requestId": args[3], "state": "absent", **fixture.get("lookup", {})}
         assert args[:2] == ("orchestration", "send"), args
         callback = fixture.get("on_send")
@@ -688,7 +691,7 @@ def test_missing_or_inconsistent_owner_does_not_consume_or_mail(estate, session)
     assert estate["calls"] == []
 
 
-@pytest.mark.parametrize("case", ["completed", "pending", "absent", "other-request", "no-message"])
+@pytest.mark.parametrize("case", ["completed", "pending", "absent", "other-request", "other-method", "no-message"])
 def test_lost_mail_response_uses_only_the_exact_completed_receipt(estate, case):
     estate["send_error"] = subprocess.TimeoutExpired("orca", 15)
     estate["lookup"] = {"state": "completed", "receipt": {"messageId": "msg_recovered"}}
@@ -696,18 +699,85 @@ def test_lost_mail_response_uses_only_the_exact_completed_receipt(estate, case):
         estate["lookup"]["state"] = case
     if case == "other-request":
         estate["lookup"]["requestId"] = "unrelated"
+    if case == "other-method":
+        estate["lookup"]["method"] = "orchestration.reply"
     if case == "no-message":
         estate["lookup"]["receipt"] = {}
     _append(estate, _round())
     row, = _dispatch(estate)["deliveries"]
     if case == "completed":
         assert row["state"] == "accepted" and row["receipt"]["messageId"] == "msg_recovered"
+    elif case == "pending":
+        assert row["state"] == "attempting" and "pending" in row["detail"]
+        estate["lookup_error"] = True
+        assert _dispatch(estate)["deliveries"][0]["state"] == "attempting"
+        del estate["lookup_error"]
+        estate["lookup"]["state"] = "completed"
+        recovered, = _dispatch(estate)["deliveries"]
+        assert recovered["state"] == "accepted" and recovered["receipt"]["messageId"] == "msg_recovered"
     else:
         assert row["state"] == "uncertain"
     assert not delivery.delivery_status(_PROJECT, _SLUG)["latest"]["delivered"]
     _dispatch(estate)
     send, = _sends(estate)
     assert ("orchestration", "request-show", "--request", _arg(send, "--retry-request"), "--full") in estate["calls"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_cli_refuses_unfenced_mail_before_any_mutation(estate, monkeypatch, resume):
+    if resume:
+        _old, record = _resumed_elsewhere(estate, monkeypatch, agent="codex")
+        delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
+    else:
+        _append(estate, _round())
+    # Exercise the actual CLI boundary. A positive run-show is only a snapshot.
+    read = delivery._orca
+    def command(argv, **kwargs):
+        assert argv[2] in ("show", "wait", "run-list", "run-show")
+        result = read(*argv[1:-3])
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}))
+    monkeypatch.setattr(delivery, "_orca", estate["cli_transport"])
+    monkeypatch.setattr(delivery.subprocess, "run", command)
+    monkeypatch.setenv("ORCA_CLI_COMMAND", "fake-orca")
+    for _ in range(2):
+        if resume:
+            assert delivery.wake_resumed() == []
+            row = _marker(estate)
+        else:
+            row, = _dispatch(estate)["deliveries"]
+        assert row["state"] == "pending" and "Mail withheld" in row["detail"]
+        assert "receipt" not in row and "attempted_at" not in row
+    assert any(call[1] == "run-show" for call in estate["calls"])
+
+
+def test_unknown_session_cannot_ack_and_successor_can_read_predecessors_feedback(estate, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(cli, "BUS_OFFSET_ROOT", estate["state_dir"] / "bus-offsets")
+    _write_registry(estate, {**estate["record"], "owner_session": "unknown", "owner_target": None})
+    _append(estate, _round(owner_session="unknown", owner_target=None))
+    _dispatch(estate)
+    args = SimpleNamespace(project=_PROJECT, slug=_SLUG, unread=True, json=True, all_events=False)
+    assert cli.cmd_inbox(args) == 0
+    assert not delivery.delivery_status(_PROJECT, _SLUG)["latest"]["delivered"]
+    monkeypatch.setattr(cli, "_owner_fields", lambda: {"owner_session": _OWNER, "owner_agent": "codex",
+                                                      "owner_target": _target(), "owner_label": "Owner"})
+    assert cli.cmd_claim(args) == 0
+    assert cli._offset_file(_PROJECT, _SLUG, _OWNER).read_text() == "0"
+    _append(estate, _round(delivery_id="b" * 12))
+    _dispatch(estate)
+    monkeypatch.setattr(cli, "_owner_fields", lambda: {"owner_session": "successor", "owner_agent": "codex",
+                                                      "owner_target": None, "owner_label": "Successor"})
+    assert cli.cmd_claim(args) == 0
+    assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["state"] == "superseded"
+    assert delivery.acknowledge(_PROJECT, _SLUG, _OWNER, ["b" * 12]) == []
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "successor")
+    assert cli.cmd_inbox(args) == 0
+    rows = _journal(estate)["deliveries"]
+    assert rows["b" * 12]["owner_session"] == _OWNER
+    assert all(r["state"] == "acknowledged" and r["acknowledged_by"] == "successor" for r in rows.values())
+    assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["delivered"]
+    assert len(_sends(estate)) == 1
 
 
 @pytest.mark.parametrize("uncertain", [False, True])
@@ -763,6 +833,9 @@ def test_interrupted_resume_recovers_the_reserved_request_once(estate, monkeypat
     estate["on_send"] = interrupt
     with pytest.raises(SystemExit):
         delivery.wake_resumed()
+    estate["lookup"] = {"state": "pending"}
+    assert delivery.wake_resumed() == []
+    assert _marker(estate)["state"] == "attempting"
     estate["lookup"] = {"state": "completed", "receipt": {"messageId": "msg_resume"}}
     marker, = delivery.wake_resumed()
     assert marker["state"] == "accepted" and marker["receipt"]["messageId"] == "msg_resume"

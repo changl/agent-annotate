@@ -28,7 +28,16 @@ def _now() -> str:
 from .store import write_journal as _atomic  # noqa: E402
 
 
+class _MailWithheld(RuntimeError):
+    """The transport refused the route before attempting any mutation."""
+
+
 def _orca(*args: str) -> dict:
+    if args[:2] == ("orchestration", "send"):
+        # Orca 1.4.310 has no send-time coordinator check. Both run:ID and a
+        # former coordinator's handle can route to its successor. A parent
+        # Dispatch also takes precedence over the sender's child Run.
+        raise _MailWithheld("Orca cannot verify the owner at enqueue time. Mail withheld. Read the Annotate inbox")
     executable = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
     if not executable:
         raise RuntimeError("Orca CLI unavailable")
@@ -415,7 +424,7 @@ def _turn_since(row: dict, run_id: str) -> tuple[str | None, str]:
     target, unresolved = row["target"], ""
     for project, slug in row["pages"]:
         for r in _journal_rows(project, slug):
-            if r.get("owner_session") != target["session"]:
+            if r.get("acknowledged_by", r.get("owner_session")) != target["session"]:
                 continue
             receipt = (r.get("receipt") or {}).get("prompt") or {}
             request = receipt.get("requestId") or r.get("id")
@@ -488,7 +497,8 @@ def _prepare_mail(row: dict, key: str) -> dict | None:
 
 
 def _record_mail(row: dict, result: dict) -> bool:
-    message = (result.get("message") or {}).get("id") or result.get("messageId")
+    nested = result.get("message")
+    message = nested.get("id") if isinstance(nested, dict) else result.get("messageId")
     if not isinstance(message, str) or not message.strip():
         return False
     row["receipt"]["messageId"] = message
@@ -498,16 +508,22 @@ def _record_mail(row: dict, result: dict) -> bool:
 
 def _recover_mail(row: dict) -> None:
     """An absent receipt can have been pruned. Only query, never resend."""
-    row.update(state="uncertain", detail="Send outcome unproven. Automatic resend suppressed")
     request = (row.get("receipt") or {}).get("requestId")
-    if not request:
-        return
-    try:
-        result = _orca("orchestration", "request-show", "--request", request, "--full")
-        if result.get("requestId") == request and result.get("state") == "completed":
-            _record_mail(row, result["receipt"])
-    except _MAIL_ERRORS:
-        pass
+    if request:
+        try:
+            result = _orca("orchestration", "request-show", "--request", request, "--full")
+        except _MAIL_ERRORS:
+            row.update(state="attempting", detail="Receipt lookup failed. Will check again without resending")
+            return
+        if (isinstance(result, dict) and result.get("requestId") == request
+                and result.get("method", "orchestration.send") == "orchestration.send"):
+            if result.get("state") == "pending":
+                row.update(state="attempting", detail="Orca request pending. Waiting for a receipt without resending")
+                return
+            if result.get("state") == "completed" and isinstance(result.get("receipt"), dict):
+                if _record_mail(row, result["receipt"]):
+                    return
+    row.update(state="uncertain", detail="Send outcome unproven. Automatic resend suppressed")
 
 
 def _send_mail(row: dict, subject: str, body: str) -> None:
@@ -519,6 +535,11 @@ def _send_mail(row: dict, subject: str, body: str) -> None:
                        "--subject", subject, "--body", body, "--retry-request", request, "--full")
         if _record_mail(row, result):
             return
+    except _MailWithheld as exc:
+        # Flush the reservation rollback even if the previous pass had the same detail.
+        row.update(state="pending", detail=str(exc), updated_at=_now())
+        del row["receipt"], row["attempted_at"]
+        return
     except _MAIL_ERRORS:
         pass
     _recover_mail(row)
@@ -547,7 +568,8 @@ def wake_resumed() -> list[dict]:
                 if row.get("state") == "attempting":
                     _recover_mail(row)
                     _atomic(marker, row)
-                    woken.append(row)
+                    if row["state"] != "attempting":
+                        woken.append(row)
                     continue
                 if row.get("state") != "pending":
                     continue
@@ -638,7 +660,7 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
                   "Re-arm any wait loop or monitor you were running, then read "
                   "annotate inbox <page> --unread for each page.")
         _send_mail(row, "Annotate round monitor restart", prompt)
-    return 1
+    return int(row["state"] != "pending")
 
 
 @contextmanager
@@ -837,6 +859,12 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
         _atomic(journal, state)
 
 
+def _current_owner(project: str, slug: str) -> dict:
+    from .cli import _load_state_for_project
+    from .workspace import workspace_owner_record
+    return workspace_owner_record(_load_state_for_project(project).get("slugs", {}).get(slug) or {})
+
+
 def delivery_status(project: str, slug: str) -> dict:
     path = STATE_DIR / "deliveries" / project / f"{slug}.json"
     try:
@@ -853,18 +881,14 @@ def delivery_status(project: str, slug: str) -> dict:
             deliveries.append(public)
         latest = deliveries[-1]
         target = rows[-1].get("target") or {}
+        if latest["state"] != "acknowledged" and (rows[-1].get("receipt") or {}).get("runId"):
+            current = _current_owner(project, slug)
+            if current.get("owner_session") != rows[-1].get("owner_session"):
+                latest.update(state="superseded", delivered=False, detail="Page ownership changed after mail attempt")
+            target = current.get("owner_target") or {}
         if latest.get("state") in ("pending", "accepted", "started") and _target_exited(target):
-            # Run mail survives a process restart. The old PID alone cannot prove a resumed owner is down.
-            if (rows[-1].get("receipt") or {}).get("runId"):
-                from .cli import _load_state_for_project
-                from .workspace import workspace_owner_record
-                current = workspace_owner_record(_load_state_for_project(project).get("slugs", {}).get(slug) or {})
-                if current.get("owner_session") != rows[-1].get("owner_session"):
-                    latest.update(state="superseded", delivered=False, detail="Page ownership changed after enqueue")
-                target = current.get("owner_target") or {}
-            if latest["state"] != "superseded" and (not target or _target_exited(target)):
-                latest.update(state="pending", delivered=False, owner_running=False,
-                              detail="Owner process ended; waiting for the session to resume")
+            latest.update(state="pending", delivered=False, owner_running=False,
+                          detail="Owner process ended; waiting for the session to resume")
         return {"latest": latest, "deliveries": deliveries}
     except (OSError, ValueError):
         return {"latest": None}
@@ -873,16 +897,19 @@ def delivery_status(project: str, slug: str) -> dict:
 def acknowledge(project: str, slug: str, session: str, ids: list[str]) -> list[str]:
     """Owner inbox reads acknowledge receipt, never completion of requested work."""
     path = STATE_DIR / "deliveries" / project / f"{slug}.json"
-    if not path.exists():
+    if not session or session == "unknown" or not ids or not path.exists():
         return []
     acknowledged = []
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _current_owner(project, slug)
+        if current.get("owner_session") != session or current.get("archived") or current.get("consolidated_into"):
+            return []
         state = json.loads(path.read_text())
         for key in ids:
             row = state.get("deliveries", {}).get(key)
-            if row and row.get("owner_session") == session and row["state"] != "acknowledged":
-                row.update(state="acknowledged", acknowledged_at=_now(),
+            if row and row["state"] != "acknowledged":
+                row.update(state="acknowledged", acknowledged_at=_now(), acknowledged_by=session,
                            detail="Owner read submitted feedback; requested work completion remains separate")
                 acknowledged.append(key)
         if acknowledged:
