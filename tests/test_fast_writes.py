@@ -37,7 +37,7 @@ def server(tmp_path, monkeypatch):
     handler = sync_server.make_handler(root, slug="page", bus_dir=root / "project", local_author="reviewer@example.test")
     httpd = sync_server.ReviewHTTPServer(("127.0.0.1", 0), handler)
     record = {"slug_dir": str(root), "port": httpd.server_port, "owner_session": "test-owner",
-              "owner_target": {"handle": "term_fake"}, "workspace_primary": True,
+              "owner_target": {"handle": "term_fake", "session": "test-owner"}, "workspace_primary": True,
               "bus_file": str(root / "project/page.ndjson")}
     state_dir = root / "state"
     state_dir.mkdir()
@@ -49,10 +49,12 @@ def server(tmp_path, monkeypatch):
     started, release = threading.Event(), threading.Event()
 
     def slow_orca(*args):
+        assert args[:2] == ("orchestration", "send")
         started.set()
         assert release.wait(3), "test must release fake Orca"
-        return {"send": {"accepted": True}}
+        return {"messageId": "msg_fake"}
 
+    monkeypatch.setattr(delivery, "_owner_run", lambda _: "run_fake")
     monkeypatch.setattr(delivery, "_target_ready", lambda _: (True, ""))
     monkeypatch.setattr(delivery, "_orca", slow_orca)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)

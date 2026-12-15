@@ -89,7 +89,7 @@ def serve(root, page, port, delay, profile, warm=True):
                          kwargs={"readers": lambda: [w for w in Handler._categories_answers if not w.startswith("agent:")]}).start()
     proc = delivery._process(os.getpid())
     target = {"pid": os.getpid(), "process_start": proc[0], "agent": Path(proc[1]).name,
-              "handle": "term_fake", "incarnation": "fake", "worktree": "fake"}
+              "session": "benchmark", "handle": "term_fake", "incarnation": "fake", "worktree": "fake"}
     record = {"slug_dir": str(page), "port": port, "bus_file": str(root / "bus" / f"{root.name}.ndjson"),
               "owner_session": "benchmark", "owner_target": target, "workspace_primary": True}
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -98,8 +98,9 @@ def serve(root, page, port, delay, profile, warm=True):
     fake = root / "fake-orca"
     fake.write_text('#!/usr/bin/env python3\nimport json,time\n'
                     f'time.sleep({delay})\n'
-                    f'terminal={{"incarnationId":"fake","worktreeId":"fake","agentIdentity":{target["agent"]!r},"connected":True,"writable":True}}\n'
-                    'print(json.dumps({"ok":True,"result":{"terminal":terminal,"send":{"accepted":True,"prompt":{"stages":["input_accepted"]}}}}))\n')
+                    f'terminal={{"handle":"term_fake","incarnationId":"fake","worktreeId":"fake","agentIdentity":{target["agent"]!r},"connected":True,"writable":True}}\n'
+                    'run={"id":"run_fake","coordinator_handle":"term_fake"}\n'
+                    'print(json.dumps({"ok":True,"result":{"terminal":terminal,"runs":[run],"run":run,"messageId":"msg_fake"}}))\n')
     fake.chmod(0o700)
     os.environ["ORCA_CLI_COMMAND"] = str(fake)
     return server, log, profiles

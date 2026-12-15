@@ -58,7 +58,7 @@ def test_feedback_survives_publication_and_reaches_owner(tmp_path, monkeypatch, 
         store = json.loads((directory / "comments.json").read_text())
         store["anchors"]["d:q11"][0].update(status="addressed_by_agent", response_text="The agent answered; the reviewer is following up.")
         (directory / "comments.json").write_text(json.dumps(store))
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+    with sandbox_page(tmp_path, monkeypatch, "acknowledged", directory=directory) as (page, directory, _, sends):
         page.set_viewport_size({"width": width, "height": 960})
         feedback(page)
         card = page.locator('#comment-list [data-comment-id="question-11"]')
@@ -135,7 +135,7 @@ def test_carried_text_answer_does_not_leave_its_superseded_choice_pending(tmp_pa
     card["replies"] = [{"author": author, "ts": ts, "text": text, "sent_at": None}
                        for text in ["☑ Selected: Ship now", "💬 Answer in words: " + TEXT]]
     (directory / "comments.json").write_text(json.dumps(store))
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, _, _, sends):
+    with sandbox_page(tmp_path, monkeypatch, "acknowledged", directory=directory) as (page, _, _, sends):
         publish_next(tmp_path, directory, page.url.split("#")[0], True)
         page.reload(wait_until="networkidle")
         ready(page)

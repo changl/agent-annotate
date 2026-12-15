@@ -40,7 +40,7 @@ def report_source(metrics: dict, previous: dict, agent_cost: dict, date: str, fl
     lines += ["", "## Feedback delivery", "", "| State | Rounds |", "|---|---|"]
     for key, value in current.get("deliveries", {}).items():
         lines.append(f"| {key.replace('_', ' ')} | {value} |")
-    lines += ["", "Only Finish review queues an automatic owner prompt. Individual answers remain drafts until submission. Pending and uncertain delivery need owner or runtime attention.",
+    lines += ["", "Only Finish review queues mail for the owner's Orca Run. Individual answers remain drafts until submission. Pending and uncertain delivery need owner or runtime attention.",
               "", "## Agent cost", "", f"{agent_cost['calls']} CLI calls; {agent_cost['failures']} failed calls; {agent_cost['rounds']} closed authoring rounds; {agent_cost['output_tokens']:,} attributed output tokens.", ""]
     if agent_cost["median_round_tokens"] is not None:
         lines.append(f"Median output tokens per closed authoring round: {agent_cost['median_round_tokens']:,.0f}.")

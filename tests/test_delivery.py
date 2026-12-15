@@ -1,4 +1,4 @@
-"""Completed rounds wake only their captured owner, with durable at-most-once input."""
+"""Completed rounds wake only their captured owner, with durable at-most-once Run mail."""
 
 import copy
 import json
@@ -83,27 +83,38 @@ def estate(tmp_path, monkeypatch):
     fixture = {
         "state_dir": state_dir,
         "bus": bus,
-        "record": {"bus_file": str(bus), "owner_session": _OWNER},
+        "record": {"bus_file": str(bus), "owner_session": _OWNER, "owner_target": _target()},
         "terminal": terminal,
         "calls": [],
-        "receipt": {"accepted": True, "prompt": {"stages": []}},
+        "receipt": {"messageId": "msg_round"},
     }
 
     def fake_orca(*args):
         fixture["calls"].append(args)
         if args[:2] == ("terminal", "show"):
-            return {"terminal": copy.deepcopy(terminal)}
+            return {"terminal": {"handle": args[3], **terminal}}
         if args[:2] == ("terminal", "wait"):
             if fixture.get("busy"):
                 raise RuntimeError("timeout")
             return {}
-        assert args[:2] == ("terminal", "send"), args
+        run = {"id": "run_owned", "coordinator_handle": fixture.get("coordinator", "terminal-owned")}
+        if args[:2] == ("orchestration", "run-list"):
+            assert "--full" in args
+            if "--cursor" in args:
+                return fixture["next_page"]
+            return fixture.get("first_page", {"runs": [run]})
+        if args[:2] == ("orchestration", "run-show"):
+            assert "--full" in args
+            return {"run": fixture.get("shown", run)}
+        if args[:2] == ("orchestration", "request-show"):
+            return {"requestId": args[3], "state": "absent", **fixture.get("lookup", {})}
+        assert args[:2] == ("orchestration", "send"), args
         callback = fixture.get("on_send")
         if callback:
             callback(args)
         if "send_error" in fixture:
             raise fixture["send_error"]
-        return {"send": copy.deepcopy(fixture["receipt"])}
+        return copy.deepcopy(fixture["receipt"])
 
     def no_native_calls(*args, **kwargs):
         raise AssertionError("Tests must not invoke a live terminal or inspect host processes")
@@ -146,7 +157,7 @@ def test_resumed_session_refreshes_all_owned_pages_and_delivers_once(estate, mon
     record = {**estate["record"], "owner_target": old, "owner_agent": agent,
               "owner_label": "Owner", "owner_claimed_at": "original claim"}
     estate["terminal"]["agentIdentity"] = agent
-    estate["receipt"]["prompt"]["stages"] = ["input_accepted", "turn_started"]
+    estate["coordinator"] = new["handle"]
     estate["record"].update(record)
     _write_registry(estate, record)
     _append(estate, _round(owner_target=old))
@@ -184,9 +195,9 @@ def test_resumed_session_refreshes_all_owned_pages_and_delivers_once(estate, mon
         assert saved["owner_target"] == new
         assert saved["owner_claimed_at"] == "original claim"
     assert json.loads((page / "current.meta.json").read_text())["owner"]["target"] == new
-    assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["state"] == "started"
+    assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["state"] == "accepted"
     delivery.refresh_session_owners(_OWNER, check_comment_bus._load_registry())
-    assert len([call for call in estate["calls"] if call[:2] == ("terminal", "send")]) == 1
+    assert len(_sends(estate)) == 1
     assert not (estate["state_dir"] / "bus-offsets").exists()
 
 
@@ -200,6 +211,7 @@ def _resumed_elsewhere(estate, monkeypatch, copies=1, agent="claude", session=_O
     estate["record"].update(record)
     estate["terminal"]["agentIdentity"] = agent
     _write_registry(estate, record)
+    estate["coordinator"] = "term_after-restart"
     sessions = estate["state_dir"].parent / "claude" / "sessions"
     sessions.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(sessions.parent))
@@ -242,14 +254,17 @@ def _marker(estate):
     return json.loads(path.read_text())
 
 
+def _arg(args, name):
+    return args[args.index(name) + 1]
+
+
 def _sends(estate):
-    return [call for call in estate["calls"] if call[:2] == ("terminal", "send")]
+    return [call for call in estate["calls"] if call[:2] == ("orchestration", "send")]
 
 
 @pytest.mark.parametrize("queued", [True, False])
-def test_watchdog_rebinds_an_idle_resumed_owner_and_gives_it_one_turn(estate, monkeypatch, queued):
+def test_watchdog_rebinds_an_idle_resumed_owner_and_queues_one_notice(estate, monkeypatch, queued):
     old, record = _resumed_elsewhere(estate, monkeypatch)
-    estate["receipt"]["prompt"]["stages"] = ["input_accepted", "turn_started"]
     if queued:
         _append(estate, _round(owner_target=old))
         assert _dispatch(estate)["deliveries"][0]["state"] == "pending"
@@ -258,11 +273,12 @@ def test_watchdog_rebinds_an_idle_resumed_owner_and_gives_it_one_turn(estate, mo
     assert (saved["handle"], saved["pid"], saved["worktree"]) == ("term_after-restart", 4343, old["worktree"])
     woken = delivery.wake_resumed()
     sends = _sends(estate)
-    assert len(sends) == 1 and sends[0][3] == "term_after-restart"
-    if queued:  # the queued Send itself is the turn; no second prompt
-        assert "Round submitted" in sends[0][5] and woken[0]["state"] == "skipped"
+    assert len(sends) == 1 and _arg(sends[0], "--from") == "term_after-restart"
+    assert _arg(sends[0], "--to") == "run:run_owned"
+    if queued:  # queued round mail covers the resume even before pickup
+        assert "Round submitted" in _arg(sends[0], "--body") and woken[0]["state"] == "skipped"
     else:
-        assert "resumed after a restart" in sends[0][5] and woken[0]["state"] == "sent"
+        assert "resumed after a restart" in _arg(sends[0], "--body") and woken[0]["state"] == "accepted"
     assert delivery.wake_resumed() == [] and len(_sends(estate)) == 1
 
 
@@ -320,7 +336,7 @@ def test_watchdog_binds_codex_resume_by_its_session_argument(estate, monkeypatch
     processes = (lambda: stale) if shared else None
     delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog", processes=processes)
     assert cli._load_state_for_project(_PROJECT)["slugs"][_SLUG]["owner_target"]["pid"] == 4343
-    assert delivery.wake_resumed()[0]["state"] == "sent"  # Orca reported the pane idle
+    assert delivery.wake_resumed()[0]["state"] == "accepted"  # Orca reported the pane idle
 
 
 def test_watchdog_skips_pgrep_when_the_shared_pass_has_no_such_session(estate, monkeypatch):
@@ -378,15 +394,14 @@ def test_wake_up_rechecks_sends_and_idle_under_the_delivery_locks(estate, monkey
 
 def test_wake_up_waits_for_a_send_already_in_the_outbox(estate, monkeypatch):
     old, record = _resumed_elsewhere(estate, monkeypatch)
-    estate["receipt"]["prompt"]["stages"] = ["input_accepted", "turn_started"]
     delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
     # The page server made a Send durable; its async dispatcher has not journaled it yet.
     _append(estate, _round(owner_target=old))
     assert delivery.wake_resumed() == [] and _sends(estate) == []
     assert "outbox" in _marker(estate)["detail"]
-    _dispatch(estate)  # the dispatcher delivers the round, which is the owner's turn
+    _dispatch(estate)  # the dispatcher enqueues the round
     assert delivery.wake_resumed()[0]["state"] == "skipped"
-    assert [send[5][:26] for send in _sends(estate)] == ["[annotate] Round submitted"]
+    assert [_arg(send, "--body")[:26] for send in _sends(estate)] == ["[annotate] Round submitted"]
 
 
 def test_outbox_locks_never_share_a_file_with_a_journal_lock(estate, monkeypatch):
@@ -408,7 +423,7 @@ def test_outbox_locks_never_share_a_file_with_a_journal_lock(estate, monkeypatch
     wake.start()
     wake.join(10)
     assert len(done) == 2, "deadlocked on a lock file shared by two pages"
-    assert done[1][0]["state"] == "sent" and len(_sends(estate)) == 1
+    assert done[1][0]["state"] == "accepted" and len(_sends(estate)) == 1
 
 
 def test_prompt_hook_never_waits_on_marker_locks(estate, monkeypatch):
@@ -449,14 +464,14 @@ def test_session_start_and_watchdog_rebinds_wake_the_session_once(estate, monkey
     # SessionStart re-binds the first page; the watchdog's scan then re-binds the second.
     delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="start")
     if order == "watchdog-after-wake":
-        assert delivery.wake_resumed()[0]["state"] == "sent"
+        assert delivery.wake_resumed()[0]["state"] == "accepted"
     delivery.refresh_session_owners(_OWNER, {("other", "two"): second}, via="watchdog")
     assert cli._load_state_for_project("other")["slugs"]["two"]["owner_target"] == new
     delivery.wake_resumed()
-    assert len(_sends(estate)) == 1 and _marker(estate)["state"] == "sent"
+    assert len(_sends(estate)) == 1 and _marker(estate)["state"] == "accepted"
     if order == "both-before-wake":
         assert _marker(estate)["pages"] == [[_PROJECT, _SLUG], ["other", "two"]]
-        assert "proj/demo, other/two" in _sends(estate)[0][5]
+        assert "proj/demo, other/two" in _arg(_sends(estate)[0], "--body")
 
 
 def test_busy_owner_is_not_woken_and_a_user_prompt_settles_it(estate, monkeypatch):
@@ -478,7 +493,7 @@ def test_busy_codex_owner_is_not_woken(estate, monkeypatch):
     estate["busy"] = True
     assert delivery.wake_resumed() == [] and _sends(estate) == []
     estate.pop("busy")
-    assert delivery.wake_resumed()[0]["state"] == "sent"
+    assert delivery.wake_resumed()[0]["state"] == "accepted"
 
 
 def _journal_row(estate, **row):
@@ -489,7 +504,7 @@ def _journal_row(estate, **row):
     path.write_text(json.dumps({"offset": 0, "deliveries": {row["id"]: row}}))
 
 
-@pytest.mark.parametrize("case", ["queued", "queued-past-grace", "uncertain", "acknowledged", "replayed-turn"])
+@pytest.mark.parametrize("case", ["queued", "queued-past-grace", "uncertain", "acknowledged"])
 def test_wake_up_waits_on_unresolved_sends_and_skips_proven_turns(estate, monkeypatch, case):
     _old, record = _resumed_elsewhere(estate, monkeypatch)
     delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
@@ -502,28 +517,22 @@ def test_wake_up_waits_on_unresolved_sends_and_skips_proven_turns(estate, monkey
         row = {"state": "uncertain", "attempted_at": now}
     if case == "acknowledged":  # an acknowledged Send proves a turn even if it went to the old process
         row = {"state": "acknowledged", "acknowledged_at": now, "target": _target()}
-    if case == "replayed-turn":
-        estate["receipt"] = {"accepted": True, "prompt": {"requestId": "req-1",
-                                                          "stages": ["input_accepted", "turn_started"]}}
     _journal_row(estate, **row)
     woken = delivery.wake_resumed()
     sends = _sends(estate)
     if case in ("queued", "uncertain"):
-        # At most a replay of the queued Send's own request; no new prompt.
-        assert woken == [] and all("--retry-request" in send for send in sends)
+        assert woken == [] and sends == []  # Never replay legacy terminal input.
         assert "deferred" in _marker(estate)["detail"]
     elif case == "queued-past-grace":
-        assert woken[0]["state"] == "sent" and "resumed after a restart" in sends[-1][5]
-    elif case == "acknowledged":
-        assert woken[0]["state"] == "skipped" and sends == []
+        assert woken[0]["state"] == "accepted" and "resumed after a restart" in _arg(sends[-1], "--body")
     else:
-        assert woken[0]["state"] == "skipped" and len(sends) == 1
-        assert sends[0][sends[0].index("--retry-request") + 1] == "req-1"
-        assert sends[0][5] == "[annotate] Round"  # the replay carries the original payload
+        assert woken[0]["state"] == "skipped" and sends == []
+
 
 
 def test_wake_ups_are_capped_per_watchdog_pass(estate, monkeypatch):
     _old, record = _resumed_elsewhere(estate, monkeypatch)
+    estate["coordinator"] = "terminal-owned"
     slugs = {}
     for pid in range(5001, 5001 + delivery.WAKE_CAP + 1):
         target = {**_target(), "agent": "claude", "pid": pid, "process_start": "new start"}
@@ -575,10 +584,6 @@ def _journal(estate):
     return json.loads(_journal_path(estate).read_text())
 
 
-def _sends(estate):
-    return [call for call in estate["calls"] if call[:2] == ("terminal", "send")]
-
-
 @pytest.mark.parametrize("event", [
     {"event": "comment_updated", "decision": "accept"},
     {"event": "round_submitted", "automatic_delivery": True, "round": True},
@@ -609,23 +614,24 @@ def test_both_completed_round_tags_are_required(estate, missing):
     assert _sends(estate) == []
 
 
-@pytest.mark.parametrize("stages, expected", [([], "accepted"), (["turn_started"], "started")])
-def test_completed_round_is_journaled_before_send_and_accepted_once(estate, stages, expected):
-    estate["receipt"]["prompt"]["stages"] = stages
+def test_completed_round_is_journaled_before_send_and_accepted_once(estate):
     _append(estate, _round())
 
     def assert_journaled_before_send(args):
         row = _journal(estate)["deliveries"]["a" * 12]
         assert row["state"] == "attempting"
         assert row["attempted_at"]
+        assert row["receipt"] == {"runId": "run_owned", "requestId": _arg(args, "--retry-request")}
 
     estate["on_send"] = assert_journaled_before_send
     result = _dispatch(estate)
-    assert result["deliveries"][0]["state"] == expected
-    assert result["deliveries"][0]["receipt"] == estate["receipt"]
-    assert len(_sends(estate)) == 1
-    assert _sends(estate)[0][2:4] == ("--terminal", "terminal-owned")
-    assert _sends(estate)[0][-3:] == ("--enter", "--wait-submit", "1")
+    row = result["deliveries"][0]
+    assert row["state"] == "accepted" and row["receipt"]["messageId"] == "msg_round"
+    send, = _sends(estate)
+    assert _arg(send, "--from") == "terminal-owned"
+    assert _arg(send, "--run") == "run_owned" and _arg(send, "--to") == "run:run_owned"
+    assert _arg(send, "--type") == "status" and "Annotate round" in _arg(send, "--subject")
+    assert _arg(send, "--thread-id") == "annotate:" + row["receipt"]["requestId"]
     # Both a repeated watchdog pass and a duplicate event must stay quiet.
     _dispatch(estate)
     _append(estate, _round())
@@ -633,22 +639,141 @@ def test_completed_round_is_journaled_before_send_and_accepted_once(estate, stag
     assert len(_sends(estate)) == 1
 
 
-def test_busy_terminal_acceptance_is_recorded_without_resending(estate):
-    estate["receipt"] = {"accepted": True, "busy": True, "prompt": {"stages": ["queued"]}}
+def test_mail_is_not_pickup_until_the_owner_reads_the_inbox(estate):
+    estate["receipt"] = {"message": {"id": "msg_round"}}
     _append(estate, _round())
-    assert _dispatch(estate)["deliveries"][0]["state"] == "accepted"
     _dispatch(estate)
-    estate["receipt"]["busy"] = False
-    _dispatch(estate)
+    status = delivery.delivery_status(_PROJECT, _SLUG)["latest"]
+    assert not status["delivered"] and "Pickup unconfirmed" in status["detail"]
+    assert "receipt" not in status
+    assert delivery.acknowledge(_PROJECT, _SLUG, "other", [status["id"]]) == []
+    assert delivery.acknowledge(_PROJECT, _SLUG, _OWNER, [status["id"]]) == [status["id"]]
+    assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["delivered"]
     assert len(_sends(estate)) == 1
+
+
+@pytest.mark.parametrize("case", ["unbound", "ambiguous", "moved", "other-run", "legacy", "bad-cursor"])
+def test_no_mail_without_one_verified_owner_run(estate, case):
+    owner = {"id": "run_owned", "coordinator_handle": "terminal-owned"}
+    estate["first_page"] = {"runs": [owner], "nextCursor": "more"}
+    estate["next_page"] = {"runs": []}
+    if case == "unbound":
+        estate["first_page"] = {"runs": [{**owner, "coordinator_handle": "another"}]}
+    elif case == "ambiguous":
+        estate["next_page"]["runs"].append({**owner, "id": "run_other"})
+    elif case == "moved":
+        estate["shown"] = {**owner, "coordinator_handle": "another"}
+    elif case == "other-run":
+        estate["shown"] = {**owner, "id": "run_other"}
+    elif case == "legacy":
+        estate["shown"] = {**owner, "legacy": 1}
+    else:
+        estate["next_page"]["nextCursor"] = "more"
+    _append(estate, _round())
+    row, = _dispatch(estate)["deliveries"]
+    assert row["state"] == "pending" and "Cannot verify owner Run" in row["detail"]
+    assert not _sends(estate)
+    # The correct coordinator appears on a subsequent page of the listing.
+    estate.update(first_page={"runs": [], "nextCursor": "more"}, next_page={"runs": [owner]}, shown=owner)
+    assert _dispatch(estate)["deliveries"][0]["state"] == "accepted"
+    assert len(_sends(estate)) == 1
+
+
+@pytest.mark.parametrize("session", [None, "unknown", "another"])
+def test_missing_or_inconsistent_owner_does_not_consume_or_mail(estate, session):
+    _write_registry(estate, {**estate["record"], "owner_session": session})
+    _append(estate, _round(owner_session=session))
+    row, = _dispatch(estate)["deliveries"]
+    assert row["state"] == "pending" and "owner session" in row["detail"]
+    assert estate["calls"] == []
+
+
+@pytest.mark.parametrize("case", ["completed", "pending", "absent", "other-request", "no-message"])
+def test_lost_mail_response_uses_only_the_exact_completed_receipt(estate, case):
+    estate["send_error"] = subprocess.TimeoutExpired("orca", 15)
+    estate["lookup"] = {"state": "completed", "receipt": {"messageId": "msg_recovered"}}
+    if case in ("pending", "absent"):
+        estate["lookup"]["state"] = case
+    if case == "other-request":
+        estate["lookup"]["requestId"] = "unrelated"
+    if case == "no-message":
+        estate["lookup"]["receipt"] = {}
+    _append(estate, _round())
+    row, = _dispatch(estate)["deliveries"]
+    if case == "completed":
+        assert row["state"] == "accepted" and row["receipt"]["messageId"] == "msg_recovered"
+    else:
+        assert row["state"] == "uncertain"
+    assert not delivery.delivery_status(_PROJECT, _SLUG)["latest"]["delivered"]
+    _dispatch(estate)
+    send, = _sends(estate)
+    assert ("orchestration", "request-show", "--request", _arg(send, "--retry-request"), "--full") in estate["calls"]
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_mail_attempt_survives_rebind_without_a_second_wake(estate, monkeypatch, uncertain):
+    if uncertain:
+        estate["send_error"] = TimeoutError()
+    _append(estate, _round())
+    row, = _dispatch(estate)["deliveries"]
+    assert row["state"] == ("uncertain" if uncertain else "accepted")
+    _old, record = _resumed_elsewhere(estate, monkeypatch, agent="codex")
+    delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
+    if uncertain:
+        assert delivery.wake_resumed() == []
+        assert _marker(estate)["state"] == "pending" and "mail uncertain" in _marker(estate)["detail"]
+    else:
+        marker, = delivery.wake_resumed()
+        assert marker["state"] == "skipped" and "Pickup unconfirmed" in marker["detail"]
+        latest = delivery.delivery_status(_PROJECT, _SLUG)["latest"]
+        assert latest["state"] == "accepted" and not latest["delivered"]
+        _write_registry(estate, {**record, "owner_session": "new-owner"})
+        assert delivery.delivery_status(_PROJECT, _SLUG)["latest"]["state"] == "superseded"
+    assert len(_sends(estate)) == 1
+
+
+@pytest.mark.parametrize("state", ["uncertain", "attempting", "accepted"])
+@pytest.mark.parametrize("case", ["old", "other-run"])
+def test_stale_mail_does_not_silence_a_new_resume_or_replay_the_round(estate, monkeypatch, state, case):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
+    _journal_row(estate, state=state, target=old,
+                 attempted_at="2020-01-01T00:00:00Z" if case == "old" else delivery._now(),
+                 receipt={"runId": "run_owned" if case == "old" else "run_old", "requestId": "prior"})
+    marker, = delivery.wake_resumed()
+    assert marker["state"] == "accepted"
+    assert delivery.wake_resumed() == []
+    send, = _sends(estate)
+    assert "resumed after a restart" in _arg(send, "--body")
+    assert _arg(send, "--retry-request") != "prior"
+    assert _journal(estate)["deliveries"]["b" * 12]["state"] == state
+
+
+def test_interrupted_resume_recovers_the_reserved_request_once(estate, monkeypatch):
+    _old, record = _resumed_elsewhere(estate, monkeypatch)
+    delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
+    estate["coordinator"] = "other"
+    assert delivery.wake_resumed() == [] and "not an Orca Run coordinator" in _marker(estate)["detail"]
+    estate["coordinator"] = "term_after-restart"
+
+    def interrupt(args):
+        assert _marker(estate)["receipt"]["requestId"] == _arg(args, "--retry-request")
+        raise SystemExit()
+
+    estate["on_send"] = interrupt
+    with pytest.raises(SystemExit):
+        delivery.wake_resumed()
+    estate["lookup"] = {"state": "completed", "receipt": {"messageId": "msg_resume"}}
+    marker, = delivery.wake_resumed()
+    assert marker["state"] == "accepted" and marker["receipt"]["messageId"] == "msg_resume"
+    assert not delivery.wake_resumed() and len(_sends(estate)) == 1
 
 
 @pytest.mark.parametrize("stages, received", [([], False), (["queued"], False),
                                              (["input_accepted"], True), (["turn_started"], True)])
-def test_delivery_status_requires_owner_receipt_not_enqueue_acceptance(estate, stages, received):
-    estate["receipt"]["prompt"]["stages"] = stages
-    _append(estate, _round())
-    _dispatch(estate)
+def test_delivery_status_preserves_legacy_terminal_receipts(estate, stages, received):
+    _journal_row(estate, state="started" if "turn_started" in stages else "accepted",
+                 receipt={"prompt": {"stages": stages}})
     status = delivery.delivery_status(_PROJECT, _SLUG)
     assert status["latest"]["delivered"] is received
     assert status["deliveries"][0]["delivered"] is received
@@ -671,7 +796,7 @@ def test_concurrent_watchdog_passes_accept_round_once(estate):
 
 def test_missing_captured_target_stays_durably_pending(estate):
     _append(estate, _round(owner_target=None))
-    estate["record"]["owner_target"] = _target()
+    _write_registry(estate, {**estate["record"], "owner_target": None})
     row = _dispatch(estate)["deliveries"][0]
     assert row["state"] == "pending"
     assert row["target"] is None
@@ -714,6 +839,8 @@ def test_removed_page_cannot_wake_former_owner_from_stale_record(estate):
 
 
 @pytest.mark.parametrize("field, value", [
+    ("handle", "another-owner"),
+    ("orphaned", True),
     ("incarnationId", "incarnation-reused"),
     ("worktreeId", "worktree-different"),
     ("agentIdentity", "claude"),
@@ -766,7 +893,7 @@ def test_crashed_attempt_is_uncertain_and_never_retried(estate):
     del estate["on_send"]
     row = _dispatch(estate)["deliveries"][0]
     assert row["state"] == "uncertain"
-    assert "interrupted" in row["detail"]
+    assert "Automatic resend suppressed" in row["detail"]
     assert _journal(estate)["deliveries"]["a" * 12]["state"] == "uncertain"
     _dispatch(estate)
     assert len(_sends(estate)) == 1
@@ -804,7 +931,7 @@ def test_reviewer_text_is_never_in_wakeup_prompt(estate):
     _append(estate, _round(note=injection, text=injection, author=injection, by=injection,
                            comment_ids=[injection], verdict_counts={injection: 3}))
     _dispatch(estate)
-    prompt = _sends(estate)[0][_sends(estate)[0].index("--text") + 1]
+    prompt = _arg(_sends(estate)[0], "--body")
     assert injection not in prompt
     assert "Round submitted on Untitled page" in prompt
     assert "annotate inbox proj/demo --unread" in prompt
@@ -820,7 +947,7 @@ def test_round_wakeup_uses_mounted_url_from_legacy_registry(estate):
     _write_registry(estate, estate["record"])
     _append(estate, _round())
     _dispatch(estate)
-    prompt = _sends(estate)[0][_sends(estate)[0].index("--text") + 1]
+    prompt = _arg(_sends(estate)[0], "--body")
     assert "Round submitted on Untitled page https://page.example:8447/demo/." in prompt
 
 
@@ -894,13 +1021,16 @@ def test_capture_target_refuses_unavailable_or_other_provider_terminal(estate, m
     assert _sends(estate) == []
 
 
-def test_cleared_current_binding_never_falls_back_to_old_terminal(estate):
+@pytest.mark.parametrize("missing", [True, False])
+def test_cleared_current_binding_never_falls_back_to_old_terminal(estate, missing):
     _append(estate, _round())
     current = dict(estate["record"], owner_target=None)
+    if missing:
+        del current["owner_target"]
     _write_registry(estate, current)
     result = _dispatch(estate)
     assert result["deliveries"][0]["state"] == "pending"
-    assert not any(call[:2] == ("terminal", "send") for call in estate["calls"])
+    assert not any(call[:2] == ("orchestration", "send") for call in estate["calls"])
 
 
 def test_round_prompt_without_board_has_no_board_line(estate, tmp_path):
@@ -912,8 +1042,7 @@ def test_round_prompt_without_board_has_no_board_line(estate, tmp_path):
     _write_registry(estate, estate["record"])
     _append(estate, _round())
     _dispatch(estate)
-    sent = next(args for args in estate["calls"] if args[:2] == ("terminal", "send"))
-    prompt = sent[sent.index("--text") + 1]
+    prompt = _arg(_sends(estate)[0], "--body")
     assert prompt.endswith("reply in chat with one line and the URL.")
 
 
@@ -931,8 +1060,7 @@ def test_round_prompts_worker_board_check_without_running_it(estate, tmp_path, m
     monkeypatch.setattr(board_checks, "check_page", lambda *a: pytest.fail("delivery ran a board check"))
     _append(estate, _round())
     _dispatch(estate)
-    sent = next(args for args in estate["calls"] if args[:2] == ("terminal", "send"))
-    prompt = sent[sent.index("--text") + 1]
+    prompt = _arg(_sends(estate)[0], "--body")
     assert prompt.endswith("reply in chat with one line and the URL." + check_clause(estate["record"], _PROJECT, _SLUG))
     assert prompt.count("have a separate worker (not this session) run annotate board proj/demo") == 1
     assert "--settle" not in prompt and "aa-0" not in prompt

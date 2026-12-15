@@ -115,16 +115,18 @@ def test_tab_round_routes_to_canonical_current_owner_once_without_disclosing_sha
                                "owner_target": linked.target, "comment_count": 1}) + "\n")
     sends = []
     monkeypatch.setattr(delivery, "_target_ready", lambda target: (target == linked.target, "wrong target"))
+    monkeypatch.setattr(delivery, "_owner_run", lambda handle: "run_main")
 
     def orca(*args):
+        assert args[:2] == ("orchestration", "send")
         sends.append(args)
-        return {"send": {"accepted": True, "prompt": {"stages": []}}}
+        return {"messageId": "msg_main"}
 
     monkeypatch.setattr(delivery, "_orca", orca)
     assert delivery.dispatch_record(child, "tab", "tab")["deliveries"][0]["state"] == "accepted"
     assert delivery.dispatch_record(child, "tab", "tab")["deliveries"][0]["state"] == "accepted"
-    assert len(sends) == 1 and sends[0][3] == "new-terminal"
-    prompt = sends[0][sends[0].index("--text") + 1]
+    assert len(sends) == 1 and sends[0][sends[0].index("--from") + 1] == "new-terminal"
+    prompt = sends[0][sends[0].index("--body") + 1]
     assert "Round submitted on Main workspace https://reviews.example/main/" in prompt
     assert "Child worksheet" not in prompt
     assert "annotate inbox tab/tab --unread" in prompt

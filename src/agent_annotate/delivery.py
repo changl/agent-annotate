@@ -1,8 +1,7 @@
-"""Durable, round-only wake-ups through an already-owned Orca terminal.
+"""Durable round and resume notifications to the owner's Orca Run mailbox.
 
-The bus is the outbox source of truth. A send is journaled before input; an
-ambiguous send is never repeated automatically. No terminal is created or
-rebound, and no reviewer text is interpolated into the wake-up prompt.
+The bus is the outbox source of truth. Journal the request before sending,
+never repeat ambiguous mail, and keep reviewer text out of notifications.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +34,7 @@ def _orca(*args: str) -> dict:
         raise RuntimeError("Orca CLI unavailable")
     # Servers outlive their launch directory. A disconnected network mount
     # can hang the Orca shell launcher in getcwd, even after timeout/kill.
-    result = subprocess.run([executable, *args, "--json"], capture_output=True, text=True,
+    result = subprocess.run([executable, *args, "--environment", "local", "--json"], capture_output=True, text=True,
                             timeout=15, cwd=Path.home())
     data = json.loads(result.stdout)
     if result.returncode or not data.get("ok"):
@@ -131,7 +131,8 @@ def capture_target(session: str, agent: str) -> dict | None:
 
 def _bind(session: str, expected: str, handle: str, pid: int, proc: tuple[str, str]) -> dict | None:
     terminal = _orca("terminal", "show", "--terminal", handle)["terminal"]
-    if terminal.get("agentIdentity") != expected or not terminal.get("connected"):
+    if (terminal.get("handle") != handle or terminal.get("agentIdentity") != expected
+            or not terminal.get("connected") or terminal.get("orphaned")):
         return None
     return {"session": session, "handle": handle, "incarnation": terminal["incarnationId"],
             "worktree": terminal["worktreeId"], "agent": expected, "pid": pid, "process_start": proc[0],
@@ -409,9 +410,8 @@ def _age(stamp: str) -> float:
         return float("inf")
 
 
-def _turn_since(row: dict) -> tuple[str | None, str]:
-    """("proven", why) when a Send or inbox read shows the owner had a turn since the re-bind;
-    ("unresolved", why) while a Send to it may still start one; (None, "") otherwise."""
+def _turn_since(row: dict, run_id: str) -> tuple[str | None, str]:
+    """Suppress a redundant resume notice without inferring pickup from queued mail."""
     target, unresolved = row["target"], ""
     for project, slug in row["pages"]:
         for r in _journal_rows(project, slug):
@@ -421,6 +421,17 @@ def _turn_since(row: dict) -> tuple[str | None, str]:
             request = receipt.get("requestId") or r.get("id")
             if r.get("state") == "acknowledged" and (r.get("acknowledged_at") or "") >= row["rebound_at"]:
                 return "proven", f"The owner read its inbox for {project}/{slug} after the re-bind"
+            mail_run = (r.get("receipt") or {}).get("runId")
+            if mail_run and r.get("state") in ("attempting", "accepted", "uncertain"):
+                # A fresh enqueue can span a rebind. Older attempts in a prior process
+                # must not silence all future resumes, even if no inbox read was recorded.
+                recent = _age(r.get("attempted_at") or "") < GRACE
+                if mail_run == run_id:
+                    if r["state"] == "accepted" and (recent or _same_process(r.get("target") or {}, target)):
+                        return "covered", f"Round {request} queued in this Run. Pickup unconfirmed"
+                    if recent:
+                        unresolved = f"Round {request} mail uncertain. Check the owner inbox. Resume deferred"
+                continue
             if r.get("state") == "pending" and _age(r.get("created_at") or "") < GRACE:
                 unresolved = f"Send {request} is about to be delivered; wake-up deferred"
                 continue
@@ -429,24 +440,88 @@ def _turn_since(row: dict) -> tuple[str | None, str]:
             if r.get("state") == "started" or "turn_started" in receipt.get("stages", []):
                 return "proven", f"Send {request} started the owner's turn"
             if r.get("state") in ("attempting", "accepted", "uncertain"):
-                if "turn_started" in _replay(r, target):
-                    return "proven", f"Send {request} started the owner's turn (Orca request replayed)"
                 if _age(r.get("attempted_at") or "") < GRACE:
                     unresolved = f"Send {request} is queued without a confirmed turn; wake-up deferred"
     return ("unresolved", unresolved) if unresolved else (None, "")
 
 
-def _replay(row: dict, target: dict) -> list[str]:
-    """Ask Orca what became of a Send by its request ID; Orca replays the result and never repeats it."""
-    request = ((row.get("receipt") or {}).get("prompt") or {}).get("requestId")
-    if not request or not row.get("prompt"):
-        return []
+def _owner_run(handle: str) -> str:
+    """The concise Run list omits coordinator handles. Never pick the first of several Runs."""
+    matches, cursors = set(), set()
+    args = ()
+    while True:
+        page = _orca("orchestration", "run-list", "--full", "--limit", "100", *args)
+        for run in page["runs"]:
+            if run.get("coordinator_handle") == handle and not run.get("legacy"):
+                matches.add(run["id"])
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+        if cursor in cursors:
+            raise ValueError("Repeated Run cursor")
+        cursors.add(cursor)
+        args = ("--cursor", cursor)
+    if not matches:
+        raise RuntimeError("Owner is not an Orca Run coordinator. Feedback remains in the inbox")
+    if len(matches) != 1:
+        raise RuntimeError("Multiple Orca Runs match this owner. Mail withheld")
+    run_id = matches.pop()
+    if not isinstance(run_id, str) or not re.fullmatch(r"run_[\w-]+", run_id):
+        raise ValueError("Invalid Orca Run identifier")
+    run = _orca("orchestration", "run-show", "--id", run_id, "--full")["run"]
+    if run.get("id") != run_id or run.get("coordinator_handle") != handle or run.get("legacy"):
+        raise RuntimeError("Orca Run coordinator changed. Mail withheld")
+    return run_id
+
+
+_MAIL_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired)
+
+
+def _prepare_mail(row: dict, key: str) -> dict | None:
     try:
-        receipt = _orca("terminal", "send", "--terminal", target["handle"], "--text", row["prompt"], "--enter",
-                        "--retry-request", request, "--wait-submit", "1").get("send", {})
-        return (receipt.get("prompt") or {}).get("stages", []) if receipt.get("accepted") else []
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired):
-        return []
+        run_id = _owner_run(row["target"]["handle"])
+    except _MAIL_ERRORS as exc:
+        row["detail"] = f"Cannot verify owner Run. {str(exc)[:200]}"
+        return None
+    request = str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-annotate:{key}"))
+    return {"runId": run_id, "requestId": request}
+
+
+def _record_mail(row: dict, result: dict) -> bool:
+    message = (result.get("message") or {}).get("id") or result.get("messageId")
+    if not isinstance(message, str) or not message.strip():
+        return False
+    row["receipt"]["messageId"] = message
+    row.update(state="accepted", accepted_at=_now(), detail="Queued in the owner Run mailbox. Pickup unconfirmed")
+    return True
+
+
+def _recover_mail(row: dict) -> None:
+    """An absent receipt can have been pruned. Only query, never resend."""
+    row.update(state="uncertain", detail="Send outcome unproven. Automatic resend suppressed")
+    request = (row.get("receipt") or {}).get("requestId")
+    if not request:
+        return
+    try:
+        result = _orca("orchestration", "request-show", "--request", request, "--full")
+        if result.get("requestId") == request and result.get("state") == "completed":
+            _record_mail(row, result["receipt"])
+    except _MAIL_ERRORS:
+        pass
+
+
+def _send_mail(row: dict, subject: str, body: str) -> None:
+    receipt = row["receipt"]
+    run, request = receipt["runId"], receipt["requestId"]
+    try:
+        result = _orca("orchestration", "send", "--run", run, "--from", row["target"]["handle"],
+                       "--to", "run:" + run, "--type", "status", "--thread-id", "annotate:" + request,
+                       "--subject", subject, "--body", body, "--retry-request", request, "--full")
+        if _record_mail(row, result):
+            return
+    except _MAIL_ERRORS:
+        pass
+    _recover_mail(row)
 
 
 def _provider_idle(target: dict) -> bool:
@@ -462,13 +537,18 @@ def _provider_idle(target: dict) -> bool:
 
 
 def wake_resumed() -> list[dict]:
-    """Give each owner rebound without a prompt one turn, so it re-arms its waits; at most once."""
+    """Queue at most one resume notice per rebound process."""
     woken, attempts = [], 0
     for marker in _markers():
         try:
             with marker.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 row = json.loads(marker.read_text())
+                if row.get("state") == "attempting":
+                    _recover_mail(row)
+                    _atomic(marker, row)
+                    woken.append(row)
+                    continue
                 if row.get("state") != "pending":
                     continue
                 before = json.dumps(row)
@@ -487,7 +567,7 @@ def wake_resumed() -> list[dict]:
 
 
 def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
-    """Settle or defer one pending marker; returns 1 when input was sent."""
+    """Settle or defer one pending marker; returns 1 for a mail attempt."""
     target = row["target"]
     if _target_exited(target):
         row.update(state="stale", detail="Owner process ended before its wake-up")
@@ -506,7 +586,7 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
     with ExitStack() as stack:
         # The locks dispatch_record holds while it sends a Send, in its order: each page's
         # journal, then the tab and canonical projects' claim locks. Under them no Send or
-        # claim can land between these checks and the input.
+        # claim can land between these checks and the mail reservation.
         for project, slug in sorted(row["pages"]):
             stack.enter_context(journal_lock(project, slug))
         for project in sorted(projects):
@@ -518,15 +598,18 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
             effective = workspace_owner_record(current)
             fresh = (effective.get("workspace_owner") or {}).get("project", project)
             if (fresh in projects and effective.get("owner_session") == target["session"]
-                    and not current.get("archived")
+                    and not current.get("archived") and not current.get("consolidated_into")
                     and _same_process(effective.get("owner_target") or {}, target)):
                 owned.append([project, slug])
         if not owned:
             row.update(state="superseded", detail="Every page moved to another owner before the wake-up")
             return 0
         row["pages"] = owned
-        turn, why = _turn_since(row)
-        if turn == "proven":
+        receipt = _prepare_mail(row, f"resume:{target['session']}:{marker.stem}")
+        if not receipt:
+            return 0
+        turn, why = _turn_since(row, receipt["runId"])
+        if turn in ("proven", "covered"):
             row.update(state="skipped", detail=why)
             return 0
         if turn == "unresolved":
@@ -548,18 +631,13 @@ def _wake_one(row: dict, marker: Path, *, capped: bool) -> int:
                 if _outbox_waiting(current, project, slug, target["session"]):
                     row["detail"] = f"A Send on {project}/{slug} is in the outbox; wake-up deferred"
                     return 0
-            row.update(state="attempting", attempted_at=_now())
-            _atomic(marker, row)  # journaled before input, so a crash never sends twice
+            row.update(state="attempting", attempted_at=_now(), receipt=receipt)
+            _atomic(marker, row)
         pages = ", ".join(f"{project}/{slug}" for project, slug in owned)
         prompt = (f"[annotate] This session was resumed after a restart and owns {pages} again. "
                   "Re-arm any wait loop or monitor you were running, then read "
                   "annotate inbox <page> --unread for each page.")
-        try:
-            receipt = _orca("terminal", "send", "--terminal", target["handle"], "--text", prompt,
-                            "--enter", "--wait-submit", "1").get("send", {})
-            row.update(state="sent" if receipt.get("accepted") else "uncertain", receipt=receipt)
-        except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            row.update(state="uncertain", detail=f"Send outcome unproven: {str(exc)[:250]}")
+        _send_mail(row, "Annotate round monitor restart", prompt)
     return 1
 
 
@@ -618,12 +696,13 @@ def _target_ready(target: dict) -> tuple[bool, str]:
                 or not re.search(rf"(?:^|/){re.escape(target['agent'])}(?:$|[.-])", process[1])):
             return False, "Owner process ended; owner must claim the page in a live session"
         terminal = _orca("terminal", "show", "--terminal", target["handle"])["terminal"]
-        if (terminal.get("incarnationId") != target["incarnation"]
+        if (not target["handle"] or terminal.get("handle") != target["handle"] or terminal.get("orphaned")
+                or terminal.get("incarnationId") != target["incarnation"]
                 or terminal.get("worktreeId") != target["worktree"]
                 or terminal.get("agentIdentity") != target["agent"]
                 or not terminal.get("connected") or not terminal.get("writable")):
-            return False, "Owner terminal changed or disconnected; no input sent"
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            return False, "Owner terminal changed or disconnected. Mail withheld"
+    except _MAIL_ERRORS as exc:
         return False, str(exc)[:300]
     return True, ""
 
@@ -703,10 +782,14 @@ def dispatch_record(record: dict, project: str, slug: str, *, dry_run: bool = Fa
 def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Path, state: dict) -> None:
     for row in rows.values():
         if row["state"] == "attempting":
-            row.update(state="uncertain", detail="Previous send interrupted; automatic resend suppressed")
+            _recover_mail(row)
         if row["state"] != "pending":
             continue
-        if row.get("owner_session") != record.get("owner_session"):
+        if not row.get("owner_session") or row["owner_session"] == "unknown":
+            row["detail"] = "No known owner session at submission. Feedback remains in the inbox"
+            continue
+        if (row["owner_session"] != record.get("owner_session")
+                or record.get("archived") or record.get("consolidated_into")):
             row.update(state="superseded", detail="Page ownership changed before delivery")
             continue
         from .cli import _offset_file
@@ -718,10 +801,13 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
         if already_read:
             row.update(state="acknowledged", acknowledged_at=_now(), detail="Owner already read this submitted round")
             continue
-        target = record.get("owner_target") if "owner_target" in record else row.get("target")
+        target = record.get("owner_target")
         row["target"] = target
-        if not target:
+        if not isinstance(target, dict) or not target:
             row["detail"] = "No Orca owner binding; owner must claim the page from an Orca session"
+            continue
+        if target.get("session") != row["owner_session"]:
+            row["detail"] = "Orca binding does not match the owner session. Mail withheld"
             continue
         ready, detail = _target_ready(target)
         if not ready:
@@ -741,25 +827,15 @@ def _send_pending(rows: dict, record: dict, project: str, slug: str, journal: Pa
                   "reply in chat with one line and the URL.")
         from .board_followups import check_clause
         prompt += check_clause(record, project, slug)
-        # The prompt is kept so its Orca request ID can be replayed (never repeated) later.
-        row.update(state="attempting", attempted_at=_now(), prompt=prompt)
+        receipt = _prepare_mail(row, f"round:{project}/{slug}:{row['id']}")
+        if not receipt:
+            continue
+        row.update(state="attempting", attempted_at=_now(), receipt=receipt)
         _atomic(journal, state)
-        try:
-            result = _orca("terminal", "send", "--terminal", target["handle"],
-                           "--text", prompt, "--enter", "--wait-submit", "1")
-            receipt = result.get("send", {})
-            row["receipt"] = receipt
-            stages = receipt.get("prompt", {}).get("stages", [])
-            if receipt.get("accepted"):
-                row.update(state="started" if "turn_started" in stages else "accepted",
-                           accepted_at=_now(),
-                           detail="Orca accepted owner prompt; action completion is not yet proven")
-            else:
-                row.update(state="uncertain", detail="Input acceptance unproven; automatic resend suppressed")
-        except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            row.update(state="uncertain", detail=f"Send outcome unproven: {str(exc)[:250]}")
+        _send_mail(row, f"Annotate round {row['id']}", prompt)
         row["updated_at"] = _now()
         _atomic(journal, state)
+
 
 def delivery_status(project: str, slug: str) -> dict:
     path = STATE_DIR / "deliveries" / project / f"{slug}.json"
@@ -778,8 +854,17 @@ def delivery_status(project: str, slug: str) -> dict:
         latest = deliveries[-1]
         target = rows[-1].get("target") or {}
         if latest.get("state") in ("pending", "accepted", "started") and _target_exited(target):
-            latest.update(state="pending", delivered=False, owner_running=False,
-                          detail="Owner process ended; waiting for the session to resume")
+            # Run mail survives a process restart. The old PID alone cannot prove a resumed owner is down.
+            if (rows[-1].get("receipt") or {}).get("runId"):
+                from .cli import _load_state_for_project
+                from .workspace import workspace_owner_record
+                current = workspace_owner_record(_load_state_for_project(project).get("slugs", {}).get(slug) or {})
+                if current.get("owner_session") != rows[-1].get("owner_session"):
+                    latest.update(state="superseded", delivered=False, detail="Page ownership changed after enqueue")
+                target = current.get("owner_target") or {}
+            if latest["state"] != "superseded" and (not target or _target_exited(target)):
+                latest.update(state="pending", delivered=False, owner_running=False,
+                              detail="Owner process ended; waiting for the session to resume")
         return {"latest": latest, "deliveries": deliveries}
     except (OSError, ValueError):
         return {"latest": None}
