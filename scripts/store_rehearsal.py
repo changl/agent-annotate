@@ -9,8 +9,8 @@
     store_rehearsal.py run DEST [--port 18700] [SLUG ...]
 
 `run` works only inside DEST, with the annotate roots pointed at DEST and a
-fake `orca` first on PATH, and with every owner stripped from the copied
-registry, so a replayed round can never reach a live session. Per page:
+fake `orca` first on PATH, and a fresh, ownerless registry built from
+the checked page directories. Staged registries are never loaded. Per page:
 db import, db diff, start a sandbox server (ports 18700-18799), replay a
 round (a reviewer answer or note, then Send), check the round reached
 page.db, the files, the inbox and the history with db diff 0, stop the
@@ -23,8 +23,10 @@ import argparse
 import http.client
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -70,13 +72,17 @@ def copy(dest: Path, only: set[str]) -> None:
         run.write(f"state/{registry.name}", json.dumps(data, indent=2).encode())
 
 
+def _copy_readers(run, raw: Path, state: str) -> None:
+    for folder in ("bus-offsets", "hook-offsets", "monitor-offsets", "deliveries"):
+        if (raw / folder).is_dir():
+            run.copytree(raw / folder, f"{state}/{folder}", dirs_exist_ok=True)
+
+
 def adopt(dest: Path) -> None:
     """Registry, cursors and journals of another Mac's copied pages, pointed at DEST."""
     raw = dest / "raw-state"
     run = scratch.held(dest)
-    for folder in ("bus-offsets", "hook-offsets", "monitor-offsets", "deliveries"):
-        if (raw / folder).is_dir():
-            run.copytree(raw / folder, f"state/{folder}", dirs_exist_ok=True)
+    _copy_readers(run, raw, "state")
     for registry in sorted(raw.glob("*.json")):
         try:
             data = json.loads(registry.read_text())
@@ -97,14 +103,25 @@ def adopt(dest: Path) -> None:
         print(f"adopted {project}: {', '.join(slugs)}")
 
 
-def _env(dest: Path) -> dict:
+def _check_tree(directory: Path) -> None:
+    # The lease is exclusive. Check before even writing the fake CLI or removing old databases.
+    for path in directory.iterdir():
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            _check_tree(path)
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SystemExit(f"{path} is linked or not a regular file; replay only touches real copies")
+
+
+def _env(dest: Path, state: Path) -> dict:
     fake = dest / "bin"
     fake.mkdir(exist_ok=True)
     (fake / "orca").write_text("#!/bin/sh\necho '{}'\nexit 1\n")
     (fake / "orca").chmod(0o755)
     (dest / "config").mkdir(exist_ok=True)
     (dest / "config" / "projects.toml").write_text('[defaults]\ntransport = "local"\nport_base = 18700\n')
-    return {**os.environ, "ANNOTATE_STATE_DIR": str(dest / "state"), "ANNOTATE_BUS_ROOT": str(dest / "bus"),
+    return {**os.environ, "ANNOTATE_STATE_DIR": str(state), "ANNOTATE_BUS_ROOT": str(dest / "bus"),
+            "ORCA_CLI_COMMAND": str(fake / "orca"), "ANNOTATE_PROJECTS_TOML": str(dest / "config" / "projects.toml"),
             "ANNOTATE_CONFIG_DIR": str(dest / "config"), "ANNOTATE_BUS_ARCHIVE_ROOT": str(dest / "bus-archive"),
             "ANNOTATE_VERSION_GUARD": "0", "ANNOTATE_SESSION_ID": "rehearsal", "PYTHONPATH": str(SRC),
             "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
@@ -154,13 +171,8 @@ def _open_card(directory: Path) -> str | None:
     return None
 
 
-def rehearse(dest: Path, env: dict, project: str, slug: str, port: int) -> str:
-    directory = dest / "pages" / project / slug
-    if not directory.is_dir():
-        directory = dest / "pages" / project.replace(" ", "_") / slug
-    bus = dest / "bus" / project / f"{slug}.ndjson"
-    if directory.is_symlink() or not directory.resolve().is_relative_to(dest):
-        return f"{slug} FAILED: {directory} is a link or leaves {dest}; replay only touches real copies"
+def rehearse(env: dict, project: str, directory: Path, bus_dir: Path, port: int) -> str:
+    slug = directory.name
     for leftover in directory.glob("page.db*"):
         leftover.unlink()
     started = time.monotonic()
@@ -172,7 +184,7 @@ def rehearse(dest: Path, env: dict, project: str, slug: str, port: int) -> str:
     if code:
         return f"{slug} FAILED diff: {diff}"
     size = (directory / "page.db").stat().st_size
-    server = _serve(env, directory, slug, bus.parent, port)
+    server = _serve(env, directory, slug, bus_dir, port)
     if (directory / "archived.json").exists() or (directory / "consolidated.json").exists():
         try:  # read-only page: writes are refused exactly as on JSON
             refused = _call(port, "POST", "/api/comments", {"anchor_id": "s:x", "text": "x"})[0] == 410
@@ -217,7 +229,7 @@ def rehearse(dest: Path, env: dict, project: str, slug: str, port: int) -> str:
         server.wait(10)
     code, off = _annotate(env, "db", "off", f"{project}/{slug}")
     checks["db off"] = code == 0 and "back on json" in off
-    server = _serve(env, directory, slug, bus.parent, port)
+    server = _serve(env, directory, slug, bus_dir, port)
     try:
         checks["serves on json"] = _call(port, "GET", "/api/comments")[0] == 200 and not (directory / "page.db").exists()
     finally:
@@ -238,7 +250,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     # DEST must be a lease; this process owns it exclusively and its cap is watched. Its verified path is used,
     # with the same /tmp -> /private/tmp handling as the scratch root.
-    dest = scratch.attach(args.dest).path
+    run = scratch.attach(args.dest)
+    dest = run.path
     if args.action == "copy":
         copy(dest, set(args.slugs))
         return 0
@@ -247,17 +260,30 @@ def main(argv=None) -> int:
         return 0
     if not 18700 <= args.port <= 18799:
         raise SystemExit("sandbox ports are 18700-18799")
-    env = _env(dest)
+    _check_tree(dest)
     failed = 0
-    pages = sorted(p for p in (dest / "pages").glob("*/*")
-                   if p.is_dir() and not p.name.endswith(".partial") and (not args.slugs or p.name in args.slugs))
-    for index, page in enumerate(pages):
-        project = page.parent.name
-        if not (dest / "state" / f"{project}.json").exists():  # adopted: spaces were stored as _
-            project = project.replace("_", " ")
-        line = rehearse(dest, env, project, page.name, args.port + index % 100)
-        failed += "FAILED" in line
-        print(line, flush=True)
+    # The CLI scans every *.json in its state root, including files claiming another project's name.
+    with tempfile.TemporaryDirectory(dir=dest, prefix="replay-") as tmp:
+        state = Path(tmp)
+        _copy_readers(run, dest / "state", state.name)
+        env = _env(dest, state)
+        adopted = {p.stem.replace(" ", "_"): p.stem for p in (dest / "raw-state").glob("*.json")}
+        index = 0
+        for folder in sorted((dest / "pages").glob("*")):
+            project = adopted.get(folder.name, folder.name)
+            bus = dest / "bus" / project
+            pages = sorted(p for p in folder.glob("*") if p.is_dir() and not p.name.endswith(".partial")
+                           and (not args.slugs or p.name in args.slugs))
+            if not pages:
+                continue
+            slugs = {p.name: {"slug_dir": str(p), "bus_file": str(bus / f"{p.name}.ndjson"),
+                              "transport": "local"} for p in pages}
+            run.write(f"{state.name}/{project}.json", json.dumps({"project": project, "slugs": slugs}).encode())
+            for page in pages:
+                line = rehearse(env, project, page, bus, args.port + index % 100)
+                failed += "FAILED" in line
+                print(line, flush=True)
+                index += 1
     return 1 if failed else 0
 
 
