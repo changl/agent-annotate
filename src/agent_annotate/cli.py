@@ -4048,10 +4048,12 @@ def cmd_revive(args) -> int:
         stamp = f"{_now_iso()} " if args.quiet else "  "
         print(f"{stamp}{outcome:<12} {page_name(_record)}" + (f"  {detail}" if detail else ""))
     if not args.dry_run:
-        from .delivery import wake_resumed
+        from .delivery import run_recovery_warnings, wake_resumed
         for row in wake_resumed():
             pages = ", ".join("/".join(page) for page in row["pages"])
             print(f"{_now_iso() + ' ' if args.quiet else '  '}{'resumed':<12} {pages}  wake-up {row['state']}")
+        for project, slug, warning in run_recovery_warnings(entries):
+            print(f"WARN: incomplete recovery {project}/{slug}: {warning}", file=sys.stderr)
     return 1 if failed else 0
 
 

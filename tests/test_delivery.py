@@ -5,6 +5,7 @@ import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -244,6 +245,105 @@ def _marker(estate):
 
 def _sends(estate):
     return [call for call in estate["calls"] if call[:2] == ("terminal", "send")]
+
+
+def _revive(monkeypatch):
+    monkeypatch.setattr(cli, "_maybe_update", lambda: None)
+    monkeypatch.setattr(cli, "_running_servers", lambda: {})
+    monkeypatch.setattr(cli, "_live_tailnet_host", lambda: None)
+    monkeypatch.setattr(cli, "_revive_one", lambda *args: ("alive", ""))
+    assert cli.cmd_revive(SimpleNamespace(install=False, uninstall=False, dry_run=False, quiet=True)) == 0
+
+
+@pytest.mark.parametrize("coordinator, warning", [
+    ("term_old", "previous terminal term_old"),
+    ("term_after-restart", None),
+    ("term_other", "another coordinator term_other"),
+    (None, "unverified"),
+])
+def test_revive_checks_only_the_previous_terminals_run(estate, monkeypatch, tmp_path, capsys,
+                                                      coordinator, warning):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    old.update(handle="term_old", worktree=f"repo::{tmp_path}")
+    estate["terminal"]["worktreeId"] = old["worktree"]
+    record.update(slug_dir=str(tmp_path), owner_label="Owner", owner_claimed_at="original claim")
+    _write_registry(estate, record)
+    monkeypatch.setattr(cli, "BUS_OFFSET_ROOT", tmp_path / "bus-offsets")
+    monkeypatch.setattr(cli, "_session_id", lambda: _OWNER)
+    cursor = cli._offset_file(_PROJECT, _SLUG, _OWNER)
+    cursor.parent.mkdir(parents=True)
+    _append(estate, {"event": "seen"})
+    positions = {cursor: str(estate["bus"].stat().st_size), cli._category_offset_file(cursor, "questions"): "0"}
+    for path, offset in positions.items():
+        path.write_text(offset)
+    _append(estate, _round(owner_target=old))
+    estate["receipt"]["prompt"]["stages"] = ["input_accepted", "turn_started"]
+    terminal = delivery._orca
+    reads = []
+
+    def orca(*args):
+        if args[0] == "terminal":
+            return terminal(*args)
+        reads.append(args)
+        if args == ("orchestration", "run-list", "--environment", "local", "--full", "--limit", "100"):
+            # The coordinator may move between the initial listing and run-show.
+            listed = "term_old" if len(reads) == 1 or coordinator is None else coordinator
+            return {"runs": [{"id": "run_unrelated", "coordinator_handle": "term_after-restart"},
+                             {"id": "run_original", "coordinator_handle": listed}]}
+        assert args == ("orchestration", "run-show", "--environment", "local", "--id", "run_original", "--full")
+        if coordinator is None:
+            raise RuntimeError("unavailable")
+        return {"run": {"id": "run_original", "coordinator_handle": coordinator}}
+
+    monkeypatch.setattr(delivery, "_orca", orca)
+    _revive(monkeypatch)
+    _revive(monkeypatch)
+    saved = cli._load_state_for_project(_PROJECT)["slugs"][_SLUG]
+    assert saved["owner_target"]["handle"] == "term_after-restart"
+    assert _marker(estate)["state"] == "skipped"
+    assert [call[3] for call in _sends(estate)] == ["term_after-restart"]
+    assert all(path.read_text() == offset for path, offset in positions.items())
+    err = capsys.readouterr().err
+    if warning:
+        assert "proj/demo" in err and "run_original" in err and warning in err
+    else:
+        assert not err
+    assert "run_unrelated" not in err
+    assert len(reads) == (4 if coordinator in ("term_old", None) else 3)
+    monkeypatch.setattr(cli, "_category_counts", lambda *args: None)
+    assert cli.cmd_inbox(SimpleNamespace(slug="proj/demo", unread=True, json=True)) == 0
+    assert [event["event"] for event in json.loads(capsys.readouterr().out)["events"]] == ["session_push"]
+
+
+@pytest.mark.parametrize("page", [
+    {"runs": [], "nextCursor": "100"},
+    {"runs": [{"id": "run_a", "coordinator_handle": "term_old"},
+              {"id": "run_b", "coordinator_handle": "term_old"}]},
+    {"runs": [{"id": "run_no_handle"}]},
+])
+def test_partial_or_ambiguous_run_evidence_never_selects_a_run(estate, monkeypatch, page, capsys):
+    old, record = _resumed_elsewhere(estate, monkeypatch)
+    old["handle"] = "term_old"
+    _write_registry(estate, record)
+    new = delivery.resumed_target(_OWNER, "claude")
+    monkeypatch.setattr(delivery, "capture_target", lambda *args: new)
+    delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="prompt")
+    reads = []
+    monkeypatch.setattr(delivery, "_orca", lambda *args: reads.append(args[:2]) or page)
+    _revive(monkeypatch)
+    assert reads == [("orchestration", "run-list")]
+    assert "unverified" in capsys.readouterr().err
+    assert not delivery._markers()
+
+
+def test_revive_reports_missing_owner_worktree_even_when_page_is_alive(estate, monkeypatch, tmp_path, capsys):
+    old, record = _resumed_elsewhere(estate, monkeypatch, copies=0)
+    old["worktree"] = f"repo::{tmp_path}/missing"
+    _write_registry(estate, record)
+    _revive(monkeypatch)
+    assert "missing worktree" in capsys.readouterr().err
+    assert cli._load_state_for_project(_PROJECT)["slugs"][_SLUG] == record
+    assert estate["calls"] == []
 
 
 @pytest.mark.parametrize("queued", [True, False])

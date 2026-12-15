@@ -8,10 +8,12 @@ rebound, and no reviewer text is interpolated into the wake-up prompt.
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -277,6 +279,20 @@ def _target_exited(target: dict | None) -> bool:
         return False
 
 
+def _worktree_warning(worktree: str | None) -> str | None:
+    path = Path(str(worktree).partition("::")[2])
+    if not path.is_absolute():
+        return "worktree unverified"
+    try:
+        if not stat.S_ISDIR(path.stat().st_mode):
+            return f"missing worktree {path}"
+    except (FileNotFoundError, NotADirectoryError):
+        return f"missing worktree {path}"
+    except (OSError, ValueError):
+        return f"worktree unverified {path}"
+    return None
+
+
 def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", processes=None) -> bool:
     """Rebind a resumed session only after its recorded process provably ended.
 
@@ -316,6 +332,8 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
                 exited[key] = _target_exited(old)
             if not exited[key]:
                 continue
+            if via == "watchdog" and (warning := _worktree_warning(old.get("worktree"))):
+                print(f"WARN: incomplete recovery {project}/{slug}: {warning}", file=sys.stderr)
             agent = old.get("agent")
             if agent not in ("claude", "codex"):
                 continue
@@ -341,6 +359,9 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
                         or current.get("owner_target") != old or not _target_exited(old)):
                     continue
                 current["owner_target"] = target
+                # Keep the old handle private to the registry, including when a hook beats revive.
+                current["owner_recovery"] = {"session": session, "previous": old.get("handle"),
+                                             "handle": target["handle"]}
                 _save_state_for_project(project, state)
                 if current.get("slug_dir"):
                     _write_owner_meta(Path(current["slug_dir"]), current)
@@ -369,6 +390,62 @@ def refresh_session_owners(session: str, records: dict, *, via: str = "prompt", 
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
             continue
     return resumed
+
+
+def run_recovery_warnings(entries):
+    """Check the previous coordinator independently of page delivery, once per watchdog pass."""
+    @functools.cache
+    def runs():
+        try:
+            page = _orca("orchestration", "run-list", "--environment", "local", "--full", "--limit", "100")
+            # A partial listing cannot establish a unique match.
+            if not page.get("nextCursor") and not page.get("truncated") and isinstance(page.get("runs"), list):
+                return page["runs"]
+        except (OSError, ValueError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            pass
+        return None
+
+    @functools.cache
+    def run_warning(previous, handle):
+        detail = f"Orca Run ownership unverified for previous terminal {previous}"
+        try:
+            rows = runs()
+            if rows is None:
+                return detail
+            matches = [r["id"] for r in rows if r["coordinator_handle"] == previous]
+            if not matches:
+                return None  # No Run linked to that terminal. Never infer one from the new pane.
+            if len(matches) != 1 or not re.fullmatch(r"run_[A-Za-z0-9_-]+", matches[0]):
+                return detail
+            run_id = matches[0]
+            detail = f"Orca Run {run_id} coordinator unverified"
+            run = _orca("orchestration", "run-show", "--environment", "local", "--id", run_id, "--full")["run"]
+            coordinator = run.get("coordinator_handle")
+            if run.get("id") != run_id or not isinstance(coordinator, str) or not coordinator:
+                return detail
+            if coordinator == handle:
+                return None
+            if coordinator == previous:
+                return f"Orca Run {run_id} still points to previous terminal {previous}, page resumed on {handle}"
+            return f"Orca Run {run_id} has another coordinator {coordinator}, page resumed on {handle}"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            return detail
+
+    for project, slug, record in entries:
+        target = record.get("owner_target")
+        if not isinstance(target, dict) or record.get("archived") or record.get("consolidated_into"):
+            continue
+        recovery = record.get("owner_recovery")
+        if (not isinstance(recovery, dict) or recovery.get("session") != record.get("owner_session")
+                or target.get("session") != record.get("owner_session")):
+            continue
+        previous, handle = recovery.get("previous"), target.get("handle")
+        if not isinstance(handle, str) or not handle or handle != recovery.get("handle") or previous == handle:
+            continue
+        if not isinstance(previous, str) or not previous:
+            yield project, slug, "Orca Run ownership unverified, previous terminal unknown"
+        elif warning := run_warning(previous, handle):
+            yield project, slug, warning
 
 
 WAKE_CAP = 3  # wake-ups per watchdog pass: after a reboot every resumed owner is eligible at once
