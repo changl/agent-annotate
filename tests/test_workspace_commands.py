@@ -117,9 +117,8 @@ def _initial(estate):
     return record
 
 
-@pytest.mark.parametrize("membership", ["repo", "folder"])
-def test_declared_tab_stays_with_primary_in_second_repo(estate, membership, monkeypatch):
-    primary = _initial(estate)
+def _declared_tab(estate, membership, monkeypatch):
+    _initial(estate)
     directory = estate.directory.parent / "tab"
     source = estate.root / "initial.md"
     pagegen.generate(source, directory, version="v1")
@@ -148,6 +147,14 @@ def test_declared_tab_stays_with_primary_in_second_repo(estate, membership, monk
     saved = cli._load_state_for_project("canonical")["slugs"]
     assert saved["neighbor"] == independent
     assert [s for _, s, _ in workspace.workspace_tab_records(saved["workspace"])] == ["tab"]
+    return directory, saved
+
+
+@pytest.mark.parametrize("membership", ["repo", "folder"])
+def test_declared_tab_stays_with_primary_in_second_repo(estate, membership, monkeypatch):
+    directory, saved = _declared_tab(estate, membership, monkeypatch)
+    second = Path.cwd()
+    source = estate.root / "initial.md"
     data = workspace.workspace_data(second)
     assert {p["slug"] for p in data["pages"]} == {"canonical/tab", "canonical/workspace"}
     assert data["workspace"]["slug"] == "canonical/workspace"
@@ -155,18 +162,70 @@ def test_declared_tab_stays_with_primary_in_second_repo(estate, membership, monk
         patch.setattr(paths, "STATE_DIR", cli.STATE_DIR)
         patch.setattr(cli, "_registry_entries", lambda: pytest.fail("SessionStart must use its own snapshot"))
         for cwd in (directory, estate.repo, second):
-            assert page_url(primary) in session_start.notice(cwd)
-    assert workspace.duplicate_page(Path(independent["slug_dir"])) == saved["workspace"]
+            assert page_url(saved["workspace"]) in session_start.notice(cwd)
+    assert workspace.duplicate_page(Path(saved["neighbor"]["slug_dir"])) == saved["workspace"]
     assert workspace.duplicate_page(directory.parent / "new") == saved["workspace"]
     assert cli.cmd_publish(_publish_args(directory, "canonical")) == 0
     assert pagegen.cmd_new(_new_args(directory, source, "canonical", ask=False)) == 0
     after = cli._load_state_for_project("canonical")["slugs"]
-    assert after["neighbor"] == independent
+    assert after["neighbor"] == saved["neighbor"]
     assert after["workspace"]["workspace_primary"] and not after["tab"]["workspace_primary"]
     project_state.save_project(estate.directory, {"modules": [], "tabs": []})
     assert workspace.duplicate_page(directory) == after["workspace"]
     assert cli.cmd_publish(_publish_args(directory, "canonical")) == 2
     assert pagegen.cmd_new(_new_args(directory, source, "canonical", version="v3", ask=False)) == 2
+
+
+def test_repo_only_tab_does_not_enroll_an_unlisted_nested_repo(estate, monkeypatch):
+    directory, _ = _declared_tab(estate, "repo", monkeypatch)
+    nested = directory / "unrelated"
+    subprocess.run(["git", "init", str(nested)], check=True, capture_output=True)
+    monkeypatch.chdir(nested)
+    assert workspace.workspace_data(nested) == {"workspace": None, "pages": []}
+    assert workspace.duplicate_page(nested / "new") is None
+    assert workspace.duplicate_page(estate.root / "external") is None
+    assert workspace.duplicate_page(nested / "new", caller=directory) is None
+
+
+@pytest.mark.parametrize("command", ["new", "publish"])
+def test_repo_only_tab_blocks_external_duplicates(estate, monkeypatch, capsys, command):
+    directory, saved = _declared_tab(estate, "repo", monkeypatch)
+    monkeypatch.chdir(directory)
+    assert workspace.workspace_data(directory)["workspace"]["slug"] == "canonical/workspace"
+    external = estate.root / "external"
+    source = estate.root / "initial.md"
+    if command == "new":
+        assert pagegen.cmd_new(_new_args(external, source, "canonical", version="v1", ask=False)) == 2
+        assert not external.exists()
+    else:
+        pagegen.generate(source, external, version="v1")
+        complete(external)
+        assert cli.cmd_publish(_publish_args(external, "canonical")) == 2
+    assert page_url(saved["workspace"]) in capsys.readouterr().err
+    assert cli._load_state_for_project("canonical")["slugs"] == saved
+
+
+@pytest.mark.parametrize("membership", ["repo", "folder"])
+def test_cold_republish_preserves_declared_tab_and_owner(estate, membership, monkeypatch):
+    directory, saved = _declared_tab(estate, membership, monkeypatch)
+    # The child may still carry an earlier publisher's local stamp.
+    saved["tab"]["owner_session"] = "previous-tab-publisher"
+    if membership == "folder":
+        saved["tab"].pop("workspace_key")
+    cli._save_state_for_project("canonical", {"project": "canonical", "slugs": saved})
+    _provider(monkeypatch, "codex", "other-publisher")
+    monkeypatch.setattr(cli, "_is_process_alive", lambda pid: pid != saved["tab"]["pid"])
+    assert cli.cmd_publish(_publish_args(directory, "canonical")) == 0
+    after = cli._load_state_for_project("canonical")["slugs"]
+    tab = after["tab"]
+    assert tab["pid"] != saved["tab"]["pid"]
+    assert not tab["workspace_primary"] and not tab["standalone"]
+    assert workspace.membership(tab) == workspace.membership(saved["tab"])
+    assert after["workspace"] == saved["workspace"] and after["neighbor"] == saved["neighbor"]
+    assert workspace.workspace_tab_records(after["workspace"]) == [("canonical", "tab", tab)]
+    assert all(tab[key] == saved["workspace"][key] for key in workspace.OWNER_FIELDS)
+    assert cli._read_meta(directory)["owner"] == workspace.owner_data(saved["workspace"])
+    assert workspace.workspace_data(Path.cwd())["workspace"]["slug"] == "canonical/workspace"
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])

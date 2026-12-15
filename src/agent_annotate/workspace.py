@@ -154,16 +154,14 @@ def _root_tab(record: dict, repos: list[str], root: str) -> bool:
             and _within(record.get("slug_dir"), root))
 
 
-def _tab_links(entries, members, matches, path):
+def _tab_links(entries, members, matches, fallback_paths):
     """Expand matched primaries, or resolve a tab back to one unambiguous parent."""
     primaries = {(p, s): r for p, s, r, _ in members if r.get("workspace_primary")}
     direct = matches & primaries.keys()
     children = {}
     if not direct:
-        # A tab's own folder can outrank the project root. Repo-only tabs
-        # stored outside Git may have no folder membership at all.
         children = {(p, s): r for p, s, r, _ in members if not r.get("workspace_primary")
-                    and ((p, s) in matches or (not matches and _within(path, r.get("slug_dir"))))}
+                    and ((p, s) in matches or any(_within(path, r.get("slug_dir")) for path in fallback_paths))}
     links = {}
     for page, primary in primaries.items():
         if page not in direct and not any(_shared_scope(primary, child) for child in children.values()):
@@ -180,6 +178,7 @@ def candidates(path: Path, project: str | None = None, *, caller: Path | None = 
         from .cli import _registry_entries
         entries = _registry_entries()
     key = project_key(path) or (project_key(caller) if caller is not None else None)
+    paths = (path, caller) if caller is not None else (path,)
     members = _members(entries)
     # Rank membership before activity. Worktrees need no path in common.
     matches = {(p, s) for p, s, _, (repos, _) in members if key and key in repos}
@@ -190,11 +189,12 @@ def candidates(path: Path, project: str | None = None, *, caller: Path | None = 
             declared = bool(record.get("workspace_primary") or record.get("workspace_root")
                             or record.get("workspace_folders"))
             for root in folders:
-                if _within(path, root) or (caller is not None and _within(caller, root)):
+                if any(_within(directory, root) for directory in paths):
                     ranked.append(((declared, len(Path(root).resolve().parts)), (p, s)))
         best = max((rank for rank, _ in ranked), default=None)
         matches = {page for rank, page in ranked if rank == best}
-    links = _tab_links(entries, members, matches, path)
+    # Outside Git, a repo-only tab can be the destination or the caller.
+    links = _tab_links(entries, members, matches, () if key or matches else paths)
     declared_tabs = set().union(*links.values())
     matches.update(links)
     matches.difference_update(declared_tabs)
