@@ -35,7 +35,7 @@ test("mails once a problem lasts two checks, again only for something new, a rem
   let r = decide({}, one, now);
   expect(r.mail).toBeNull(); // a single check is not yet a backlog
   r = decide(r.next, one, now + 300e3);
-  expect(r.mail?.subject).toBe("Work is piling up: 1 problem");
+  expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
   expect(r.mail?.body).toContain("- f/a: 3 waiting for a worker, the oldest 9 min (new)");
   r = decide(r.next, one, now + 600e3);
   expect(r.mail).toBeNull(); // unchanged: no repeat
@@ -43,11 +43,11 @@ test("mails once a problem lasts two checks, again only for something new, a rem
   r = decide(r.next, two, now + 900e3);
   expect(r.mail).toBeNull(); // the new one has lasted only one check
   r = decide(r.next, two, now + 1200e3);
-  expect(r.mail?.subject).toBe("Work is piling up: 2 problems");
+  expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
   expect(r.mail?.body).toContain("- f/x: 1 waiting for a worker, the oldest 6 min (new)");
-  expect(r.mail?.body).not.toContain("9 min (new)");
+  expect(r.mail?.body).not.toContain("9 min"); // changed items only
   r = decide(r.next, two, now + 1200e3 + 6 * 3600e3);
-  expect(r.mail?.subject).toBe("Work is piling up: 2 problems"); // 6 h reminder
+  expect(r.mail?.subject).toBe("Work is piling up: 2 problems still open"); // 6 h reminder
   r = decide(r.next, {}, now + 7 * 3600e3);
   expect(r.mail?.subject).toBe("Queues and Macs are clear again");
   r = decide(r.next, {}, now + 7 * 3600e3 + 300e3);
@@ -58,7 +58,7 @@ test("no all-clear while a new problem is still being confirmed", () => {
   const a = { "wait:f/a": "f/a: 1 waiting for a worker, the oldest 9 min" };
   const b = { "wait:f/b": "f/b: 1 waiting for a worker, the oldest 6 min" };
   let r = decide(decide({}, a, now).next, a, now + 300e3);
-  expect(r.mail?.subject).toBe("Work is piling up: 1 problem");
+  expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
   r = decide(r.next, b, now + 600e3); // a cleared as b appeared
   expect(r.mail).toBeNull();
   r = decide(r.next, b, now + 900e3);
@@ -67,6 +67,122 @@ test("no all-clear while a new problem is still being confirmed", () => {
   expect(r.mail).toBeNull();
   r = decide(decide(r.next, a, now + 1800e3).next, {}, now + 2100e3); // a returns, is mailed, then clears
   expect(r.mail?.subject).toBe("Queues and Macs are clear again");
+});
+
+// agent-annotate-90ij / FLD-yc3zl: host_backlog.py keys each unread Orca message on its own, so every new message
+// to an already-mailed coordinator mailed Chang again (13 -> 26 mails a day, 2026-12-15).
+// Each check goes through JSON, as the state variable does between scheduled runs.
+const step = (state: object, current: Record<string, string>, t: number) => decide(JSON.parse(JSON.stringify(state)), current, t);
+const A = "FLD new work on the M1 (successor to o1a)", B = "Rebex on the M5Max";
+const unread = (id: string, run: string, min: number) => ({ [`unread:${id}`]: `Orca mail to the coordinator of "${run}" unread for ${min} min` });
+const min = (m: number) => now + m * 60e3;
+
+test("groups unread mail by run, mails only new or changed problems, and no 6 h reminder for unread mail", () => {
+  let r = step({}, { ...unread("m1", A, 30), ...unread("m2", A, 31) }, min(0));
+  expect(r.mail).toBeNull();
+  r = step(r.next, { ...unread("m1", A, 40), ...unread("m2", A, 41) }, min(10));
+  expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
+  // per-item evidence: each message of the run is its own line
+  expect(r.mail?.body).toContain(`- Orca mail to the coordinator of "${A}" unread for 40 min (new)`);
+  expect(r.mail?.body).toContain(`  - Orca mail to the coordinator of "${A}" unread for 41 min`);
+  // more unread mail to the same coordinator is the same incident: no mail, also once it has lasted
+  r = step(r.next, { ...unread("m2", A, 51), ...unread("m3", A, 30) }, min(20));
+  expect(r.mail).toBeNull();
+  r = step(r.next, { ...unread("m2", A, 61), ...unread("m3", A, 40) }, min(30));
+  expect(r.mail).toBeNull();
+  // another run's coordinator is a new incident: one mail naming only that run
+  r = step(r.next, { ...unread("m3", A, 50), ...unread("m4", B, 30) }, min(40));
+  expect(r.mail).toBeNull();
+  r = step(r.next, { ...unread("m3", A, 60), ...unread("m4", B, 40) }, min(50));
+  expect(r.mail?.body).toContain(`- Orca mail to the coordinator of "${B}" unread for 40 min (new)`);
+  expect(r.mail?.body).not.toContain(A);
+  expect(r.mail?.body).toContain("Also still open and mailed before: 1 problem.");
+  // unchanged unread mail gets no reminder, however long it lasts
+  r = step(r.next, { ...unread("m3", A, 70), ...unread("m4", B, 50) }, min(60 + 7 * 60));
+  expect(r.mail).toBeNull();
+  r = step(r.next, {}, min(70 + 7 * 60));
+  expect(r.mail?.subject).toBe("Queues and Macs are clear again");
+});
+
+test("still mails each new incident kind at once while unread mail is open", () => {
+  const kinds: Record<string, string> = {
+    "wait:f/host/step": "f/host/step: 2 waiting for a worker, the oldest 9 min", // new unclaimed work
+    "fail:f/sweep/board_checks": "f/sweep/board_checks: its last 3 runs failed", // urgent failure
+    "long:j1": "f/host/step has been running 70 min",
+    "missing:f/ops/offmac_backup_daily": "Schedule f/ops/offmac_backup_daily is gone, so its failures are no longer mailed (f/ops/backlog_watch OURS)", // lost ownership
+    "orca:unreadable": "The host check could not read Orca: TimeoutError", // unreadable input
+    "macs:unreadable": "The host check could not sample the Macs: mac-admit exited 1",
+    "question:q1": `A worker in "${A}" has waited 61 min for an answer (its coordinator was reminded at 30 min)`,
+    "worker:ctx_1": `An Orca worker in "${A}" is stuck: input for 61 min (its coordinator was reminded at 30 min)`,
+    "busy:M5Max": "The M5Max has been over its limits (80% CPU or memory, load 2.5 per core) for 31 min (now CPU 95% busy, memory 60% used)",
+  };
+  const open = { ...unread("m1", A, 40) };
+  const base = step(step({}, open, min(0)).next, open, min(10)).next;
+  for (const [key, text] of Object.entries(kinds)) {
+    let r = step(base, { ...open, [key]: text }, min(20));
+    expect(r.mail).toBeNull(); // lasted one check only
+    r = step(r.next, { ...open, [key]: text }, min(30));
+    expect(r.mail?.body).toContain(`- ${text} (new)`);
+    expect(r.mail?.body).not.toContain("unread for");
+  }
+});
+
+test("a changed risk mails once; a lower or repeated risk does not", () => {
+  const worker = (why: string, m: number) => ({ "worker:ctx_1": `An Orca worker in "${A}" is stuck: ${why} for ${m} min (its coordinator was reminded at 30 min)` });
+  let r = step(step({}, worker("input", 60), min(0)).next, worker("input", 70), min(10));
+  expect(r.mail?.body).toContain("is stuck: input for 70 min");
+  r = step(r.next, worker("input", 80), min(20));
+  expect(r.mail).toBeNull(); // only its minutes changed
+  r = step(r.next, worker("unverifiable", 90), min(30));
+  expect(r.mail?.body).toContain(`- An Orca worker in "${A}" is stuck: unverifiable for 90 min (its coordinator was reminded at 30 min) (changed)`);
+  r = step(r.next, worker("input", 100), min(40));
+  expect(r.mail).toBeNull(); // back to a risk already mailed in this episode
+});
+
+test("a problem that clears and comes back is mailed again", () => {
+  const busy = { "busy:M5Max": "The M5Max has been over its limits (80% CPU or memory, load 2.5 per core) for 31 min (now CPU 95% busy)" };
+  const other = { "wait:f/a": "f/a: 1 waiting for a worker, the oldest 9 min" };
+  let r = step(step({}, busy, min(0)).next, busy, min(10));
+  expect(r.mail?.body).toContain("(new)");
+  r = step(r.next, other, min(20)); // the busy Mac cleared, other work still waiting
+  expect(r.mail).toBeNull();
+  r = step(r.next, { ...other, ...busy }, min(30));
+  expect(r.mail?.body).toContain(`- ${other["wait:f/a"]} (new)`); // the waiting work has lasted two checks
+  r = step(r.next, { ...other, ...busy }, min(40));
+  expect(r.mail?.body).toContain(`- ${busy["busy:M5Max"]} (new)`);
+  expect(r.mail?.body).not.toContain("f/a:");
+});
+
+test("an unreadable host feed holds open incidents instead of clearing and re-mailing them", () => {
+  const quiet = { "host:quiet": "The M1Max host check (page Sends, Orca mail) has not reported for 40 min" };
+  const orca = { "orca:unreadable": "The host check could not read Orca: TimeoutError" };
+  let r = step(step({}, unread("m1", A, 40), min(0)).next, unread("m1", A, 50), min(10));
+  expect(r.mail).not.toBeNull();
+  r = step(step(r.next, quiet, min(20)).next, quiet, min(30));
+  expect(r.mail?.body).toContain(`- ${quiet["host:quiet"]} (new)`); // the unreadable input itself is mailed
+  expect(r.mail?.body).not.toContain("unread for");
+  r = step(r.next, unread("m1", A, 80), min(40)); // the host check is back, the same mail still unread
+  r = step(r.next, unread("m1", A, 90), min(50));
+  expect(r.mail).toBeNull();
+  r = step(step(r.next, orca, min(60)).next, orca, min(70)); // Orca unreadable: only that is new
+  expect(r.mail?.body).toContain(`- ${orca["orca:unreadable"]} (new)`);
+  r = step(step(r.next, unread("m1", A, 120), min(80)).next, unread("m1", A, 130), min(90));
+  expect(r.mail).toBeNull();
+});
+
+test("an old state from before the change: what it mailed is not mailed again, and it still clears", () => {
+  const old = { seen: { "unread:m1": 5, "unread:m2": 3 }, mailed: ["unread:m1", "unread:m2"], mail_at: min(-60) };
+  let r = step(old, { ...unread("m1", A, 80), ...unread("m2", A, 60), ...unread("m3", A, 30) }, min(0));
+  expect(r.mail).toBeNull();
+  r = step(r.next, { ...unread("m2", A, 70), ...unread("m3", A, 40) }, min(10));
+  expect(r.mail).toBeNull(); // m3 has lasted, but its run was mailed already
+  expect(step(old, {}, min(0)).mail?.subject).toBe("Queues and Macs are clear again");
+  // a saved state that was lost (a new variable) mails what is open once, after two checks, then stays quiet
+  r = step({}, unread("m3", A, 50), min(20));
+  expect(r.mail).toBeNull();
+  r = step(r.next, unread("m3", A, 60), min(30));
+  expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
+  expect(step(r.next, unread("m3", A, 70), min(40)).mail).toBeNull();
 });
 
 test("passes on the host check's problems, and says when it goes quiet", () => {
