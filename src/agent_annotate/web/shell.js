@@ -397,7 +397,32 @@ async function askPoll() {
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
   return got.data && got.data.etags || null;
 }
-async function pollJson(url, quiet, headers = {}) {
+// xbbv: a store read whose tab holds an earlier body asks for only what changed (RFC 3229): the server
+// answers 226 with the changed cards. `base` is the last full body's text and the 226s since: each 226
+// parses that text again and patches it, so the page gets a fresh store it may edit in place (posts on
+// their way), as a full read gives it. After 8 changes the text is rewritten, keeping the chain short.
+const DELTA_IM = 'annotate-delta';
+const DELTA_CHAIN = 8;
+// A key as JSON.parse makes it: an anchor named '__proto__' is an own property, not the prototype.
+function own(o, k, v) {
+  if (k === '__proto__') Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+  else o[k] = v;
+}
+function patchStore(old, d) {
+  const patch = (was, p, value) => {
+    const out = {}, set = p.set || {}, gone = new Set(p.del || []);
+    const keys = p.keys || Object.keys(was).filter(k => !gone.has(k)).concat(Object.keys(set).filter(k => !Object.hasOwn(was, k)));
+    for (const k of keys) own(out, k, Object.hasOwn(set, k) ? value(set[k], was[k]) : was[k]);
+    return out;
+  };
+  const top = patch(old, { keys: d.keys, set: d.set }, v => v);
+  for (const [k, p] of Object.entries(d.areas || {})) {
+    const was = Object.hasOwn(old, k) && old[k] && typeof old[k] === 'object' ? old[k] : {};
+    own(top, k, patch(was, p, (list, before) => list.map(c => typeof c === 'number' ? before[c] : c)));
+  }
+  return top;
+}
+async function pollJson(url, quiet, headers = {}, delta = false) {
   const gate = pollGate;
   if (gate) {
     gate.reads.push(url);
@@ -407,6 +432,7 @@ async function pollJson(url, quiet, headers = {}) {
   const asked = ++pollAsked;
   const last = pollLast[url];
   if (last?.etag) headers['If-None-Match'] = last.etag;
+  if (last?.base) headers['A-IM'] = DELTA_IM;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
   const r = (!last && !Object.keys(headers).length && await headRead(url))
     || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(10000) });
@@ -417,11 +443,18 @@ async function pollJson(url, quiet, headers = {}) {
   if (current && asked < current.asked) return { ok: true, same: true, data: current.data };
   // A 304 validates the entry used by this request, even if the cache moved on.
   let answer = last;
-  if (r.status !== 304) {
+  if (r.status === 226) {
+    if (!last?.base || r.headers.get('IM') !== DELTA_IM) return { ok: false, status: r.status };
+    const chain = [...last.base.chain, JSON.parse(text)];
+    const data = chain.reduce(patchStore, JSON.parse(last.base.text));
+    // Rewritten before the page has it, so the text stays as the server sent it.
+    const base = chain.length < DELTA_CHAIN ? { text: last.base.text, chain } : { text: JSON.stringify(data), chain: [] };
+    answer = { etag: r.headers.get('ETag'), text: null, data, base };
+  } else if (r.status !== 304) {
     const etag = r.headers.get('ETag');
     const data = current?.text === text ? current.data : JSON.parse(text);
-    // Keep the raw text only when it serves as the validator.
-    answer = { etag, text: etag ? null : text, data };
+    // Keep the raw text only when it serves as the validator, or (a store read) as the base of the next 226.
+    answer = { etag, text: etag ? null : text, data, base: delta && etag ? { text, chain: [] } : null };
   }
   pollLast[url] = { ...answer, asked };
   const same = current?.data === answer.data;
@@ -449,7 +482,7 @@ async function pollStore(asked = ++storeAsked) {
   const baseMark = STORE.partial ? STORE.store_mark : null;
   try {
     const got = await pollJson('./comments.json?view=' + STORE_VIEW, false,
-      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {});
+      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, true);
     if (!got.ok) return false;
     // The 8 s poll and a read after Save can overlap; an older read that
     // answers last would put the card back as it was before the save.

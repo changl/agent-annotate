@@ -429,7 +429,7 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         assert page.request.get(base + full_url).headers["etag"] == initial.headers["etag"]
         after_delete = poll()
         assert after_delete.request.headers["if-none-match"] == newer.headers["etag"]
-        assert after_delete.status == 200
+        assert after_delete.status == 226  # xbbv: only what changed since the newer body
         playwright.expect(badge).to_be_hidden()
         page.locator("#aa-fresh").click()
         assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
