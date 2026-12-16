@@ -380,6 +380,101 @@ def test_carrying_a_text_answer_keeps_already_sent_replies_from_the_same_second(
     assert "PRIVATE" not in json.dumps(fresh["agent_snapshot"])
 
 
+FAILED_SEND = {"attempt": "send-0001", "stage": "round", "status": 0, "ms": 31234, "pending": 7, "read_failed": True}
+
+
+def _report_failed_send(httpd, body):
+    conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=5)
+    conn.request('POST', '/api/rounds/send-failed', headers={'Content-Type': 'application/json'},
+                 body=body if isinstance(body, bytes) else json.dumps(body))
+    try:
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def _send_failures(tmp_path):
+    path = tmp_path / "bus" / "review.ndjson"
+    return [e for e in map(json.loads, path.read_text().splitlines()) if e["event"] == "send_failed"] if path.exists() else []
+
+
+def test_a_failed_send_leaves_one_event_agents_see_and_a_log_line(round_server, tmp_path, capsys):
+    # agent-annotate-3ycf: the page's report after a Send that did not go through; a repeat writes nothing.
+    assert _report_failed_send(round_server[1], FAILED_SEND) == (200, {"ok": True, "committed": False})
+    assert _report_failed_send(round_server[1], FAILED_SEND)[1]["duplicate"] is True
+    [failed] = _send_failures(tmp_path)
+    assert not failed.get("deferred")
+    assert (failed["stage"], failed["status"], failed["ms"], failed["pending"]) == ("round", 0, 31234, 7)
+    assert "stage round status - 31234ms pending 7" in capsys.readouterr().out
+    assert cli._inbox_visible(failed, "sess")
+    assert any(line.startswith("send_failed The reviewer's Send did not go through") and "7 item(s) still wait" in line
+               for line in cli._compact_inbox([failed], {"schema_version": 2, "anchors": {}}, {}, [], "review"))
+
+
+@pytest.mark.parametrize("body", [
+    {}, {**FAILED_SEND, "stage": []}, {**FAILED_SEND, "pending": True}, {**FAILED_SEND, "ms": -1},
+    {**FAILED_SEND, "attempt": "x"}, {**FAILED_SEND, "extra": 1}, {**FAILED_SEND, "read_failed": "yes"},
+    b'{"stage":' + b'[' * 20000 + b'0' + b']' * 20000 + b'}'], ids=lambda b: "nested" if isinstance(b, bytes) else None)
+def test_a_malformed_failure_report_is_refused_and_writes_nothing(round_server, tmp_path, body):
+    assert _report_failed_send(round_server[1], body)[0] == 400
+    assert _send_failures(tmp_path) == []
+
+
+def test_a_failure_report_for_a_send_that_landed_writes_nothing(round_server, tmp_path):
+    # The round committed and only its answer was lost: the report finds the round by its send_id.
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [_answered_prior(round_pending=True)]}, "archived": {}}))
+    assert _reviewer_post(httpd, "/api/rounds/submit", {"send_id": "send-0001"})[0] == 200
+    assert _report_failed_send(httpd, FAILED_SEND) == (200, {"ok": True, "committed": True, "comment_ids": ["prior"]})
+    assert _send_failures(tmp_path) == []
+
+
+def test_a_failure_report_waits_for_its_send_still_being_committed(round_server, tmp_path, monkeypatch):
+    # 3ycf review: the browser gave up while the server was inside the Send; the report must not race the commit.
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [_answered_prior(round_pending=True)]}, "archived": {}}))
+    handler, entered, release = httpd.RequestHandlerClass, threading.Event(), threading.Event()
+    load = handler._v2_load
+
+    def paused(self, *args, **kwargs):
+        if self.path.startswith("/api/rounds/submit"):
+            entered.set()
+            release.wait(5)
+        return load(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler, "_v2_load", paused)
+    send = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=5)
+    send.request('POST', '/api/rounds/submit', body=json.dumps({"send_id": "send-0001"}),
+                 headers={'Content-Type': 'application/json'})
+    assert entered.wait(5)
+    send.close()  # the browser's end is gone; the server is still committing
+    threading.Timer(0.5, release.set).start()
+    assert _report_failed_send(httpd, FAILED_SEND) == (200, {"ok": True, "committed": True, "comment_ids": ["prior"]})
+    assert _send_failures(tmp_path) == []
+
+
+@pytest.mark.parametrize("change", ["reworded", "resolved"])
+def test_words_on_a_reworded_or_resolved_question_stay_with_it(round_server, tmp_path, change):
+    # agent-annotate-3ycf: FLD's words on the v1314 question went out with the v1317 prompt.
+    prior = _answered_prior(round_pending=True, **({"prompt": "Ship the old build?"} if change == "reworded" else {}))
+    prior["decision"] = {"id": "d1", "verdict": "comment", "text": "Not this one", "round_pending": True,
+                         "by": "anonymous", "ts": "2026-11-10T01:00:00Z"}
+    prior["replies"] = [{"author": "anonymous", "ts": prior["decision"]["ts"],
+                         "text": "💬 Answer in words: Not this one", "sent_at": None}]
+    if change == "resolved":
+        prior.update(status="resolved_in_version", resolved_in_version="v1")
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert old["decision"] == prior["decision"] and old["replies"] == prior["replies"]
+    assert not fresh.get("decision") and not fresh.get("replies")
+    assert _reviewer_post(round_server[1], "/api/rounds/submit")[0] == 200
+    answers = sync_server._receipts(round_server[0] / "rounds.ndjson")[-1]["answers"]
+    assert [(a["comment_id"], a["prompt"], a["text"]) for a in answers] == [
+        ("prior", prior["decision_request"]["prompt"], "Not this one")]
+
+
 def test_server_card_failure_keeps_previous_round_and_store(round_server, tmp_path):
     directory, httpd = round_server
     _, draft = _stage_round(directory, tmp_path, cards=[_card(), _card(2)])

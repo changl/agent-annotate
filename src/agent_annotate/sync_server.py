@@ -76,6 +76,8 @@ USAGE (directory layout, version-pivot, comment lifecycle)
                                               decision.round_pending on every deferred
                                               verdict and emits ONE session_push{round:true}
       POST /api/rounds/discard              → clear round_pending flags without pushing
+      POST /api/rounds/send-failed          → the page's report after a failed Send: one
+                                              send_failed bus event and one log line
       *                                     → serve public assets/attachments from <slug-dir>
 
     Optional request header X-Annotate-Session: <id> — when present, every bus
@@ -465,6 +467,10 @@ def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -
 def _carry_unsent_feedback(prior: dict, fresh: dict) -> None:
     """A reissued number keeps unsent words; choices stay with their evidence."""
     if type(prior.get("number")) is not int or prior["number"] != fresh.get("number"):
+        return
+    # Words on a resolved or reworded question stay with it and go out with its prompt (agent-annotate-3ycf).
+    if prior.get("status") == "resolved_in_version" or (
+            (prior.get("decision_request") or fresh.get("decision_request")) and not _same_question(prior, fresh)):
         return
     decision = prior.get("decision") or {}
     answer = decision.get("round_pending") and decision.get("verdict") == "comment"
@@ -1351,6 +1357,9 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 SLOW_REQUEST_SECONDS = 1.0
 SLOW_REQUEST_LINES = 1000  # per server process (~100 B each): a server stuck slow cannot fill the disk
 _SLOW_LOG_LOCK = threading.Lock()
+_SEND_FAILED_LOCK = threading.Lock()
+_SENDS_IN_FLIGHT = {}  # (page dir, send_id) -> Event set when that Send's request ends
+SEND_SETTLE_SECONDS = 20.0  # how long a failure report waits for its Send still being handled
 _STORE_VIEWS = ("page", "poll")  # the only query value a slow line names
 # Slow-line route labels. A path is named only when it is one of these routes; dynamic routes by their
 # prefix; anything else is "other". Never a value from the path (preview tokens, card ids, file names).
@@ -1358,7 +1367,7 @@ _LOG_ROUTES = frozenset({
     "/", "/content", "/comments.json", "/current.meta.json", "/api/capabilities", "/api/poll", "/api/comments",
     "/api/comments/batch", "/api/seen", "/api/identity", "/api/share-link", "/api/copy", "/api/read-state",
     "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history",
-    "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/push-session"})
+    "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/rounds/send-failed", "/api/push-session"})
 _LOG_PREFIXES = ("/api/comments/", "/api/plans/", "/api/copy/", "/plans/", "/__review_preview/", "/assets/")
 _LOG_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 _LOG_ACTIONS = frozenset({"reopen", "reply", "archive", "answer-later", "accept", "restore", "push", "decision"})
@@ -1393,6 +1402,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _capture = None  # while /api/poll asks a read: the ETags its _respond would send
     _stamp_checked = {}
     _slow_logged = 0  # slow-request lines this process wrote
+    _send_failures_seen = set()  # (page dir, attempt, stage) already reported (3ycf)
     _last_request = time.perf_counter()  # when a request last began or ended (_warm_start lets requests go first)
 
     def handle_one_request(self):
@@ -2043,12 +2053,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._post_plan_topics()
         if route_path == "/api/comments/batch":
             return self._v2_post_comments_batch(parsed)
-        if route_path == "/api/rounds/submit":
-            return self._v2_post_rounds_submit(parsed)
+        if route_path in ("/api/rounds/submit", "/api/push-session"):
+            try:
+                return (self._v2_post_rounds_submit if route_path == "/api/rounds/submit" else self._v2_post_push_session)(parsed)
+            finally:
+                self._end_send()
         if route_path == "/api/rounds/discard":
             return self._v2_post_rounds_discard(parsed)
-        if route_path == "/api/push-session":
-            return self._v2_post_push_session(parsed)
+        if route_path == "/api/rounds/send-failed":
+            return self._post_send_failed(parsed)
         if route_path == "/api/seen":
             return self._v2_post_seen(parsed)
         if route_path == "/api/read-state":
@@ -4050,6 +4063,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            self._begin_send(send.get("send_id"))
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
@@ -4426,6 +4440,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             send = validate_send(payload)
         except ValueError as exc:
             return self._respond(400, json.dumps({"error": str(exc)}).encode())
+        self._begin_send(send.get("send_id"))
         note = str(payload.get("note") or "").strip() or None
         author = self._author(parsed)
         reviewer_authors = self._reviewer_authors(author)
@@ -4613,6 +4628,69 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                       "undecided_count": len(undecided_ids), **skipped},
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
+
+    # 3ycf: a Send (round or push) whose request is being handled, by its send_id, so a failure
+    # report for it waits for its outcome instead of racing its commit.
+    def _begin_send(self, send_id):
+        self._send_key = (str(self.artifact_dir), send_id) if send_id else None
+        if self._send_key:
+            with _SEND_FAILED_LOCK:
+                _SENDS_IN_FLIGHT[self._send_key] = threading.Event()
+
+    def _end_send(self):
+        key, self._send_key = getattr(self, "_send_key", None), None
+        if key:
+            with _SEND_FAILED_LOCK:
+                settled = _SENDS_IN_FLIGHT.pop(key, None)
+            if settled:
+                settled.set()
+
+    def _post_send_failed(self, parsed):
+        """POST /api/rounds/send-failed — the page's report after a Send that did not go through.
+
+        One event agents see (inbox, hook, monitor) and one log line, so the owner learns the
+        reviewer's answers still wait without reading drafts (agent-annotate-3ycf). `attempt` is the
+        Send's send_id: a round or push that landed (only its answer was lost) writes nothing and
+        answers {"committed": true}, and a repeated report writes nothing again."""
+        from .categories import _SEND_ID
+        payload = self._bounded_json_body()
+        if payload is None:
+            return
+        def number(key, top):
+            value = payload.get(key)
+            return value if type(value) is int and 0 <= value <= top else None
+        attempt, stage = payload.get("attempt"), payload.get("stage")
+        status, ms, pending = number("status", 999), number("ms", 10**9), number("pending", 10**6)
+        if (not set(payload) <= {"attempt", "stage", "status", "ms", "pending", "read_failed"}
+                or not (isinstance(attempt, str) and _SEND_ID.fullmatch(attempt))
+                or stage not in ("read", "round", "push", "draft", "error") or None in (status, ms, pending)
+                or pending < 1 or not isinstance(payload.get("read_failed", False), bool)):
+            return self._respond(400, b'{"error":"expected attempt, stage, status, ms, pending and optional read_failed"}')
+        if stage in ("round", "push"):
+            with _SEND_FAILED_LOCK:
+                settling = _SENDS_IN_FLIGHT.get((str(self.artifact_dir), attempt))
+            if settling:  # the browser gave up while the server was still committing it
+                settling.wait(SEND_SETTLE_SECONDS)
+            landed = [r for r in _receipts(self.artifact_dir / "rounds.ndjson") if r.get("send_id") == attempt]
+            if landed:
+                ids = list(dict.fromkeys(a["comment_id"] for r in landed for a in r.get("answers") or []
+                                         if isinstance(a, dict) and isinstance(a.get("comment_id"), str)))
+                return self._respond(200, json.dumps({"ok": True, "committed": True, "comment_ids": ids}).encode())
+        with _SEND_FAILED_LOCK:
+            seen = AnnotateHandler._send_failures_seen
+            if (str(self.artifact_dir), attempt, stage) in seen:
+                return self._respond(200, b'{"ok":true,"committed":false,"duplicate":true}')
+            if len(seen) >= 1000:  # shortcut: per process and bounded; a restart can let one replay through
+                seen.clear()
+            seen.add((str(self.artifact_dir), attempt, stage))
+        read = "; the page's own read had timed out" if payload.get("read_failed") else ""
+        detail = (f"The reviewer's Send did not go through ({stage}, HTTP {status or 'none'}, {ms / 1000:.1f} s{read}); "
+                  f"{pending} item(s) still wait on the page. Ask them to press Send again.")
+        _bus_append(self.bus_dir, self.slug, {"event": "send_failed", "by": self._author(parsed), "attempt": attempt,
+                                              "stage": stage, "status": status, "ms": ms, "pending": pending, "detail": detail})
+        print(f"  send failed {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} stage {stage}"
+              f" status {status or '-'} {ms}ms pending {pending}", flush=True)
+        self._respond(200, b'{"ok":true,"committed":false}')
 
     def _v2_post_rounds_discard(self, parsed):
         """POST /api/rounds/discard — drop the round_pending flags WITHOUT
@@ -4914,8 +4992,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("expected object")
             return payload
-        except (ValueError, UnicodeError) as exc:
-            self._respond(400, json.dumps({"error": str(exc)}).encode())
+        except (ValueError, UnicodeError, RecursionError) as exc:  # deep nesting under the size cap: a 400, not a dropped connection
+            self._respond(400, json.dumps({"error": str(exc) or "invalid JSON"}).encode())
             return None
 
     def _post_finding_reopen(self, comment_id):

@@ -148,13 +148,14 @@ MONITOR_EVENTS = {
     "session_push",
     "round_submitted",
     "round_discarded",
+    "send_failed",
 }
 
 # What the monitor actually prints. Everything else in MONITOR_EVENTS is
 # advertised in the lease but stays off stdout: a monitored stream is read by
 # an agent one line at a time, so a line has to be worth a turn. A verdict now
 # arrives as part of a round, and the round is the actionable unit.
-MONITOR_PRINT_EVENTS = {"session_push", "round_submitted"}
+MONITOR_PRINT_EVENTS = {"session_push", "round_submitted", "send_failed"}  # send_failed: the reviewer's answers still wait
 
 
 # ────────────────────────────────────────────────────────────────────────────
