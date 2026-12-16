@@ -2732,6 +2732,9 @@ def cmd_inbox(args) -> int:
     session_id = _session_id()
     bus_file = Path(record.get("bus_file") or (BUS_ROOT / project / f"{slug}.ndjson"))
     offset_file = _offset_file(project, slug, session_id)
+    if record.get("workspace_owner") and record.get("owner_session") != session_id:
+        # Reading a tab as a bystander must never advance its future owner's cursor.
+        offset_file = offset_file.with_suffix(".observer")
     if category:
         offset_file = _category_offset_file(offset_file, category)
     if not historical:
@@ -3285,7 +3288,6 @@ def cmd_claim(args) -> int:
         if not resolved:
             return 2
         project, slug, record = resolved
-    prior = record.get("owner_session")
     fields = _owner_fields()
     target = fields.get("owner_target")
     tabs = ([item for item in workspace_tab_records(record) if not item[2].get("exception")]
@@ -3300,10 +3302,17 @@ def cmd_claim(args) -> int:
                 current = states[p]["slugs"].get(s)
                 if not current or current.get("slug_dir") != selected.get("slug_dir"):
                     raise ValueError("workspace registration changed before claim; no ownership written")
+            prior = states[project]["slugs"][slug].get("owner_session")
             for p, s, selected in entries:
-                if prior and fields["owner_session"] not in (prior, "unknown"):
-                    _inherit_read_position(p, s, prior, fields["owner_session"])
-                states[p]["slugs"][s].update(fields)
+                current = states[p]["slugs"][s]
+                previous = prior
+                if (p, s) != (project, slug):
+                    # The destination primary's owner may only have been a bystander on this tab.
+                    previous = _prior_tab_reader(current, p, s, [project, slug], prior)
+                    current["tab_claim"] = {"parent": [project, slug], "session": fields["owner_session"]}
+                if previous and fields["owner_session"] not in (previous, "unknown", "shared"):
+                    _inherit_read_position(p, s, previous, fields["owner_session"])
+                current.update(fields)
                 if selected.get("slug_dir"):
                     meta_err = _write_owner_meta(Path(selected["slug_dir"]), fields)
                     if meta_err:
@@ -3330,6 +3339,19 @@ def cmd_claim(args) -> int:
     return 0
 
 
+def _prior_tab_reader(record: dict, project: str, slug: str, parent: list[str], prior: str | None) -> str | None:
+    claim = record.get("tab_claim")
+    if claim:
+        return prior if claim["parent"] == parent else claim["session"]
+    # Older claims have no parent stamp. Use the last recorded delivery membership.
+    from .delivery import _journal_rows
+    for row in reversed(_journal_rows(project, slug)):
+        bound = row.get("parents", {}).get(f"{project}/{slug}")
+        if bound:
+            return prior if bound == parent else row.get("acknowledged_by") or row.get("owner_session")
+    return prior
+
+
 def _inherit_read_position(project: str, slug: str, previous: str, owner: str) -> None:
     """A handoff keeps unread feedback, including independent category reads.
 
@@ -3340,14 +3362,14 @@ def _inherit_read_position(project: str, slug: str, previous: str, owner: str) -
     destination = _offset_file(project, slug, owner)
     try:
         # The unknown session shares a cursor with bystanders. Its reads cannot transfer to an owner.
-        offset = 0 if previous == "unknown" else max(0, int(source.read_text(encoding="utf-8").strip()))
+        offset = 0 if previous in ("unknown", "shared") else max(0, int(source.read_text(encoding="utf-8").strip()))
     except (OSError, ValueError):
         offset = _legacy_offset(project, slug)
     positions = [(destination, offset),
                  (HOOK_OFFSET_ROOT / _safe_component(owner) / project / f"{slug}.offset", offset)]
     for category in CATEGORY_IDS:
         try:
-            value = 0 if previous == "unknown" else max(0, int(_category_offset_file(source, category).read_text(encoding="utf-8").strip()))
+            value = 0 if previous in ("unknown", "shared") else max(0, int(_category_offset_file(source, category).read_text(encoding="utf-8").strip()))
         except (OSError, ValueError):
             value = offset
         positions.append((_category_offset_file(destination, category), value))
@@ -4106,6 +4128,10 @@ def cmd_deliver(args) -> int:
     from .delivery import dispatch_record, pickup
     if getattr(args, "pickup", None) is not None:
         instructions = pickup(args.pickup, _session_id(), _session_agent())
+        if instructions is None:
+            print("Could not verify the Annotate notice. Retry the same pickup when Orca is available.",
+                  file=sys.stderr)
+            return 1
         if instructions:
             print(instructions)
         return 0

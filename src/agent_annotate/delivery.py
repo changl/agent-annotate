@@ -28,8 +28,20 @@ def _now() -> str:
 from .store import write_journal as _atomic  # noqa: E402
 
 
+class _DispatchGone(RuntimeError):
+    """Orca confirmed removal of this local Dispatch."""
+
+
+class _NoOwnerRun(RuntimeError):
+    """The caller is no longer the coordinator."""
+
+
 class _MailWithheld(RuntimeError):
     """The transport refused the route before attempting any mutation."""
+
+    def __init__(self, detail: str, dispatch: str | None = None):
+        super().__init__(detail)
+        self.dispatch = dispatch
 
 
 def _orca(*args: str) -> dict:
@@ -43,10 +55,21 @@ def _orca(*args: str) -> dict:
     data = json.loads(result.stdout)
     if result.returncode or not data.get("ok"):
         error = data.get("error")
-        if (args[:2] == ("orchestration", "send") and isinstance(error, dict)
-                and error.get("code") == "dispatch_run_mismatch"):
-            raise _MailWithheld("Orca refused mail to the child Run from its parent Dispatch "
-                                "(dispatch_run_mismatch). Read the Annotate inbox")
+        if isinstance(error, dict):
+            code, message = error.get("code"), str(error.get("message") or "")
+            if args[:2] == ("orchestration", "send"):
+                if code == "dispatch_run_mismatch":
+                    parent = re.match(r"Dispatch (ctx_[\w-]+) belongs to Run ", message)
+                    raise _MailWithheld("Parent Dispatch prevents child Run mail (dispatch_run_mismatch). "
+                                        "Read the inbox or retry after settlement", parent[1] if parent else None)
+                # Only the local CLI caller check proves the RPC never began.
+                if (code == "consumer_fenced" and data.get("id") == "local"
+                        and message.endswith("No request was sent.")):
+                    raise _MailWithheld("Orca refused the caller before sending (consumer_fenced). "
+                                        "Retry from the owner session or let the watchdog deliver")
+            if (args[:3] == ("orchestration", "worker-show", "--dispatch") and code == "dispatch_not_found"
+                    and message == f"Worker Dispatch {args[3]} was not found."):
+                raise _DispatchGone(message)
         raise RuntimeError(str(data.get("error") or "Orca command failed"))
     return data["result"]
 
@@ -471,15 +494,15 @@ def _owner_run(handle: str) -> str:
         cursors.add(cursor)
         args = ("--cursor", cursor)
     if not matches:
-        raise RuntimeError("Owner is not an Orca Run coordinator. Feedback remains in the inbox")
+        raise _NoOwnerRun("Owner is not an Orca Run coordinator. Feedback remains in the inbox")
     if len(matches) != 1:
         raise RuntimeError("Multiple Orca Runs match this owner. Mail withheld")
     run_id = matches.pop()
     if not isinstance(run_id, str) or not re.fullmatch(r"run_[\w-]+", run_id):
         raise ValueError("Invalid Orca Run identifier")
     run = _orca("orchestration", "run-show", "--id", run_id, "--full")["run"]
-    if run.get("id") != run_id or run.get("coordinator_handle") != handle or run.get("legacy"):
-        raise RuntimeError("Orca Run coordinator changed. Mail withheld")
+    if run["id"] != run_id or run["coordinator_handle"] != handle or run.get("legacy"):
+        raise _NoOwnerRun("Orca Run coordinator changed. Mail withheld")
     return run_id
 
 
@@ -499,8 +522,24 @@ def _prepare_mail(row: dict, key: str) -> dict | None:
     except _MAIL_ERRORS as exc:
         row["detail"] = f"Cannot verify owner Run. {str(exc)[:200]}"
         return None
-    if row.get("blocked_route") == [run_id, row["target"]["handle"]]:
-        return None
+    parent = row.get("blocked_dispatch")
+    if parent and row.get("blocked_route") == [run_id, row["target"]["handle"]]:
+        try:
+            dispatch = _orca("orchestration", "worker-show", "--dispatch", parent, "--full")["dispatch"]
+            if dispatch["id"] != parent:
+                raise ValueError("Unverified Dispatch")
+            if dispatch["status"] in ("pending", "dispatched"):
+                row["detail"] = "Parent Dispatch still blocks mail (dispatch_run_mismatch). Retry after settlement"
+                return None
+            if dispatch["status"] not in ("completed", "failed", "circuit_broken"):
+                raise ValueError("Unknown Dispatch status")
+        except _DispatchGone:
+            pass
+        except _MAIL_ERRORS:
+            row["detail"] = "Cannot verify parent Dispatch settlement. Retry delivery when Orca is available"
+            return None
+    row.pop("blocked_dispatch", None)
+    row.pop("blocked_route", None)
     return {"runId": run_id, "requestId": _request_id(key)}
 
 
@@ -540,7 +579,7 @@ def _send_mail(row: dict) -> None:
     receipt = row["receipt"]
     run, request = receipt["runId"], receipt["requestId"]
     # Run mail survives a coordinator change. Only the local owner lookup may identify pages.
-    body = f"Run annotate deliver --pickup {request} locally. If there is no output, take no action."
+    body = f"Run annotate deliver --pickup {request} locally. If it succeeds with no output, take no action."
     try:
         result = _orca("orchestration", "send", "--run", run, "--from", row["target"]["handle"],
                        "--to", "run:" + run, "--type", "status", "--thread-id", "annotate:" + request,
@@ -549,7 +588,9 @@ def _send_mail(row: dict) -> None:
             return
     except _MailWithheld as exc:
         # Flush the reservation rollback even if the previous pass had the same detail.
-        row.update(state="pending", detail=str(exc), updated_at=_now(), blocked_route=[run, row["target"]["handle"]])
+        row.update(state="pending", detail=str(exc), updated_at=_now())
+        if exc.dispatch:
+            row.update(blocked_route=[run, row["target"]["handle"]], blocked_dispatch=exc.dispatch)
         del row["receipt"], row["attempted_at"]
         return
     except _MAIL_ERRORS:
@@ -877,54 +918,74 @@ def _round_instructions(record: dict, project: str, slug: str) -> str:
             "reply in chat with one line and the URL." + check_clause(record, project, slug))
 
 
-def pickup(request: str, session: str, agent: str) -> str:
-    """Resolve an opaque Run notice locally. Only an inbox read acknowledges a round."""
+def _notice(request: str, session: str) -> tuple[dict, tuple[str, str] | None] | None:
+    def matches(row):
+        return (row.get("state") in ("attempting", "accepted", "uncertain")
+                and (row.get("receipt") or {}).get("requestId") == request)
+
+    for marker in _markers():
+        if _request_id(f"resume:{session}:{marker.stem}") == request:
+            row = json.loads(marker.read_text())
+            if matches(row) and row["target"]["session"] == session:
+                return row, None
+    unreadable = False
+    for path in (STATE_DIR / "deliveries").glob("*/*.json"):
+        project, slug = path.parent.name, path.stem
+        try:
+            for row in json.loads(path.read_text())["deliveries"].values():
+                if (matches(row) and row.get("owner_session") == session
+                        and _request_id(f"round:{project}/{slug}:{row['id']}") == request):
+                    return row, (project, slug)
+        except _MAIL_ERRORS:
+            unreadable = True
+    if unreadable:
+        raise ValueError("Cannot verify notice against unreadable journals")
+    return None
+
+
+def pickup(request: str, session: str, agent: str) -> str | None:
+    """Empty means ineligible or absent. None means verification failed and should be retried."""
     if (not re.fullmatch(r"[0-9a-f-]{36}", request) or not re.fullmatch(r"[A-Za-z0-9][\w-]*", session)
             or session in ("unknown", "shared")):
         return ""
     try:
+        match = _notice(request, session)
+        if not match:
+            return ""
+        notice, page = match
         caller = capture_target(session, agent)
         if not caller or not _target_ready(caller)[0]:
-            return ""
+            return None
         if any(pid != caller["pid"] for pid in _resumed_pids(session, caller["agent"])):
             return ""
-        def matches(row):
-            receipt = row.get("receipt") or {}
-            return (row.get("state") in ("attempting", "accepted", "uncertain")
-                    and receipt.get("requestId") == request and receipt.get("runId") == _owner_run(caller["handle"]))
+        if notice["receipt"]["runId"] != _owner_run(caller["handle"]):
+            return ""
 
-        def owned(row, project, slug):
+        def owned(project, slug):
             record = _current_owner(project, slug)
             target = record.get("owner_target") or {}
             parent = record.get("workspace_owner")
             membership = [parent["project"], parent["slug"]] if parent else None
             if (record.get("owner_session") == session and not record.get("archived")
                     and not record.get("consolidated_into") and _same_process(target, caller)
-                    and row.get("parents", {}).get(f"{project}/{slug}") == membership):
+                    and notice.get("parents", {}).get(f"{project}/{slug}") == membership):
                 return record
             return None
 
-        for marker in _markers():
-            if _request_id(f"resume:{session}:{marker.stem}") != request:
-                continue
-            row = json.loads(marker.read_text())
-            if matches(row) and _same_process(row["target"], caller):
-                pages = ", ".join(f"{p}/{s}" for p, s in row["pages"] if owned(row, p, s))
+        if page is None:
+            if _same_process(notice["target"], caller):
+                pages = ", ".join(f"{p}/{s}" for p, s in notice["pages"] if owned(p, s))
                 if pages:
                     return (f"[annotate] This session was resumed after a restart and owns {pages} again. "
                             "Re-arm any wait loop or monitor you were running, then read "
                             "annotate inbox <page> --unread for each page.")
             return ""
-        for path in (STATE_DIR / "deliveries").glob("*/*.json"):
-            project, slug = path.parent.name, path.stem
-            for row in _journal_rows(project, slug):
-                if (matches(row) and row.get("owner_session") == session
-                        and _request_id(f"round:{project}/{slug}:{row['id']}") == request):
-                    record = owned(row, project, slug)
-                    return _round_instructions(record, project, slug) if record else ""
+        record = owned(*page)
+        return _round_instructions(record, *page) if record else ""
+    except _NoOwnerRun:
+        return ""
     except _MAIL_ERRORS:
-        pass
-    return ""
+        return None
 
 
 def delivery_status(project: str, slug: str) -> dict:

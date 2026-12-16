@@ -208,3 +208,48 @@ def test_claim_without_previous_session_cursor_uses_legacy_read_position(linked,
     assert (cli.HOOK_OFFSET_ROOT / "new-session" / "main" / "main.offset").read_text() == "123"
     # No prior read of the tab: its unread backlog remains intact.
     assert cli._offset_file("tab", "tab", "new-session").read_text() == "0"
+
+
+@pytest.mark.parametrize("reader", ["old-independent", "successor"])
+@pytest.mark.parametrize("prior_binding", ["claim", "journal"])
+def test_moved_tab_inherits_its_own_prior_owner_cursor(linked, monkeypatch, capsys, reader, prior_binding):
+    monkeypatch.setattr(cli, "BUS_OFFSET_ROOT", linked.state / "bus-offsets")
+    monkeypatch.setattr(cli, "HOOK_OFFSET_ROOT", linked.state / "hook-offsets")
+    if prior_binding == "claim":
+        assert cli.cmd_claim(SimpleNamespace(slug="main/main", project=None)) == 0
+        donor = "new-session"
+    else:
+        donor = "old-main"
+        row = {"owner_session": donor, "parents": {"tab/tab": ["main", "main"]}, "state": "accepted"}
+        delivery._atomic(linked.state / "deliveries/tab/tab.json", {"deliveries": {"r": row}})
+    old, new = [json.dumps({"event": "round_submitted", "round_id": key, "by": "reviewer"}) + "\n"
+                for key in ("seen", "unread")]
+    bus = Path(linked.records["tab"]["bus_file"])
+    bus.parent.mkdir(parents=True, exist_ok=True)
+    bus.write_text(old + new)
+    source = cli._offset_file("tab", "tab", donor)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(str(len(old)))
+    cli._category_offset_file(source, "plans").write_text("0")
+    args = SimpleNamespace(slug="tab/tab", project=None, unread=True, json=True, all_events=False)
+    monkeypatch.setattr(cli, "_session_id", lambda: "old-independent")
+    assert cli.cmd_inbox(args) == 0
+    bystander = cli._offset_file("tab", "tab", "old-independent")
+    assert not bystander.exists()
+    # An existing cursor from before observer isolation must not hide this round either.
+    bystander.write_text(str(bus.stat().st_size))
+    project_state.save_project(linked.root / "main", {"modules": [], "tabs": []})
+    project_state.save_project(linked.root / "independent", {"modules": [], "tabs": [
+        {"id": "tab", "label": "Tab", "url": linked.records["tab"]["url"]}]})
+    monkeypatch.setattr(cli, "_session_id", lambda: reader)
+    monkeypatch.setattr(cli, "_owner_fields", lambda: {**linked.fields, "owner_session": reader,
+                                                      "owner_target": {**linked.target, "session": reader}})
+    assert cli.cmd_claim(args) == 0
+    cursor = cli._offset_file("tab", "tab", reader)
+    assert int(cursor.read_text()) == len(old)
+    assert cli._category_offset_file(cursor, "plans").read_text() == "0"
+    assert int((cli.HOOK_OFFSET_ROOT / reader / "tab/tab.offset").read_text()) == len(old)
+    capsys.readouterr()
+    assert cli.cmd_inbox(args) == 0
+    events = json.loads(capsys.readouterr().out)["events"]
+    assert [ev["round_id"] for ev in events if ev["event"] == "round_submitted"] == ["unread"]

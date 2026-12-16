@@ -91,6 +91,8 @@ def estate(tmp_path, monkeypatch):
 
     def fake_orca(*args):
         fixture["calls"].append(args)
+        if fixture.get("timeout") == args[1]:
+            raise subprocess.TimeoutExpired("orca", 15)
         if args[:2] == ("terminal", "show"):
             return {"terminal": {"handle": args[3], **terminal}}
         if args[:2] == ("terminal", "wait"):
@@ -106,6 +108,9 @@ def estate(tmp_path, monkeypatch):
         if args[:2] == ("orchestration", "run-show"):
             assert "--full" in args
             return {"run": fixture.get("shown", run)}
+        if args[:2] == ("orchestration", "worker-show"):
+            assert args[2:] == ("--dispatch", "ctx_parent", "--full")
+            return {"dispatch": {"id": "ctx_parent", "status": fixture.get("parent_status", "dispatched")}}
         if args[:2] == ("orchestration", "request-show"):
             if fixture.get("lookup_error"):
                 raise TimeoutError()
@@ -124,7 +129,14 @@ def estate(tmp_path, monkeypatch):
         assert argv[0] == "fake-orca" and argv[-3:] == ["--environment", "local", "--json"]
         result = fake_orca(*argv[1:-3])
         if argv[1:3] == ["orchestration", "send"] and fixture.get("nested"):
-            error = {"ok": False, "error": {"code": "dispatch_run_mismatch"}}
+            error = {"ok": False, "error": {"code": "dispatch_run_mismatch",
+                                             "message": "Dispatch ctx_parent belongs to Run run_parent, not run_owned."}}
+            return subprocess.CompletedProcess(argv, 1, json.dumps(error))
+        if argv[1:3] == ["orchestration", "send"] and fixture.get("fenced"):
+            error = {"id": "local", "ok": False, "error": {"code": "consumer_fenced", "message": fixture["fenced"]}}
+            return subprocess.CompletedProcess(argv, 1, json.dumps(error))
+        if argv[1:3] == ["orchestration", "worker-show"] and fixture.get("gone"):
+            error = {"ok": False, "error": {"code": "dispatch_not_found", "message": fixture["gone"]}}
             return subprocess.CompletedProcess(argv, 1, json.dumps(error))
         return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}))
 
@@ -772,6 +784,71 @@ def test_parent_dispatch_mismatch_blocks_only_that_route(estate, monkeypatch, re
         assert _arg(_sends(estate)[1], "--from") == "another-terminal"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("settled", ["completed", "gone"])
+def test_parent_settlement_unblocks_the_same_verified_route(estate, monkeypatch, resume, settled):
+    estate["nested"] = True
+    if resume:
+        _old, record = _resumed_elsewhere(estate, monkeypatch, agent="codex")
+        delivery.refresh_session_owners(_OWNER, {(_PROJECT, _SLUG): record}, via="watchdog")
+    else:
+        _append(estate, _round())
+
+    def deliver():
+        if resume:
+            delivery.wake_resumed()
+            return _marker(estate)
+        return _dispatch(estate)["deliveries"][0]
+
+    assert deliver()["state"] == "pending"
+    estate.update(nested=False, timeout="worker-show")
+    assert "Cannot verify" in deliver()["detail"]
+    estate.update(timeout=None, gone="Federated Worker Dispatch ctx_parent has no observation projection.")
+    assert "Cannot verify" in deliver()["detail"]
+    assert len(_sends(estate)) == 1
+    estate.update(parent_status="completed", gone="Worker Dispatch ctx_parent was not found." if settled == "gone" else None)
+    assert deliver()["state"] == "accepted"
+    assert deliver()["state"] == "accepted"
+    first, second = _sends(estate)
+    assert first == second
+
+
+@pytest.mark.parametrize("pre_rpc", [True, False])
+def test_only_proven_pre_rpc_fence_allows_redelivery(estate, pre_rpc):
+    estate["fenced"] = ("This command runs as agent session other, so --from terminal-owned would act as a "
+                        "different caller. No request was sent." if pre_rpc else "The consumer was replaced.")
+    _append(estate, _round())
+    row, = _dispatch(estate)["deliveries"]
+    assert row["state"] == ("pending" if pre_rpc else "uncertain")
+    if pre_rpc:
+        assert "consumer_fenced" in row["detail"] and "Retry" in row["detail"]
+    del estate["fenced"]
+    assert _dispatch(estate)["deliveries"][0]["state"] == ("accepted" if pre_rpc else "uncertain")
+    _dispatch(estate)
+    sends = _sends(estate)
+    assert len(sends) == (2 if pre_rpc else 1)
+    assert sends[0] == sends[-1]
+
+
+@pytest.mark.parametrize("timeout", ["show", "run-list", "run-show"])
+def test_owner_pickup_can_retry_unverified_notice_without_consuming(estate, monkeypatch, capsys, timeout):
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "terminal-owned")
+    monkeypatch.setenv("CODEX_THREAD_ID", _OWNER)
+    _append(estate, _round())
+    _dispatch(estate)
+    request = _arg(_sends(estate)[0], "--retry-request")
+    args = cli.build_parser().parse_args(["deliver", "--pickup", request])
+    before = _journal_path(estate).read_bytes()
+    estate["timeout"] = timeout
+    assert cli.run_command(args) != 0
+    output = capsys.readouterr()
+    assert not output.out and "Retry the same pickup" in output.err and _SLUG not in output.err
+    del estate["timeout"]
+    assert cli.run_command(args) == 0
+    assert "annotate inbox proj/demo --unread" in capsys.readouterr().out
+    assert _journal_path(estate).read_bytes() == before and len(_sends(estate)) == 1
+
+
 @pytest.mark.parametrize("case", ["unknown", "shared", "other-session", "duplicate", "stale-process",
                                   "reassigned", "other-run", "other-page-owner", "archived", "wrong-request"])
 def test_pickup_checks_caller_and_live_membership_without_consuming(estate, monkeypatch, capsys, case):
@@ -782,7 +859,7 @@ def test_pickup_checks_caller_and_live_membership_without_consuming(estate, monk
     _dispatch(estate)
     send, = _sends(estate)
     request = _arg(send, "--retry-request")
-    assert _arg(send, "--body") == f"Run annotate deliver --pickup {request} locally. If there is no output, take no action."
+    assert _arg(send, "--body") == f"Run annotate deliver --pickup {request} locally. If it succeeds with no output, take no action."
     assert _arg(send, "--subject") == "Annotate round"
     parser = cli.build_parser()
     before = _journal_path(estate).read_bytes()
