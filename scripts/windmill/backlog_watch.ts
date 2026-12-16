@@ -20,8 +20,10 @@ export const LIMITS = { waitMin: 5, runMin: 60, failStreak: 3, confirmChecks: 2,
 type Job = { id: string; script_path?: string; running: boolean; scheduled_for: string; started_at?: string | null };
 type Run = { success: boolean; canceled?: boolean };
 // failed: per OURS schedule, the ids of its newest failed root runs already seen (mailed, or recorded at first sight)
-type State = { seen?: Record<string, number>; mailed?: string[]; open?: Record<string, string[]>; mail_at?: number;
-  failed?: Record<string, unknown> };
+// open: incidents mailed this episode and their risks; covered: the present items of open incidents;
+// reminded: when each open incident was last mailed (new, changed or reminder)
+type State = { seen?: Record<string, number>; mailed?: string[]; open?: Record<string, string[]>; covered?: string[];
+  reminded?: Record<string, number>; mail_at?: number; failed?: Record<string, unknown> };
 
 // A full worker pool shows as waiting work; the job token may not read workers/list (403), so no pool check.
 export function problems(queue: Job[], runs: Record<string, Run[]>, now: number) {
@@ -80,35 +82,46 @@ export function decide(state: State, current: Record<string, string>, now: numbe
   const held = Object.keys(current).flatMap((k) => HELD[k] ?? []);
   const open: Record<string, string[]> = {};
   for (const [id, r] of Object.entries(before)) if (groups[id] || held.includes(id.split(":")[0])) open[id] = r;
+  // An incident made of items an open incident already covered last check is the same news under a new grouping
+  // (the host check starts sending Run ids after this watcher is live): no new mail for it.
+  const covered = new Set(state.covered ?? []);
+  for (const id of ids) if (!(id in open) && groups[id].some((k) => covered.has(k))) open[id] = risks(id);
   const fresh = ids.filter((id) => !(id in open)); // new, or back after it cleared
   const changed = ids.filter((id) => id in open && risks(id).some((r) => !open[id].includes(r)));
   for (const id of [...fresh, ...changed]) open[id] = [...new Set([...(open[id] ?? []), ...risks(id)])].sort();
-  // unread mail alone gets no reminder: it is the coordinator's to read, and was mailed once
-  const lasting = ids.filter((id) => !id.startsWith("unread:"));
-  const due = !fresh.length && !changed.length && lasting.length > 0 && now - (state.mail_at ?? 0) >= LIMITS.remindHours * 3600e3;
+  // Routine unread mail gets no reminder: it is the coordinator's to read, and was mailed once. Questions, escalations
+  // and everything else are reminded every remindHours from their own last mail, so newer mail cannot hold one back.
+  const routine = (id: string) => groups[id].every((k) => k.startsWith("unread:") && !/\((a worker's question|an escalation)\)$/.test(current[k]));
+  const last = (id: string) => state.reminded?.[id] ?? state.mail_at ?? 0;
+  const due = ids.filter((id) => !routine(id) && !fresh.includes(id) && !changed.includes(id)
+    && now - last(id) >= LIMITS.remindHours * 3600e3);
+  const sentNow = new Set([...fresh, ...changed, ...due]);
+  const reminded = Object.fromEntries(Object.keys(open).map((id) => [id, sentNow.has(id) ? now : last(id)]));
   const mailed = confirmed.length ? confirmed.filter((k) => incidentOf(k, current[k]) in open) : state.mailed ?? [];
-  if (fresh.length || changed.length || due) {
+  const coveredNow = Object.keys(current).filter((k) => incidentOf(k, current[k]) in open);
+  if (sentNow.size) {
     const block = (id: string, tag?: string) => groups[id].map((k, i) => i ? `  - ${current[k]}` : `- ${current[k]}${tag ? ` (${tag})` : ""}`);
-    const lines = due ? lasting.flatMap((id) => block(id))
-      : [...fresh.flatMap((id) => block(id, "new")), ...changed.flatMap((id) => block(id, "changed"))];
-    const n = due ? lasting.length : fresh.length + changed.length;
-    const others = Object.keys(open).length - n;
-    const subject = `Work is piling up: ${n} ${due ? "" : "new or changed "}problem${n > 1 ? "s" : ""}${due ? " still open" : ""}`;
+    const lines = [...fresh.flatMap((id) => block(id, "new")), ...changed.flatMap((id) => block(id, "changed")),
+      ...due.flatMap((id) => block(id, fresh.length || changed.length ? "still open" : undefined))];
+    const n = fresh.length + changed.length;
+    const others = Object.keys(open).length - sentNow.size;
+    const subject = n ? `Work is piling up: ${n} new or changed problem${n > 1 ? "s" : ""}`
+      : `Work is piling up: ${due.length} problem${due.length > 1 ? "s" : ""} still open`;
     const body = [`Found ${new Date(now).toISOString()}:`, ...lines,
-      ...(due || others < 1 ? [] : [`Also still open and mailed before: ${others} problem${others > 1 ? "s" : ""}.`]), "",
+      ...(others < 1 ? [] : [`Also still open and mailed before: ${others} problem${others > 1 ? "s" : ""}.`]), "",
       `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
       "Pages and Orca: a Send, a coordinator's mail or a worker's question untouched for 30 min, or a worker Orca marks stuck.",
       "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
       "One mail per new, returning or changed problem; more unread mail to a coordinator already mailed is not mailed again.",
-      `A reminder every ${LIMITS.remindHours} h while a problem other than unread mail lasts; one mail when clear.`,
+      `A reminder every ${LIMITS.remindHours} h for each problem other than routine unread mail; one mail when clear.`,
       "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
-    return { next: { seen, mailed: confirmed, open, mail_at: now }, mail: { subject, body } };
+    return { next: { seen, mailed: confirmed, open, covered: coveredNow, reminded, mail_at: now }, mail: { subject, body } };
   }
   // Clear only when nothing at all is waiting, not while a new problem is still being confirmed.
   if (!Object.keys(current).length && (state.mailed?.length || Object.keys(before).length))
-    return { next: { seen, mailed: [], open: {}, mail_at: state.mail_at },
+    return { next: { seen, mailed: [], open: {}, covered: [], reminded: {}, mail_at: state.mail_at },
              mail: { subject: "Queues and Macs are clear again", body: `Clear at ${new Date(now).toISOString()}.\n\nSent by Windmill f/ops/backlog_watch.` } };
-  return { next: { seen, mailed, open, mail_at: state.mail_at }, mail: null };
+  return { next: { seen, mailed, open, covered: coveredNow, reminded, mail_at: state.mail_at }, mail: null };
 }
 
 // Failed root runs of our schedules (newest first, FAILED_WINDOW per schedule) not yet seen. A schedule seen for the
@@ -211,7 +224,8 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
     } catch (e) {
       // retry the mail next check. A dropped connection after AgentMail accepted it mails twice: chosen over losing an
       // alert (the send API has no idempotency key).
-      await save({ ...next, mailed: state.mailed ?? [], open: state.open, mail_at: state.mail_at, failed: state.failed ?? fails.failed });
+      await save({ ...next, mailed: state.mailed ?? [], open: state.open, covered: state.covered, reminded: state.reminded,
+        mail_at: state.mail_at, failed: state.failed ?? fails.failed });
       throw e;
     }
   }

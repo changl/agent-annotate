@@ -69,24 +69,27 @@ def sends(journals: dict, now) -> dict:
 
 def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
     """mail: full inbox records, newest first. active: {dispatch id: run id} of running workers."""
-    # Only mail to a worker answers its question; the worker's own follow-ups in the thread go to the run.
-    out, replied = {}, {m.get("thread_id") for m in mail
-                        if m.get("thread_id") and m.get("thread_id") != m["id"] and m.get("to_handle", "").startswith("dispatch:")}
+    # Only an answer on the question's thread, from whom it was asked, to the worker that asked settles it (_answered);
+    # the worker's own follow-ups and mail to another dispatch do not (agent-annotate-90ij review).
+    out = {}
     for m in mail:
         age = age_min(m["created_at"], now)
         if age < WAIT_MIN:
             continue
         run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
         if m.get("to_handle", "").startswith("run:") and not m.get("read"):
-            # the Run id last: backlog_watch groups one Run's unread mail by it (titles are cut and can collide)
+            # Routine mail ends with the Run id: backlog_watch groups one Run's unread mail by it (titles are cut and can
+            # collide). A question or escalation is never grouped: it says what it is and carries no Run id.
+            what = {"question": " (a worker's question)", "escalation": " (an escalation)"}.get(m.get("type"))
             out[f"unread:{m['id']}"] = (f"Orca mail to the coordinator of \"{run}\" unread for {int(age)} min"
-                                        + (f" (Run {m['run_id']})" if m.get("run_id") else ""))
-        elif m.get("type") == "question" and m["id"] not in replied:
+                                        + (what or (f" (Run {m['run_id']})" if m.get("run_id") else "")))
+        elif m.get("type") == "question":
             try:
                 dispatch = json.loads(m.get("payload") or "{}").get("dispatchId")
+                answered = _answered(m, mail, {m.get("to_handle")})
             except ValueError:
-                dispatch = None
-            if dispatch in active:
+                dispatch, answered = None, False
+            if dispatch in active and not answered:
                 out[f"question:{m['id']}"] = f"A worker in \"{run}\" has waited {int(age)} min for an answer"
     return out
 
@@ -103,6 +106,7 @@ def orca_workers(workers: list, objectives: dict) -> dict:
 
 
 LEAD_FRESH_S = 600  # an Orca observation older than one check interval proves nothing about this check
+INBOX_LIMIT = 500  # newest messages read per check
 
 
 def _live(show: dict, now) -> bool:
@@ -126,42 +130,50 @@ def idle_leads(workers: list, mail: list, now, read) -> set:
     """Dispatches whose Orca flag is `input` alone while they wait, by design, on their own worker: a dispatched lead
     at its prompt between worker reports (agent-annotate-90ij: REPAIR-ROUNDS-LEAD ctx_9fde745a6c69, 2026-12-16).
     Judged on this sample only, nothing remembered. Every one must be proven: the lead's turn ended (agent state done),
-    it is live and fresh with no human wait, no question or escalation asked by it or of it is open (only a threaded
-    reply settles one; PR 207's wider rule is not used), its Run has no pending gate and a connected coordinator
+    it is live and fresh with no human wait, no question or escalation asked by it or of it is open (only _answered()
+    settles one; PR 207's rule is not used) in an inbox read that was not cut, its Run has no pending gate and a coordinator
     that waits on no person, and a worker this Dispatch created is active, live, fresh, unflagged and working.
     workers: the complete active list; read(*argv) -> Orca's result. Anything unreadable keeps the flag."""
     leads = [w for w in workers if ((w.get("projection") or {}).get("attention") or {}).get("categories") == ["input"]]
-    if not leads:
+    if not leads or len(mail) >= INBOX_LIMIT:  # a full read may be cut: an older open question is not disproved
         return set()
     try:
         agents = {a.get("paneKey"): a.get("state") for a in read("agent", "list")["agents"]}
     except Exception:  # noqa: BLE001 - without agent states nothing is proven
         return set()
-    replied = {m.get("thread_id") for m in mail
-               if m.get("thread_id") and m.get("thread_id") != m.get("id") and (m.get("to_handle") or "").startswith("dispatch:")}
     out = set()
     for lead in leads:
         try:
-            if _idle_lead(lead, workers, mail, replied, agents, now, read):
+            if _idle_lead(lead, workers, mail, agents, now, read):
                 out.add(lead["dispatchId"])
         except Exception:  # noqa: BLE001 - an unreadable record keeps that lead's flag
             continue
     return out
 
 
-def _idle_lead(lead, workers, mail, replied, agents, now, read) -> bool:
+def _answered(asked: dict, mail: list, askees: set) -> bool:
+    """Affirmative evidence only: a message on the question's thread from whom it was asked (askees) to the dispatch
+    that asked it (its payload's dispatchId). No named asker, or an answer to or from anyone else, is no answer."""
+    asker = json.loads(asked.get("payload") or "{}").get("dispatchId")  # unreadable: raises, the flag stays
+    return bool(asker) and any(r.get("thread_id") == asked["id"] and r.get("id") != asked["id"]
+                               and r.get("to_handle") == f"dispatch:{asker}" and r.get("from_handle") in askees for r in mail)
+
+
+def _idle_lead(lead, workers, mail, agents, now, read) -> bool:
     dispatch = lead["dispatchId"]
     show = read("orchestration", "worker-show", "--dispatch", dispatch, "--full")
     if not (show["dispatch"]["status"] == "dispatched" and _live(show, now) and _no_human_wait(show)
             and agents.get(show["dispatch"]["assigneePaneKey"]) == "done"):
         return False
+    lead_handles = {lead.get("agentTerminalHandle"), f"dispatch:{dispatch}"} - {None}
     for m in mail:
-        if m.get("type") not in ("question", "escalation") or m["id"] in replied:
+        if m.get("type") not in ("question", "escalation"):
             continue
         asker = json.loads(m.get("payload") or "{}").get("dispatchId")  # unreadable: raises, the flag stays
-        if (asker == dispatch or m.get("from_handle") in (lead.get("agentTerminalHandle"), f"dispatch:{dispatch}")
-                or m.get("to_handle") == f"dispatch:{dispatch}"):  # asked by the lead, or asked of it
-            return False
+        to_lead = m.get("to_handle") == f"dispatch:{dispatch}"
+        if asker == dispatch or m.get("from_handle") in lead_handles or to_lead:  # asked by the lead, or asked of it
+            if not _answered(m, mail, lead_handles if to_lead else {m.get("to_handle")}):
+                return False
     if read("orchestration", "gate-list", "--run", lead["runId"], "--status", "pending", "--full")["gates"]:
         return False
     # the Run's own coordinator too: connected, looked at, not waiting on a person
@@ -179,7 +191,7 @@ def _idle_lead(lead, workers, mail, replied, agents, now, read) -> bool:
         projection = record["projection"]
         if (record["dispatch"]["creatorDispatchId"] == dispatch and record["dispatch"]["status"] == "dispatched"
                 and child.get("terminalState") == "active" and (projection.get("stage") or {}).get("activity") == "working"
-                and not (projection.get("attention") or {}).get("requiresAction") and _live(record, now)
+                and (projection.get("attention") or {}).get("requiresAction") is False and _live(record, now)
                 and _no_human_wait(record) and agents.get(record["dispatch"]["assigneePaneKey"]) == "working"):
             return True
     return False
@@ -452,7 +464,7 @@ def queues(now, end: float) -> dict:
             cursor = ["--cursor", following]
         active = {w["dispatchId"]: w.get("runId") for w in workers}
         # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
-        mail = _orca(end, "inbox", "--limit", "500")["messages"]
+        mail = _orca(end, "inbox", "--limit", str(INBOX_LIMIT))["messages"]
         problems |= orca_mail(mail, active, objectives, now)
         for dispatch in idle_leads(workers, mail, now, lambda *argv: _orca_cli(end, *argv)):
             problems.pop(f"worker:{dispatch}", None)
