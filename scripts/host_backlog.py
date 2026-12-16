@@ -78,7 +78,9 @@ def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
             continue
         run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
         if m.get("to_handle", "").startswith("run:") and not m.get("read"):
-            out[f"unread:{m['id']}"] = f"Orca mail to the coordinator of \"{run}\" unread for {int(age)} min"
+            # the Run id last: backlog_watch groups one Run's unread mail by it (titles are cut and can collide)
+            out[f"unread:{m['id']}"] = (f"Orca mail to the coordinator of \"{run}\" unread for {int(age)} min"
+                                        + (f" (Run {m['run_id']})" if m.get("run_id") else ""))
         elif m.get("type") == "question" and m["id"] not in replied:
             try:
                 dispatch = json.loads(m.get("payload") or "{}").get("dispatchId")

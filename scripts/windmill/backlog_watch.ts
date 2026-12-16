@@ -52,16 +52,16 @@ export function hostProblems(raw: unknown, now: number): Record<string, string> 
   return host.problems ?? {};
 }
 
-// host_backlog.py keys these by message or dispatch id and names the run in quotes; one run's items are one incident.
-const RUN_KINDS = ["unread", "question", "worker"];
 // While an input is unreadable its open incidents are unknown, not clear: hold them so they are not mailed again.
-const HOST_KINDS = [...RUN_KINDS, "send", "busy", "quiet", "reach", "windmill", "orca", "macs"];
-const HELD: Record<string, string[]> = { "host:quiet": HOST_KINDS, "orca:unreadable": RUN_KINDS, "macs:unreadable": ["busy", "quiet", "reach"] };
+const ORCA_KINDS = ["unread", "question", "worker"];
+const HOST_KINDS = [...ORCA_KINDS, "send", "busy", "quiet", "reach", "windmill", "orca", "macs"];
+const HELD: Record<string, string[]> = { "host:quiet": HOST_KINDS, "orca:unreadable": ORCA_KINDS, "macs:unreadable": ["busy", "quiet", "reach"] };
 
+// One Run's unread mail is one incident, by the Run id host_backlog.py puts last (its shown title is cut to 70
+// characters and can be shared). A line without the id, every question and every worker stay their own incident.
 export function incidentOf(key: string, text: string) {
-  const kind = key.split(":")[0];
-  const run = RUN_KINDS.includes(kind) ? /"(.*?)"/.exec(text)?.[1] : undefined;
-  return run === undefined ? key : `${kind}:run "${run}"`;
+  const run = key.startsWith("unread:") ? /\(Run (run_[A-Za-z0-9_-]+)\)$/.exec(text)?.[1] : undefined;
+  return run === undefined ? key : `unread:${run}`;
 }
 
 // open: each incident mailed in its current episode, with the risks (item text without numbers or details) it showed.
