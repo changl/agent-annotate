@@ -102,6 +102,89 @@ def orca_workers(workers: list, objectives: dict) -> dict:
     return out
 
 
+LEAD_FRESH_S = 600  # an Orca observation older than one check interval proves nothing about this check
+
+
+def _live(show: dict, now) -> bool:
+    """Orca's own verdict for this check: live and fresh, observed at most LEAD_FRESH_S ago."""
+    projection = show.get("projection") or {}
+    evidence = projection.get("evidence") or {}
+    seen = evidence.get("lastObservedAt")
+    return ((projection.get("liveness") or {}).get("verdict") == "live" and evidence.get("liveStatus") == "fresh"
+            and isinstance(seen, (int, float)) and -60 <= now.timestamp() - seen / 1000 <= LEAD_FRESH_S)
+
+
+def _no_human_wait(show: dict) -> bool:
+    """Orca looked at this exact worker and found no prompt only a person can answer (absent means it never looked)."""
+    observation = show.get("observation") or {}
+    return (observation.get("status") == "live" and observation.get("exactWorker") is True
+            and "agentWait" in observation and observation["agentWait"] is None
+            and (show.get("terminal") or {}).get("agentWait") is None)
+
+
+def idle_leads(workers: list, mail: list, now, read) -> set:
+    """Dispatches whose Orca flag is `input` alone while they wait, by design, on their own worker: a dispatched lead
+    at its prompt between worker reports (agent-annotate-90ij: REPAIR-ROUNDS-LEAD ctx_9fde745a6c69, 2026-12-16).
+    Judged on this sample only, nothing remembered. Every one must be proven: the lead's turn ended (agent state done),
+    it is live and fresh with no human wait, no question or escalation asked by it or of it is open (only a threaded
+    reply settles one; PR 207's wider rule is not used), its Run has no pending gate and a connected coordinator
+    that waits on no person, and a worker this Dispatch created is active, live, fresh, unflagged and working.
+    workers: the complete active list; read(*argv) -> Orca's result. Anything unreadable keeps the flag."""
+    leads = [w for w in workers if ((w.get("projection") or {}).get("attention") or {}).get("categories") == ["input"]]
+    if not leads:
+        return set()
+    try:
+        agents = {a.get("paneKey"): a.get("state") for a in read("agent", "list")["agents"]}
+    except Exception:  # noqa: BLE001 - without agent states nothing is proven
+        return set()
+    replied = {m.get("thread_id") for m in mail
+               if m.get("thread_id") and m.get("thread_id") != m.get("id") and (m.get("to_handle") or "").startswith("dispatch:")}
+    out = set()
+    for lead in leads:
+        try:
+            if _idle_lead(lead, workers, mail, replied, agents, now, read):
+                out.add(lead["dispatchId"])
+        except Exception:  # noqa: BLE001 - an unreadable record keeps that lead's flag
+            continue
+    return out
+
+
+def _idle_lead(lead, workers, mail, replied, agents, now, read) -> bool:
+    dispatch = lead["dispatchId"]
+    show = read("orchestration", "worker-show", "--dispatch", dispatch, "--full")
+    if not (show["dispatch"]["status"] == "dispatched" and _live(show, now) and _no_human_wait(show)
+            and agents.get(show["dispatch"]["assigneePaneKey"]) == "done"):
+        return False
+    for m in mail:
+        if m.get("type") not in ("question", "escalation") or m["id"] in replied:
+            continue
+        asker = json.loads(m.get("payload") or "{}").get("dispatchId")  # unreadable: raises, the flag stays
+        if (asker == dispatch or m.get("from_handle") in (lead.get("agentTerminalHandle"), f"dispatch:{dispatch}")
+                or m.get("to_handle") == f"dispatch:{dispatch}"):  # asked by the lead, or asked of it
+            return False
+    if read("orchestration", "gate-list", "--run", lead["runId"], "--status", "pending", "--full")["gates"]:
+        return False
+    # the Run's own coordinator too: connected, looked at, not waiting on a person
+    coordinator = read("orchestration", "run-show", "--id", lead["runId"], "--full")["run"]["coordinator_handle"]
+    if not coordinator:
+        return False
+    term = read("terminal", "show", "--terminal", coordinator)["terminal"]
+    if not (term["connected"] is True and not term.get("orphaned") and "agentWait" in term and term["agentWait"] is None
+            and agents.get(f"{term['tabId']}:{term['leafId']}") in ("working", "done")):
+        return False
+    for child in workers:
+        if child is lead or ((child.get("projection") or {}).get("parent") or {}).get("taskId") != lead.get("taskId"):
+            continue
+        record = read("orchestration", "worker-show", "--dispatch", child["dispatchId"], "--full")
+        projection = record["projection"]
+        if (record["dispatch"]["creatorDispatchId"] == dispatch and record["dispatch"]["status"] == "dispatched"
+                and child.get("terminalState") == "active" and (projection.get("stage") or {}).get("activity") == "working"
+                and not (projection.get("attention") or {}).get("requiresAction") and _live(record, now)
+                and _no_human_wait(record) and agents.get(record["dispatch"]["assigneePaneKey"]) == "working"):
+            return True
+    return False
+
+
 def moment(text: str) -> datetime.datetime:
     """An ISO time with its zone; raises ValueError, TypeError or AttributeError for anything else."""
     parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -292,14 +375,17 @@ def mac_pressure(now, save: bool) -> dict:
 
 
 def _orca(end: float, *args) -> dict:
+    return _orca_cli(end, "orchestration", *args, "--full")
+
+
+def _orca_cli(end: float, *args) -> dict:
     """end: time.monotonic() by which every read must stop; raises TimeoutError once it has passed."""
     left = end - time.monotonic()
     if left < 1:
         raise TimeoutError("out of time")
     # Without a terminal binding Orca answers for every Run; from an agent's terminal it would scope to that Run.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}
-    proc = subprocess.run(["orca", "orchestration", *args, "--json", "--full"],
-                          capture_output=True, text=True, timeout=min(60, left), env=env)
+    proc = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True, timeout=min(60, left), env=env)
     return json.loads(proc.stdout)["result"]
 
 
@@ -366,7 +452,10 @@ def queues(now, end: float) -> dict:
             cursor = ["--cursor", following]
         active = {w["dispatchId"]: w.get("runId") for w in workers}
         # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
-        problems |= orca_mail(_orca(end, "inbox", "--limit", "500")["messages"], active, objectives, now)
+        mail = _orca(end, "inbox", "--limit", "500")["messages"]
+        problems |= orca_mail(mail, active, objectives, now)
+        for dispatch in idle_leads(workers, mail, now, lambda *argv: _orca_cli(end, *argv)):
+            problems.pop(f"worker:{dispatch}", None)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError
         problems["orca:unreadable"] = f"The host check could not read Orca: {type(error).__name__}"
     return problems
