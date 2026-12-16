@@ -330,6 +330,42 @@ def test_an_answer_sent_on_the_older_copy_answers_the_newer_one(round_server, tm
     assert fresh["flagged_at"] == old["flagged_at"] and fresh["delivery_id"] == old["delivery_id"]
 
 
+def _rounds(directory):
+    return [json.loads(line) for line in (directory / "rounds.ndjson").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("version, filed", [("v1", "v1"), (None, "v2")], ids=["shown", "older-client"])
+def test_a_notes_only_send_is_filed_under_the_version_shown(round_server, tmp_path, version, filed):
+    # agent-annotate-d41: v2 was published while the reviewer, still on v1, sent a loose note.
+    directory, httpd = round_server
+    _publish_over(round_server, tmp_path, _answered_prior())
+    note = {"anchor_id": "s:evidence", "anchor_label": "Evidence", "version": "v1", "text": "A note on v1"}
+    assert _reviewer_post(httpd, "/api/comments", note)[0] == 201
+    assert _reviewer_post(httpd, "/api/push-session", {"version": "v9"})[0] == 400
+    status, sent = _reviewer_post(httpd, "/api/push-session", {"version": version} if version else {})
+    assert status == 200 and sent["flagged_count"] == 1
+    assert [r["version"] for r in _rounds(directory)] == [filed]
+
+
+def test_one_shared_draft_sent_from_two_tabs_is_one_comment(round_server):
+    # agent-annotate-d41: two tabs of one browser commit the same General feedback draft (one draft_id).
+    directory, httpd = round_server
+    draft = {"anchor_id": "general:v1", "anchor_label": "General feedback", "version": "v1", "text": "One draft",
+             "draft_id": "draft-0001-abcdef"}
+    def general():
+        return json.loads((directory / "comments.json").read_text())["anchors"]["general:v1"]
+
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 201
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 200
+    assert len(general()) == 1
+    # A copy arriving after that Send is still the same draft; other posts of the same words are new feedback.
+    assert _reviewer_post(httpd, "/api/push-session", {"version": "v1"})[1]["flagged_count"] == 1
+    assert _reviewer_post(httpd, "/api/comments", draft)[0] == 200
+    assert _reviewer_post(httpd, "/api/comments", {k: v for k, v in draft.items() if k != "draft_id"})[0] == 201
+    assert _reviewer_post(httpd, "/api/comments", dict(draft, draft_id="draft-0002-abcdef"))[0] == 201
+    assert len(general()) == 3
+
+
 @pytest.mark.parametrize("with_id", [True, False])
 def test_a_changed_answer_sent_on_the_older_copy_replaces_the_inherited_one(round_server, tmp_path, with_id):
     prior = _answered_prior()

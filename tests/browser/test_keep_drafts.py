@@ -379,8 +379,10 @@ def _store(directory):
 
 
 def _drafts(page):
-    return page.evaluate("""() => JSON.parse(localStorage.getItem(
-        Object.keys(localStorage).find(k => k.startsWith('annotate:drafts:') && k.endsWith(':review')) || '') || '{}')""")
+    # The drafts' text; 'id:<key>' is each draft's identity (agent-annotate-d41).
+    return page.evaluate("""() => Object.fromEntries(Object.entries(JSON.parse(localStorage.getItem(
+        Object.keys(localStorage).find(k => k.startsWith('annotate:drafts:') && k.endsWith(':review')) || '') || '{}'))
+        .filter(([k]) => !k.startsWith('id:')))""")
 
 
 def test_two_tabs_on_one_page_never_erase_each_others_drafts(tmp_path):

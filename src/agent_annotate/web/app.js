@@ -744,7 +744,7 @@
   }
   function syncCounts() {
     const p = plan();
-    $('#round-submit-btn').disabled = p.total === 0 || sending;
+    $('#round-submit-btn').disabled = p.total === 0 || sending || !!window.AnnotateDocs?.reviewLoading();
     $('#sum-send-n').textContent = String(p.total);
     p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.pageRoundPending() : 0;
@@ -771,7 +771,7 @@
   // ── Sending ────────────────────────────────────────────────────────────
   async function submit() {
     const p = plan();
-    if (p.total === 0 || sending) return;
+    if (p.total === 0 || sending || window.AnnotateDocs?.reviewLoading()) return;
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
@@ -811,9 +811,9 @@
     const n = sent.length;
     const result = r.delivered ? '✅ Sent to session (' + n + ')' :
       'Waiting for the agent (' + n + ')';
-    // The Review version on screen, as the round records it, so History
+    // The Review version the Send was filed under, so History
     // places this Send right before the server's record arrives.
-    lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
+    lastSend = { ts: new Date().toISOString(), version: r.version || docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
     if (failed) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
