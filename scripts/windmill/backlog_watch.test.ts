@@ -233,6 +233,103 @@ test("unread lines without a Run id (the installed host check) are not grouped",
   expect(r.mail).toBeNull();
 });
 
+// Host through watcher (agent-annotate-90ij, owner review of a276326): tests/host_feed.py runs the real
+// host_backlog.py queues() on a fixture Orca sample; its problems go through hostProblems() into decide().
+const HOST_FEED = new URL("../../tests/host_feed.py", import.meta.url).pathname;
+const at = (t: number) => new Date(t).toISOString();
+function host(world: object, t: number, stripRunIds = false): Record<string, string> {
+  const r = Bun.spawnSync(["python3", HOST_FEED], { stdin: Buffer.from(JSON.stringify({ ...world, now: at(t) })) });
+  if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+  let problems: Record<string, string> = JSON.parse(r.stdout.toString());
+  // the host check before cb925dd sent no Run id: the same lines without the suffix
+  if (stripRunIds) problems = Object.fromEntries(Object.entries(problems).map(([k, v]) => [k, v.replace(/ \(Run run_[\w-]+\)$/, "")]));
+  return hostProblems({ at: at(t), problems }, t);
+}
+// checks every `every` minutes from min(0); world(t) is the Orca sample at t; returns each check's mail
+function watch(world: (t: number) => object, checks: number, every = 10, state: object = {}, strip?: (i: number) => boolean) {
+  const mails: { t: number; mail: { subject: string; body: string } | null }[] = [];
+  for (let i = 0; i < checks; i++) {
+    const t = min(i * every);
+    const r = step(state, host(world(t), t, strip?.(i) ?? false), t);
+    state = r.next;
+    mails.push({ t, mail: r.mail });
+  }
+  return { mails, state };
+}
+const RUN_X = [{ id: "run_x", objective: "FLD new work" }];
+const msg = (id: string, type: string, created: number, extra: object = {}) =>
+  ({ id, type, created_at: at(created), run_id: "run_x", to_handle: "run:run_x", from_handle: "dispatch:ctx_w",
+     read: 0, thread_id: id, payload: JSON.stringify({ dispatchId: "ctx_w" }), ...extra });
+const WORKER_W = { dispatchId: "ctx_w", taskId: "task_w", runId: "run_x", terminalState: "active",
+                   projection: { attention: { categories: [], requiresAction: false } } };
+
+for (const type of ["question", "escalation"]) {
+  test(`an unread ${type} to a Run already mailed for routine unread mail gets its own mail (host through watcher)`, () => {
+    const world = (t: number) => ({ runs: RUN_X, workers: [WORKER_W],
+      mail: [msg("s1", "status", min(-40), { from_handle: "run:run_y", payload: null }),
+             ...(t >= min(20) ? [msg("q1", type, min(-15))] : [])] });
+    const { mails } = watch(world, 4);
+    expect(mails[1].mail?.body).toContain("unread for 50 min"); // the routine status, mailed once
+    expect(mails[2].mail).toBeNull(); // q1 has lasted one check
+    expect(mails[3].mail?.body).toContain("unread for 45 min"); // q1 is mailed on its own
+    expect(mails[3].mail?.body).not.toContain("unread for 70 min");
+  });
+}
+
+// the Python tests' lead_world: REPAIR-ROUNDS-LEAD at its prompt, its own child working
+function leadWorld(t: number, mail: object[] = []) {
+  const show = (dispatch: string, pane: string, creator: string | null, requires: boolean) => ({
+    dispatch: { id: dispatch, status: "dispatched", assigneePaneKey: pane, creatorDispatchId: creator },
+    projection: { stage: { activity: "working" }, liveness: { verdict: "live" },
+                  evidence: { liveStatus: "fresh", lastObservedAt: t - 30e3 }, attention: { requiresAction: requires } },
+    observation: { status: "live", exactWorker: true, agentWait: null }, terminal: { agentWait: null } });
+  return { runs: [{ id: "run_x", objective: "FLD" }], mail,
+    workers: [
+      { dispatchId: "ctx_lead", taskId: "task_lead", runId: "run_x", agentTerminalHandle: "term_lead", terminalState: "active",
+        projection: { taskId: "task_lead", parent: null, attention: { categories: ["input"], requiresAction: true } } },
+      { dispatchId: "ctx_child", taskId: "task_child", runId: "run_x", terminalState: "active",
+        projection: { parent: { taskId: "task_lead" }, attention: { categories: [], requiresAction: false } } }],
+    shows: { ctx_lead: show("ctx_lead", "pane_lead", null, true), ctx_child: show("ctx_child", "pane_child", "ctx_lead", false) },
+    agents: [{ paneKey: "pane_lead", state: "done" }, { paneKey: "pane_child", state: "working" }, { paneKey: "tab_c:leaf_c", state: "done" }],
+    gates: [], run: { id: "run_x", coordinator_handle: "term_coord" },
+    coordinator: { handle: "term_coord", tabId: "tab_c", leafId: "leaf_c", connected: true, orphaned: false, agentWait: null } };
+}
+
+test("a lead's question 'answered' on its thread to another dispatch keeps the lead's alert (host through watcher)", () => {
+  const mail = [msg("q1", "question", min(-40), { from_handle: "dispatch:ctx_lead", read: 1, payload: JSON.stringify({ dispatchId: "ctx_lead" }) }),
+                msg("s9", "status", min(-35), { from_handle: "run:run_x", to_handle: "dispatch:ctx_unrelated", thread_id: "q1", read: 1, payload: null })];
+  const { mails } = watch((t) => leadWorld(t, mail), 2);
+  expect(mails[1].mail?.body).toContain('An Orca worker in "FLD" is stuck: input (new)');
+  // the same lead, its question answered to it by its Run: the flag is not actionable
+  const answered = [mail[0], { ...mail[1], to_handle: "dispatch:ctx_lead" }];
+  expect(watch((t) => leadWorld(t, answered), 2).mails.every((m) => m.mail === null)).toBe(true);
+});
+
+test("new problems every 5 h do not hold back a lasting worker's 6 h reminder (host through watcher)", () => {
+  const stuck = { dispatchId: "ctx_p", taskId: "task_p", runId: "run_x", terminalState: "active",
+                  projection: { attention: { categories: ["permission"], requiresAction: true } } };
+  // a new routine message in a new Run every 5 h, each read 2 h later
+  const world = (t: number) => ({ runs: [...RUN_X, ...[1, 2, 3].map((k) => ({ id: `run_k${k}`, objective: `Run k${k}` }))],
+    workers: [stuck], mail: [1, 2, 3].filter((k) => t >= min(k * 300) && t < min(k * 300 + 120)).map((k) =>
+      msg(`k${k}`, "status", min(k * 300 - 40), { run_id: `run_k${k}`, to_handle: `run:run_k${k}`, from_handle: "run:run_y", payload: null })) });
+  const { mails } = watch(world, 27, 30); // 13 h
+  const sent = mails.filter((m) => m.mail);
+  const first = sent.find((m) => m.mail!.body.includes("is stuck: permission"))!;
+  expect(first.t).toBe(min(30));
+  const reminder = sent.find((m) => m.t >= first.t + 6 * 3600e3 && m.mail!.body.includes("is stuck: permission"));
+  expect(reminder && reminder.t - first.t).toBeLessThanOrEqual(6.5 * 3600e3);
+});
+
+test("upgrading the watcher before the host does not mail the same message again (host through watcher)", () => {
+  const world = (t: number) => ({ runs: RUN_X, workers: [],
+    mail: [msg("s1", "status", min(-40), { from_handle: "run:run_y", payload: null }),
+           ...(t >= min(20) ? [msg("s2", "status", min(-5), { from_handle: "run:run_y", payload: null })] : [])] });
+  // checks 0-1: new watcher, old host (no Run id); checks 2-5: both new
+  const { mails } = watch(world, 6, 10, {}, (i) => i < 2);
+  expect(mails[1].mail?.body).toContain("unread for 50 min (new)");
+  expect(mails.slice(2).map((m) => m.mail)).toEqual([null, null, null, null]); // s1 again, then s2 in a Run already mailed
+});
+
 test("passes on the host check's problems, and says when it goes quiet", () => {
   const send = { "send:rebex/rebex": "Your Send on the rebex/rebex page has waited 45 min for its agent to read it" };
   expect(hostProblems(JSON.stringify({ at: ago(8), problems: send }), now)).toEqual(send);

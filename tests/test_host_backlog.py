@@ -64,11 +64,21 @@ def test_mail_flags_unread_coordinator_mail_and_open_questions_from_running_work
         msg("m3", 40, type="question", thread_id="m3", payload=json.dumps({"dispatchId": "ctx_live"})),
         msg("m4", 40, type="question", thread_id="m4", payload=json.dumps({"dispatchId": "ctx_gone"})),
         msg("m5", 40, type="question", thread_id="m5", payload=json.dumps({"dispatchId": "ctx_live"})),
-        msg("r5", 35, to_handle="dispatch:ctx_live", thread_id="m5"),  # the answer to m5
+        msg("r5", 35, to_handle="dispatch:ctx_live", thread_id="m5", from_handle="run:run_x"),  # the answer to m5
+        # owner review of a276326: mail on the thread to another dispatch, or from the asker itself, answers nothing
+        msg("m8", 40, type="question", thread_id="m8", payload=json.dumps({"dispatchId": "ctx_live"})),
+        msg("r8", 35, to_handle="dispatch:ctx_other", thread_id="m8", from_handle="run:run_x"),
+        msg("m9", 40, type="question", thread_id="m9", payload=json.dumps({"dispatchId": "ctx_live"})),
+        msg("r9", 35, to_handle="dispatch:ctx_live", thread_id="m9", from_handle="dispatch:ctx_live"),
         msg("f3", 30, thread_id="m3"),                                 # the worker's own follow-up: not an answer
+        msg("m6", 45, read=0, type="question", payload=json.dumps({"dispatchId": "ctx_live"})),  # unread question
+        msg("m7", 45, read=0, type="escalation", payload=json.dumps({"dispatchId": "ctx_live"})),
     ]
     got = hb.orca_mail(mail, {"ctx_live": "run_x"}, {"run_x": "Rebex"}, NOW)
-    assert sorted(got) == ["question:m3", "unread:m1"]
+    assert sorted(got) == ["question:m3", "question:m8", "question:m9", "unread:m1", "unread:m6", "unread:m7"]
+    # owner review of a276326: a question or escalation is never grouped with routine mail, so it carries no Run id
+    assert got["unread:m6"] == "Orca mail to the coordinator of \"Rebex\" unread for 45 min (a worker's question)"
+    assert got["unread:m7"] == "Orca mail to the coordinator of \"Rebex\" unread for 45 min (an escalation)"
     assert "Rebex" in got["question:m3"]
     # the stable Run id, after the title the host check cuts to 70 characters (agent-annotate-90ij review)
     assert got["unread:m1"] == 'Orca mail to the coordinator of "Rebex" unread for 50 min (Run run_x)'
@@ -355,11 +365,11 @@ def test_a_lead_at_its_prompt_while_its_own_child_works_is_not_flagged():
     w = lead_world()  # a question it asked that has a threaded answer is settled
     w["mail"] = [{"id": "q1", "type": "question", "payload": json.dumps({"dispatchId": "ctx_lead"}), "thread_id": "q1",
                   "to_handle": "run:run_x"},
-                 {"id": "a1", "type": "reply", "thread_id": "q1", "to_handle": "dispatch:ctx_lead"},
+                 {"id": "a1", "type": "status", "thread_id": "q1", "from_handle": "run:run_x", "to_handle": "dispatch:ctx_lead"},
                  {"id": "s1", "type": "status", "payload": "{"},  # not a question: its payload is not read
                  {"id": "e1", "type": "escalation", "from_handle": "term_child", "to_handle": "dispatch:ctx_lead",
                   "payload": json.dumps({"dispatchId": "ctx_child"})},  # the child's escalation, answered in thread
-                 {"id": "a2", "type": "reply", "thread_id": "e1", "to_handle": "dispatch:ctx_child"}]
+                 {"id": "a2", "type": "status", "thread_id": "e1", "from_handle": "term_lead", "to_handle": "dispatch:ctx_child"}]
     assert idle(w) == {"ctx_lead"}
 
 
@@ -422,6 +432,20 @@ KEEPS_THE_FLAG = {
     "open question from the lead's dispatch handle": _set(("mail",), [{"id": "q1", "type": "question", "thread_id": "q1",
                                                                       "from_handle": "dispatch:ctx_lead"}]),
     "unreadable question payload": _set(("mail",), [{"id": "q1", "type": "question", "payload": "{"}]),
+    # owner review of a276326: only an answer to the asker, from whom it was asked, settles a question
+    "lead question 'answered' to another dispatch": _set(("mail",), [
+        {"id": "q1", "type": "question", "thread_id": "q1", "from_handle": "dispatch:ctx_lead", "to_handle": "run:run_x",
+         "payload": json.dumps({"dispatchId": "ctx_lead"})},
+        {"id": "s9", "type": "status", "thread_id": "q1", "from_handle": "run:run_x", "to_handle": "dispatch:ctx_unrelated"}]),
+    "lead question answered by the lead itself": _set(("mail",), [
+        {"id": "q1", "type": "question", "thread_id": "q1", "from_handle": "dispatch:ctx_lead", "to_handle": "run:run_x",
+         "payload": json.dumps({"dispatchId": "ctx_lead"})},
+        {"id": "s9", "type": "status", "thread_id": "q1", "from_handle": "dispatch:ctx_lead", "to_handle": "dispatch:ctx_lead"}]),
+    "question with no known asker": _set(("mail",), [
+        {"id": "q1", "type": "question", "thread_id": "q1", "from_handle": "term_lead", "to_handle": "run:run_x"},
+        {"id": "s9", "type": "status", "thread_id": "q1", "from_handle": "run:run_x", "to_handle": "dispatch:ctx_lead"}]),
+    "inbox read was full (may be cut)": _set(("mail",), [{"id": f"m{i}", "type": "status"} for i in range(500)]),
+    "child attention missing": _set(("shows", "ctx_child", "projection", "attention"), KeyError),
     "child's escalation to the lead unanswered": _set(("mail",), [
         {"id": "e1", "type": "escalation", "from_handle": "term_child", "to_handle": "dispatch:ctx_lead",
          "thread_id": None, "payload": json.dumps({"dispatchId": "ctx_child"})}]),
