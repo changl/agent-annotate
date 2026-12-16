@@ -74,7 +74,11 @@ test("no all-clear while a new problem is still being confirmed", () => {
 // Each check goes through JSON, as the state variable does between scheduled runs.
 const step = (state: object, current: Record<string, string>, t: number) => decide(JSON.parse(JSON.stringify(state)), current, t);
 const A = "FLD new work on the M1 (successor to o1a)", B = "Rebex on the M5Max";
-const unread = (id: string, run: string, min: number) => ({ [`unread:${id}`]: `Orca mail to the coordinator of "${run}" unread for ${min} min` });
+const RUN_IDS: Record<string, string> = { [A]: "run_a1", [B]: "run_b2" };
+// as host_backlog.py writes it: the shortened title, then the Run id; runId null = the installed host check (no id)
+const utext = (run: string, min: number, runId: string | null = RUN_IDS[run]) =>
+  `Orca mail to the coordinator of "${run}" unread for ${min} min${runId ? ` (Run ${runId})` : ""}`;
+const unread = (id: string, run: string, min: number, runId?: string | null) => ({ [`unread:${id}`]: utext(run, min, runId) });
 const min = (m: number) => now + m * 60e3;
 
 test("groups unread mail by run, mails only new or changed problems, and no 6 h reminder for unread mail", () => {
@@ -83,8 +87,8 @@ test("groups unread mail by run, mails only new or changed problems, and no 6 h 
   r = step(r.next, { ...unread("m1", A, 40), ...unread("m2", A, 41) }, min(10));
   expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
   // per-item evidence: each message of the run is its own line
-  expect(r.mail?.body).toContain(`- Orca mail to the coordinator of "${A}" unread for 40 min (new)`);
-  expect(r.mail?.body).toContain(`  - Orca mail to the coordinator of "${A}" unread for 41 min`);
+  expect(r.mail?.body).toContain(`- ${utext(A, 40)} (new)`);
+  expect(r.mail?.body).toContain(`  - ${utext(A, 41)}`);
   // more unread mail to the same coordinator is the same incident: no mail, also once it has lasted
   r = step(r.next, { ...unread("m2", A, 51), ...unread("m3", A, 30) }, min(20));
   expect(r.mail).toBeNull();
@@ -94,7 +98,7 @@ test("groups unread mail by run, mails only new or changed problems, and no 6 h 
   r = step(r.next, { ...unread("m3", A, 50), ...unread("m4", B, 30) }, min(40));
   expect(r.mail).toBeNull();
   r = step(r.next, { ...unread("m3", A, 60), ...unread("m4", B, 40) }, min(50));
-  expect(r.mail?.body).toContain(`- Orca mail to the coordinator of "${B}" unread for 40 min (new)`);
+  expect(r.mail?.body).toContain(`- ${utext(B, 40)} (new)`);
   expect(r.mail?.body).not.toContain(A);
   expect(r.mail?.body).toContain("Also still open and mailed before: 1 problem.");
   // unchanged unread mail gets no reminder, however long it lasts
@@ -183,6 +187,50 @@ test("an old state from before the change: what it mailed is not mailed again, a
   r = step(r.next, unread("m3", A, 60), min(30));
   expect(r.mail?.subject).toBe("Work is piling up: 1 new or changed problem");
   expect(step(r.next, unread("m3", A, 70), min(40)).mail).toBeNull();
+});
+
+// Review of f64457b (Agent Annotate owner, 2026-12-16): grouping by the shown title, cut to 70 characters by the host
+// check, lost a second question in one run and would merge two runs that share a title.
+test("a second question in the same run is its own alert", () => {
+  const q = (id: string, m: number) => ({ [`question:${id}`]: `A worker in "${A}" has waited ${m} min for an answer` });
+  let r = step(step({}, q("qa", 30), min(0)).next, q("qa", 40), min(10));
+  expect(r.mail?.body).toContain(`- ${q("qa", 40)["question:qa"]} (new)`);
+  r = step(r.next, { ...q("qa", 50), ...q("qb", 30) }, min(20));
+  expect(r.mail).toBeNull(); // qb has lasted one check
+  r = step(r.next, { ...q("qa", 60), ...q("qb", 40) }, min(30));
+  expect(r.mail?.body).toContain(`- ${q("qb", 40)["question:qb"]} (new)`);
+  expect(r.mail?.body).not.toContain("waited 60 min");
+});
+
+test("a second stuck worker in the same run is its own alert", () => {
+  const w = (id: string, m: number) => ({ [`worker:${id}`]: `An Orca worker in "${A}" is stuck: input for ${m} min` });
+  let r = step(step({}, w("ctx_1", 30), min(0)).next, w("ctx_1", 40), min(10));
+  expect(r.mail).not.toBeNull();
+  r = step(step(r.next, { ...w("ctx_1", 50), ...w("ctx_2", 30) }, min(20)).next, { ...w("ctx_1", 60), ...w("ctx_2", 40) }, min(30));
+  expect(r.mail?.body).toContain(`- ${w("ctx_2", 40)["worker:ctx_2"]} (new)`);
+});
+
+test("two runs that share a shown title are two incidents", () => {
+  const T = "agent-annotate 2026-10-31: release 2.27.9, Answer later, long pages (s"; // already cut at 70
+  let r = step(step({}, unread("m1", T, 30, "run_one"), min(0)).next, unread("m1", T, 40, "run_one"), min(10));
+  expect(r.mail).not.toBeNull();
+  const both = (m: number) => ({ ...unread("m1", T, m + 20, "run_one"), ...unread("m2", T, m, "run_two") });
+  r = step(step(r.next, both(30), min(20)).next, both(40), min(30));
+  expect(r.mail?.body).toContain(`- ${utext(T, 40, "run_two")} (new)`);
+  expect(r.mail?.body).not.toContain("run_one");
+});
+
+test("unread lines without a Run id (the installed host check) are not grouped", () => {
+  const old = { seen: { "unread:m1": 3 }, mailed: ["unread:m1"], mail_at: min(-60) };
+  let r = step(old, { ...unread("m1", A, 50, null), ...unread("m2", A, 30, null) }, min(0));
+  expect(r.mail).toBeNull(); // m1 was mailed by the old rule; m2 has lasted one check
+  r = step(r.next, { ...unread("m1", A, 60, null), ...unread("m2", A, 40, null) }, min(10));
+  expect(r.mail?.body).toContain(`- ${utext(A, 40, null)} (new)`); // no stable id: m2 keeps its own alert
+  expect(r.mail?.body).not.toContain("unread for 60 min");
+  // the old state of a host check that does send the id: what it mailed is not mailed again
+  r = step(old, { ...unread("m1", A, 50), ...unread("m2", A, 30) }, min(0));
+  r = step(r.next, { ...unread("m1", A, 60), ...unread("m2", A, 40) }, min(10));
+  expect(r.mail).toBeNull();
 });
 
 test("passes on the host check's problems, and says when it goes quiet", () => {

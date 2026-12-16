@@ -70,6 +70,8 @@ def test_mail_flags_unread_coordinator_mail_and_open_questions_from_running_work
     got = hb.orca_mail(mail, {"ctx_live": "run_x"}, {"run_x": "Rebex"}, NOW)
     assert sorted(got) == ["question:m3", "unread:m1"]
     assert "Rebex" in got["question:m3"]
+    # the stable Run id, after the title the host check cuts to 70 characters (agent-annotate-90ij review)
+    assert got["unread:m1"] == 'Orca mail to the coordinator of "Rebex" unread for 50 min (Run run_x)'
 
 
 def test_workers_flag_only_those_asking_for_action():
