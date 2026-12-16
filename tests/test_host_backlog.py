@@ -291,6 +291,207 @@ def test_a_mac_that_mac_admit_leaves_out_is_reported_and_keeps_its_clock(tmp_pat
     assert json.loads(hb.PRESSURE.read_text())["M1Max16"]["checks"] == 3
 
 
+# agent-annotate-90ij: Orca flagged the dispatched lead REPAIR-ROUNDS-LEAD (ctx_9fde745a6c69) `input` from
+# 2026-12-16 03:14:54Z while it sat at its prompt between worker reports and its direct child ctx_8a597df2d71c worked.
+# The records below copy the fields Orca returned for the two (worker-list, worker-show --full, agent list).
+NOW_MS = NOW.timestamp() * 1000
+
+
+def lead_world():
+    def show(dispatch, pane, creator, activity, requires):
+        return {"dispatch": {"id": dispatch, "status": "dispatched", "assigneePaneKey": pane, "creatorDispatchId": creator},
+                "projection": {"stage": {"activity": activity}, "liveness": {"verdict": "live", "source": "agent_status"},
+                               "evidence": {"liveStatus": "fresh", "lastObservedAt": NOW_MS - 30e3},
+                               "attention": {"requiresAction": requires}},
+                "observation": {"status": "live", "exactWorker": True, "agentWait": None}, "terminal": {"agentWait": None}}
+    return {
+        "workers": [
+            {"dispatchId": "ctx_lead", "taskId": "task_lead", "runId": "run_x", "agentTerminalHandle": "term_lead",
+             "terminalState": "active", "projection": {"taskId": "task_lead", "parent": None, "stage": {"activity": "working"},
+                                                       "attention": {"categories": ["input"], "requiresAction": True}}},
+            {"dispatchId": "ctx_child", "taskId": "task_child", "runId": "run_x", "terminalState": "active",
+             "projection": {"parent": {"taskId": "task_lead"}, "attention": {"categories": [], "requiresAction": False}}},
+            {"dispatchId": "ctx_other", "taskId": "task_other", "runId": "run_x", "terminalState": "active",
+             "projection": {"parent": None, "stage": {"activity": "working"},
+                            "attention": {"categories": [], "requiresAction": False}}},
+        ],
+        "shows": {"ctx_lead": show("ctx_lead", "pane_lead", None, "working", True),
+                  "ctx_child": show("ctx_child", "pane_child", "ctx_lead", "working", False),
+                  "ctx_other": show("ctx_other", "pane_other", None, "working", False)},
+        "agents": [{"paneKey": "pane_lead", "state": "done"}, {"paneKey": "pane_child", "state": "working"},
+                   {"paneKey": "pane_other", "state": "working"}, {"paneKey": "tab_c:leaf_c", "state": "done"}],
+        # the Run's own coordinator (run-show coordinator_handle, then terminal show)
+        "run": {"id": "run_x", "coordinator_handle": "term_coord"},
+        "coordinator": {"handle": "term_coord", "tabId": "tab_c", "leafId": "leaf_c", "connected": True,
+                        "orphaned": False, "agentWait": None},
+        "gates": [],
+        "mail": [],
+    }
+
+
+def reader(world):
+    def read(*argv):
+        if argv[:2] == ("agent", "list"):
+            return {"agents": world["agents"]}
+        if argv[:2] == ("orchestration", "worker-show"):
+            return world["shows"][argv[argv.index("--dispatch") + 1]]
+        if argv[:2] == ("orchestration", "gate-list"):
+            return {"gates": world["gates"]}
+        if argv[:2] == ("orchestration", "run-show"):
+            return {"run": world["run"]}
+        if argv[:2] == ("terminal", "show"):
+            assert argv[argv.index("--terminal") + 1] == world["run"]["coordinator_handle"]
+            return {"terminal": world["coordinator"]}
+        raise AssertionError(argv)
+    return read
+
+
+def idle(world):
+    return hb.idle_leads(world["workers"], world["mail"], NOW, reader(world))
+
+
+def test_a_lead_at_its_prompt_while_its_own_child_works_is_not_flagged():
+    assert idle(lead_world()) == {"ctx_lead"}
+    w = lead_world()  # a question it asked that has a threaded answer is settled
+    w["mail"] = [{"id": "q1", "type": "question", "payload": json.dumps({"dispatchId": "ctx_lead"}), "thread_id": "q1",
+                  "to_handle": "run:run_x"},
+                 {"id": "a1", "type": "reply", "thread_id": "q1", "to_handle": "dispatch:ctx_lead"},
+                 {"id": "s1", "type": "status", "payload": "{"},  # not a question: its payload is not read
+                 {"id": "e1", "type": "escalation", "from_handle": "term_child", "to_handle": "dispatch:ctx_lead",
+                  "payload": json.dumps({"dispatchId": "ctx_child"})},  # the child's escalation, answered in thread
+                 {"id": "a2", "type": "reply", "thread_id": "e1", "to_handle": "dispatch:ctx_child"}]
+    assert idle(w) == {"ctx_lead"}
+
+
+def _set(path, value):
+    def change(w):
+        *keys, last = path
+        target = w
+        for k in keys:
+            target = target[k]
+        if value is KeyError:
+            del target[last]
+        else:
+            target[last] = value
+    return change
+
+
+def _agent(pane, state):
+    def change(w):
+        w["agents"] = [a for a in w["agents"] if a["paneKey"] != pane] + ([{"paneKey": pane, "state": state}] if state else [])
+    return change
+
+
+def _raise(what):
+    def change(w):
+        real = w["shows"]
+        w["shows"] = type("Broken", (dict,), {"__getitem__": lambda self, k: (_ for _ in ()).throw(OSError(what))
+                                              if k == what else real[k]})()
+    return change
+
+
+KEEPS_THE_FLAG = {
+    # changes in risk: input with anything else, or another flag
+    "input and stale": _set(("workers", 0, "projection", "attention", "categories"), ["input", "stale"]),
+    "unverifiable": _set(("workers", 0, "projection", "attention", "categories"), ["unverifiable"]),
+    # the lead's turn has not ended cleanly
+    "lead mid-turn": _agent("pane_lead", "working"),
+    # actual human waits
+    "lead blocked on a person": _agent("pane_lead", "blocked"),
+    "lead waiting on a person": _agent("pane_lead", "waiting"),
+    "lead parked on a human prompt": _set(("shows", "ctx_lead", "observation", "agentWait"), {"evidence": "hook"}),
+    "lead terminal shows a human prompt": _set(("shows", "ctx_lead", "terminal", "agentWait"), {"evidence": "title"}),
+    # missing or old observations, and restarts
+    "lead agent state not reported (restarted)": _agent("pane_lead", None),
+    "Orca never looked for a wait": _set(("shows", "ctx_lead", "observation", "agentWait"), KeyError),
+    "lead not live": _set(("shows", "ctx_lead", "projection", "liveness", "verdict"), "unknown"),
+    "lead liveness stale": _set(("shows", "ctx_lead", "projection", "evidence", "liveStatus"), "stale"),
+    "lead observed 20 min ago": _set(("shows", "ctx_lead", "projection", "evidence", "lastObservedAt"), NOW_MS - 20 * 60e3),
+    "lead observation missing": _set(("shows", "ctx_lead", "projection", "evidence"), KeyError),
+    "lead identity unproven": _set(("shows", "ctx_lead", "observation", "exactWorker"), False),
+    "lead dispatch ended": _set(("shows", "ctx_lead", "dispatch", "status"), "completed"),
+    "lead record unreadable": _raise("ctx_lead"),
+    # pending question or gate
+    "open question from the lead": _set(("mail",), [{"id": "q1", "type": "question", "thread_id": "q1",
+                                                     "payload": json.dumps({"dispatchId": "ctx_lead"})}]),
+    "question answered only outside its thread": _set(("mail",), [
+        {"id": "q1", "type": "question", "thread_id": "q1", "payload": json.dumps({"dispatchId": "ctx_lead"})},
+        {"id": "s1", "type": "status", "thread_id": None, "to_handle": "dispatch:ctx_lead"}]),
+    "open escalation from the lead's terminal": _set(("mail",), [{"id": "e1", "type": "escalation", "thread_id": None,
+                                                                  "from_handle": "term_lead"}]),
+    "open question from the lead's dispatch handle": _set(("mail",), [{"id": "q1", "type": "question", "thread_id": "q1",
+                                                                      "from_handle": "dispatch:ctx_lead"}]),
+    "unreadable question payload": _set(("mail",), [{"id": "q1", "type": "question", "payload": "{"}]),
+    "child's escalation to the lead unanswered": _set(("mail",), [
+        {"id": "e1", "type": "escalation", "from_handle": "term_child", "to_handle": "dispatch:ctx_lead",
+         "thread_id": None, "payload": json.dumps({"dispatchId": "ctx_child"})}]),
+    "pending gate in the Run": _set(("gates",), [{"id": "g1", "status": "pending", "taskId": "task_child"}]),
+    # the Run's coordinator is not proven live (UNSPECIFIED in the scope: checked too, so the alert is kept)
+    "Run coordinator disconnected": _set(("coordinator", "connected"), False),
+    "Run coordinator orphaned": _set(("coordinator", "orphaned"), True),
+    "Run coordinator on a human prompt": _set(("coordinator", "agentWait"), {"evidence": "hook"}),
+    "Run coordinator never looked at": _set(("coordinator", "agentWait"), KeyError),
+    "Run coordinator blocked on a person": _agent("tab_c:leaf_c", "blocked"),
+    "Run coordinator agent state not reported": _agent("tab_c:leaf_c", None),
+    "Run without a coordinator": _set(("run", "coordinator_handle"), None),
+    # unrelated, ended or idle children
+    "child made by another dispatch": _set(("shows", "ctx_child", "dispatch", "creatorDispatchId"), "ctx_other"),
+    "only other workers in the Run": _set(("workers", 1, "projection", "parent"), None),
+    "child dispatch ended": _set(("shows", "ctx_child", "dispatch", "status"), "completed"),
+    "child terminal gone": _set(("workers", 1, "terminalState"), "exited"),
+    "child turn done": _agent("pane_child", "done"),
+    "child agent state not reported": _agent("pane_child", None),
+    "child not working by Orca": _set(("shows", "ctx_child", "projection", "stage", "activity"), "idle"),
+    "child flagged itself": _set(("shows", "ctx_child", "projection", "attention", "requiresAction"), True),
+    "child waits on a person": _set(("shows", "ctx_child", "observation", "agentWait"), {"evidence": "prompt-text"}),
+    "child liveness stale": _set(("shows", "ctx_child", "projection", "evidence", "liveStatus"), "stale"),
+    "child record unreadable": _raise("ctx_child"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(KEEPS_THE_FLAG))
+def test_anything_unproven_keeps_the_input_flag(case):
+    w = lead_world()
+    KEEPS_THE_FLAG[case](w)
+    assert idle(w) == set(), case
+
+
+def test_unreadable_agent_states_keep_every_flag():
+    w = lead_world()
+
+    def read(*argv):
+        if argv[:2] == ("agent", "list"):
+            raise TimeoutError("out of time")
+        return reader(w)(*argv)
+    assert hb.idle_leads(w["workers"], w["mail"], NOW, read) == set()
+
+
+def test_each_sample_is_judged_on_its_own():
+    w = lead_world()
+    assert idle(w) == {"ctx_lead"}
+    w["shows"]["ctx_child"]["dispatch"]["status"] = "completed"  # the child reported and ended: flag is back
+    assert idle(w) == set()
+    w = lead_world()  # a new child proven on a later sample: quiet again, nothing carried over
+    assert idle(w) == {"ctx_lead"}
+
+
+def test_the_host_check_drops_only_the_proven_idle_lead(tmp_path, monkeypatch):
+    monkeypatch.setattr(hb, "DELIVERIES", tmp_path)
+    w = lead_world()
+    w["workers"][2]["projection"]["attention"] = {"categories": ["permission"], "requiresAction": True}
+    answers = {"run-list": {"runs": [{"id": "run_x", "objective": "FLD"}]}, "worker-list": {"workers": w["workers"]},
+               "inbox": {"messages": []}}
+
+    def cli(end, *argv):
+        if argv[0] == "orchestration" and argv[1] in answers:
+            return answers[argv[1]]
+        return reader(w)(*argv)
+    monkeypatch.setattr(hb, "_orca_cli", cli)
+    assert hb.queues(NOW, hb.time.monotonic() + 60) == {"worker:ctx_other": 'An Orca worker in "FLD" is stuck: permission'}
+    w["agents"] = [a for a in w["agents"] if a["paneKey"] != "pane_child"]  # the child is no longer proven working
+    assert sorted(hb.queues(NOW, hb.time.monotonic() + 60)) == ["worker:ctx_lead", "worker:ctx_other"]
+
+
 def test_orca_reads_stop_at_the_deadline_and_keep_what_they_read(tmp_path, monkeypatch):
     try:
         hb._orca(hb.time.monotonic(), "run-list")
