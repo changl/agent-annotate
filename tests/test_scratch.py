@@ -5,16 +5,19 @@ Process leases make their process the leader of its own process group, so they a
 taken in child processes here, never in the test process itself.
 """
 
+import http.server
 import importlib.util
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -787,6 +790,153 @@ def _rehearsal_module():
 
 
 # --- rehearsal, shell use and the contract -------------------------------------------------------
+
+def test_rehearsal_wraps_after_last_port(tmp_path, monkeypatch):
+    rehearsal = _rehearsal_module()
+    run = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=tmp_path / "scratch")
+    monkeypatch.setattr(rehearsal.scratch, "attach", lambda _: run)
+    for name in ("p/one", "p/two", "q/three"):
+        (run.path / "pages" / name).mkdir(parents=True)
+    replay = Mock(return_value="ok")
+    monkeypatch.setattr(rehearsal, "rehearse", replay)
+    assert rehearsal.main(["run", str(run.path), "--port", "18799"]) == 0
+    assert [call.args[-1] for call in replay.call_args_list] == [18799, 18700, 18701]
+
+
+@pytest.mark.parametrize("mismatch", ["pid", "directory", "argv", "exited"])
+def test_rehearsal_checks_child_and_page_before_replay(tmp_path, monkeypatch, mismatch):
+    rehearsal = _rehearsal_module()
+    child = Mock(pid=123)
+    child.poll.return_value = 1 if mismatch == "exited" else None
+
+    def spawn(args, **kwargs):
+        child.args = args
+        return child
+
+    monkeypatch.setattr(rehearsal.subprocess, "Popen", spawn)
+    monkeypatch.setattr(rehearsal.cli, "_port_is_free", lambda port: True)
+    monkeypatch.setattr(rehearsal.cli, "_wait_listening", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rehearsal.cli, "_process_argv", lambda pid: child.args[:-1] if mismatch == "argv" else child.args)
+    monkeypatch.setattr(rehearsal.cli, "_server_capabilities", lambda port: {
+        "pid": 456 if mismatch == "pid" else child.pid, "port": port,
+        "slug_dir": str(tmp_path / "other" if mismatch == "directory" else tmp_path)})
+    with pytest.raises(RuntimeError, match="identity mismatch"):
+        with rehearsal._serve({}, tmp_path, tmp_path.name, tmp_path / "bus", 18799):
+            pytest.fail("unverified child accepted")
+    child.terminate.assert_called_once()
+    child.wait.assert_called_once()
+
+
+def test_rehearsal_never_posts_to_a_replacement_returning_http_200(tmp_path):
+    from test_port_identity import listener
+
+    rehearsal = _rehearsal_module()
+    requests = []
+
+    class Replacement(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            requests.append((self.command, self.path, self.headers.get("X-Annotate-Identity")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET
+
+    with listener(Replacement) as port:
+        identity = {"pid": 123, "port": port, "slug_dir": str(tmp_path)}
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        with pytest.raises(RuntimeError, match="identity changed"):
+            rehearsal._call(child, identity, "POST", "/api/rounds/submit", {})
+    assert requests == [("GET", "/api/capabilities", "1")]
+
+
+def test_rehearsal_run_ignores_staged_registries(tmp_path):
+    base = tmp_path / "scratch"
+    dest = scratch.lease("rehearsal", cap=8 << 20, ttl=600, base=base).path
+    original = tmp_path / "original"
+    page = dest / "pages" / "test_project" / "demo"
+    for directory in (original, page):
+        directory.mkdir(parents=True)
+        (directory / "comments.json").write_text('{"schema_version":2,"anchors":{}}')
+        (directory / "current.meta.json").write_text('{"current":"v1","history":[{"version":"v1"}]}')
+    before = {p.name: p.read_bytes() for p in original.iterdir()}
+    (dest / "state").mkdir()
+    record = {"slug_dir": str(original), "bus_file": str(original / "bus.ndjson"), "owner_session": "original"}
+    staged = json.dumps({"project": "test_project", "slugs": {"demo": record}})
+    (dest / "state/test_project.json").write_text(staged)
+    with socket.socket() as probe:
+        for port in range(18799, 18699, -1):
+            try:
+                probe.bind(("127.0.0.1", port))
+                break
+            except OSError:
+                continue
+        else:
+            pytest.skip("no free rehearsal port")
+    proc = subprocess.run([sys.executable, str(_SCRIPTS / "store_rehearsal.py"), "run", str(dest),
+                           "--port", str(port)], env=_env(base), capture_output=True, text=True, timeout=60)
+    assert {p.name: p.read_bytes() for p in original.iterdir()} == before
+    assert proc.returncode == 0 and "demo ok" in proc.stdout, (proc.stdout, proc.stderr)
+    assert (page / "rounds.ndjson").read_text().strip()
+    assert "round_submitted" in (dest / "bus/test_project/demo.ndjson").read_text()
+    assert list(page.glob("page.db.off-*")) and not (page / "page.db").exists()
+
+
+def test_rehearsal_builds_only_selected_adopted_records(tmp_path, monkeypatch, capsys):
+    rehearsal = _rehearsal_module()
+    run = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=tmp_path / "scratch")
+    monkeypatch.setenv("ANNOTATE_SCRATCH_ROOT", str(run.base))
+    monkeypatch.setattr(rehearsal.scratch, "attach", lambda _: run)
+    page = run.path / "pages/My_Project/demo"
+    page.mkdir(parents=True)
+    (page.parent / "other").mkdir()
+    run.write("raw-state/My Project.json", b'{"slugs":{"demo":{"owner_session":"original"}}}')
+    run.write("raw-state/monitor-offsets/My Project/demo.offset", b"12")
+    rehearsal.adopt(run.path)
+    run.write("state/alias.json", b'{"project":"My Project","slugs":{"demo":{"slug_dir":"/original"}}}')
+
+    def inspect(env, project, directory, bus_dir, port):
+        state = Path(env["ANNOTATE_STATE_DIR"])
+        assert list(state.glob("*.json")) == [state / "My Project.json"]
+        assert (state / "monitor-offsets/My Project/demo.offset").read_bytes() == b"12"
+        assert (project, directory, bus_dir) == ("My Project", page, run.path / "bus/My Project")
+        assert json.loads((state / "My Project.json").read_text())["slugs"] == {
+            "demo": {"slug_dir": str(page), "bus_file": str(bus_dir / "demo.ndjson"), "transport": "local"}}
+        return "demo ok"
+
+    monkeypatch.setattr(rehearsal, "rehearse", inspect)
+    assert rehearsal.main(["run", str(run.path), "demo"]) == 0
+    assert "demo ok" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("linked", ["pages", "pages/p", "pages/p/demo", "pages/p/demo/.review-drafts",
+                                    "state", "state/deliveries", "bus/p", "bus-archive", "bin", "config",
+                                    "bin/orca", "config/projects.toml", "pages/p/demo/comments.json"])
+def test_rehearsal_rejects_links_before_any_writes(tmp_path, monkeypatch, linked):
+    rehearsal = _rehearsal_module()
+    run = scratch.lease("rehearsal", cap=100 * K, ttl=600, base=tmp_path / "scratch")
+    monkeypatch.setattr(rehearsal.scratch, "attach", lambda _: run)
+    original = tmp_path / "original"
+    target = run.path / linked
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.name in ("orca", "projects.toml", "comments.json"):
+        original.write_text("unchanged")
+        target.hardlink_to(original)
+    else:
+        original.mkdir()
+        target.symlink_to(original)
+    with pytest.raises(SystemExit, match="linked"):
+        rehearsal.main(["run", str(run.path)])
+    if original.is_dir():
+        assert not list(original.iterdir())
+    else:
+        assert original.read_text() == "unchanged"
+    assert not (run.path / "bin/orca").exists() or linked == "bin/orca"
+
 
 def test_rehearsal_copy_publishes_only_complete_pages(tmp_path, monkeypatch):
     base = tmp_path / "scratch"
