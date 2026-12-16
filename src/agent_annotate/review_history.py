@@ -146,6 +146,7 @@ def _add_version_answers(versions, records):
         item["answers"] = []
         intervals.setdefault(item.get("source_page"), {}).setdefault(_time(item.get("ts")), []).append(item)
     starts = {source: sorted(items) for source, items in intervals.items()}
+    by_version = {item["version"]: [item] for item in versions}
     wildcards = [source for source in intervals if not source]
     for comment in records.values():
         target = comment.get("target") if isinstance(comment.get("target"), dict) else {}
@@ -155,17 +156,20 @@ def _add_version_answers(versions, records):
                     or decision.get("round_pending") or decision.get("discarded") or decision.get("inherited")):
                 continue
             timestamp = _time(decision.get("ts"))
+            filed = by_version.get(decision.get("submitted_version"))
             for source in wildcards + ([target["source_page"]] if target.get("source_page") else []):
                 times = starts.get(source, [])
                 index = bisect_right(times, timestamp) - 1
-                if index < 0 or not times[index]:
+                if not filed and (index < 0 or not times[index]):
                     continue
-                for item in intervals[source][times[index]]:
+                for item in filed or intervals[source][times[index]]:
                     item["answers"].append({"comment_id": comment["id"],
                         "category": comment_category(comment),
                         "number": target.get("source_number", comment.get("number")),
                         "prompt": "", "verdict": decision["verdict"], "text": decision.get("text", ""),
                         "by": decision.get("by"), "ts": decision.get("ts")})
+                if filed:
+                    break
 
 
 def _submitted_rounds(directory, bus, archive, bus_cache):

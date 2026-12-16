@@ -115,7 +115,7 @@
         const reply = (f.replies || []).filter(r => !String(r.author || '').startsWith('agent:')).slice(-1)[0];
         out.push({ item: f.id, label, answer: d.decisionAnswer(f) ? d.answerLabel(f).text : 'Comment: ' + String(reply ? reply.text : f.text || '').split('\n')[0].slice(0, 60), kind: 'push' });
       }
-      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, label, answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60), kind: 'push' }));
+      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60), kind: 'push' }));
     });
     return out;
   }

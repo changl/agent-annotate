@@ -56,7 +56,6 @@ function docOf(c) {
 
 let STORE = { schema_version: 2, anchors: {}, archived: {} };
 let META = { current: null, history: [], content_stamps: {} };
-let reviewSnapshotVersion = null;
 let SEEN = {}; // { version: {ts, whole_hash} }
 let READ = {}; // { commentId: {ts, sig} } — this viewer's per-comment read state
 let NUM_MAP = {}; // { commentId: n } — canonical item number shared by rail, body and pin
@@ -167,6 +166,7 @@ let DRAFTS = {};
 // hnc: each drafts object keeps the key it was loaded from, so a plan switch
 // or a withdrawn plan (PLAN_ID changes) never files it under another plan.
 const DRAFTS_KEY = new WeakMap();
+const draftIds = new WeakMap();
 // The drafts the boxes on screen were filled from, so what the reviewer types
 // goes there even while another document is entered to load: the document's
 // own boxes (general feedback, composer) and the cards drawn in the rail.
@@ -177,6 +177,16 @@ function draftsKey(doc) {
 function loadDrafts(doc) {
   const drafts = readDrafts(doc);
   DRAFTS_KEY.set(drafts, draftsKey(doc));
+  const ids = {};
+  draftIds.set(drafts, ids);
+  for (const key of Object.keys(drafts)) {
+    if (typeof drafts[key] !== 'string') continue;
+    const path = draftsKey(doc) + ':id:' + key;
+    try {
+      ids[key] = localStorage.getItem(path) || newSendId();
+      localStorage.setItem(path, ids[key]);
+    } catch { ids[key] = newSendId(); }
+  }
   return drafts;
 }
 function readDrafts(doc) {
@@ -201,11 +211,18 @@ function readDrafts(doc) {
 // what is stored, so one tab never erases what the other typed.
 function setDraft(key, value, drafts = DRAFTS) {
   if ((drafts[key] || '') === (value || '')) return;
+  const old = drafts[key], ids = draftIds.get(drafts);
+  const previous = ids?.[key];
+  if (ids && value && typeof value === 'string') ids[key] = newSendId();
   if (value) drafts[key] = value;
   else delete drafts[key];
   try {
     const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
+    const path = k + ':id:' + key;
+    if (!value && typeof old === 'string' && (stored[key] !== old || (previous && localStorage.getItem(path) !== previous))) return;
+    if (value && ids?.[key]) localStorage.setItem(path, ids[key]);
+    else localStorage.removeItem(path);
     if (value) stored[key] = value; else delete stored[key];
     localStorage.setItem(k, JSON.stringify(stored));
   } catch {}
@@ -397,8 +414,8 @@ async function askPoll() {
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
   return got.data && got.data.etags || null;
 }
-async function pollJson(url, quiet, headers = {}) {
-  const gate = pollGate;
+async function pollJson(url, quiet, headers = {}, sending = false) {
+  const gate = !sending && pollGate;
   if (gate) {
     gate.reads.push(url);
     const was = pollLast[url];
@@ -408,8 +425,8 @@ async function pollJson(url, quiet, headers = {}) {
   const last = pollLast[url];
   if (last?.etag) headers['If-None-Match'] = last.etag;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
-  const r = (!last && !Object.keys(headers).length && await headRead(url))
-    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(10000) });
+  const r = (!sending && !last && !Object.keys(headers).length && await headRead(url))
+    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(sending ? 30000 : 10000) });
   // Read the empty 304 body: an unread one ends as an aborted request.
   if (!r.ok && (r.status !== 304 || !last?.etag)) return { ok: false, status: r.status };
   const text = await r.text();
@@ -445,12 +462,12 @@ let storeAsked = 0, storeTaken = 0, staleAfter = 0;
 // whole store (`view=poll`) once, and the page keeps it from then on.
 let STORE_VIEW = 'page';
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
-async function pollStore(asked = ++storeAsked) {
+async function pollStore(asked = ++storeAsked, sending = false) {
   const baseMark = STORE.partial ? STORE.store_mark : null;
   try {
     const got = await pollJson('./comments.json?view=' + STORE_VIEW, false,
-      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {});
-    if (!got.ok) return false;
+      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, sending);
+    if (!got.ok || (sending && got.data?.schema_version !== 2)) return false;
     // The 8 s poll and a read after Save can overlap; an older read that
     // answers last would put the card back as it was before the save.
     if (asked < storeTaken) return true;
@@ -458,6 +475,7 @@ async function pollStore(asked = ++storeAsked) {
     liveBaseMark = baseMark;
     if (got.data !== LIVE) {
       LIVE = got.data && got.data.schema_version === 2 ? got.data : { schema_version: 2, anchors: {}, archived: {} };
+      applyReceipts(LIVE);
       pollChanged = true;
     }
     if (staleAfter && asked > staleAfter) { staleAfter = 0; applyLive(); showStore(); } // see readBack()
@@ -861,6 +879,7 @@ async function apiCreateComment(anchorId, anchorLabel, text, version, target, ex
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         anchor_id: anchorId,
@@ -896,12 +915,14 @@ async function apiPutComment(id, patch) {
   return null;
 }
 
-async function apiReply(id, text) {
+async function apiReply(id, text, draftId) {
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        draft_id: draftId,
         text,
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
@@ -947,13 +968,15 @@ async function apiRestore(id) {
 
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
-async function apiDecision(id, verdict, text, optionId, win = window) {
+async function apiDecision(id, verdict, text, optionId, win = window, draft) {
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
+      signal: win.AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         verdict,
+        ...draft,
         text: text || undefined,
         option_id: optionId,
         evidence: document.getElementById('content-frame')?.contentWindow?.__ANNOTATE_CONTENT_META__?.evidence?.[id],
@@ -985,16 +1008,24 @@ function pageReadOnly() { return !!(CAPS && CAPS.read_only); }
 function canonicalOptionId(id) {
   return (id === 'comment' || id === 'changes') ? 'changes' : id;
 }
-async function apiRoundSubmit(note, send) {
+async function postSend(round, body) {
   try {
-    const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {})),
+    const url = round ? './api/rounds/submit' + authorQuery() : './api/push-session';
+    const r = await fetch(apiUrl(url), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(30000),
     });
-    if (r.ok) { historyDirty = true; return await r.json(); }
+    if (r.status === 409) return { changed: true };
+    if (r.ok) return await r.json();
+    if (r.status < 500) return { rejected: true };
   } catch {}
-  return null;
+  // A lost response is not a failed transaction. Only a durable receipt proves success.
+  try {
+    const r = await fetch(apiUrl('./api/history?latest=1'), { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    const found = r.ok && (await r.json()).rounds.find(row => row.send_id === body.send_id);
+    if (found) return { ...found, delivery_id: found.id };
+  } catch {}
+  return { uncertain: true };
 }
 async function apiRoundDiscard() {
   try {
@@ -1018,13 +1049,6 @@ function hasDecisionRequest(c) {
     c.status !== 'archived' && c.status !== 'resolved_in_version');
 }
 
-async function apiPushAll(send) {
-  try {
-    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
-}
 
 async function loadSessionMonitor() {
   try {
@@ -1690,7 +1714,6 @@ function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
-  if (DOC === 'review') reviewSnapshotVersion = projectedVersion();
   loadIframe(v);
   // final/: the version is part of the page's hash (#view=plans&v=v5), since
   // one URL holds several documents.
@@ -1956,7 +1979,7 @@ function replyDraft(c) {
 }
 // Reissued questions keep their number. Follow the draft forward within this document.
 function feedbackTarget(c) {
-  const current = projectedVersion();
+  const current = CURRENT_VERSION;
   const source = versionIndex(c.version);
   if (!c.number || source < 0 || versionIndex(current) <= source) return c;
   return flattenAll(false).find(next => next.number === c.number &&
@@ -2011,6 +2034,7 @@ function sectionOf(c) {
 function sendPlan() {
   const round = [], answers = [], push = [];
   for (const c of flattenAll(false)) {
+    if (DOC === 'review' && isNewerThanViewed(c)) continue;
     if (hasSayDraft(c)) answers.push(c);
     else if (isRoundPending(c)) round.push(c);
     else if (needsPush(c) || strandedSay(c) || replyDraft(c)) push.push(c);
@@ -3070,9 +3094,10 @@ async function addNote(root, id) {
   if (!text) return;
   // No answer yet: the first note answers the card in words.
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text);
-  if (await apiReply(id, text)) {
+  const saved = await apiReply(id, text, draftIds.get(DRAFTS)?.['say:' + id]);
+  if (saved) {
     clearSayDraft(id);
-    await refreshStore(id);
+    await refreshStore(id, saved);
     markReadAfterAction(id);
   } else setDecisionFeedback(root, id, 'Could not add the note. Your text is still in the box; try again.', true);
 }
@@ -3626,7 +3651,8 @@ async function submitDecision(root, id, verdict, text, optionId) {
     sendCommentCountsToFrame();
     updateSendState();
   }
-  const result = await settlePending(apiDecision(id, verdict, text, optionId, (root.ownerDocument || root).defaultView || window));
+  const draft = verdict === 'comment' ? { draft_id: draftIds.get(DRAFTS)?.['say:' + id], previous: prior?.id || null } : null;
+  const result = await settlePending(apiDecision(id, verdict, text, optionId, (root.ownerDocument || root).defaultView || window, draft));
   pendingEdits.delete(optimistic);
   if (!result) {
     if (c) {
@@ -3649,7 +3675,7 @@ async function submitDecision(root, id, verdict, text, optionId) {
   delete cardExpanded[id];
   delete decisionHint[id];
   clearSayDraft(id);
-  await refreshStore(id);
+  await refreshStore(id, result);
   markReadAfterAction(id);
   updateSendState();
   return result;
@@ -3831,9 +3857,14 @@ function cssEsc(s) { return String(s).replace(/(["\\\[\]\(\)])/g, '\\$1'); }
 
 // After an action on card `id`: that card and the server's counts, then
 // every tab. Without an id the whole store shows.
-async function refreshStore(id) {
+async function refreshStore(id, saved) {
   await Promise.all([pollStore(), loadCategories()]);
-  if (id) adoptLive(id); else applyLive();
+  // Publication may have moved this exact Add to a reissue during the POST.
+  const keys = saved && sendKeys(saved);
+  const carried = keys?.length && Object.values(LIVE?.anchors || {}).flat().some(c =>
+    c.id !== id && sendKeys(c).some(key => keys.includes(key)));
+  if (carried) keepConfirmed(saved.anchor_id, saved, true);
+  else if (id) adoptLive(id); else applyLive();
   renderAll();
   document.dispatchEvent(new CustomEvent('annotate:store'));
 }
@@ -4029,11 +4060,11 @@ function mergeDraft(now, sent) {
 // kbv: the server answers a post with the comment as stored. It goes into
 // the store as the poll would bring it, instead of rereading the whole store
 // (megabytes on FLD) and rendering three times; the next poll brings the rest.
-function keepConfirmed(anchorId, comment) {
+function keepConfirmed(anchorId, comment, shownOnly = false) {
   const c = Object.assign({}, comment);
   delete c.carry_history;
   waiting = null;
-  for (const store of new Set([STORE, LIVE])) {
+  for (const store of new Set(shownOnly ? [STORE] : [STORE, LIVE])) {
     if (!store) continue;
     const list = store.anchors[anchorId] || [];
     const i = list.findIndex(x => x.id === c.id);
@@ -4503,6 +4534,12 @@ function sendCommentText(c) {
   if (replyDraft(c)) notes.push(replyDraft(c));
   return notes.join('\n\n') || c.text;
 }
+function sendAnswerText(c) {
+  const answer = hasSayDraft(c) ? sayDraft(c) : answerLabel(c).text;
+  const notes = cardNotes(c).filter(n => n.pending && n.key !== 'decision' &&
+    !(c.decision?.via === 'reply' && n.ts === c.decision.ts && n.text === c.decision.text));
+  return [answer, ...notes.map(n => n.text), strandedSay(c) && sayDraft(c), replyDraft(c)].filter(Boolean).join('\n\n');
+}
 // "x of n decided" counts the rail's Needs you set (the strip badge's filter)
 // plus what the reviewer has answered there and not sent yet. A card answered
 // in an earlier round and waiting on the agent no longer needs the reviewer,
@@ -4527,8 +4564,7 @@ function roundStats() {
 // app/send.js owns the header Send, the phone Send bar and the summary
 // dialog for the whole page. For each document the shell supplies what it
 // would send (sendables), its rows in the summary (renderSummaryInto) and
-// its part of the sending (prepareDocCore); submitPage sends the page in
-// one round. Wording is 2.20's.
+// its drafts. submitPage sends the page in one round.
 function setSendNote(text, cls, ms) {
   if (window.AA) window.AA.send.note(text, cls, ms);
 }
@@ -4602,10 +4638,10 @@ function renderSummaryInto(list, editable) {
     // The answer under its question, full length; a picked option and
     // the note typed with it read as label + paragraph.
     let ans;
-    if (draft) ans = `<p class="rl-note">${esc(sayDraft(c))}</p>`;
+    if (draft) ans = `<p class="rl-note">${esc(sendAnswerText(c))}</p>`;
     else if (!answered) ans = '<span class="rl-none">Not answered</span>';
     else {
-      const t = answerLabel(c).text;
+      const t = sent ? answerLabel(c).text : sendAnswerText(c);
       const d = decisionAnswer(c);
       const cut = t.indexOf('\n\n');
       const label = d.verdict === 'select' ? (cut === -1 ? t : t.slice(0, cut)) : '';
@@ -4726,9 +4762,7 @@ function sendItems() {
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
     const last = (c.replies || []).filter(r => !isAgentAuthor(r.author)).slice(-1)[0];
     const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
-    const answer = p.push.includes(c) ? sendCommentText(c) : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
-    // UI-2: `kind` says which call carries the line (the round or the push)
-    // and `id` lets a failed draft drop its line; neither goes to the server.
+    const answer = p.push.includes(c) ? sendCommentText(c) : sendAnswerText(c);
     return { label: '#' + (NUM_MAP[c.id] || '') + ' · ' + label, answer, kind: p.push.includes(c) ? 'push' : 'round', id: c.id };
   });
   if (gfDraft()) items.push({ label: 'General feedback', answer: gfDraft(), kind: 'push', id: 'gf:' + DOC });
@@ -4736,38 +4770,109 @@ function sendItems() {
   if (DOC === 'plans') items.forEach(it => { it.doc = 'plan:' + PLAN_ID; });
   return items;
 }
-// A document's part of one Send (2.20's order): comment-box text on an
-// unanswered card becomes its answer, general feedback becomes its
-// general:* item. No UI here; app/send.js reports it.
-async function prepareDocCore() {
-  const items = sendItems();
-  let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [];
-  for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
-    wrote++;
+// Same identities as _send_keys. A carried answer keeps its identity, an edit gets a new one.
+function noteKey(c, r) {
+  return 'n:' + (r.id || JSON.stringify([c.origin_id || c.id, r.author, r.ts, r.edited_at, r.text]));
+}
+function decisionKey(c) {
+  const d = c.decision;
+  return 'd:' + (d.id || JSON.stringify([c.origin_id || c.id, d.by, d.ts, d.text]));
+}
+function sendKeys(c, draft) {
+  const keys = [], d = c.decision;
+  const replies = (c.replies || []).filter(r => isMine(r.author) && (!draft || r.draft_id === draft) &&
+    !GENERATED_REPLY.test(r.text || '') && (draft || noteUnsent(c, r)));
+  const ownAnswer = d && isMine(d.by) && (d.round_pending || d.ts > (c.flagged_at || ''));
+  if (draft ? d && (d.draft_id === draft || (d.via === 'reply' && replies.some(r => r.ts === d.ts && r.text === d.text))) : ownAnswer) {
+    keys.push(decisionKey(c));
+  }
+  if (!draft && isReopenPending(c)) {
+    const r = c.reopened.at(-1);
+    keys.push('o:' + JSON.stringify([c.id, c.reopened.length, r.ts, r.text]));
+  }
+  if (isMine(c.author) && (draft ? c.draft_id === draft : !c.flagged_for_session ||
+      (isMine(c.edited_by) && c.edited_at > (c.flagged_at || '')))) {
+    keys.push('c:' + JSON.stringify([c.id, c.edited_at, c.text]));
+  }
+  return keys.concat(replies.map(r => noteKey(c, r)));
+}
+
+// A poll asked before the POST can still arrive after its acknowledgement.
+const acknowledged = new Map();
+function applyReceipts(store) {
+  if (!store || !acknowledged.size) return;
+  for (const items of Object.values(store.anchors || {})) for (const c of items) {
+    const keys = sendKeys(c), sent = keys.map(k => acknowledged.get(k)).find(Boolean);
+    if (!sent) continue;
+    if (isRoundPending(c) && acknowledged.has(decisionKey(c))) {
+      c.decision.delivery_id = acknowledged.get(decisionKey(c)).id;
+      delete c.decision.round_pending;
+      for (const r of c.replies || []) {
+        if (r.ts === c.decision.ts && r.author === c.decision.by && GENERATED_REPLY.test(r.text)) r.sent_at = sent.ts;
+      }
+    }
+    if (keys.some(k => k.startsWith('o:') && acknowledged.has(k))) delete c.round_pending;
+    for (const r of c.replies || []) {
+      const receipt = acknowledged.get(noteKey(c, r));
+      if (receipt) { r.sent_at = receipt.ts; r.delivery_id = receipt.id; }
+    }
+    if (!keys.some(k => k.startsWith('c:') && !acknowledged.has(k))) {
+      c.flagged_for_session = true;
+      c.flagged_at = sent.ts;
+      c.delivery_id = sent.id;
+    }
+  }
+}
+
+// Capture box ids and text before the first await. A draft response can also contain
+// a different tab's newer notes, so add only the activity bearing this draft id.
+function captureSend(it) {
+  if (it.revisions) return { keys: it.revisions.map(id => 'l:' + id), drafts: [] };
+  const c = findCommentById(it.id);
+  const keys = c ? sendKeys(c) : [];
+  const drafts = [];
+  if (DOCS.includes(it.cat)) withDoc(it.cat, () => {
+    const add = (key, text, target, decision) => drafts.push({
+      key, text, target, decision, id: draftIds.get(DRAFTS)?.[key] || newSendId(), version: CURRENT_VERSION,
+      previous: target?.decision?.id || null, boxes: DRAFTS,
+    });
+    if (it.id === 'gf:' + DOC) add('gf', gfDraft());
+    if (!c) return;
     const target = feedbackTarget(c);
-    const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
-    if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+    if (hasSayDraft(c) || strandedSay(c)) {
+      const decide = isUnresolvedDecision(target);
+      if (decide && target.id === c.id && isRoundPending(c)) keys.splice(keys.indexOf(decisionKey(c)), 1);
+      add('say:' + c.id, sayDraft(c), target, decide);
+    }
+    if (replyDraft(c)) add(c.id, replyDraft(c), target, false);
+  });
+  return { keys, drafts };
+}
+
+async function saveConfirmedDraft(d) {
+  const { id, key, text, target, version, boxes } = d;
+  let saved;
+  if (key === 'gf') {
+    const extra = { draft_id: id };
+    if (DOC === 'plans') Object.assign(extra, { category: 'plans', doc: 'plan:' + PLAN_ID });
+    saved = await apiCreateComment('general:' + version, 'General feedback', text, version, null, extra);
+  } else if (d.decision) {
+    saved = await apiDecision(target.id, 'comment', text, undefined, window, { draft_id: id, previous: d.previous });
+  } else saved = await apiReply(target.id, text, id);
+  if (!saved) return null;
+  const keys = sendKeys(saved, id);
+  if (!keys.length) return null;
+  if (boxes[key]?.trim() === text && draftIds.get(boxes)?.[key] === id) {
+    if (key.startsWith('say:') && DRAFTS === boxes) clearSayDraft(key.slice(4));
+    else {
+      setDraft(key, '', boxes);
+      if (DOC === VIEW_DOC) {
+        const selector = key === 'gf' ? '#gf-ta, #sum-gf-ta' : '[data-reply-for="' + cssEsc(key) + '"]';
+        document.querySelectorAll(selector).forEach(ta => { if (ta.value.trim() === text) ta.value = ''; });
+      }
+    }
   }
-  for (const c of flattenAll(false).filter(replyDraft)) {
-    wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
-      setDraft(c.id, '');
-      document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
-    } else { ok = false; failed.push(c.id); }
-  }
-  const gf = gfDraft();
-  if (gf) {
-    wrote += IDENTITY ? 1 : 0;
-    const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
-    if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
-  }
-  if (DOC === VIEW_DOC) {
-    const g = document.getElementById('gf-ta');
-    if (g) g.value = DRAFTS.gf || '';
-  }
-  return { ok, items, failed, wrote };
+  return keys;
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4778,100 +4883,43 @@ function isReopenPending(c) {
 function pageRoundPending() {
   return flattenStore(false).filter(c => isRoundPending(c) || isReopenPending(c)).length;
 }
-// The page's one Send: every document's drafts, then ONE round (verdicts,
-// reopens, Library revisions across every tab and the open comments with new
-// activity), or, with nothing round-pending, ONE push of those comments.
-// `alsoPending` says another tab has round-pending
-// work the comment store does not show (Library revisions).
-// `receipt`: the Send summary's lines, kept by the server for History.
-// UI-2: each call carries only its own receipt lines (the round's verdicts,
-// reopens and edits; the push's comments), both under one send_id, so a
-// failed call leaves its lines out of History. Returns the lines actually
-// sent and the lines that were not (they stay pending, as their drafts,
-// verdicts and comments are untouched).
-async function submitPage(alsoPending, receipt) {
-  let sentCount = 0, delivered = false, last = null;
-  const lines = Array.isArray(receipt) ? receipt : [];
-  // Sending from a known historical version is intentional. Only pause for an unseen publication.
-  const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
-  const shownDrafts = withIdIndex(() => lines.flatMap(it => {
-    if (!it.id || !DOCS.includes(it.cat)) return [];
-    const keys = withDoc(it.cat, () => {
-      if (it.id === 'gf:' + DOC) return gfDraft() ? ['gf'] : [];
-      const c = findCommentById(it.id);
-      if (!c) return [];
-      return [(hasSayDraft(c) || strandedSay(c)) && 'say:' + c.id, replyDraft(c) && c.id].filter(Boolean);
-    });
-    return keys.length ? [{ it, keys }] : [];
-  }));
-  if (!await pollStore()) return null;
-  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
-    if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
-    return { refreshRequired: true };
+// Capture exactly the summary on screen. The fresh read is a connectivity and
+// compatibility check, never a second opportunity to expand the selection.
+async function submitPage(alsoPending, lines) {
+  if (pendingPosts) return { changed: true };
+  if (!CAPS?.send_selection || !lines.length || lines.length > 200) return { rejected: true };
+  const version = withDoc('review', () => CURRENT_VERSION);
+  const parts = withIdIndex(() => lines.map(captureSend));
+  if (parts.some(p => !p.keys.length && !p.drafts.length)) return { changed: true };
+  if (!await pollStore(undefined, true)) return { readFailed: true };
+  const selection = new Set(parts.flatMap(p => p.keys));
+  for (const [i, part] of parts.entries()) {
+    for (const draft of part.drafts) {
+      const keys = await withDocAsync(lines[i].cat, () => saveConfirmedDraft(draft));
+      if (!keys) return { saveFailed: true };
+      keys.forEach(k => selection.add(k));
+    }
   }
-  const sendId = lines.length ? newSendId() : null;
-  const failedIds = new Set();
-  // Text typed on a card the agent has since withdrawn goes as a reply to it.
-  applyLive();
-  let wrote = 0;
-  for (const doc of DOCS) {
-    const r = await withDocAsync(doc, prepareDocCore);
-    (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
-    wrote += r.wrote;
+  const round = alsoPending || [...selection].some(k => /^(d|o|l):/.test(k));
+  const body = { ...receiptPayload(lines, newSendId()), version, selection: [...selection] };
+  const ack = await postSend(round, body);
+  if (!ack?.delivery_id || !ack.selection || !ack.receipt) {
+    historyDirty = true;
+    loadHistory();
+    return ack || { uncertain: true };
   }
-  // A refreshed projection can omit a card whose draft was in the summary.
-  for (const { it, keys } of shownDrafts) {
-    if (withDoc(it.cat, () => keys.some(key => DRAFTS[key]?.trim()))) failedIds.add(it.cat + '|' + it.id);
-  }
-  const failed = lines.filter(it => it.id && failedIds.has(it.cat + '|' + it.id));
-  const sent = [];
-  // Library lines carry no kind: its comments read "Comment: …".
-  const kindOf = (it) => it.kind || (/^Comment: /.test(it.answer || '') ? 'push' : 'round');
-  let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
-  let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
-  // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await loadStore(); else applyLive();
-  const doRound = pageRoundPending() > 0 || alsoPending;
-  // The round carries open comments with new activity (general feedback,
-  // replies), so a Send wakes the owner once; push only when there is no round.
-  let doPush = !doRound && flattenStore(false).some(needsPush);
-  // A line whose own call is not needed goes with the other call.
-  if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
-  if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
-  if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
-    if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
-    // Activity arriving during this Send waits for the next manual Send.
-    doPush = false;
-  }
-  if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId));
-    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
-  }
-  if (!doRound && !doPush) sent.push(...roundLines);
-  if (last) {
-    SESSION_MONITOR = { active: delivered, monitor_count: last.monitor_count || 0, delivery: last.delivery || 'queued', owner: last.monitor_owner || null };
-  }
+  const receipt = { id: ack.delivery_id, ts: ack.ts };
+  for (const key of ack.selection) acknowledged.set(key, receipt);
+  applyReceipts(STORE);
+  if (LIVE !== STORE) applyReceipts(LIVE);
+  window.AA.providers.library?.acknowledge(ack.selection);
+  DOC_CARD.open = {};
   historyDirty = true;
-  // uzd.10: the one read-back of this Send; the caller shows it with reload(result.readBack).
-  const back = readBack();
-  await Promise.all([back.store, back.read]); // the counts need not hold up the result note
-  DOC_CARD.open = {}; // a Send folds every card he opened again
   loadHistory();
-  const order = (it) => lines.indexOf(it);
-  sent.sort((a, b) => order(a) - order(b));
-  failed.sort((a, b) => order(a) - order(b));
-  if (last) {
-    // Legacy monitor counts do not prove that Orca accepted the prompt.
-    delivered = false;
-    try {
-      const response = await fetch(apiUrl('./api/delivery'), { cache: 'no-store' });
-      const data = await response.json();
-      SUMMARY_DELIVERY = data;
-      delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
-    } catch {}
-  }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  const back = readBack();
+  return { sent: ack.receipt, version: ack.version, ts: ack.ts, send_id: ack.send_id, delivery_id: ack.delivery_id,
+    already: ack.delivery === 'noop', delivered: !!SUMMARY_DELIVERY?.deliveries?.some(r => r.id === ack.delivery_id && r.delivered),
+    readBack: back };
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5344,7 +5392,6 @@ function projectedVersion() {
 async function loadDocState(doc) {
   return withDocAsync(doc, async () => {
     await loadMeta();
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
     const want = window.AA ? window.AA.versionFor(doc) : null;
     if (!CURRENT_VERSION) CURRENT_VERSION = (want && (META.history || []).some(h => h.version === want)) ? want : projectedVersion();
     await loadSeen();
@@ -5396,11 +5443,9 @@ async function activateDoc(doc, version, switching) {
   if (!CURRENT_VERSION) {
     await loadMeta();
     CURRENT_VERSION = projectedVersion();
-    if (doc === 'review') reviewSnapshotVersion = CURRENT_VERSION;
   }
   if (version && version !== CURRENT_VERSION && (META.history || []).some(h => h.version === version)) {
     CURRENT_VERSION = version;
-    if (doc === 'review') reviewSnapshotVersion = projectedVersion();
   }
   const frame = document.getElementById('content-frame');
   if (frame.dataset.doc !== doc || frame.dataset.version !== CURRENT_VERSION || frame.dataset.plan !== String(PLAN_ID)) {
@@ -5763,6 +5808,7 @@ window.AnnotateDocs = {
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),
   items: (doc) => withDoc(doc, sendItems),
+  activity: lines => withIdIndex(() => JSON.stringify(lines.flatMap(it => captureSend(it).keys).sort())),
   renderSummaryInto: (doc, el) => withDoc(doc, () => renderSummaryInto(el, doc === VIEW_DOC)),
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
   isArchivePlan,

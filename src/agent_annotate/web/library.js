@@ -32,10 +32,17 @@
     try { setData(await UI.api('./api/copy')); } catch (e) { console.warn('[annotate] copy', e); }
     AA.changed();
   }
+  const sentRevisions = new Set();
+  function applyReceipts() {
+    for (const it of ITEMS) for (const r of it.revisions) {
+      if (sentRevisions.has(r.id)) r.round_pending = false;
+    }
+  }
   function setData(data) {
     DATA = data;
     copySig = JSON.stringify(DATA);
     ITEMS = DATA.blocks || [];
+    applyReceipts();
     APPROVALS = ITEMS.some(it => it.status || it.revisions.some(r => r.status === 'approved'));
     BY_ID = {};
     ITEMS.forEach(it => { BY_ID[it.id] = it; });
@@ -131,13 +138,14 @@
   function pendingItems() {
     const d = D(), out = [];
     ITEMS.forEach(it => {
-      if (myPendingRevs(it).length) out.push({ item: it.id, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
-      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60) }));
+      const revisions = myPendingRevs(it).map(r => r.id);
+      if (revisions.length) out.push({ item: it.id, revisions, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
+      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, id: c.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60) }));
     });
     const q = questionComment();
-    if (q && d.isRoundPending(q)) out.push({ item: null, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) });
+    if (q && d.isRoundPending(q)) out.push({ item: null, id: q.id, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) });
     // UI-5: an answer given outside a Send goes with Send's push; list it.
-    else if (q && d.needsPush(q)) out.push({ item: null, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) || 'Comment', kind: 'push' });
+    else if (q && d.needsPush(q)) out.push({ item: null, id: q.id, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) || 'Comment', kind: 'push' });
     return out;
   }
   const readKey = (it) => 'copy:' + it.id;
@@ -804,6 +812,10 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkCopy(); });
   const ready = () => DATA ? Promise.resolve() : (loading ||= loadCopy().finally(() => { loading = null; }));
   AA.provider('library', {
+    acknowledge(keys) {
+      for (const k of keys) if (k.startsWith('l:')) sentRevisions.add(k.slice(2));
+      applyReceipts();
+    },
     pending: () => (DATA ? pendingItems() : []),
     roundPending: () => ITEMS.some(it => myPendingRevs(it).length),
     async afterSend() { await loadCopy(); if (shown) renderAll(); },

@@ -606,13 +606,14 @@
   let note = null; // {text, cls, until}: a passing line (e.g. after Discard)
   let noteTimer = null;
   let lastSend = null; // this visit's last Send: {ts, result, items}
+  let shownActivity = '';
 
   // The rounds the server recorded (each Send's summary lines, by
   // send_id). This visit's last Send keeps its exact result line.
   function receipts() {
     const server = window.AnnotateDocs ? window.AnnotateDocs.sentRounds() : [];
     if (!lastSend) return server;
-    const i = lastSend.send_id ? server.findIndex(r => r.send_id === lastSend.send_id) : -1;
+    const i = server.findIndex(r => r.send_id === lastSend.send_id || r.delivery_ids?.includes(lastSend.delivery_id));
     if (i !== -1) return server.map((r, j) => j === i ? Object.assign({}, r, { result: lastSend.result }) : r);
     return [lastSend].concat(server);
   }
@@ -693,6 +694,13 @@
   }
 
   // ── The summary ────────────────────────────────────────────────────────
+  function sendLines(p) {
+    return p.tabs.flatMap(t => {
+      if (!t.n) return [];
+      const items = AA.isDoc(t.id) ? window.AnnotateDocs.items(t.id) : AA.providers[t.id].pending();
+      return items.map(it => ({ ...it, cat: t.id, id: it.id || it.item }));
+    });
+  }
   function render() {
     if (!open) return;
     const p = plan();
@@ -740,6 +748,7 @@
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
+    shownActivity = docs.activity(sendLines(p));
     syncCounts();
   }
   function syncCounts() {
@@ -772,66 +781,48 @@
   async function submit() {
     const p = plan();
     if (p.total === 0 || sending) return;
+    const docs = window.AnnotateDocs, items = sendLines(p);
+    if (open && shownActivity !== docs.activity(items)) {
+      render();
+      $('#round-confirm-sub').textContent = 'Feedback changed. Check the updated summary before sending.';
+      return;
+    }
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
     const submitBtn = btns[0];
     const submitHtml = submitBtn.innerHTML;
     submitBtn.textContent = 'Sending…';
-    // The lines this Send carries, tagged with their tabs, for the receipt.
-    const docs = window.AnnotateDocs;
-    const items = [];
-    p.tabs.forEach(t => {
-      if (!t.n) return;
-      const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
-      // `kind` and `id` (UI-2) tell the shell which call carries a line.
-      lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
-    });
+    const waiting = setTimeout(() => { submitBtn.textContent = 'Still sending…'; }, 1000);
     const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
     try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
+    clearTimeout(waiting);
     submitBtn.innerHTML = submitHtml;
     sending = false;
-    if (r?.refreshRequired) {
+    if (!r?.sent?.length) {
       btns.forEach(b => { b.disabled = false; });
-      const action = AA.view === 'review' ? 'Close this summary and use Refresh'
-        : 'Use Open Review in this summary, then Refresh';
-      $('#round-confirm-sub').textContent = 'Review has a newer version. ' + action + ' before sending.';
+      const message = r?.readFailed ? 'Could not check the page. Nothing sent. Try again.'
+        : r?.changed ? 'Feedback changed. Check the updated summary before sending.'
+        : r?.saveFailed ? 'Could not confirm a draft. Check the saved feedback before sending.'
+        : r?.rejected ? 'The server rejected this Send. Check the summary before sending.'
+        : 'Send is unconfirmed. Check History before retrying.';
+      $('#round-confirm-sub').textContent = message;
+      if (!r?.readFailed) {
+        await docs.reload();
+        if (open && !sending) { render(); $('#round-confirm-sub').textContent = message; }
+      }
       return;
     }
-    // UI-2: the receipt lists only what was sent; what failed stays pending.
-    const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
-    const failed = r ? (r.failed || []).length : items.length;
-    if (!sent.length) {
-      btns.forEach(b => { b.disabled = false; });
-      if (r) { await docs.reload(r.readBack); AA.changed(); }
-      $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
-      return;
-    }
-    const n = sent.length;
+    const n = r.sent.length;
     const result = r.delivered ? '✅ Sent to session (' + n + ')' :
-      'Waiting for the agent (' + n + ')';
-    // The Review version on screen, as the round records it, so History
-    // places this Send right before the server's record arrives.
-    lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
-    if (failed) {
-      // A partial Send: the summary stays open on what is still pending.
-      setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      await docs.reload(r.readBack);
-      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
-      btns.forEach(b => { b.disabled = false; });
-      render();
-      $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.';
-      if (AA.rail.tab === 'history') AA.rail.renderHistory();
-      AA.changed();
-      return;
-    }
+      r.already ? 'Already sent (' + n + ')' : 'Waiting for the agent (' + n + ')';
+    lastSend = { ts: r.ts, version: r.version, result, items: r.sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
-    await docs.reload(r.readBack);  // submitPage read the page back already
-    AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
     if (AA.rail.tab === 'history') AA.rail.renderHistory();
     AA.changed();
+    docs.reload(r.readBack);
   }
   // 2.20's Discard pending: the pending verdicts of the page.
   async function discard() {
