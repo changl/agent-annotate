@@ -53,9 +53,9 @@ def _source(tmp_path, version, cards):
     return source
 
 
-def _page(tmp_path):
+def _page(tmp_path, changed=None):
     directory = tmp_path / "review"
-    cards = _cards()
+    cards = _cards(changed)
     generate(_source(tmp_path, "v1", cards), directory)
     complete(directory)
     created = "2026-10-02T10:00:00Z"
@@ -152,7 +152,7 @@ class Hold:
 
     def __init__(self, page, glob, answered=False, fail=False, count=None):
         self.page, self.glob, self.answered, self.fail, self.count = page, glob, answered, fail, count
-        self.held, self.taken, self.open = [], 0, True
+        self.held, self.taken, self.open, self.at = [], 0, True, []
         page.route(glob, self._take)
 
     def _take(self, route):
@@ -161,6 +161,7 @@ class Hold:
         self.taken += 1
         if self.fail:
             return route.abort("failed")
+        self.at.append(time.monotonic())  # when each held request was asked
         self.held.append((route, route.fetch() if self.answered else None))
 
     def wait(self, count=1):
@@ -466,25 +467,38 @@ def _round_answers(directory):
     return [(a.get("number"), a["text"]) for r in _rounds(directory) for a in r["answers"]]
 
 
+def _type_into(page, selector, text):
+    """A real click and keystrokes where the box is, whatever covers it (a locked page takes neither)."""
+    box = page.locator(selector).first.bounding_box()
+    page.mouse.click(box["x"] + 5, box["y"] + 5)
+    page.keyboard.press("End")
+    page.keyboard.type(text)
+
+
+SUM_BOX = '#sum-list [data-decision-say-ta="question-1"]'
+
+
 def test_b3_send_takes_the_drafts_at_the_press(tmp_path, monkeypatch):
+    # Repair 1: nothing can be typed or chosen during a Send; text typed in the moment before the press is in it.
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
         feedback(page)
+        decisions = _requests(page, "/api/comments/question-1/decision")
         _box(page, 1).fill("Words one")
         reads = Hold(page, READS)
-        _send_click(page)
+        page.locator("#send-btn").click()
+        page.locator('#sum-list [data-sum-edit="question-1"]').click()  # the summary's own editor for the card
+        _type_into(page, SUM_BOX, " and more")  # the moment before the press
+        page.locator("#round-submit-btn").click()
         reads.wait()
-        # Typed after the press: the next Send's.
-        _box(page, 1).fill("Words one and more")
-        _box(page, 3).fill("Words three")
+        _type_into(page, SUM_BOX, " typed during the Send")
+        option = page.locator('#sum-list [data-decision-action="custom"][data-id="question-1"][data-option-id="later"]').bounding_box()
+        page.mouse.click(option["x"] + 5, option["y"] + 5)  # already there 2: a choice during the Send
         reads.release()
         assert _send_done(page) is None
         wait_sends(sends, 1)
-        assert _round_answers(directory) == [(1, "Words one")]
-        assert _box(page, 1).input_value() == "Words one and more"
-        assert _box(page, 3).input_value() == "Words three"
-        drafts = _drafts(page)
-        assert drafts.get("say:question-1") == "Words one and more" and drafts.get("say:question-3") == "Words three"
-        assert _stored(directory, 1)["decision"]["text"] == "Words one"
+        assert _round_answers(directory) == [(1, "Words one and more")]
+        assert len(decisions) == 1 and not _stored(directory, 1)["decision"].get("option_id")
+        assert _box(page, 1).input_value() == "" and "say:question-1" not in _drafts(page)
 
 
 def test_b4_a_save_on_its_way_at_the_press_goes_first_and_once(tmp_path, monkeypatch):
@@ -583,7 +597,18 @@ def test_p1_send_never_sits_on_slow_reads_and_a_late_read_undoes_nothing(tmp_pat
         assert sorted(_round_answers(directory)) == [(1, _words(1)), (2, _expected(2))]
         for n in (1, 2):
             assert _sent_state(page, n) == {"pending": False, "section": "waiting"}, ("at the result", n)
-        reads.release(newest_first=True)  # the read-back first, then the reads abandoned before the round
+        # Repair 1 (16): the bad order. The reads given up on before the round (they show both cards
+        # pending) land first, while the read-back is still out; they are skipped.
+        before = [h for h, at in zip(reads.held, reads.at) if at < times["asked"]]
+        back = [h for h, at in zip(reads.held, reads.at) if at > times["answered"]]
+        assert len(before) >= 2 and len(back) == 1, (len(before), len(back))
+        reads.held = before
+        reads.release()
+        page.wait_for_timeout(1000)
+        for n in (1, 2):
+            assert _sent_state(page, n) == {"pending": False, "section": "waiting"}, ("after the older reads", n)
+        reads.held = back
+        reads.release()
         page.wait_for_timeout(1500)
         _away_and_back(page)
         for n in (1, 2):
@@ -673,17 +698,44 @@ def test_p3_sent_cards_turn_sent_when_a_save_overtakes_the_read_back(tmp_path, m
         saves = _requests(page, "/api/comments/question-5/decision")
         reads = Hold(page, READS)
         _send_click(page)
-        while "answered" not in times:
-            page.wait_for_timeout(50)
-        # An unrelated save, confirmed while the read-back is on its way (the dialog may still be open).
-        _card(page, 5).locator('[data-decision-action="custom"][data-option-id="now"]').dispatch_event("click")
+        # Repair 1 (16): the read-back is asked, and the result shown, before the unrelated save.
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')", timeout=40000)
+        reads.wait(2)
+        assert "answered" in times and reads.at[-1] > times["answered"]
+        _card(page, 5).locator('[data-decision-action="custom"][data-option-id="now"]').click()
         page.wait_for_function("() => { const d = window.AnnotateDocs.comments().find(c => c.id === 'question-5').decision; return d && !d.pending; }")
         assert saves
         reads.release()
-        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')", timeout=40000)
         page.wait_for_timeout(1500)
         assert _sent_state(page, 2) == {"pending": False, "section": "waiting"}
         assert _sent_state(page, 5)["pending"]
+
+
+class Gate:
+    """Each matching read is held (answered by the server, held here), failed or let through, as `mode` says when it is asked."""
+
+    def __init__(self, page, pattern):
+        self.mode, self.held, self.log = "pass", [], []
+        page.route(pattern, self._take)
+
+    def _take(self, route):
+        self.log.append(self.mode)
+        if self.mode == "fail":
+            return route.abort("failed")
+        if self.mode == "hold":
+            return self.held.append((route, route.fetch()))
+        route.fallback()
+
+    def wait(self, page):
+        for _ in range(400):
+            if self.held:
+                return
+            page.wait_for_timeout(25)
+        raise AssertionError("no read held")
+
+    def land(self):
+        route, response = self.held.pop(0)
+        route.fulfill(response=response)
 
 
 def test_p3_earlier_feedback_draws_when_two_saves_overtake_its_reads(tmp_path):
@@ -693,21 +745,379 @@ def test_p3_earlier_feedback_draws_when_two_saves_overtake_its_reads(tmp_path):
     directory = _directory(tmp_path)
     _long_history(directory, 2)  # older cards the page view leaves out: Earlier feedback reads the whole store
     with _session(tmp_path, directory) as (page, _base, _):
-        full = Hold(page, re.compile(r"comments\.json\?view=poll"), answered=True, count=2)
+        gate = Gate(page, re.compile(r"comments\.json\?view=poll"))
+        gate.mode = "hold"
         page.locator('#comment-list [data-section-toggle="earlier"]').click()
         box = page.locator('#comment-list [data-decision-say-ta="question-11"]').first
         for i in range(2):  # an answer, then a note on it: two saves, each confirmed while a whole-store read is out
-            full.wait()
+            gate.wait(page)
+            gate.mode = "fail"  # Repair 1 (16): the save's own read fails, so it cannot bring the whole store instead
             if i:
                 page.locator('#comment-list [data-comment-id="question-11"] [data-action="open-card"]').click()
             box.fill(f"Earlier test words {i}")
             page.locator('#comment-list [data-comment-id="question-11"] [data-note-action="add"]').click()
             page.wait_for_function("""t => (window.AnnotateDocs.comments().find(c => c.id === 'question-11').replies || [])
                 .some(r => (r.text || '').includes(t))""", arg=f"Earlier test words {i}")
-            route, response = full.held.pop()
-            route.fulfill(response=response)  # lands after the save: skipped
-        assert full.taken == 2
+            gate.mode = "hold" if i == 0 else "pass"  # Earlier feedback's next read: held once more, then through
+            gate.land()  # lands after the save: skipped
         page.wait_for_timeout(3000)
+        # Its read, the save's, its read again, the save's, then its third read.
+        assert gate.log[:5] == ["hold", "fail", "hold", "fail", "pass"], gate.log
         body = page.locator("#sec-body-earlier")
         assert "Loading earlier feedback" not in body.inner_text()
         assert body.locator("[data-comment-id]").count() > 0
+
+
+# ── Repair 1 ───────────────────────────────────────────────────────────────
+
+def _reviewer(base, path, body):
+    """The reviewer in another tab (the server's local author)."""
+    request = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert response.status == 200
+
+
+def _locked(page):
+    return page.evaluate("() => [...document.body.children].filter(el => el.inert).length")
+
+
+def _confirmed(page, n):
+    page.wait_for_function("id => { const d = window.AnnotateDocs.comments().find(c => c.id === id).decision; return d && !d.pending; }",
+                           arg=f"question-{n}")
+    page.wait_for_timeout(300)
+
+
+def test_r1_nothing_else_happens_while_a_send_runs(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        rounds = _requests(page, "/api/rounds/submit")
+        decisions = _requests(page, "/api/comments/question-3/decision")
+        _box(page, 1).fill(_words(1))
+        sections = page.evaluate("() => [...document.querySelectorAll('[data-section-toggle]')].map(b => b.getAttribute('aria-expanded'))")
+        page.locator("#send-btn").click()
+        held = Hold(page, "**/api/rounds/submit*")
+        page.locator("#round-submit-btn").click()
+        held.wait()
+        # Every way in: the summary's own controls, the backdrop, the rail, the tabs, the document, keys.
+        pencil = page.locator('#sum-list [data-sum-edit="question-1"]').bounding_box()
+        page.mouse.click(pencil["x"] + 4, pencil["y"] + 4)
+        page.mouse.click(1430, 950)  # the backdrop, over the rail
+        page.mouse.click(300, 400)  # the backdrop, over the document
+        page.mouse.click(300, 25)  # the header and its tabs
+        page.keyboard.type("typed during the Send")
+        for key in ("Escape", "Meta+Enter", "Control+Enter", "ArrowDown", "Enter"):
+            page.keyboard.press(key)
+        page.wait_for_timeout(500)
+        assert page.locator("#round-confirm-backdrop.vis").count() == 1, "the summary stays open"
+        assert page.locator("#sum-list .sum-edit").count() == 0, "no editor opens"
+        assert len(rounds) == 1 and decisions == []
+        assert set(_drafts(page)) <= {"say:question-1"}, _drafts(page)
+        assert page.evaluate("() => [...document.querySelectorAll('[data-section-toggle]')].map(b => b.getAttribute('aria-expanded'))") == sections
+        assert page.locator("#send-live").text_content() == "Sending to the agent…"
+        held.release()
+        assert _send_done(page) is None
+        wait_sends(sends, 1)
+        page.wait_for_timeout(300)
+        assert _locked(page) == 0
+        assert page.evaluate("document.activeElement.id") == "frame-area"
+        assert page.locator("#send-live").text_content() == page.locator("#send-note").text_content()
+        assert _round_answers(directory) == [(1, _words(1))]
+
+
+def test_r1_a_send_whose_round_request_never_answers_ends_and_frees_the_page(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _box(page, 1).fill(_words(1))
+        Hold(page, "**/api/rounds/submit*")  # never answered
+        started = time.monotonic()
+        _send_click(page)
+        note = _send_done(page)
+        assert note and "Failed" in note and time.monotonic() - started < 25
+        assert _locked(page) == 0 and page.locator("#round-submit-btn").is_enabled()
+        assert page.evaluate("document.activeElement.id") == "round-submit-btn"
+        assert _decision(page, 1)["text"] == _words(1) and _decision(page, 1)["round_pending"]  # saved, still to send
+        page.locator("#round-cancel-btn").click()
+        _box(page, 3).fill("Words three")  # the page takes input again
+        assert _box(page, 3).input_value() == "Words three"
+
+
+def test_r1_a_late_read_back_never_rewrites_a_newer_summary(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _box(page, 1).fill("Words one")
+        _box(page, 3).fill("Words three")
+        Hold(page, "**/api/comments/question-1/*", fail=True)
+        reads = Hold(page, READS)
+        _send_click(page)
+        assert "Failed to send 1 item" in (_send_done(page) or "")
+        page.locator("#round-cancel-btn").click()  # Back, then the summary again
+        _open_send(page, 1440)
+        assert "Failed" not in page.locator("#round-confirm-sub").text_content()
+        reads.release()  # the first Send's read-back lands now
+        page.wait_for_timeout(1500)
+        assert "Failed" not in page.locator("#round-confirm-sub").text_content()
+
+
+def test_r1_an_answer_from_another_tab_is_not_shown_as_sent(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        feedback(page)
+        _save(page, 2)
+        held = Hold(page, "**/api/rounds/submit*", answered=True)  # the round is in; its answer is held
+        _send_click(page)
+        held.wait()
+        _reviewer(base, "api/comments/question-2/decision",
+                  {"verdict": "select", "option_id": "later", "text": "Ship later", "defer_push": True})
+        _poll(page)  # this tab reads the other tab's answer
+        held.release()
+        assert _send_done(page) is None
+        page.wait_for_timeout(1500)
+        for step in ("after the Send", "after a tab switch"):
+            d = _decision(page, 2)
+            assert d["option_id"] == "later" and d.get("round_pending"), (step, d)
+            _away_and_back(page)
+        assert _stored(directory, 2)["decision"]["round_pending"]
+
+
+def _free_port():
+    import socket
+    for port in range(18700, 18800):
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    pytest.fail("no sandbox port available in 18700-18799")
+
+
+def test_r1_plan_feedback_goes_to_the_plan_it_was_typed_on(tmp_path):
+    from test_card_layout import _serve
+    from test_draft_document_keys import _drafts as _plan_drafts
+    from test_draft_document_keys import _open, _type_gf
+
+    slug_dir = _open(tmp_path)
+    process, base = _serve(tmp_path, slug_dir, port=_free_port())
+    try:
+        with playwright.sync_playwright() as runner:
+            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True,
+                                             args=["--use-mock-keychain", "--password-store=basic"])
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.set_default_timeout(20000)
+            page.goto(base + "#view=plans&plan=alpha", wait_until="networkidle")
+            ready(page)
+            playwright.expect(page.frame_locator("#content-frame").locator("h1")).to_have_text("Alpha")
+            _type_gf(page, "Alpha feedback")
+            reads = Hold(page, READS)
+            _send_click(page)
+            reads.wait()
+            page.evaluate("() => window.AA.go({view: 'plans', plan: 'beta'})")  # as a click would, were the page not locked
+            page.wait_for_function("() => window.AnnotateDocs.planId() === 'beta'")
+            reads.release()
+            _send_done(page)
+            page.wait_for_timeout(500)
+            created = [c for c in _store(slug_dir) if c.get("text") == "Alpha feedback"]
+            assert [c.get("doc") for c in created] == ["plan:alpha"]
+            assert "gf" not in _plan_drafts(page, "alpha")
+            browser.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_r1_words_on_a_withdrawn_question_stay_with_their_card(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        feedback(page)
+        _box(page, 3).fill(_words(3))
+        _publish(tmp_path, directory, base, "v2", changed={3: lambda r: dict(r, prompt="Ship the charlie part this week?")})
+        # The state the review probed: v1's question withdrawn, its request kept under `withdrawn`. The
+        # server's own routes cannot reach it (a withdrawn number is not asked again: 409, "use #15").
+        store = json.loads((directory / "comments.json").read_text())
+        old = store["anchors"]["d:q3"][0]
+        assert old["id"] == "question-3"
+        old["withdrawn"] = {"reason": "Reworded", "ts": "2026-10-02T11:00:00Z", "by": "agent:review-test",
+                            "decision_request": old.pop("decision_request")}
+        write_json(directory / "comments.json", store)
+        _poll(page)
+        _send_done_after_click(page)
+        page.wait_for_timeout(500)
+        v2 = {c["number"]: c for c in _store(directory) if c["version"] == "v2"}
+        assert 3 in v2, sorted(v2)
+        assert _words(3) not in json.dumps(v2[3])
+        assert _words(3) in json.dumps(_stored(directory, 3))
+
+
+def test_r1_feedback_alone_goes_only_with_a_request_that_carries_it(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        if not page.locator("#gf-ta").is_visible():
+            page.locator("#general-feedback-toggle").click()
+        page.locator("#gf-ta").fill("General words")
+        calls = []
+        page.on("request", lambda r: calls.append(r.url) if r.method == "POST" and re.search(r"push-session|rounds/submit", r.url) else None)
+        reads = Hold(page, READS)  # both reads of the Send run past its limit
+        assert _send_done_after_click(page) is None
+        wait_sends(sends, 1)
+        assert len(calls) == 1, calls
+        general = [c for c in _store(directory) if c.get("text") == "General words"]
+        assert len(general) == 1 and general[0].get("flagged_for_session")
+        reads.release()
+
+
+def test_r1_a_skipped_read_back_still_shows_the_page_after_send(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(40000)
+        base = page.url.split("#")[0]
+        feedback(page)
+        _save(page, 2)
+        times = _round_times(page)
+        failing = Hold(page, READS, fail=True)  # every read after these two fails, the save's own included
+        back = Hold(page, READS, count=2)  # the read before the round, then the read-back
+        _send_click(page)
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')", timeout=40000)
+        back.wait(2)
+        assert back.at[-1] > times["answered"]  # the read-back, asked before what follows
+        _agent(base, "api/comments/question-2/reply", {"text": "Agent reply after the round."})  # only a read brings it
+        _card(page, 5).locator('[data-decision-action="custom"][data-option-id="now"]').click()
+        _confirmed(page, 5)
+        failing.open = False
+        back.release()  # both land after the save: skipped, and the page reads once more
+        page.wait_for_function("""() => (window.AnnotateDocs.comments().find(c => c.id === 'question-2').replies || [])
+            .some(r => (r.text || '').includes('Agent reply after the round.'))""", timeout=4000)
+        assert _sent_state(page, 2)["pending"] is False and _decision(page, 5)["option_id"] == "now"
+
+
+def test_r1_a_held_card_keeps_its_other_draft_in_its_box(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        decisions = _requests(page, "/api/comments/question-1/decision")
+        replies = _requests(page, "/api/comments/question-1/reply")
+        _box(page, 1).fill("First words")
+        save = Hold(page, "**/api/comments/question-1/decision*", count=1)
+        _answer(page, 1, "words")
+        save.wait()
+        _box(page, 1).fill("Other words")
+        _box(page, 3).fill("Words three")
+        _send_click(page)
+        page.wait_for_timeout(500)
+        for route, _ in save.held:
+            route.abort("failed")
+        save.held = []
+        assert "Failed to send 1 item" in (_send_done(page) or "")
+        wait_sends(sends, 1)
+        assert len(decisions) == 1 and replies == []
+        assert _round_answers(directory) == [(3, "Words three")]
+        page.locator("#round-cancel-btn").click()
+        assert _box(page, 1).input_value() == "Other words" and _drafts(page).get("say:question-1") == "Other words"
+
+
+def test_r1_a_save_that_never_answers_fails_at_its_limit_and_the_next_one_goes(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        Hold(page, "**/api/comments/question-2/decision*", count=1)  # never answered
+        _box(page, 2).fill("Words two")
+        _answer(page, 2, "choice")
+        started = time.monotonic()
+        page.wait_for_function("() => !window.AnnotateDocs.comments().find(c => c.id === 'question-2').decision", timeout=25000)
+        assert 14 < time.monotonic() - started < 20
+        assert _box(page, 2).input_value() == "Words two"
+        _answer(page, 2, "choice")  # the next save on the card goes
+        _confirmed(page, 2)
+        assert _stored(directory, 2)["decision"]["text"] == "Ship now\n\nWords two"
+
+
+def test_r1_a_failed_edit_of_a_sent_note_is_named_and_kept(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _box(page, 1).fill("Old words")
+        _answer(page, 1, "words")
+        _confirmed(page, 1)
+        _box(page, 1).fill("Note one")
+        _card(page, 1).locator('[data-note-action="add"]').click()
+        page.wait_for_function("() => (window.AnnotateDocs.comments().find(c => c.id === 'question-1').replies || []).some(r => r.text === 'Note one')")
+        assert _send_done_after_click(page) is None  # both sent
+        wait_sends(sends, 1)
+        _box(page, 3).fill("Words three")
+        edit = Hold(page, re.compile(r"/api/comments/question-1/replies/"))
+        _edit_note(page, "Note two")
+        edit.wait()
+        _send_click(page)
+        page.wait_for_timeout(500)
+        for route, _ in edit.held:
+            route.abort("failed")
+        edit.held = []
+        note = _send_done(page) or ""
+        assert "#1 · your edit" in note, note
+        wait_sends(sends, 2)
+        assert (3, "Words three") in _round_answers(directory)
+        assert "Note two" in json.dumps(_drafts(page))
+
+
+def test_r1_two_failed_choices_leave_the_card_as_saved(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        posts = Hold(page, "**/api/comments/question-2/decision*")
+        _answer(page, 2, "choice")
+        posts.wait()
+        card = _card(page, 2)
+        _box(page, 2)  # opens the answered card
+        card.locator('[data-decision-action="change"]').first.click()
+        card.locator('[data-decision-action="custom"][data-option-id="later"]').click()
+        for _ in range(2):  # each fails in turn
+            posts.wait()
+            route, _ = posts.held.pop(0)
+            route.abort("failed")
+        page.wait_for_timeout(800)
+        assert _decision(page, 2) is None
+
+
+def test_r1_a_box_behind_the_draft_clears_with_it(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _box(page, 1)  # the rail's box is drawn
+        doc = page.frame_locator("#content-frame").locator('[data-strip-item="question-1"]')
+        if doc.locator('[data-decision-action="unfold"]').count():
+            doc.locator('[data-decision-action="unfold"]').first.click()
+        doc.locator('[data-decision-say-ta="question-1"]').fill("Deploy")  # typed in the document; the rail's box follows
+        save = Hold(page, "**/api/comments/question-1/decision*")
+        doc.locator('[data-decision-action="custom"][data-option-id="now"]').click()  # the words go with the choice
+        save.wait()
+        page.locator('#comment-list [data-decision-say-ta="question-1"]').evaluate("ta => { ta.value = 'Depl'; }")  # a mirror behind
+        save.release()  # the draft still reads "Deploy": cleared, and a redraw must not read "Depl" back
+        _confirmed(page, 1)
+        _away_and_back(page)
+        assert "say:question-1" not in _drafts(page), _drafts(page)
+        assert _stored(directory, 1)["decision"]["text"] == "Ship now\n\nDeploy"
+
+
+CONSEQUENCES = {"now": "Goes out today", "later": "Waits a week"}
+
+
+def test_r1_the_same_consequences_in_another_order_are_the_same_question(tmp_path, monkeypatch):
+    directory = _page(tmp_path, changed={4: lambda r: dict(r, consequences=CONSEQUENCES)})
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        feedback(page)
+        _box(page, 4).fill(_words(4))
+        _publish(tmp_path, directory, base, "v2", changed={4: lambda r: dict(r, consequences=dict(reversed(CONSEQUENCES.items())))})
+        _poll(page)
+        assert _send_done_after_click(page) is None
+        wait_sends(sends, 1)
+        v2 = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+        answers = {a["comment_id"]: a["text"] for r in _rounds(directory) for a in r["answers"]}
+        assert answers.get(v2[4]) == _words(4), answers
+
+
+def test_r1_a_failed_read_after_send_leaves_the_result(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        feedback(page)
+        _box(page, 1).fill(_words(1))
+        page.evaluate("() => { window.AnnotateDocs.reload = () => Promise.reject(new Error('read-back failed')); }")
+        assert _send_done_after_click(page) is None
+        page.wait_for_timeout(800)
+        assert errors == []
+        assert re.search(r"(Sent to session|Waiting for the agent) \(1\)", page.locator("#send-note").text_content())

@@ -415,6 +415,53 @@ def test_carrying_a_text_answer_keeps_already_sent_replies_from_the_same_second(
     assert "PRIVATE" not in json.dumps(fresh["agent_snapshot"])
 
 
+# em5q, repair 1: the newest unsent answer wins; holds and resolutions stay.
+def _copy(cid, ts, verdict, text, option=None, number=1, **extra):
+    decision = {"verdict": verdict, "text": text, "by": "anonymous", "ts": ts, "round_pending": True}
+    if option:
+        decision["option_id"] = option
+    return {**_card(number), "id": cid, "version": "v1", "author": "agent:test", "status": "open", "decision": decision, **extra}
+
+
+@pytest.mark.parametrize("verdict", ["comment", "select"], ids=["words", "choice"])
+def test_only_the_newest_unsent_answer_carries_to_the_new_copy(round_server, tmp_path, verdict):
+    directory, httpd = round_server
+    older = _copy("first", "2026-11-10T01:00:00Z", verdict, "Older answer", "yes" if verdict == "select" else None)
+    newer = _copy("second", "2026-11-10T02:00:00Z", verdict, "Newer answer", "no" if verdict == "select" else None,
+                  origin_id="first")
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [older, newer]}, "archived": {}}))
+    _, draft = _stage_round(directory, tmp_path)
+    assert _ready(httpd, draft, [_card()])[0] == 200
+    first, second, fresh = json.loads((directory / "comments.json").read_text())["anchors"]["d:q1"]
+    assert (fresh.get("decision") or {}).get("text") == "Newer answer", (first.get("decision"), second.get("decision"), fresh.get("decision"))
+    assert first["decision"]["text"] == "Older answer" and first["decision"]["round_pending"]
+    assert not second.get("decision")
+
+
+def test_carrying_a_choice_keeps_the_resolution_of_the_card_it_leaves(round_server, tmp_path):
+    prior = _copy("prior", "2026-11-10T01:00:00Z", "select", "Yes", "yes", status="addressed_by_agent",
+                  response_text="Shipped in build 12.")
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert fresh["decision"]["option_id"] == "yes"
+    assert (old["status"], old["response_text"]) == ("addressed_by_agent", "Shipped in build 12.")
+
+
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_a_held_card_is_held_in_every_copy(round_server, tmp_path, send):
+    directory, httpd = round_server
+    old = dict(_card(), id="old", version="v1", author="agent:test", status="addressed_by_agent")
+    new = _copy("new", "2026-11-10T01:00:00Z", "select", "Yes", "yes", origin_id="old")  # the choice carried from "old"
+    other = _copy("other", "2026-11-10T01:00:00Z", "comment", "Other words", number=2)
+    if send == "/api/push-session":  # pushed comments: notes on open cards
+        for c in (new, other):
+            c.pop("decision")
+            c["replies"] = [{"author": "anonymous", "ts": "2026-11-10T01:00:00Z", "text": "A note", "sent_at": None}]
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [old, new], "d:q2": [other]}, "archived": {}}))
+    status, sent = _reviewer_post(httpd, send, {"held": ["old"]})
+    assert status == 200 and sent["comment_ids"] == ["other"], sent
+
+
 def test_server_card_failure_keeps_previous_round_and_store(round_server, tmp_path):
     directory, httpd = round_server
     _, draft = _stage_round(directory, tmp_path, cards=[_card(), _card(2)])

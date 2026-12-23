@@ -762,6 +762,7 @@
   }
   function close() {
     open = false;
+    shownFor = null;
     $('#round-confirm-backdrop').classList.remove('vis');
     document.body.classList.remove('has-summary');
     const p = AA.params();
@@ -769,15 +770,32 @@
   }
 
   // ── Sending ────────────────────────────────────────────────────────────
+  // em5q: from the press until the result shows, the page takes no input (the
+  // summary, the rail, the tabs, the document, keys); a screen reader hears
+  // that it is sending. Polls still run; nothing they bring changes the Send.
+  let shownFor = null; // the Send whose result the open summary shows
+  function lock(on) {
+    for (const el of document.body.children) if (el.id !== 'send-live') el.inert = on;
+    const live = $('#send-live');
+    live.textContent = on ? 'Sending to the agent…' : '';
+    if (on) return;
+    setTimeout(() => { // after the result: focus where the reviewer goes on, and say how it went
+      (open ? $('#round-submit-btn') : $('#frame-area')).focus();
+      live.textContent = open ? $('#round-confirm-sub').textContent : $('#send-note').textContent;
+    });
+  }
+  window.addEventListener('keydown', (e) => { if (sending) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   async function submit() {
     const p = plan();
     if (p.total === 0 || sending) return;
     sending = true;
+    shownFor = null;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
     const submitBtn = btns[0];
     const submitHtml = submitBtn.innerHTML;
     submitBtn.textContent = 'Sending…';
+    lock(true);
     // The lines this Send carries, tagged with their tabs, for the receipt.
     const docs = window.AnnotateDocs;
     const items = [];
@@ -789,16 +807,22 @@
     });
     const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
-    try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
-    submitBtn.innerHTML = submitHtml;
-    sending = false;
+    try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); } finally {
+      submitBtn.innerHTML = submitHtml;
+      sending = false;
+      btns.forEach(b => { b.disabled = false; });
+      lock(false);
+    }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
+    // A change that did not save on a card with no line in the summary is named.
+    const unnamed = r ? r.failed.filter(it => !items.some(i => i.id === it.id)).map(it => it.label) : [];
+    const failedText = (r && sent.length ? 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') : 'Failed to submit')
+      + ' — try again' + (unnamed.length ? ': ' + unnamed.join(', ') : '') + '.';
     if (!sent.length) {
-      btns.forEach(b => { b.disabled = false; });
-      $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
-      if (r) docs.reload(r.readBack).then(() => AA.changed()); // em5q: the result never waits for a read
+      $('#round-confirm-sub').textContent = failedText;
+      if (r) afterSend(r); // em5q: the result never waits for a read
       return;
     }
     const n = sent.length;
@@ -810,22 +834,25 @@
     if (failed) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      btns.forEach(b => { b.disabled = false; });
-      const say = () => { render(); $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.'; };
+      const say = () => { render(); $('#round-confirm-sub').textContent = failedText; };
       say();
-      afterSend(r).then(() => { if (open) say(); });
+      shownFor = r;
+      afterSend(r).then(() => { if (open && shownFor === r) say(); }); // only while the summary still shows this Send
       return;
     }
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
     afterSend(r);
   }
-  // em5q: the read-back lands when it lands; the result above does not wait for it.
+  // em5q: the read-back lands when it lands; the result above does not wait for
+  // it, and a read-back that fails leaves that result as it is.
   async function afterSend(r) {
-    await window.AnnotateDocs.reload(r.readBack);
-    AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
-    if (AA.rail.tab === 'history') AA.rail.renderHistory();
-    AA.changed();
+    try {
+      await window.AnnotateDocs.reload(r.readBack);
+      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
+      if (AA.rail.tab === 'history') AA.rail.renderHistory();
+      AA.changed();
+    } catch (e) { console.error('[annotate] read after send', e); }
   }
   // 2.20's Discard pending: the pending verdicts of the page.
   async function discard() {

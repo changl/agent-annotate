@@ -470,14 +470,29 @@ def _held_ids(payload: dict) -> set | None:
     return set(held)
 
 
-def _carry_unsent_feedback(prior: dict, fresh: dict) -> None:
+def _hold_copies(store: dict, held: set) -> set:
+    """em5q: a held card is held in every copy (same number, anchor and document), under the store lock."""
+    keys = {(aid, c.get("doc"), c.get("number")) for aid, items in store.get("anchors", {}).items() for c in items
+            if c.get("id") in held and c.get("number") is not None}
+    return held | {c.get("id") for aid, items in store.get("anchors", {}).items() for c in items
+                   if (aid, c.get("doc"), c.get("number")) in keys}
+
+
+def _newest_unsent_answer(lineage: list) -> dict | None:
+    """em5q: the copy holding the reviewer's newest unsent answer, words or choice; only that one may carry."""
+    pending = [c for c in lineage if (c.get("decision") or {}).get("round_pending")]
+    return max(reversed(pending), key=lambda c: _iso_timestamp(c["decision"].get("ts")), default=None)
+
+
+def _carry_unsent_feedback(prior: dict, fresh: dict, newest: bool = True) -> None:
     """A reissued number keeps unsent words; an unsent choice follows only the
     same question (`_same_question`), with its own evidence record. A changed
-    question keeps the choice with the evidence it answered."""
+    question keeps the choice with the evidence it answered. Only the `newest`
+    unsent answer of the lineage carries; older ones stay, their notes carry."""
     if type(prior.get("number")) is not int or prior["number"] != fresh.get("number"):
         return
     decision = prior.get("decision") or {}
-    answer = decision.get("round_pending") and (decision.get("verdict") == "comment" or _same_question(prior, fresh))
+    answer = newest and decision.get("round_pending") and (decision.get("verdict") == "comment" or _same_question(prior, fresh))
     if answer and fresh.get("decision"):
         return
     notes = [r for r in _reviewer_notes(prior) if _note_unsent(prior, r)]
@@ -495,8 +510,9 @@ def _carry_unsent_feedback(prior: dict, fresh: dict) -> None:
         submitted = comment_view(prior) or {}
         prior["decision"] = submitted.get("decision")
         fresh["decision"] = decision
-        prior.update(status="user_confirmed" if submitted.get("status") == "user_confirmed" else "addressed_by_agent",
-                     response_text=f"Asked again in {fresh['version']}.")
+        if prior.get("status", "open") == "open":  # a card the agent resolved keeps its status and explanation
+            prior.update(status="user_confirmed" if submitted.get("status") == "user_confirmed" else "addressed_by_agent",
+                         response_text=f"Asked again in {fresh['version']}.")
 
 
 def _same_question(a: dict, b: dict) -> bool:
@@ -3389,8 +3405,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                     prior["status"] = "addressed_by_agent"
                                     prior["response_text"] = f"Asked again in {version}."
                                 if publication:
+                                    newest = _newest_unsent_answer(lineage)
                                     for prior in lineage:
-                                        _carry_unsent_feedback(prior, fresh)
+                                        _carry_unsent_feedback(prior, fresh, prior is newest)
                                 answered = next((c for c in reversed(lineage) if _sent_decision(c)), None)
                                 if answered and _share_answer(answered, fresh) and publication:
                                     # The new copy shows the answer now; older open copies of it would pile up (4jz7).
@@ -4069,6 +4086,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if self._refuse_moved_write("/api/push-session"):
                 return
             store = self._v2_load()
+            held = _hold_copies(store, held)
             flagged_count = 0
             flagged_ids = []
             feedback = []
@@ -4449,6 +4467,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if self._refuse_moved_write("/api/rounds/submit", respond=defer):  # see push-session
                 return
             store = self._v2_load()
+            held = _hold_copies(store, held)
             now = _now_iso()
             # A persisted round is the receipt if a process died between the
             # copy/comment writes. Clear only its exact activities on retry.
