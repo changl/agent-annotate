@@ -1332,6 +1332,29 @@ def test_r2_t1_a_round_recorded_with_its_answer_lost_then_a_second_press(tmp_pat
         assert not re.search(r"Sent to session|Waiting for the agent", page.locator("#send-note").text_content() or "")
 
 
+def test_r2_the_line_on_a_send_that_sent_nothing_stays_after_the_read_recovers(tmp_path, monkeypatch):
+    from test_page_budget import _long_history
+
+    directory = _page(tmp_path)
+    _long_history(directory, 2)  # older cards the page view leaves out: a whole-store read can land after the result
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+        page.set_default_timeout(40000)
+        feedback(page)
+        reads = Hold(page, re.compile(r"comments\.json\?view=poll"))  # whole-store reads wait, then recover
+        page.evaluate("() => window.AA.rail.setTab('history')")  # History asks for the whole store
+        reads.wait()
+        page.evaluate("() => window.AA.rail.setTab('feedback')")
+        _box(page, 1).fill(_words(1))
+        page.route("**/api/rounds/submit*", lambda route: route.abort("failed"))  # the round gets no answer
+        _send_click(page)
+        note = _send_done(page) or ""
+        assert note.startswith("Not confirmed"), note
+        reads.release()  # within the reads' own 10 s
+        page.wait_for_function("() => !window.AnnotateDocs.store().partial")  # the read recovered and the page took it
+        page.wait_for_timeout(500)
+        assert page.locator("#round-confirm-sub").text_content() == note
+
+
 def test_r2_d1_a_note_saved_with_its_answer_lost_then_a_second_press(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
         page.set_default_timeout(40000)
@@ -1430,17 +1453,13 @@ def test_r2_v1_held_cards_and_a_server_without_holds_stop_the_send(tmp_path, mon
 
 def test_r2_c2_a_late_confirmation_never_covers_a_resolution_and_a_read_never_holds_an_edit(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
         feedback(page)
         save = Hold(page, "**/api/comments/question-2/decision*", answered=True)
         _answer(page, 2, "choice")
         save.wait()  # the server has the answer; its reply waits
-        # The agent resolves the card in the same second, keeping the answer. (Written directly: in this sandbox
-        # an agent PUT after earlier tests sometimes served the card without the answer; see REPORT, Repair 2.)
-        saved = {k: v for k, v in save.held[0][1].json().items() if k not in ("delivery", "monitor_count", "monitor_owner", "delivery_id")}
-        store = json.loads((directory / "comments.json").read_text())
-        store["anchors"]["d:q2"] = [dict(saved, status="resolved_in_version", resolved_in_version="v1", resolution_anchor_id="s:checks",
-                                         resolved_at=saved["decision"]["ts"], resolved_by="agent:review-test", response_text="Done.")]
-        write_json(directory / "comments.json", store)
+        _agent(base, "api/comments/question-2", {"status": "resolved_in_version", "resolved_in_version": "v1",
+                                                 "resolution_anchor_id": "s:checks", "response_text": "Done."}, method="PUT")
         page.evaluate("() => window.AnnotateDocs.refreshStore()")  # a read lands while the save is on its way
         page.wait_for_function("() => window.AnnotateDocs.comments(true).find(c => c.id === 'question-2').status === 'resolved_in_version'")
         failing = Hold(page, READS, fail=True)  # from here only the confirmation decides what the card shows

@@ -737,7 +737,7 @@
       if (!sub.textContent) sub.hidden = true;
     });
     list.querySelectorAll('[data-sum-open]').forEach(a => a.addEventListener('click', () => close()));
-    $('#round-confirm-sub').textContent = phrases.length
+    $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
@@ -774,7 +774,7 @@
   // em5q: from the press until the result shows, the page takes no input (the
   // summary, the rail, the tabs, the document, keys); a screen reader hears
   // that it is sending. Polls still run; nothing they bring changes the Send.
-  let shownFor = null; // the Send whose result the open summary shows
+  let shownFor = null, shownSay = ""; // the Send whose result the open summary shows, and its line (render keeps it)
   let locked = false; // keys are held exactly while the page is locked
   let heldNav = false; // a hash or history move made while locked
   function lock(on) {
@@ -839,8 +839,11 @@
       already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
     ].filter(Boolean).join(' ');
     if (!sent.length) {
-      $('#round-confirm-sub').textContent = failedSay || failedText;
-      if (r) afterSend(r); // em5q: the result never waits for a read
+      // em5q: the result never waits for a read; while the summary shows this Send, every redraw keeps its line.
+      shownFor = r;
+      shownSay = failedSay || failedText;
+      $('#round-confirm-sub').textContent = shownSay;
+      if (r) afterSend(r);
       return;
     }
     const n = sent.length;
@@ -852,10 +855,10 @@
     if (failedSay) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      const say = () => { render(); $('#round-confirm-sub').textContent = failedSay; };
-      say();
       shownFor = r;
-      afterSend(r).then(() => { if (open && shownFor === r) say(); }); // only while the summary still shows this Send
+      shownSay = failedSay;
+      render();
+      afterSend(r);
       return;
     }
     close();
