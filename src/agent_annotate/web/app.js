@@ -797,8 +797,8 @@
     const failed = r ? (r.failed || []).length : items.length;
     if (!sent.length) {
       btns.forEach(b => { b.disabled = false; });
-      if (r) { await docs.reload(r.readBack); AA.changed(); }
       $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
+      if (r) docs.reload(r.readBack).then(() => AA.changed()); // em5q: the result never waits for a read
       return;
     }
     const n = sent.length;
@@ -810,18 +810,19 @@
     if (failed) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      await docs.reload(r.readBack);
-      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
       btns.forEach(b => { b.disabled = false; });
-      render();
-      $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.';
-      if (AA.rail.tab === 'history') AA.rail.renderHistory();
-      AA.changed();
+      const say = () => { render(); $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.'; };
+      say();
+      afterSend(r).then(() => { if (open) say(); });
       return;
     }
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
-    await docs.reload(r.readBack);  // submitPage read the page back already
+    afterSend(r);
+  }
+  // em5q: the read-back lands when it lands; the result above does not wait for it.
+  async function afterSend(r) {
+    await window.AnnotateDocs.reload(r.readBack);
     AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
     if (AA.rail.tab === 'history') AA.rail.renderHistory();
     AA.changed();

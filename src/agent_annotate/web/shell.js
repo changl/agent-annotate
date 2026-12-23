@@ -3081,7 +3081,7 @@ async function addNote(root, id) {
   const drafts = DRAFTS, typed = drafts['say:' + id];
   // No answer yet: the first note answers the card in words.
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text, undefined, typed);
-  const saved = await apiReply(id, text);
+  const saved = await saveInTurn(id, typed, () => apiReply(id, text));
   if (saved) {
     keepSaved(saved);
     clearSayDraft(id, typed, drafts);
@@ -3099,7 +3099,7 @@ async function saveNote(root, id, key, text) {
     return !!(await keepingAddNoteDraft(id, () => submitDecision(root, id, verdict, body, d.option_id)));
   }
   const n = cardNotes(c).find(n => n.key === key);
-  const ok = n && await apiReplyNote(id, n.idx, n.ts, text);
+  const ok = n && await saveInTurn(id, null, () => apiReplyNote(id, n.idx, n.ts, text));
   if (ok) { await refreshStore(id); markReadAfterAction(id); }
   return !!ok;
 }
@@ -3620,9 +3620,15 @@ function decisionCommentText(root, id) {
 // comment box keeps its draft until the server has the answer, and a failure
 // puts the card back as it was, text included.
 // em5q: `typed`, the box's text this save carries (its draft is cleared only
-// while it still reads exactly that). Saves on one card go one after another,
-// so a late answer to an earlier one never covers a later one.
+// while it still reads exactly that). Saves on one card (answers, notes, note
+// edits) go one after another, so a late answer to an earlier one never covers
+// a later one, and a Send waits for them (submitPage).
 const cardSaves = new Map(); // card id → { post, typed }
+async function saveInTurn(id, typed, send) {
+  const save = { typed, post: Promise.resolve(cardSaves.get(id)?.post).then(send) };
+  cardSaves.set(id, save);
+  try { return await settlePending(save.post); } finally { if (cardSaves.get(id) === save) cardSaves.delete(id); }
+}
 async function submitDecision(root, id, verdict, text, optionId, typed = null) {
   setDecisionButtonsDisabled(root, id, true);
   setDecisionFeedback(root, id, 'Sending…', false);
@@ -3647,10 +3653,7 @@ async function submitDecision(root, id, verdict, text, optionId, typed = null) {
   }
   const drafts = typedDrafts('say:' + id);
   const win = (root.ownerDocument || root).defaultView || window;
-  const save = { typed, post: Promise.resolve(cardSaves.get(id)?.post).then(() => apiDecision(id, verdict, text, optionId, win)) };
-  cardSaves.set(id, save);
-  const result = await settlePending(save.post);
-  if (cardSaves.get(id) === save) cardSaves.delete(id);
+  const result = await saveInTurn(id, typed, () => apiDecision(id, verdict, text, optionId, win));
   pendingEdits.delete(optimistic);
   if (!result) {
     if (c) {
@@ -4863,8 +4866,11 @@ async function submitPage(alsoPending, receipt) {
   const held = new Set(cardSaves.keys());
   const saves = [...cardSaves].map(([id, s]) => s.post.then(r => { if (r) held.delete(id); }));
   await Promise.race([Promise.all([...posting, ...saves]), new Promise(go => setTimeout(go, 15000))]);
-  // A slow or failed read never stops a Send: the store as shown goes then.
-  await pollStore();
+  // A slow or failed read never stops a Send: the reads before the round wait
+  // 4 s in all, then the store as shown goes (a read given up lands harmlessly: markSent).
+  const readBy = Date.now() + 4000;
+  const inTime = read => Promise.race([read, new Promise(go => setTimeout(() => go(false), Math.max(0, readBy - Date.now())))]);
+  await inTime(pollStore());
   const sendId = lines.length ? newSendId() : null;
   const failedIds = new Set();
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
@@ -4884,7 +4890,8 @@ async function submitPage(alsoPending, receipt) {
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await loadStore(); else applyLive();
+  if (wrote) await inTime(pollStore());
+  applyLive();
   // A round line asks the server even when the store read after the saves failed.
   const doRound = pageRoundPending() > 0 || alsoPending || roundLines.length > 0;
   // The round carries open comments with new activity (general feedback,
@@ -4906,11 +4913,12 @@ async function submitPage(alsoPending, receipt) {
   if (!doRound && !doPush) sent.push(...roundLines);
   if (last) {
     SESSION_MONITOR = { active: delivered, monitor_count: last.monitor_count || 0, delivery: last.delivery || 'queued', owner: last.monitor_owner || null };
+    markSent(last.comment_ids, last.delivery_id);
   }
   historyDirty = true;
   // uzd.10: the one read-back of this Send; the caller shows it with reload(result.readBack).
+  // em5q: it lands when it lands; the result does not wait for it.
   const back = readBack();
-  await Promise.all([back.store, back.read]); // the counts need not hold up the result note
   DOC_CARD.open = {}; // a Send folds every card he opened again
   loadHistory();
   const order = (it) => lines.indexOf(it);
@@ -4920,13 +4928,35 @@ async function submitPage(alsoPending, receipt) {
     // Legacy monitor counts do not prove that Orca accepted the prompt.
     delivered = false;
     try {
-      const response = await fetch(apiUrl('./api/delivery'), { cache: 'no-store' });
+      const response = await fetch(apiUrl('./api/delivery'), { cache: 'no-store', signal: AbortSignal.timeout(3000) });
       const data = await response.json();
       SUMMARY_DELIVERY = data;
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
   return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+}
+// em5q: the cards a Send's answer names show as sent at once, as the server
+// marked them; the read-back brings the rest whenever it lands, and a read
+// asked before this answer never puts them back as pending.
+function markSent(ids, deliveryId) {
+  const sent = new Set(ids || []), now = new Date().toISOString();
+  for (const store of new Set([STORE, LIVE])) {
+    for (const list of store ? ['anchors', 'archived'].flatMap(area => Object.values(store[area] || {})) : []) {
+      for (const c of list.filter(c => sent.has(c.id))) {
+        if (c.decision && c.decision.round_pending) { c.decision = Object.assign({}, c.decision); delete c.decision.round_pending; }
+        delete c.round_pending;
+        (c.replies || []).forEach(r => { if (r.sent_at === null) r.sent_at = now; });
+        // Never before its own activity (the server's clock wrote those).
+        const at = [now, c.decision && c.decision.ts, c.edited_at, ...(c.replies || []).map(r => r.ts)].filter(Boolean)
+          .reduce((a, b) => (new Date(b) > new Date(a) ? b : a));
+        Object.assign(c, { flagged_for_session: true, flagged_at: at, delivery_id: deliveryId });
+      }
+    }
+  }
+  storeTaken = ++storeAsked;
+  computeNumbers();
+  showStore();
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
