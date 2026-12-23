@@ -304,6 +304,7 @@
     // From the index a pick always opens the plan, even the one last shown.
     document.getElementById('view-hd-plan').addEventListener('change', (e) => go({ view: 'plans', plan: e.target.value }));
     window.addEventListener('hashchange', () => {
+      if (AA.send.holdNav()) return;
       if (new URLSearchParams(location.hash.slice(1)).has('review')) return; // the shell reloads for a review link
       route();
     });
@@ -775,15 +776,19 @@
   // that it is sending. Polls still run; nothing they bring changes the Send.
   let shownFor = null; // the Send whose result the open summary shows
   let locked = false; // keys are held exactly while the page is locked
+  let heldNav = false; // a hash or history move made while locked
   function lock(on) {
     locked = on;
     for (const el of document.body.children) if (el.id !== 'send-live') el.inert = on;
-    const live = $('#send-live');
+    const live = $('#send-live') || {}; // em5q L1: the unlock never depends on the status line
     live.textContent = on ? 'Sending to the agent…' : '';
     if (on) return;
+    if (heldNav) { heldNav = false; window.dispatchEvent(new HashChangeEvent('hashchange')); } // em5q L2: follow the last navigation made during the Send
     setTimeout(() => { // after the result: focus where the reviewer goes on, and say how it went
-      (open ? $('#round-submit-btn') : $('#frame-area')).focus();
-      live.textContent = open ? $('#round-confirm-sub').textContent : $('#send-note').textContent;
+      const to = open ? $('#round-submit-btn') : $('#frame-area');
+      if (to) to.focus();
+      const said = open ? $('#round-confirm-sub') : $('#send-note');
+      live.textContent = said ? said.textContent : '';
     });
   }
   window.addEventListener('keydown', (e) => { if (locked) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
@@ -797,19 +802,21 @@
     const submitBtn = btns[0];
     const submitHtml = submitBtn.innerHTML;
     submitBtn.textContent = 'Sending…';
-    lock(true);
-    // The lines this Send carries, tagged with their tabs, for the receipt.
     const docs = window.AnnotateDocs;
     const items = [];
-    p.tabs.forEach(t => {
-      if (!t.n) return;
-      const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
-      // `kind` and `id` (UI-2) tell the shell which call carries a line.
-      lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
-    });
-    const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
-    try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); } finally {
+    try { // em5q L1: everything from the lock on is inside the try, so the page always unlocks
+      lock(true);
+      // The lines this Send carries, tagged with their tabs, for the receipt.
+      p.tabs.forEach(t => {
+        if (!t.n) return;
+        const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
+        // `kind` and `id` (UI-2) tell the shell which call carries a line.
+        lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
+      });
+      const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
+      r = await docs.submitPage(libraryPending, items);
+    } catch (e) { console.error('[annotate] send', e); } finally {
       submitBtn.innerHTML = submitHtml;
       sending = false;
       btns.forEach(b => { b.disabled = false; });
@@ -820,11 +827,19 @@
     const failed = r ? (r.failed || []).length : items.length;
     // A change that did not save on a card with no line in the summary is named.
     // What did not go is named: a line by its number, a change with no line (an edit of a sent note) in full.
-    const names = r ? r.failed.map(it => items.some(i => i.id === it.id) ? String(it.label).split(' · ')[0] : it.label) : [];
+    const nameOf = it => items.some(i => i.id === it.id) ? String(it.label).split(' · ')[0] : it.label;
+    const names = r ? r.failed.map(nameOf) : [];
     const failedText = (r && sent.length ? 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') : 'Failed to submit')
       + ' — try again' + (names.length ? '. Not sent: ' + names.join(', ') : '') + '.';
+    // em5q T1, V1: a call with no answer, a reply with nothing new, and an older server each say what happened.
+    const unsure = r ? r.unconfirmed.map(nameOf) : [], already = r ? r.already.map(nameOf) : [];
+    const failedSay = [
+      r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
+      unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
+      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
+    ].filter(Boolean).join(' ');
     if (!sent.length) {
-      $('#round-confirm-sub').textContent = failedText;
+      $('#round-confirm-sub').textContent = failedSay || failedText;
       if (r) afterSend(r); // em5q: the result never waits for a read
       return;
     }
@@ -834,10 +849,10 @@
     // The Review version on screen, as the round records it, so History
     // places this Send right before the server's record arrives.
     lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
-    if (failed) {
+    if (failedSay) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      const say = () => { render(); $('#round-confirm-sub').textContent = failedText; };
+      const say = () => { render(); $('#round-confirm-sub').textContent = failedSay; };
       say();
       shownFor = r;
       afterSend(r).then(() => { if (open && shownFor === r) say(); }); // only while the summary still shows this Send
@@ -890,6 +905,7 @@
   AA.send = {
     open: openSummary, close, isOpen: () => open, submit, render, syncCounts, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
+    locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };
 })();
 

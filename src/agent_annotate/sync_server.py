@@ -471,17 +471,25 @@ def _held_ids(payload: dict) -> set | None:
 
 
 def _hold_copies(store: dict, held: set) -> set:
-    """em5q: a held card is held in every copy (same number, anchor and document), under the store lock."""
-    keys = {(aid, c.get("doc"), c.get("number")) for aid, items in store.get("anchors", {}).items() for c in items
-            if c.get("id") in held and c.get("number") is not None}
+    """em5q: a held card is held in every copy (same number, anchor and document), under the store lock;
+    the held card itself may since have been archived."""
+    keys = {(aid, c.get("doc"), c.get("number")) for area in ("anchors", "archived") for aid, items in store.get(area, {}).items()
+            for c in items if c.get("id") in held and c.get("number") is not None}
     return held | {c.get("id") for aid, items in store.get("anchors", {}).items() for c in items
                    if (aid, c.get("doc"), c.get("number")) in keys}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
-    """em5q: the copy holding the reviewer's newest unsent answer, words or choice; only that one may carry."""
+    """em5q: the copy holding the reviewer's newest unsent answer, words or choice; only that one may carry.
+    A choice does not carry when another reviewer's unsent note would then be stuck behind it (as on 484f494)."""
     pending = [c for c in lineage if (c.get("decision") or {}).get("round_pending")]
-    return max(reversed(pending), key=lambda c: _iso_timestamp(c["decision"].get("ts")), default=None)
+    # shortcut: times are whole seconds, so two answers saved within one second are ordered by
+    # lineage (the later copy wins), not by when they were saved; both stay stored. Upgrade: a write sequence.
+    newest = max(reversed(pending), key=lambda c: _iso_timestamp(c["decision"].get("ts")), default=None)
+    if newest and newest["decision"].get("verdict") != "comment" and any(
+            r.get("author") != newest["decision"].get("by") for c in lineage for r in _reviewer_notes(c) if _note_unsent(c, r)):
+        return None
+    return newest
 
 
 def _carry_unsent_feedback(prior: dict, fresh: dict, newest: bool = True) -> None:
@@ -510,6 +518,10 @@ def _carry_unsent_feedback(prior: dict, fresh: dict, newest: bool = True) -> Non
         submitted = comment_view(prior) or {}
         prior["decision"] = submitted.get("decision")
         fresh["decision"] = decision
+        if decision.get("verdict") == "accept":  # the accepted state goes with the Accept; the old card keeps the one it was sent with
+            fresh["status"] = "user_confirmed"
+            if prior.get("status") == "user_confirmed":
+                prior["status"] = submitted.get("status") or "open"
         if prior.get("status", "open") == "open":  # a card the agent resolved keeps its status and explanation
             prior.update(status="user_confirmed" if submitted.get("status") == "user_confirmed" else "addressed_by_agent",
                          response_text=f"Asked again in {fresh['version']}.")
@@ -2253,6 +2265,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             **identity,
             "version_guard": None if self._moved() else self._version_guard(),
             "archive": True,
+            "held": True,  # em5q: rounds and pushes leave out the cards a Send holds back (`held`)
             "read_only": self._moved() is not None,
             "automatic_round_delivery": True,
             "private_share_links": self._is_funnel_origin(),
@@ -3134,6 +3147,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 meta = self._read_meta()
                 store = self._v2_load()
                 comment = self._new_comment_from_payload(payload, identity, meta, store)
+                # em5q: the same general feedback, still unsent, is that comment again (see _v2_post_reply).
+                same = next((c for c in store["anchors"].get(anchor_id, []) if str(anchor_id).startswith("general:")
+                             and all(c.get(k) == comment.get(k) for k in ("author", "doc", "version", "text"))
+                             and c.get("status") == "open" and not c.get("flagged_for_session")), None)
+                if same:
+                    return self._respond(201, json.dumps(same, ensure_ascii=False).encode(), "application/json")
                 _assign_item_number(store, comment, comment.get("number"))
                 store["anchors"].setdefault(anchor_id, []).append(comment)
                 self._v2_save(store)
@@ -3800,9 +3819,17 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             auto_reopened = False
             reopened_from = None
             answered_by_reply = None
+            same = None
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
+                        # em5q: the same words by the same author, still unsent, are that reply again
+                        # (a save whose answer was lost, posted by the next Send): nothing new is stored.
+                        same = next((r for r in c.get("replies", []) if r.get("author") == author
+                                     and r.get("text") == text and "sent_at" in r and _note_unsent(c, r)), None)
+                        if same:
+                            found = (anchor_id, c)
+                            break
                         remember(c, author)
                         c.setdefault("replies", []).append(reply)
                         # T9: a USER reply on an agent-addressed comment is
@@ -3844,6 +3871,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not found:
                 self._respond(404, b'{"error":"not found"}')
                 return
+            if same:
+                return self._respond(200, json.dumps(found[1], ensure_ascii=False).encode(), "application/json")
             self._v2_save(store)
 
         _bus_append(self.bus_dir, self.slug, {
@@ -4119,6 +4148,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             **delivery,
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
+            "held_ids": sorted(held),
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -4316,6 +4346,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             old_status = c.get("status")
 
             remember(c, author)
+            if c.get("withdrawn") and verdict == "comment" and human(author):  # em5q: words on a withdrawn question are a note
+                c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
+                                                    "author_name": identity["name"], "ts": now, "sent_at": None})
+                self._v2_save(store)
+                return defer(200, json.dumps({**c, "delivery": "deferred", "monitor_count": 0, "monitor_owner": None,
+                                              "delivery_id": None}).encode())
             prior_decision = c.get("decision")
             if (isinstance(prior_decision, dict) and prior_decision.get("round_pending")
                     and prior_decision.get("by") not in self._reviewer_authors(author)):
@@ -4570,7 +4606,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                               "comment_ids": [], "verdict_counts": verdict_counts,
                                               "undecided_count": len(undecided_ids),
                                               "edits": [], "edit_count": 0,
-                                              "undecided_ids": undecided_ids, **skipped}).encode())
+                                              "undecided_ids": undecided_ids, "held_ids": sorted(held), **skipped}).encode())
             owner = self._read_meta().get("owner") or {}
             version = payload.get("version") or self._read_meta().get("current")
             if version and (not isinstance(version, str) or not _VERSION_ID.fullmatch(version)
@@ -4646,7 +4682,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         self._respond(200, json.dumps({"ok": True, **delivery,
                                       "comment_count": len(comment_ids), **event,
-                                      "undecided_count": len(undecided_ids), **skipped},
+                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **skipped},
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 

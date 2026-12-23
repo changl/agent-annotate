@@ -146,7 +146,7 @@ def test_reissued_number_carries_private_notes_and_a_pending_choice_only_to_the_
                  replies=[{"author": author, "ts": "2026-11-10T01:00:00Z", "text": text, "sent_at": None}
                           for author, text in [("reviewer@example.com", "☑ Selected: Yes"),
                                                ("reviewer@example.com", "PRIVATE first note"),
-                                               ("other@example.com", "PRIVATE second note")]])
+                                               ("reviewer@example.com", "PRIVATE second note")]])  # em5q S3: another reviewer's note keeps the choice back
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [prior]}, "archived": {}}))
     card = _card()
     if not same:
@@ -460,6 +460,101 @@ def test_a_held_card_is_held_in_every_copy(round_server, tmp_path, send):
         {"schema_version": 2, "anchors": {"d:q1": [old, new], "d:q2": [other]}, "archived": {}}))
     status, sent = _reviewer_post(httpd, send, {"held": ["old"]})
     assert status == 200 and sent["comment_ids"] == ["other"], sent
+
+
+# em5q, repair 2.
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_a_held_archived_card_holds_its_active_copy(round_server, tmp_path, send):
+    directory, httpd = round_server
+    old = dict(_card(), id="old", version="v1", author="agent:test", status="archived")
+    new = _copy("new", "2026-11-10T01:00:00Z", "select", "Yes", "yes", origin_id="old")
+    other = _copy("other", "2026-11-10T01:00:00Z", "comment", "Other words", number=2)
+    if send == "/api/push-session":
+        for c in (new, other):
+            c.pop("decision")
+            c["replies"] = [{"author": "anonymous", "ts": "2026-11-10T01:00:00Z", "text": "A note", "sent_at": None}]
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [new], "d:q2": [other]}, "archived": {"d:q1": [old]}}))
+    status, sent = _reviewer_post(httpd, send, {"held": ["old"]})
+    assert status == 200 and sent["comment_ids"] == ["other"] and sent["held_ids"] == ["new", "old"], sent
+
+
+def _stored(directory, anchor="d:q1"):
+    return json.loads((directory / "comments.json").read_text())["anchors"][anchor]
+
+
+@pytest.mark.parametrize("answered", [False, True], ids=["note", "via-reply"])
+def test_the_same_unsent_reply_again_is_that_reply(round_server, answered):
+    directory, httpd = round_server
+    card = dict(_card(), id="q", version="v1", author="agent:test", status="open")
+    if not answered:  # a note on an answered card; otherwise the reply becomes the answer (via: reply)
+        card["decision"] = {"id": "d1", "verdict": "select", "option_id": "yes", "text": "Yes", "by": "anonymous",
+                            "ts": "2026-11-10T01:00:00Z", "delivery_id": "x"}
+        card.update(flagged_for_session=True, flagged_at="2026-11-10T01:00:00Z")
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    first = _reviewer_post(httpd, "/api/comments/q/reply", {"text": "Same words"})
+    again = _reviewer_post(httpd, "/api/comments/q/reply", {"text": "  Same words "})
+    assert first[0] == again[0] == 200 and again[1] == first[1]
+    (stored,) = _stored(directory)
+    assert [r["text"] for r in stored["replies"]] == ["Same words"]
+    if answered:
+        assert stored["decision"]["via"] == "reply" and stored["decision"]["text"] == "Same words"
+    assert _reviewer_post(httpd, "/api/rounds/submit", {})[1]["comment_ids"] == ["q"]
+    _reviewer_post(httpd, "/api/comments/q/reply", {"text": "Same words"})  # sent: a new reply
+    assert [r["text"] for r in _stored(directory)[0]["replies"]] == ["Same words", "Same words"]
+
+
+def test_the_same_unsent_general_feedback_again_is_that_comment(round_server):
+    directory, httpd = round_server
+    body = {"anchor_id": "general:v1", "anchor_label": "General feedback", "text": "Overall fine", "version": "v1"}
+    assert _reviewer_post(httpd, "/api/comments", body)[0] == _reviewer_post(httpd, "/api/comments", body)[0] == 201
+    (stored,) = _stored(directory, "general:v1")
+    assert _reviewer_post(httpd, "/api/push-session", {})[1]["comment_ids"] == [stored["id"]]
+    _reviewer_post(httpd, "/api/comments", body)  # sent: a new comment
+    _reviewer_post(httpd, "/api/comments", {**body, "text": "Other"})
+    assert len(_stored(directory, "general:v1")) == 3
+
+
+def test_words_on_a_withdrawn_question_are_a_note(round_server):
+    directory, httpd = round_server
+    card = dict(_card(), id="q", version="v1", author="agent:test", status="open", withdrawn=True)
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    status, out = _reviewer_post(httpd, "/api/comments/q/decision", {"verdict": "comment", "text": "Late words"})
+    (stored,) = _stored(directory)
+    assert status == 200 and not stored.get("decision"), stored.get("decision")
+    assert [(r["text"], r["sent_at"]) for r in stored["replies"]] == [("Late words", None)]
+    assert _reviewer_post(httpd, "/api/push-session", {})[1]["comment_ids"] == ["q"]
+
+
+def test_a_carried_accept_moves_the_accepted_state(round_server, tmp_path):
+    prior = _copy("prior", "2026-11-10T01:00:00Z", "accept", None, status="user_confirmed")
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert (fresh["decision"]["verdict"], fresh["status"]) == ("accept", "user_confirmed")
+    assert old["status"] != "user_confirmed" and not old.get("decision"), old
+
+
+def test_a_choice_stays_when_another_reviewers_note_would_be_stuck(round_server, tmp_path):
+    prior = _copy("prior", "2026-11-10T01:00:00Z", "select", "Yes", "yes",
+                  replies=[{"author": "other@example.com", "ts": "2026-11-10T01:00:00Z", "text": "Mine", "sent_at": None}])
+    old, fresh = _publish_over(round_server, tmp_path, prior)
+    assert old["decision"]["option_id"] == "yes" and old["decision"]["round_pending"]
+    assert not fresh.get("decision")
+
+
+def test_two_choices_in_one_second_both_stay_stored(round_server, tmp_path):
+    directory, httpd = round_server
+    first = _copy("first", "2026-11-10T01:00:00Z", "select", "Yes", "yes")
+    second = _copy("second", "2026-11-10T01:00:00Z", "select", "No", "no", origin_id="first")
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [first, second]}, "archived": {}}))
+    _, draft = _stage_round(directory, tmp_path)
+    assert _ready(httpd, draft, [_card()])[0] == 200
+    cards = _stored(directory)
+    answers = sorted((c.get("decision") or {}).get("option_id") or "" for c in cards)
+    assert answers == ["", "no", "yes"], [c.get("decision") for c in cards]
+
+
+def test_the_server_says_it_understands_held(round_server):
+    assert _http(round_server[1], "GET", "/api/capabilities")[1]["held"] is True
 
 
 def test_server_card_failure_keeps_previous_round_and_store(round_server, tmp_path):
