@@ -462,20 +462,30 @@ def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -
             r["sent_at"] = now
 
 
+def _held_ids(payload: dict) -> set | None:
+    """em5q: cards a Send leaves out because their newest save was not confirmed (None: invalid)."""
+    held = payload.get("held") or []
+    if not isinstance(held, list) or len(held) > 1000 or not all(isinstance(i, str) and len(i) <= 200 for i in held):
+        return None
+    return set(held)
+
+
 def _carry_unsent_feedback(prior: dict, fresh: dict) -> None:
-    """A reissued number keeps unsent words; choices stay with their evidence."""
+    """A reissued number keeps unsent words; an unsent choice follows only the
+    same question (`_same_question`), with its own evidence record. A changed
+    question keeps the choice with the evidence it answered."""
     if type(prior.get("number")) is not int or prior["number"] != fresh.get("number"):
         return
     decision = prior.get("decision") or {}
-    answer = decision.get("round_pending") and decision.get("verdict") == "comment"
+    answer = decision.get("round_pending") and (decision.get("verdict") == "comment" or _same_question(prior, fresh))
     if answer and fresh.get("decision"):
         return
     notes = [r for r in _reviewer_notes(prior) if _note_unsent(prior, r)]
     if answer:
+        # The message the decision route wrote with this answer: the last at its time.
         notes += [r for r in prior.get("replies", []) if r not in notes
                   and _note_unsent(prior, r) and r.get("author") == decision.get("by")
-                  and r.get("ts") == decision.get("ts")
-                  and str(r.get("text", "")).startswith("💬 Answer in words: " + str(decision.get("text") or ""))]
+                  and r.get("ts") == decision.get("ts") and _GENERATED_REPLY.match(str(r.get("text", "")))][-1:]
     if not notes and not answer:
         return
     remember(fresh, decision.get("by") if answer else notes[0]["author"])
@@ -4041,7 +4051,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send = {}
+        send, held = {}, set()
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -4050,6 +4060,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            held = _held_ids(payload)
+            if held is None:
+                return self._respond(400, b'{"error":"held must be a list of comment ids"}')
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
@@ -4062,7 +4075,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             now = _now_iso()
             for anchor_id, items in store.get("anchors", {}).items():
                 for c in items:
-                    if _comment_needs_push(c, self._reviewer_authors(author)):
+                    if _comment_needs_push(c, self._reviewer_authors(author)) and c.get("id") not in held:
                         feedback.append(json.loads(json.dumps(c)))  # as delivered, before notes are marked sent
                         c["flagged_for_session"] = True
                         c["flagged_at"] = now
@@ -4427,6 +4440,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._respond(400, json.dumps({"error": str(exc)}).encode())
         note = str(payload.get("note") or "").strip() or None
+        held = _held_ids(payload)
+        if held is None:
+            return self._respond(400, b'{"error":"held must be a list of comment ids"}')
         author = self._author(parsed)
         reviewer_authors = self._reviewer_authors(author)
         with self._store_response() as defer:
@@ -4507,7 +4523,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                             and c.get("status") not in ("addressed_by_agent", "resolved_in_version")
                             and not _is_set_aside(c)):
                         undecided_ids.append(c.get("id"))
-                    if isinstance(decision, dict) and decision.get("round_pending") and decision.get("by") in reviewer_authors:
+                    if (isinstance(decision, dict) and decision.get("round_pending") and decision.get("by") in reviewer_authors
+                            and c.get("id") not in held):
                         pending.append(c)
                         if decision.get("verdict") in verdict_counts:
                             verdict_counts[decision["verdict"]] += 1
@@ -4525,7 +4542,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             # chrome skips its push when it sends a round, so they go even
             # when nothing else is pending here.
             pushed = [c for items in store.get("anchors", {}).values() for c in items
-                      if _comment_needs_push(c, reviewer_authors) and c["id"] not in comment_ids]
+                      if _comment_needs_push(c, reviewer_authors) and c["id"] not in comment_ids and c["id"] not in held]
             comment_ids += [c["id"] for c in pushed]
             if not comment_ids and not edits and not note:
                 if cleared_archived:

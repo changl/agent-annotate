@@ -792,13 +792,6 @@
     try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
     submitBtn.innerHTML = submitHtml;
     sending = false;
-    if (r?.refreshRequired) {
-      btns.forEach(b => { b.disabled = false; });
-      const action = AA.view === 'review' ? 'Close this summary and use Refresh'
-        : 'Use Open Review in this summary, then Refresh';
-      $('#round-confirm-sub').textContent = 'Review has a newer version. ' + action + ' before sending.';
-      return;
-    }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
