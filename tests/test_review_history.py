@@ -29,6 +29,22 @@ def test_submitted_snapshot_is_immutable_and_drafts_stay_unsubmitted(server):
     assert submitted["comment_count"] == 1
 
 
+def test_a_retried_send_gets_the_round_it_recorded_and_never_delivers_twice(server):
+    # #40059: the page retries a Send whose answer was lost, with the same send_id.
+    httpd, directory, bus = server
+    _, card = _call(httpd, "POST", "/api/comments", _card(prompt="CHA-1: ship?"))
+    _call(httpd, "POST", f"/api/comments/{card['id']}/decision", {"verdict": "accept", "text": "Ship it", "defer_push": True}, author="r@example.com")
+    send = {"version": "v1", "send_id": "send-retried-1"}
+    _, first = _call(httpd, "POST", "/api/rounds/submit", send, author="r@example.com")
+    status, again = _call(httpd, "POST", "/api/rounds/submit", send, author="r@example.com")
+    assert status == 200 and again["already_sent"] is True and again["delivery_id"] == first["delivery_id"]
+    assert again["comment_count"] == 1 and again["delivery"] != "noop"
+    assert len(_events(bus, "round_submitted")) == 1 and len(_events(bus, "session_push")) == 1
+    # Another Send with nothing pending is nothing to send, not a repeat.
+    _, other = _call(httpd, "POST", "/api/rounds/submit", {"version": "v1", "send_id": "send-other-1"}, author="r@example.com")
+    assert other["delivery"] == "noop" and "already_sent" not in other
+
+
 def test_history_read_does_not_mutate_comments_meta_or_pending_answers(server):
     httpd, directory, _ = server
     originals = {name: (directory / name).read_bytes() for name in ("comments.json", "current.meta.json")}

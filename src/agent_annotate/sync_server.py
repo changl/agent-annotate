@@ -1417,6 +1417,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         self._started, self._status, self._sent = time.perf_counter(), None, None  # after the request line: idle keep-alive is not counted
         AnnotateHandler._last_request = self._started
         lock_waited()
+        self.headers = None  # set by the parse: the slow log tells a stall in the headers from one in the body
         return super().parse_request()
 
     def send_response(self, code, message=None):
@@ -1448,6 +1449,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         method = self.command if self.command in _LOG_METHODS else "other"  # a rejected request's is any text
         line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {method} {route}{view}"
                 f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
+        if self._status is None:  # never answered: the client stopped sending, or hung up
+            line += " (no answer: stalled in the " + ("body" if getattr(self, "headers", None) is not None else "headers") + ")"
         if count == SLOW_REQUEST_LINES:
             line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"
         try:
@@ -4041,7 +4044,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send = {}
+        send, shown = {}, None
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -4050,6 +4053,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 send = validate_send(payload)
             except ValueError as exc:
                 return self._respond(400, json.dumps({"error": str(exc)}).encode())
+            shown = payload.get("version")  # the version on his screen, as a round records it
         with _locked_store(self.artifact_dir):
             # Checked again under the lock: the page may have been frozen
             # while this request waited, and a push reaches the bus first.
@@ -4073,7 +4077,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=send)
+                self._queue_feedback_delivery(delivery, feedback, author, send=send, version=shown)
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -4141,8 +4145,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         }, ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
-    def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
-        """Explicit Send feedback uses the same durable owner outbox as Finish review."""
+    def _queue_feedback_delivery(self, delivery, comments, author, send=None, version=None, **extra):
+        """Explicit Send feedback uses the same durable owner outbox as Finish review.
+        `version`: the version on the reviewer's screen, recorded when it is a published one."""
         from .consolidate import refuse_if_moved
         refuse_if_moved(self.artifact_dir)  # nothing reaches the bus from a frozen page
         owner = self._read_meta().get("owner") or {}
@@ -4164,8 +4169,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 "comment_count": len(comment_ids), "comment_ids": comment_ids, "author": author, **extra,
             })
         from .review_history import save_round
+        meta = self._read_meta()
+        known = version if isinstance(version, str) and version in {h.get("version") for h in meta.get("history") or []} else None
         save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": _now_iso(), "by": author,
-                                      "version": self._read_meta().get("current"), "note": None,
+                                      "version": known or meta.get("current"), "note": None,
                                       "answers": _push_answers(comments, self._reviewer_authors(author)), "edits": [], "snapshot": True,
                                       "delivery": delivery["delivery"], **(send or {})})
 
@@ -4530,6 +4537,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not comment_ids and not edits and not note:
                 if cleared_archived:
                     self._v2_save(store)
+                # A retry of a Send whose answer was lost: the round it recorded, not "nothing to send".
+                earlier = send.get("send_id") and next((r for r in reversed(receipts) if r.get("send_id") == send["send_id"]), None)
+                if earlier:
+                    return defer(200, json.dumps({"ok": True, "already_sent": True, "delivery": earlier.get("delivery") or "queued",
+                                                  "delivery_id": earlier.get("id"), "comment_count": len(earlier.get("answers") or []),
+                                                  "edit_count": len(earlier.get("edits") or []), "undecided_count": len(undecided_ids),
+                                                  "undecided_ids": undecided_ids, **skipped}).encode())
                 return defer(200, json.dumps({"ok": True, "delivery": "noop", "comment_count": 0,
                                               "comment_ids": [], "verdict_counts": verdict_counts,
                                               "undecided_count": len(undecided_ids),

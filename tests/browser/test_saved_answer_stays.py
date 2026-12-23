@@ -31,6 +31,8 @@ playwright = pytest.importorskip("playwright.sync_api")
 
 from single_page import CHROME, feedback  # noqa: E402
 
+from agent_annotate.categories import publish_plan_revision  # noqa: E402
+
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 
 # Store reads the test can fail or hold back; saves go through untouched.
@@ -106,6 +108,21 @@ def _away_and_back(page):
     feedback(page)
 
 
+def _plans_and_back(page):
+    """The Plans tab and back to Review, as the reviewer switches them."""
+    page.evaluate("() => window.AA.go({view: 'plans', plan: 'alpha'})")
+    playwright.expect(page.frame_locator("#content-frame").locator("h1")).to_have_text("Alpha")
+    page.evaluate("() => window.AA.go({view: 'review'})")
+    page.frame_locator("#content-frame").locator('[data-anchor-id="s:checks"]').wait_for(state="attached")
+    feedback(page)
+
+
+def _with_plan(tmp_path):
+    directory = _directory(tmp_path)
+    publish_plan_revision(directory, "alpha", "<h1>Alpha</h1><p>A plan.</p>", title="Alpha")
+    return directory
+
+
 def _answer(page, how):
     card = page.locator(CARD)
     if how == "choice":
@@ -131,7 +148,7 @@ def _assert_answered(page, how, step):
 @pytest.mark.parametrize("width", [1440, 390])
 @pytest.mark.parametrize("how", ["choice", "words"])
 def test_a_saved_answer_stays_when_the_reads_after_it_fail(tmp_path, width, how):
-    directory = _directory(tmp_path)
+    directory = _with_plan(tmp_path)
     with _session(tmp_path, directory, width) as (page, base):
         page.evaluate(READS)
         _newer_store(page, base, "Agent note before the answer.")
@@ -149,14 +166,18 @@ def test_a_saved_answer_stays_when_the_reads_after_it_fail(tmp_path, width, how)
         _assert_answered(page, how, "after polls whose reads failed")
         _away_and_back(page)
         _assert_answered(page, how, "after a document switch")
-        page.evaluate("() => { window.__reads.fail = false; window.__reads.failAfterSave = false; }")
-        _poll(page)
-        _assert_answered(page, how, "after the reads came back")
-        page.reload(wait_until="networkidle")
-        _loaded(page)
+        _plans_and_back(page)
+        _assert_answered(page, how, "after Plans and back")
+        # A reload while the reads still fail, then the reads come back (B3).
+        page.route("**/comments.json*", lambda route: route.abort())
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#comment-list [role=status]", has_text="Feedback is still loading").wait_for(state="attached")
+        page.unroute("**/comments.json*")
+        _poll(page, 2)
+        page.locator(CARD).wait_for(state="attached")
         feedback(page)
         page.evaluate(READS)
-        _assert_answered(page, how, "after a reload")
+        _assert_answered(page, how, "after a reload while the reads failed")
 
 
 def test_a_read_asked_before_the_save_never_brings_the_old_card_back(tmp_path):
@@ -179,8 +200,9 @@ def test_a_read_asked_before_the_save_never_brings_the_old_card_back(tmp_path):
         _assert_answered(page, "choice", "after the older read landed")
 
 
+@pytest.mark.parametrize("where", ["rail", "document"])
 @pytest.mark.parametrize("how", ["choice", "words"])
-def test_words_typed_while_the_answer_is_on_its_way_stay(tmp_path, how):
+def test_words_typed_while_the_answer_is_on_its_way_stay(tmp_path, how, where):
     directory = _directory(tmp_path)
     with _session(tmp_path, directory) as (page, base):
         page.evaluate(READS)
@@ -189,7 +211,8 @@ def test_words_typed_while_the_answer_is_on_its_way_stay(tmp_path, how):
         _say(page).fill(SAY)
         _answer(page, how)
         page.wait_for_timeout(200)
-        box = _say(page).first
+        box = _say(page).first if where == "rail" else \
+            page.frame_locator("#content-frame").locator('[data-strip-item="question-11"] textarea').first
         box.click()
         box.press("End")
         box.press_sequentially(" and one more thing")
@@ -222,6 +245,20 @@ def test_send_with_a_typed_answer_goes_out_once_when_the_read_after_fails(tmp_pa
         card = json.loads((directory / "comments.json").read_text())["anchors"]["d:q11"][0]
         assert SAY in card["decision"]["text"] and not card["decision"].get("round_pending")
         assert SAY in _shown(page)["text"]
+        # Send again: nothing goes out twice, and the agent got the words exactly once.
+        if page.locator("#send-btn").is_enabled():
+            _send_again(page)
+        rounds = [json.loads(line) for line in (directory / "rounds.ndjson").read_text().splitlines()]
+        assert len(rounds) == 1 and json.dumps(rounds[0]["answers"]).count(SAY) == 1
+        bus = tmp_path / "bus" / "items-model.ndjson"
+        assert [json.loads(line)["event"] for line in bus.read_text().splitlines()].count("session_push") == 1
+
+
+def _send_again(page):
+    page.locator("#send-btn").click()
+    if page.locator("#round-submit-btn").is_enabled():
+        page.locator("#round-submit-btn").click()
+    page.wait_for_timeout(1000)
 
 
 def test_answer_later_and_an_edit_stay_when_the_read_after_fails(tmp_path):

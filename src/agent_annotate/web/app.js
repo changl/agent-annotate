@@ -745,7 +745,8 @@
   function syncCounts() {
     const p = plan();
     $('#round-submit-btn').disabled = p.total === 0 || sending;
-    $('#sum-send-n').textContent = String(p.total);
+    const n = $('#sum-send-n'); // inside the button, which reads "Sending…" during a Send
+    if (n) n.textContent = String(p.total);
     p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.pageRoundPending() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
@@ -792,11 +793,12 @@
     try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
     submitBtn.innerHTML = submitHtml;
     sending = false;
-    if (r?.refreshRequired) {
-      btns.forEach(b => { b.disabled = false; });
-      const action = AA.view === 'review' ? 'Close this summary and use Refresh'
-        : 'Use Open Review in this summary, then Refresh';
-      $('#round-confirm-sub').textContent = 'Review has a newer version. ' + action + ' before sending.';
+    if (r?.nothingNew && !(r.failed || []).length) {
+      // The server had nothing pending and no record of this Send: an earlier Send took it.
+      close();
+      setNote('Nothing new to send: it went out with an earlier Send.', 'is-success');
+      await docs.reload(r.readBack);
+      AA.changed();
       return;
     }
     // UI-2: the receipt lists only what was sent; what failed stays pending.

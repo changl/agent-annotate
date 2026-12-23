@@ -460,6 +460,11 @@ async function pollStore(asked = ++storeAsked) {
       LIVE = got.data && got.data.schema_version === 2 ? got.data : { schema_version: 2, anchors: {}, archived: {} };
       pollChanged = true;
     }
+    // A read asked before a save lacks it: put the confirmed card in. A read asked after it has it.
+    for (const [id, kept] of confirmedCards) {
+      if (asked > kept.at) confirmedCards.delete(id);
+      else placeCard(LIVE, kept.anchorId, kept.c);
+    }
     if (staleAfter && asked > staleAfter) { staleAfter = 0; applyLive(); showStore(); } // see readBack()
     return true;
   } catch { return false; }
@@ -985,15 +990,26 @@ function pageReadOnly() { return !!(CAPS && CAPS.read_only); }
 function canonicalOptionId(id) {
   return (id === 'comment' || id === 'changes') ? 'changes' : id;
 }
+// Send's time limits: its own request, and a read it can do without.
+const SEND_MS = 15000, SEND_READ_MS = 4000;
+// A promise's result if it comes within `ms`, else false (it still settles later).
+function inTime(promise, ms) {
+  return Promise.race([promise, new Promise(done => setTimeout(() => done(false), ms))]);
+}
+// A request that stalls or loses its answer is tried again with the same send_id: the server
+// answers a repeat with the round it recorded (already_sent), so it never goes out twice.
 async function apiRoundSubmit(note, send) {
-  try {
-    const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {})),
-    });
-    if (r.ok) { historyDirty = true; return await r.json(); }
-  } catch {}
+  const body = JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {}));
+  for (const wait of [0, 500, 1500]) {
+    if (wait) await new Promise(done => setTimeout(done, wait));
+    try {
+      const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(SEND_MS),
+      });
+      if (r.ok) { historyDirty = true; return await r.json(); }
+      if (r.status < 500) return null; // refused: the same request would be refused again
+    } catch {}
+  }
   return null;
 }
 async function apiRoundDiscard() {
@@ -1967,11 +1983,13 @@ function feedbackTarget(c) {
 }
 // Clear a card's comment draft everywhere it is shown (rail, summary, body
 // strip), so a re-render cannot read the old text back out of a box.
-// `sent`: the text a save took; words typed since stay (em5q).
+// `sent`: the draft text a save took (none: the save did not come from it).
+// Words typed on after it stay; text changed meanwhile stays whole (em5q).
 function clearSayDraft(id, sent) {
+  if (!sent) return;
   const now = (DRAFTS['say:' + id] || '').trim();
-  const rest = sent === undefined || now === sent ? '' : now.startsWith(sent) ? now.slice(sent.length).trim() : now;
-  if (rest && rest === now) return;
+  const rest = now === sent ? '' : now.startsWith(sent) && /^\s/.test(now.slice(sent.length)) ? now.slice(sent.length).trim() : null;
+  if (rest === null) return;
   setDraft('say:' + id, rest);
   for (const doc of [document, frameDoc()]) {
     if (doc) doc.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = rest; });
@@ -2110,12 +2128,13 @@ function renderDrawerNow(id, previousId) {
     cardExpanded[c.id] = true;
   }
 
-  if (needsFullStore()) {
-    wantFullStore();
+  // No store read has come yet (B3): say so rather than show an empty page.
+  if (!LIVE || needsFullStore()) {
+    if (LIVE) wantFullStore();
     drawerGroups = null;
     empty.style.display = 'none';
     listEl.style.display = 'block';
-    listEl.innerHTML = '<div class="vrail-empty" role="status">Loading feedback…</div>';
+    listEl.innerHTML = `<div class="vrail-empty" role="status">${LIVE ? 'Loading feedback…' : 'Feedback is still loading…'}</div>`;
     return;
   }
   if (id && unfilledEarlierBlocks().length) id = null; // a card not drawn yet has no place to patch
@@ -3079,7 +3098,7 @@ async function addNote(root, id) {
   if (!text) return;
   // No answer yet: the first note answers the card in words.
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text);
-  const updated = await apiReply(id, text);
+  const updated = await settlePending(apiReply(id, text));
   if (updated) {
     keepConfirmed(c.anchor_id, updated);
     clearSayDraft(id, text);
@@ -3130,14 +3149,17 @@ function wireNoteActions(root, scope = root) {
       const text = (ta && ta.value || '').trim();
       if (!text) return;
       btn.disabled = true;
-      delete editingNote[k];
-      setDraft('note:' + k, '');
+      typeDraft('note:' + k, ta.value);
       if (!(await saveNote(scope, id, key, text))) {
-        setDraft('note:' + k, text);
         editingNote[k] = true;
         renderDrawer();
         setDecisionFeedback(document, id, 'Could not save the note. Your text is still here; try again.', true);
+        return;
       }
+      // Words typed on after Save keep the box open (B2).
+      const now = (DRAFTS['note:' + k] || '').trim();
+      if (!now || now === text) { delete editingNote[k]; setDraft('note:' + k, ''); }
+      renderDrawer();
     }
   }));
   root.querySelectorAll('[data-note-edit]').forEach(ta => ta.addEventListener('input', () => {
@@ -3171,7 +3193,10 @@ async function docNoteAction(btn, scope, id, key, action) {
       setDecisionFeedback(scope, id, 'Could not save the note. Your text is still here; try again.', true);
       return;
     }
-    delete DOC_CARD.editing[k];
+    // Words typed on after Save keep the box open (B2).
+    const now = (DOC_CARD.editing[k] || '').trim();
+    if (!now || now === text) delete DOC_CARD.editing[k];
+    else btn.disabled = false;
   }
   redrawCard(btn);
 }
@@ -3540,11 +3565,12 @@ function wireCardActions(root, scope = root) {
     btn.disabled = true;
     // Saved text goes to the agent with the next Send; a closed comment re-opens.
     const patch = c.status === 'open' ? { text } : { text, status: 'open' };
-    const updated = await apiPutComment(id, patch);
+    const updated = await settlePending(apiPutComment(id, patch));
     if (updated) {
       keepConfirmed(c.anchor_id, updated);
-      delete editingComment[id];
-      setDraft('edit:' + id, '');
+      // Words typed on after Save keep the box open (B2).
+      const now = (DRAFTS['edit:' + id] || '').trim();
+      if (!now || now === text) { delete editingComment[id]; setDraft('edit:' + id, ''); } else btn.disabled = false;
       await refreshStore(id);
       markReadAfterAction(id);
     } else {
@@ -3621,7 +3647,9 @@ function decisionCommentText(root, id) {
 async function submitDecision(root, id, verdict, text, optionId) {
   setDecisionButtonsDisabled(root, id, true);
   setDecisionFeedback(root, id, 'Sending…', false);
-  const said = (DRAFTS['say:' + id] || '').trim();
+  // The Add note draft, if this answer carries it (editing a saved answer's words does not).
+  const draft = (DRAFTS['say:' + id] || '').trim();
+  const said = draft && String(text || '').includes(draft) ? draft : '';
   const c = storedComment(id);
   const was = c && { changing: decisionChanging[id], docChanging: DOC_CARD.changing[id], expanded: cardExpanded[id] };
   const optimistic = { verdict, text: text || undefined, option_id: optionId, by: IDENTITY ? IDENTITY.email : AUTHOR,
@@ -3999,9 +4027,13 @@ async function savePopover() {
 // read in between (a poll already on its way, another action's refresh)
 // gets each one again from pendingEdits, so it never leaves the screen.
 let pendingPosts = 0;
-async function settlePending(promise) {
+// Saves on their way; Send waits for them (their callers finish first, as they awaited first).
+const postsInFlight = new Set();
+function settlePending(promise) {
   pendingPosts++;
-  try { return await promise; } finally { pendingPosts--; }
+  const settled = promise.finally(() => { pendingPosts--; postsInFlight.delete(settled); });
+  postsInFlight.add(settled);
+  return settled;
 }
 // The comment as the store holds it (findCommentById gives a copy).
 function storedComment(id) {
@@ -4044,6 +4076,33 @@ function mergeDraft(now, sent) {
   if (typeof sent === 'object') return now && (now.text || '').trim() ? Object.assign({}, sent, { text: sent.text + '\n\n' + now.text }) : sent;
   return now && now.trim() ? sent + '\n\n' + now : sent;
 }
+// Cards the server confirmed after a store read was asked: id -> { anchorId, c, at }.
+const confirmedCards = new Map();
+// How far a card has come, by what it carries (the server stamps whole seconds):
+// [newest time, entries]. Posts still on their way do not count.
+function cardStamp(c) {
+  const d = c.decision && !c.decision.pending ? c.decision : null;
+  const replies = (c.replies || []).filter(r => !r.pending);
+  const times = [c.created_at, c.edited_at, c.flagged_at, d && d.ts, ...replies.flatMap(r => [r.ts, r.edited_at]),
+    ...(c.decision_history || []).map(h => h.ts), ...(c.reopened || []).map(r => r.ts)];
+  return [Math.max(0, ...times.map(t => Date.parse(t || '') || 0)),
+    replies.length + (c.decision_history || []).length + (c.reopened || []).length + (d ? 1 : 0)];
+}
+// A confirmed card goes where the store holds it (anchors or archived), or under its own
+// anchor when new; an older answer never replaces a newer card.
+function placeCard(store, anchorId, c) {
+  for (const area of ['anchors', 'archived']) {
+    for (const items of Object.values(store[area] || {})) {
+      const i = items.findIndex(x => x.id === c.id);
+      if (i === -1) continue;
+      const [t, n] = cardStamp(c), [was, wasN] = cardStamp(items[i]);
+      if (t > was || (t === was && n >= wasN)) items[i] = c;
+      return;
+    }
+  }
+  const aid = c.anchor_id || anchorId;
+  (store.anchors[aid] = store.anchors[aid] || []).push(c);
+}
 // kbv: the server answers a post with the comment as stored. It goes into
 // the store as the poll would bring it, instead of rereading the whole store
 // (megabytes on FLD) and rendering three times; the next poll brings the rest.
@@ -4057,15 +4116,9 @@ function keepConfirmed(anchorId, comment) {
     if (shown && shown.delivery_id) c.delivery_id = shown.delivery_id;
   }
   waiting = null;
-  // em5q: a store read asked before this answer would put the older card back, whenever it lands.
-  storeTaken = ++storeAsked;
-  for (const store of new Set([STORE, LIVE])) {
-    if (!store) continue;
-    const list = store.anchors[anchorId] || [];
-    const i = list.findIndex(x => x.id === c.id);
-    if (i !== -1) list[i] = c;
-    else if (!(store === STORE && storedComment(c.id))) (store.anchors[anchorId] = list).push(c);
-  }
+  // em5q: a store read asked before this answer gets it put back in when it lands (see pollStore).
+  confirmedCards.set(c.id, { anchorId, c, at: storeAsked });
+  for (const store of new Set([STORE, LIVE])) if (store) placeCard(store, anchorId, c);
   for (const apply of pendingEdits.values()) apply();
   // Keep existing labels; only the server can assign the new post's number.
   if (Number.isInteger(c.number) && c.number > 0) {
@@ -4768,20 +4821,21 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [];
+  const failed = [], saved = [];
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
     const target = feedbackTarget(c), said = sayDraft(c);
     const r = isUnresolvedDecision(target)
       ? await apiDecision(target.id, 'comment', said) : await apiReply(target.id, said);
     // em5q: the saved card shows, and is what this Send counts, even if the read after it fails.
-    if (r) { keepConfirmed(target.anchor_id, r); clearSayDraft(c.id, said); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+    if (r) { keepConfirmed(target.anchor_id, r); clearSayDraft(c.id, said); delete decisionChanging[c.id]; saved.push(c.id); } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
     const target = feedbackTarget(c), sent = replyDraft(c);
     const r = await apiReply(target.id, sent);
     if (r) {
+      saved.push(c.id);
       keepConfirmed(target.anchor_id, r);
       if (replyDraft(c) === sent) {
         setDraft(c.id, '');
@@ -4794,6 +4848,7 @@ async function prepareDocCore() {
     wrote += IDENTITY ? 1 : 0;
     const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
     if (created) {
+      saved.push('gf:' + DOC);
       keepConfirmed('general:' + CURRENT_VERSION, created);
       if (gfDraft() === gf) setDraft('gf', '');
     } else { ok = false; failed.push('gf:' + DOC); }
@@ -4802,7 +4857,7 @@ async function prepareDocCore() {
     const g = document.getElementById('gf-ta');
     if (g) g.value = DRAFTS.gf || '';
   }
-  return { ok, items, failed, wrote };
+  return { ok, items, failed, saved, wrote };
 }
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
@@ -4827,8 +4882,10 @@ function pageRoundPending() {
 async function submitPage(alsoPending, receipt) {
   let sentCount = 0, delivered = false, last = null;
   const lines = Array.isArray(receipt) ? receipt : [];
-  // Sending from a known historical version is intentional. Only pause for an unseen publication.
-  const seenPublish = VIEW_DOC === 'review' || lines.some(it => it.cat === 'review') ? reviewSnapshotVersion : null;
+  // The version he is looking at, as the round records it, whatever reads during this Send bring.
+  const shownVersion = withDoc('review', () => CURRENT_VERSION);
+  // Saves on their way land first, so a draft one carries is not posted again (B1).
+  await inTime(Promise.allSettled([...postsInFlight]), SEND_MS);
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
     if (!it.id || !DOCS.includes(it.cat)) return [];
     const keys = withDoc(it.cat, () => {
@@ -4839,24 +4896,29 @@ async function submitPage(alsoPending, receipt) {
     });
     return keys.length ? [{ it, keys }] : [];
   }));
-  if (!await pollStore()) return null;
-  if (seenPublish && LIVE.current_version && LIVE.current_version !== seenPublish) {
-    if (VIEW_DOC === 'review') withDoc('review', renderVersionBanner);
-    return { refreshRequired: true };
-  }
-  const sendId = lines.length ? newSendId() : null;
-  const failedIds = new Set();
+  // A fresh read if it comes in time; else the store as shown: the server works out what is
+  // pending under its lock (Chang #40059). A newer version never holds a Send up; the round
+  // is recorded against the version on screen.
+  await inTime(pollStore(), SEND_READ_MS);
+  // The same id on every try, so the server answers a repeat with the round it recorded.
+  const sendId = newSendId();
+  const failedIds = new Set(), savedIds = new Set();
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
+  // A newer version's page view leaves out older cards: one he typed on needs the whole store.
+  const unknownDraft = () => { const known = new Set(flattenStore(true).map(c => c.id)); return draftCardIds().some(id => !known.has(id)); };
+  if (STORE.partial && DOCS.some(doc => withDoc(doc, unknownDraft))) await inTime(wantFullStore(), SEND_READ_MS);
   let wrote = 0;
   for (const doc of DOCS) {
     const r = await withDocAsync(doc, prepareDocCore);
     (r.failed || []).forEach(id => failedIds.add(doc + '|' + id));
+    (r.saved || []).forEach(id => savedIds.add(doc + '|' + id));
     wrote += r.wrote;
   }
-  // A refreshed projection can omit a card whose draft was in the summary.
+  // A refreshed projection can omit a card whose draft was in the summary. Words typed
+  // during this Send on a card it saved are the next Send's (A5).
   for (const { it, keys } of shownDrafts) {
-    if (withDoc(it.cat, () => keys.some(key => DRAFTS[key]?.trim()))) failedIds.add(it.cat + '|' + it.id);
+    if (!savedIds.has(it.cat + '|' + it.id) && withDoc(it.cat, () => keys.some(key => DRAFTS[key]?.trim()))) failedIds.add(it.cat + '|' + it.id);
   }
   const failed = lines.filter(it => it.id && failedIds.has(it.cat + '|' + it.id));
   const sent = [];
@@ -4865,22 +4927,25 @@ async function submitPage(alsoPending, receipt) {
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await loadStore(); else applyLive();
-  const doRound = pageRoundPending() > 0 || alsoPending;
+  if (wrote) await inTime(pollStore(), SEND_READ_MS);
+  applyLive();
   // The round carries open comments with new activity (general feedback,
   // replies), so a Send wakes the owner once; push only when there is no round.
-  let doPush = !doRound && flattenStore(false).some(needsPush);
+  const pending = pageRoundPending() > 0 || alsoPending;
+  let doPush = !pending && flattenStore(false).some(needsPush);
+  // The store shown may be behind: with lines to send, the server says what is pending.
+  const doRound = pending || (!doPush && lines.length > 0);
   // A line whose own call is not needed goes with the other call.
   if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
   if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
   if (doRound) {
-    const j = await withDocAsync('review', () => apiRoundSubmit(null, receiptPayload(roundLines, sendId)));
+    const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), shownVersion ? { version: shownVersion } : {})));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
     // Activity arriving during this Send waits for the next manual Send.
     doPush = false;
   }
   if (doPush) {
-    const j = await apiPushAll(receiptPayload(pushLines, sendId));
+    const j = await apiPushAll(Object.assign(receiptPayload(pushLines, sendId), shownVersion ? { version: shownVersion } : {}));
     if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
   }
   if (!doRound && !doPush) sent.push(...roundLines);
@@ -4890,7 +4955,7 @@ async function submitPage(alsoPending, receipt) {
   historyDirty = true;
   // uzd.10: the one read-back of this Send; the caller shows it with reload(result.readBack).
   const back = readBack();
-  await Promise.all([back.store, back.read]); // the counts need not hold up the result note
+  await inTime(Promise.all([back.store, back.read]), SEND_READ_MS); // a slow read-back does not hold up the result
   DOC_CARD.open = {}; // a Send folds every card he opened again
   loadHistory();
   const order = (it) => lines.indexOf(it);
@@ -4906,7 +4971,9 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  // The server had nothing pending and no record of this Send: it went out before.
+  const nothingNew = !!last && last.delivery === 'noop' && !last.already_sent && !sentCount;
+  return { ok: !failed.length, sent, failed, sentCount, delivered, automatic: true, any: !!last, nothingNew, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
 }
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
@@ -5695,7 +5762,9 @@ async function init() {
 
   // The page's store and every document are loaded up front, so the page's
   // counts and the one Send cover all of them before any tab is opened.
-  await Promise.all([loadStore(), loadReadState(), loadCategories(), loadProject()]);
+  const [storeRead] = await Promise.all([loadStore(), loadReadState(), loadCategories(), loadProject()]);
+  // B3: the first read failed: the rail says feedback is loading, and the first good read shows.
+  if (!storeRead) staleAfter = storeAsked;
   if (PLAN_ID) prefetch('./api/plans/' + encodeURIComponent(PLAN_ID));
   loadBoard();
   DRAFTS = loadDrafts(DOC);
