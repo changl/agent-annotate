@@ -1819,15 +1819,18 @@ async function setAnswerLater(id, on) {
   delete DOC_CARD.open[id];
   addPendingEdit(key, () => { const c = storedComment(id); if (c) c.answer_later = on ? { ts: new Date().toISOString() } : undefined; });
   renderAll();
-  let ok = false;
+  let ok = false, updated = null;
   await settlePending((async () => {
     try {
       const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/answer-later' + authorQuery()), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: !!on }) });
       ok = r.ok;
+      if (ok) updated = await r.json().catch(() => null);
     } catch {}
   })());
   pendingEdits.delete(key);
+  const shown = findCommentById(id);
+  if (updated && shown) keepConfirmed(shown.anchor_id, updated);
   if (!ok) {
     const c = storedComment(id);
     if (c) c.answer_later = was;
@@ -1964,9 +1967,15 @@ function feedbackTarget(c) {
 }
 // Clear a card's comment draft everywhere it is shown (rail, summary, body
 // strip), so a re-render cannot read the old text back out of a box.
-function clearSayDraft(id) {
-  setDraft('say:' + id, '');
-  document.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = ''; });
+// `sent`: the text a save took; words typed since stay (em5q).
+function clearSayDraft(id, sent) {
+  const now = (DRAFTS['say:' + id] || '').trim();
+  const rest = sent === undefined || now === sent ? '' : now.startsWith(sent) ? now.slice(sent.length).trim() : now;
+  if (rest && rest === now) return;
+  setDraft('say:' + id, rest);
+  for (const doc of [document, frameDoc()]) {
+    if (doc) doc.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = rest; });
+  }
   mirrorSay(id);
 }
 // P1: text typed while an answered card's Change is open (on the card or in
@@ -3070,8 +3079,10 @@ async function addNote(root, id) {
   if (!text) return;
   // No answer yet: the first note answers the card in words.
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text);
-  if (await apiReply(id, text)) {
-    clearSayDraft(id);
+  const updated = await apiReply(id, text);
+  if (updated) {
+    keepConfirmed(c.anchor_id, updated);
+    clearSayDraft(id, text);
     await refreshStore(id);
     markReadAfterAction(id);
   } else setDecisionFeedback(root, id, 'Could not add the note. Your text is still in the box; try again.', true);
@@ -3481,7 +3492,8 @@ function wireCardActions(root, scope = root) {
     markReadAfterAction(b.dataset.id);
   })));
   root.querySelectorAll('[data-action="reopen"]').forEach(btn => btn.addEventListener('click', closeMenuThen(async (b) => {
-    await apiPutComment(b.dataset.id, { status: 'open' });
+    const updated = await apiPutComment(b.dataset.id, { status: 'open' });
+    if (updated) keepConfirmed(b.dataset.anchor, updated);
     await refreshStore(b.dataset.id);
     markReadAfterAction(b.dataset.id);
   })));
@@ -3528,7 +3540,9 @@ function wireCardActions(root, scope = root) {
     btn.disabled = true;
     // Saved text goes to the agent with the next Send; a closed comment re-opens.
     const patch = c.status === 'open' ? { text } : { text, status: 'open' };
-    if (await apiPutComment(id, patch)) {
+    const updated = await apiPutComment(id, patch);
+    if (updated) {
+      keepConfirmed(c.anchor_id, updated);
       delete editingComment[id];
       setDraft('edit:' + id, '');
       await refreshStore(id);
@@ -3607,6 +3621,7 @@ function decisionCommentText(root, id) {
 async function submitDecision(root, id, verdict, text, optionId) {
   setDecisionButtonsDisabled(root, id, true);
   setDecisionFeedback(root, id, 'Sending…', false);
+  const said = (DRAFTS['say:' + id] || '').trim();
   const c = storedComment(id);
   const was = c && { changing: decisionChanging[id], docChanging: DOC_CARD.changing[id], expanded: cardExpanded[id] };
   const optimistic = { verdict, text: text || undefined, option_id: optionId, by: IDENTITY ? IDENTITY.email : AUTHOR,
@@ -3648,7 +3663,9 @@ async function submitDecision(root, id, verdict, text, optionId) {
   delete DOC_CARD.changing[id];
   delete cardExpanded[id];
   delete decisionHint[id];
-  clearSayDraft(id);
+  const stored = findCommentById(id);
+  if (stored) keepConfirmed(stored.anchor_id, result);
+  clearSayDraft(id, said);
   await refreshStore(id);
   markReadAfterAction(id);
   updateSendState();
@@ -3832,8 +3849,9 @@ function cssEsc(s) { return String(s).replace(/(["\\\[\]\(\)])/g, '\\$1'); }
 // After an action on card `id`: that card and the server's counts, then
 // every tab. Without an id the whole store shows.
 async function refreshStore(id) {
-  await Promise.all([pollStore(), loadCategories()]);
-  if (id) adoptLive(id); else applyLive();
+  const [read] = await Promise.all([pollStore(), loadCategories()]);
+  // em5q: after a failed read LIVE is older than the action; every card stays as shown.
+  if (read) { if (id) adoptLive(id); else applyLive(); }
   renderAll();
   document.dispatchEvent(new CustomEvent('annotate:store'));
 }
@@ -4032,7 +4050,15 @@ function mergeDraft(now, sent) {
 function keepConfirmed(anchorId, comment) {
   const c = Object.assign({}, comment);
   delete c.carry_history;
+  // A decision's answer also carries the call's delivery; the card keeps its own.
+  if ('monitor_count' in c) {
+    for (const k of ['delivery', 'delivery_id', 'monitor_count', 'monitor_owner']) delete c[k];
+    const shown = storedComment(c.id);
+    if (shown && shown.delivery_id) c.delivery_id = shown.delivery_id;
+  }
   waiting = null;
+  // em5q: a store read asked before this answer would put the older card back, whenever it lands.
+  storeTaken = ++storeAsked;
   for (const store of new Set([STORE, LIVE])) {
     if (!store) continue;
     const list = store.anchors[anchorId] || [];
@@ -4745,23 +4771,32 @@ async function prepareDocCore() {
   const failed = [];
   for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
     wrote++;
-    const target = feedbackTarget(c);
+    const target = feedbackTarget(c), said = sayDraft(c);
     const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', sayDraft(c)) : await apiReply(target.id, sayDraft(c));
-    if (r) { clearSayDraft(c.id); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
+      ? await apiDecision(target.id, 'comment', said) : await apiReply(target.id, said);
+    // em5q: the saved card shows, and is what this Send counts, even if the read after it fails.
+    if (r) { keepConfirmed(target.anchor_id, r); clearSayDraft(c.id, said); delete decisionChanging[c.id]; } else { ok = false; failed.push(c.id); }
   }
   for (const c of flattenAll(false).filter(replyDraft)) {
     wrote++;
-    if (await apiReply(feedbackTarget(c).id, replyDraft(c))) {
-      setDraft(c.id, '');
-      document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
+    const target = feedbackTarget(c), sent = replyDraft(c);
+    const r = await apiReply(target.id, sent);
+    if (r) {
+      keepConfirmed(target.anchor_id, r);
+      if (replyDraft(c) === sent) {
+        setDraft(c.id, '');
+        document.querySelectorAll('[data-reply-for="' + cssEsc(c.id) + '"]').forEach(ta => { ta.value = ''; });
+      }
     } else { ok = false; failed.push(c.id); }
   }
   const gf = gfDraft();
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
     const created = IDENTITY ? await apiCreateComment('general:' + CURRENT_VERSION, 'General feedback', gf, CURRENT_VERSION) : null;
-    if (created) setDraft('gf', ''); else { ok = false; failed.push('gf:' + DOC); }
+    if (created) {
+      keepConfirmed('general:' + CURRENT_VERSION, created);
+      if (gfDraft() === gf) setDraft('gf', '');
+    } else { ok = false; failed.push('gf:' + DOC); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
