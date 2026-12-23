@@ -863,6 +863,9 @@ function planFields() {
 }
 // em5q: a save, a round or a push the server has not answered in 15 s has failed; its text stays.
 const SAVE_LIMIT = 15000;
+// The drafts one Send saves share one limit (`sendBy`); a save returns null with no answer, false when refused.
+let sendBy = 0;
+const saveMs = () => (sendBy ? Math.max(0, sendBy - Date.now()) : SAVE_LIMIT);
 async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
@@ -880,9 +883,10 @@ async function apiCreateComment(anchorId, anchorLabel, text, version, target, ex
         author_email: IDENTITY && IDENTITY.email,
         ...extra,
       }),
-      signal: AbortSignal.timeout(SAVE_LIMIT),
+      signal: AbortSignal.timeout(saveMs()),
     });
     if (r.ok) return await r.json();
+    return false;
   } catch {}
   return null;
 }
@@ -907,7 +911,7 @@ async function apiReply(id, text) {
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
-      signal: AbortSignal.timeout(SAVE_LIMIT),
+      signal: AbortSignal.timeout(saveMs()),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
@@ -917,6 +921,7 @@ async function apiReply(id, text) {
       }),
     });
     if (r.ok) return await r.json();
+    return false;
   } catch {}
   return null;
 }
@@ -959,7 +964,7 @@ async function apiDecision(id, verdict, text, optionId, win = window) {
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
-      signal: win.AbortSignal.timeout(SAVE_LIMIT),
+      signal: win.AbortSignal.timeout(saveMs()),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         verdict,
@@ -973,6 +978,7 @@ async function apiDecision(id, verdict, text, optionId, win = window) {
       }),
     });
     if (r.ok) return await r.json();
+    return false;
   } catch {}
   return null;
 }
@@ -1010,6 +1016,7 @@ async function apiRoundDiscard() {
   try {
     const r = await fetch(apiUrl('./api/rounds/discard' + authorQuery()), {
       method: 'POST',
+      signal: AbortSignal.timeout(SAVE_LIMIT),
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
@@ -4851,12 +4858,19 @@ async function prepareDocCore(taken, held) {
   const failed = [];
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
+  // Once the drafts' one limit is used up, or a save got no answer at all, the rest are not tried.
+  const save = async send => {
+    if (sendBy && Date.now() >= sendBy) return null;
+    const r = await send();
+    if (r === null) sendBy = 1;
+    return r;
+  };
   for (const { c: shown, text } of taken.says) {
     const target = targetOf(shown);
     if (held.has(shown.id) || held.has(target.id)) continue;
     wrote++;
-    const r = isUnresolvedDecision(target)
-      ? await apiDecision(target.id, 'comment', text.trim()) : await apiReply(target.id, text.trim());
+    const r = await save(() => isUnresolvedDecision(target)
+      ? apiDecision(target.id, 'comment', text.trim()) : apiReply(target.id, text.trim()));
     if (r) { keepSaved(r); clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
     else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
@@ -4864,7 +4878,7 @@ async function prepareDocCore(taken, held) {
     const target = targetOf(shown);
     if (held.has(shown.id) || held.has(target.id)) continue;
     wrote++;
-    const r = await apiReply(target.id, text.trim());
+    const r = await save(() => apiReply(target.id, text.trim()));
     if (r && (taken.drafts[shown.id] || '') === text) {
       setDraft(shown.id, '', taken.drafts);
       document.querySelectorAll('[data-reply-for="' + cssEsc(shown.id) + '"]').forEach(ta => { if (ta.value === text) ta.value = ''; });
@@ -4875,7 +4889,7 @@ async function prepareDocCore(taken, held) {
   if (gf) {
     wrote += IDENTITY ? 1 : 0;
     const at = 'general:' + taken.version;
-    const created = IDENTITY ? await apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place) : null;
+    const created = IDENTITY ? await save(() => apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place)) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
     else { keepConfirmed(at, created, true); if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
   }
@@ -4928,11 +4942,14 @@ async function submitPage(alsoPending, receipt) {
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   let wrote = 0;
-  for (const doc of Object.keys(taken)) {
-    const r = await withDocAsync(doc, () => prepareDocCore(taken[doc], held));
-    r.failed.forEach(id => failedIds.add(doc + '|' + id));
-    wrote += r.wrote;
-  }
+  sendBy = Date.now() + SAVE_LIMIT; // every draft of this Send: 15 s in all
+  try {
+    for (const doc of Object.keys(taken)) {
+      const r = await withDocAsync(doc, () => prepareDocCore(taken[doc], held));
+      r.failed.forEach(id => failedIds.add(doc + '|' + id));
+      wrote += r.wrote;
+    }
+  } finally { sendBy = 0; }
   const failed = lines.filter(it => it.id && (failedIds.has(it.cat + '|' + it.id) || held.has(it.id)));
   // A change that did not save on a card with no line here (an edit of a sent note) is named too.
   unsaved.filter(id => !lines.some(it => it.id === id)).forEach(id => failed.push({ label: '#' + (NUM_MAP[id] || '') + ' · your edit', id }));

@@ -184,6 +184,11 @@ class Hold:
 READS = "**/comments.json*"
 
 
+def _refuse(page, glob):
+    """The server answers these saves with a refusal (a save with no answer at all stops a Send's other drafts)."""
+    page.route(glob, lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
+
+
 @pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
 @pytest.mark.parametrize("case", ["two-versions", "one-version", "slow-read"])
 def test_t1_answers_saved_on_an_older_version_go_with_one_press_of_send(tmp_path, monkeypatch, width, case):
@@ -528,7 +533,7 @@ def test_b5_a_draft_whose_save_fails_during_send_is_held_back_with_its_card(tmp_
         page.wait_for_timeout(500)
         _box(page, 1).fill("New words")  # on the answered card: goes with it at Send
         _box(page, 3).fill("Words three")
-        Hold(page, "**/api/comments/question-1/*", fail=True)
+        _refuse(page, "**/api/comments/question-1/*")  # refused with an answer: only this card is held
         _send_click(page)
         assert "Failed to send 1 item" in (_send_done(page) or "")
         wait_sends(sends, 1)
@@ -847,7 +852,7 @@ def test_r1_a_late_read_back_never_rewrites_a_newer_summary(tmp_path, monkeypatc
         feedback(page)
         _box(page, 1).fill("Words one")
         _box(page, 3).fill("Words three")
-        Hold(page, "**/api/comments/question-1/*", fail=True)
+        _refuse(page, "**/api/comments/question-1/*")  # refused with an answer: only this card is held
         reads = Hold(page, READS)
         _send_click(page)
         assert "Failed to send 1 item" in (_send_done(page) or "")
@@ -1121,3 +1126,59 @@ def test_r1_a_failed_read_after_send_leaves_the_result(tmp_path, monkeypatch):
         page.wait_for_timeout(800)
         assert errors == []
         assert re.search(r"(Sent to session|Waiting for the agent) \(1\)", page.locator("#send-note").text_content())
+
+
+# ── Repair 1b ──────────────────────────────────────────────────────────────
+
+def test_r1b_drafts_share_one_limit_and_a_save_with_no_answer_stops_the_rest(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(60000)
+        feedback(page)
+        _save(page, 2)  # saved before: still goes
+        posts = _requests(page, "/decision")
+        for n in (1, 3, 4):
+            _box(page, n).fill(_words(n))
+        Hold(page, re.compile(r"/api/comments/question-\d+/(decision|reply)"))  # a stalled connection: no answer at all
+        started = time.monotonic()
+        _send_click(page)
+        note = _send_done(page) or ""
+        took = time.monotonic() - started
+        assert took < 30, took  # one 15 s limit for all drafts, not 15 s each
+        assert len(posts) == 1, posts  # the rest were not tried
+        assert "Failed to send 3 items" in note and all(f"#{n}" in note for n in (1, 3, 4)), note
+        wait_sends(sends, 1)
+        assert _round_answers(directory) == [(2, _expected(2))]
+        page.locator("#round-cancel-btn").click()
+        for n in (1, 3, 4):
+            assert _box(page, n).input_value() == _words(n)
+
+
+def test_r1b_a_save_the_server_refuses_holds_only_its_own_card(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        for n in (1, 3, 4):
+            _box(page, n).fill(_words(n))
+        page.route(re.compile(r"/api/comments/question-1/decision"),
+                   lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
+        _send_click(page)
+        note = _send_done(page) or ""
+        assert "Failed to send 1 item" in note and "#1" in note, note
+        wait_sends(sends, 1)
+        assert sorted(_round_answers(directory)) == [(3, _words(3)), (4, _words(4))]
+
+
+def test_r1b_a_discard_that_never_answers_ends_and_keys_work(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _save(page, 2)
+        Hold(page, "**/api/rounds/discard*")  # never answered
+        _open_send(page, 1440)
+        started = time.monotonic()
+        page.locator("#round-discard-btn").click()
+        page.wait_for_function("() => /Failed to discard/.test(document.getElementById('round-confirm-sub').textContent)", timeout=25000)
+        assert time.monotonic() - started < 20
+        assert page.locator("#round-discard-btn").is_enabled() and page.locator("#round-submit-btn").is_enabled()
+        page.keyboard.press("Escape")  # keys work again: Escape closes the summary
+        playwright.expect(page.locator("#round-confirm-backdrop.vis")).to_have_count(0)
+        _box(page, 3).press_sequentially("Typed after")
+        assert _box(page, 3).input_value() == "Typed after"

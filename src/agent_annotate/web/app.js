@@ -774,7 +774,9 @@
   // summary, the rail, the tabs, the document, keys); a screen reader hears
   // that it is sending. Polls still run; nothing they bring changes the Send.
   let shownFor = null; // the Send whose result the open summary shows
+  let locked = false; // keys are held exactly while the page is locked
   function lock(on) {
+    locked = on;
     for (const el of document.body.children) if (el.id !== 'send-live') el.inert = on;
     const live = $('#send-live');
     live.textContent = on ? 'Sending to the agent…' : '';
@@ -784,7 +786,7 @@
       live.textContent = open ? $('#round-confirm-sub').textContent : $('#send-note').textContent;
     });
   }
-  window.addEventListener('keydown', (e) => { if (sending) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+  window.addEventListener('keydown', (e) => { if (locked) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   async function submit() {
     const p = plan();
     if (p.total === 0 || sending) return;
@@ -817,9 +819,10 @@
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
     // A change that did not save on a card with no line in the summary is named.
-    const unnamed = r ? r.failed.filter(it => !items.some(i => i.id === it.id)).map(it => it.label) : [];
+    // What did not go is named: a line by its number, a change with no line (an edit of a sent note) in full.
+    const names = r ? r.failed.map(it => items.some(i => i.id === it.id) ? String(it.label).split(' · ')[0] : it.label) : [];
     const failedText = (r && sent.length ? 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') : 'Failed to submit')
-      + ' — try again' + (unnamed.length ? ': ' + unnamed.join(', ') : '') + '.';
+      + ' — try again' + (names.length ? '. Not sent: ' + names.join(', ') : '') + '.';
     if (!sent.length) {
       $('#round-confirm-sub').textContent = failedText;
       if (r) afterSend(r); // em5q: the result never waits for a read
@@ -861,10 +864,12 @@
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
-    const r = await docs.discardPage();
-    sending = false;
-    if (r == null) {
+    let r = null;
+    try { r = await docs.discardPage(); } catch (e) { console.error('[annotate] discard', e); } finally {
+      sending = false; // em5q: its request has the 15 s limit; whatever happens, the summary works again
       btns.forEach(b => { b.disabled = false; });
+    }
+    if (r == null) {
       $('#round-confirm-sub').textContent = 'Failed to discard — try again.';
       return;
     }
