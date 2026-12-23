@@ -41,7 +41,7 @@ NET = r"""() => {
     const aborted = (o) => new Promise((_, no) => o.signal && o.signal.addEventListener('abort', () => no(o.signal.reason)));
     window.fetch = async (u, o) => {
         const url = String(u), method = (o && o.method) || 'GET';
-        if (/rounds\/submit/.test(url)) {
+        if (/rounds\/submit|push-session/.test(url)) {  // a Send's own request, round or push
             n.rounds++;
             if (n.round === 'fail') throw new TypeError('connection lost');
             if (n.round === 'stall' && n.rounds === 1) return aborted(o);
@@ -347,8 +347,29 @@ def test_a_reload_while_reads_fail_shows_the_page_once_a_read_comes(tmp_path):
         page.wait_for_timeout(500)
         shown = page.evaluate(f"() => (({QUESTION})() || {{}}).decision?.text || null")
         assert shown and SAY in shown, "the first good read must show the saved answer"
-        assert _reply(page).input_value() == REPLY
+        playwright.expect(_reply(page)).to_have_value(REPLY)  # drawn once the first good read lands
         assert said == 1, "while the reads fail the rail says feedback is loading"
+
+
+# Found while making B3 steady: typing into a rail box whose card sits in a folded section.
+# The box's focus jumps the document there; opening the fold moved focus to the section's
+# heading in the document, so what he typed went nowhere.
+def test_typing_in_a_rail_box_whose_section_is_folded_stays_in_the_box(tmp_path):
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base):
+        feedback(page)
+        _say(page).fill(SAY)
+        _answer(page, "words")
+        _saved(page)
+        frame = page.frame_locator("#content-frame")
+        frame.locator(".annotate-sfold-bar").first.wait_for(state="attached")
+        page.wait_for_timeout(800)  # the save's redraw is done
+        _reply(page).click()
+        page.keyboard.type(REPLY)
+        page.wait_for_timeout(300)
+        assert page.evaluate("() => document.activeElement.dataset.replyFor") == "reply-card"
+        assert _reply(page).input_value() == REPLY
+        assert REPLY in json.dumps(page.evaluate("() => ({...localStorage})"))
 
 
 # ── D1-D3: Send goes out the first time ────────────────────────────────────

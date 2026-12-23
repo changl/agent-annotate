@@ -2185,7 +2185,9 @@ function nothingShownBetween(a, b) {
   return true;
 }
 
-function openSectionFold(key) {
+// `focus`: the bar's own click moves focus to the heading (the bar goes away); a jump from the
+// rail leaves it where it is, so a reply box that asked for the jump keeps what he types.
+function openSectionFold(key, focus = true) {
   const keep = { key, top: placeTop({ key }) };
   sectionFoldOpen.add(key);
   const el = findAnchorEl(key);
@@ -2196,13 +2198,13 @@ function openSectionFold(key) {
   markFoldRuns();
   restorePlace(keep);
   const head = el && (el.matches('section') ? el.querySelector(':scope > .annotate-unchanged-bar > button, :scope > h2') : el);
-  if (head) { if (head.tagName !== 'BUTTON') head.tabIndex = -1; head.focus({ preventScroll: true }); }
+  if (head && focus) { if (head.tagName !== 'BUTTON') head.tabIndex = -1; head.focus({ preventScroll: true }); }
 }
 
 // A jump to something inside a folded section opens it first.
 function openSectionFoldFor(el) {
   const f = el && sectionFolds.find(f => f.hidden.some(h => h === el || h.contains(el)));
-  if (f) openSectionFold(f.key);
+  if (f) openSectionFold(f.key, false);
 }
 
 // What stands for a place now: the card, or the folded section hiding it.

@@ -63,6 +63,7 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
             c["fixed"] = c["fixed_history"][-1]
             c["status"] = "addressed_by_agent"
     c.pop("answer_later", None)
+    c.pop("save_ids", None)  # the page's own record of its saves
     # Old stores have no snapshot; fail closed for unsent reviewer comments.
     if human(c.get("author")) and not c.get("flagged_for_session"):
         return None

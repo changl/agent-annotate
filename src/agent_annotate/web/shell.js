@@ -860,62 +860,60 @@ function findCommentById(id) {
   return null;
 }
 
+// A save that stalls or loses its answer ends within SAVE_MS. Until an answer comes, the save
+// keeps its id: saving the same thing again, or Send posting it, sends that id and the server
+// stores it once. A save that was answered frees its id, so the same words later are a new save.
+const SAVE_MS = 15000;
+const unsureSaves = new Map(); // what a save sent -> { saveId, kind, card, url, method, payload }
+async function saveRequest(kind, card, url, method, payload, win = window) {
+  const key = method + ' ' + url + ' ' + JSON.stringify(payload);
+  // A different save of the same card replaces one still waiting for its answer (never replayed over it).
+  if (card && !unsureSaves.has(key)) for (const [k, u] of unsureSaves) if (u.card === card && u.kind === kind) unsureSaves.delete(k);
+  const unsure = unsureSaves.get(key) || { saveId: newSendId(), kind, card, url, method, payload };
+  unsureSaves.set(key, unsure);
+  try {
+    const r = await win.fetch(apiUrl(url), {
+      method, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({}, payload, { save_id: unsure.saveId })),
+      signal: (win.AbortSignal || AbortSignal).timeout(SAVE_MS),
+    });
+    if (r.ok) { unsureSaves.delete(key); return await r.json(); }
+    if (r.status < 500) unsureSaves.delete(key); // refused: nothing was stored
+  } catch {}
+  return null;
+}
 // `extra` carries a Library/Findings comment's category; a Plans comment
 // names its plan document.
-async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
-  try {
-    const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        anchor_id: anchorId,
-        anchor_label: anchorLabel,
-        text,
-        version,
-        // granular sub-anchor selector captured by adapter.js at click time
-        target: target || null,
-        author: AUTHOR,
-        author_name: IDENTITY && IDENTITY.name,
-        author_email: IDENTITY && IDENTITY.email,
-        ...(extra || (DOC === 'plans' ? { category: 'plans', doc: 'plan:' + PLAN_ID } : {})),
-      }),
-    });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
+function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
+  return saveRequest('create', null, './api/comments' + authorQuery(), 'POST', {
+    anchor_id: anchorId,
+    anchor_label: anchorLabel,
+    text,
+    version,
+    // granular sub-anchor selector captured by adapter.js at click time
+    target: target || null,
+    author: AUTHOR,
+    author_name: IDENTITY && IDENTITY.name,
+    author_email: IDENTITY && IDENTITY.email,
+    ...(extra || (DOC === 'plans' ? { category: 'plans', doc: 'plan:' + PLAN_ID } : {})),
+  });
 }
 
-async function apiPutComment(id, patch) {
-  try {
-    const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + authorQuery()), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({
-        author: AUTHOR,
-        author_name: IDENTITY && IDENTITY.name,
-        author_email: IDENTITY && IDENTITY.email,
-      }, patch)),
-    });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
+function apiPutComment(id, patch) {
+  return saveRequest('edit', id, './api/comments/' + encodeURIComponent(id) + authorQuery(), 'PUT', Object.assign({
+    author: AUTHOR,
+    author_name: IDENTITY && IDENTITY.name,
+    author_email: IDENTITY && IDENTITY.email,
+  }, patch));
 }
 
-async function apiReply(id, text) {
-  try {
-    const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        author: AUTHOR,
-        author_name: IDENTITY && IDENTITY.name,
-        author_email: IDENTITY && IDENTITY.email,
-      }),
-    });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
+function apiReply(id, text) {
+  return saveRequest('reply', id, './api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery(), 'POST', {
+    text,
+    author: AUTHOR,
+    author_name: IDENTITY && IDENTITY.name,
+    author_email: IDENTITY && IDENTITY.email,
+  });
 }
 
 async function apiAccept(id) {
@@ -952,25 +950,17 @@ async function apiRestore(id) {
 
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
-async function apiDecision(id, verdict, text, optionId, win = window) {
-  try {
-    const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        verdict,
-        text: text || undefined,
-        option_id: optionId,
-        evidence: document.getElementById('content-frame')?.contentWindow?.__ANNOTATE_CONTENT_META__?.evidence?.[id],
-        author: AUTHOR,
-        author_name: IDENTITY && IDENTITY.name,
-        author_email: IDENTITY && IDENTITY.email,
-        defer_push: true,
-      }),
-    });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
+function apiDecision(id, verdict, text, optionId, win = window) {
+  return saveRequest('decision', id, './api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery(), 'POST', {
+    verdict,
+    text: text || undefined,
+    option_id: optionId,
+    evidence: document.getElementById('content-frame')?.contentWindow?.__ANNOTATE_CONTENT_META__?.evidence?.[id],
+    author: AUTHOR,
+    author_name: IDENTITY && IDENTITY.name,
+    author_email: IDENTITY && IDENTITY.email,
+    defer_push: true,
+  }, win);
 }
 
 // ── Page capabilities + review rounds ───────────────────────────────
@@ -996,21 +986,25 @@ const SEND_MS = 15000, SEND_READ_MS = 4000;
 function inTime(promise, ms) {
   return Promise.race([promise, new Promise(done => setTimeout(() => done(false), ms))]);
 }
-// A request that stalls or loses its answer is tried again with the same send_id: the server
-// answers a repeat with the round it recorded (already_sent), so it never goes out twice.
-async function apiRoundSubmit(note, send) {
-  const body = JSON.stringify(Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {}));
+// A Send request that stalls or loses its answer is tried again with the same send_id: the
+// server answers a repeat with the round or push it recorded (already_sent), so it never goes out twice.
+async function postSend(path, body) {
   for (const wait of [0, 500, 1500]) {
     if (wait) await new Promise(done => setTimeout(done, wait));
     try {
-      const r = await fetch(apiUrl('./api/rounds/submit' + authorQuery()), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(SEND_MS),
+      const r = await fetch(apiUrl(path), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(SEND_MS),
       });
-      if (r.ok) { historyDirty = true; return await r.json(); }
+      if (r.ok) return await r.json();
       if (r.status < 500) return null; // refused: the same request would be refused again
     } catch {}
   }
   return null;
+}
+async function apiRoundSubmit(note, send) {
+  const j = await postSend('./api/rounds/submit' + authorQuery(), Object.assign({ note: note || undefined, version: CURRENT_VERSION }, send || {}));
+  if (j) historyDirty = true;
+  return j;
 }
 async function apiRoundDiscard() {
   try {
@@ -1034,13 +1028,6 @@ function hasDecisionRequest(c) {
     c.status !== 'archived' && c.status !== 'resolved_in_version');
 }
 
-async function apiPushAll(send) {
-  try {
-    const r = await fetch(apiUrl('./api/push-session'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(send || {}) });
-    if (r.ok) return await r.json();
-  } catch {}
-  return null;
-}
 
 async function loadSessionMonitor() {
   try {
@@ -3672,18 +3659,23 @@ async function submitDecision(root, id, verdict, text, optionId) {
   const result = await settlePending(apiDecision(id, verdict, text, optionId, (root.ownerDocument || root).defaultView || window));
   pendingEdits.delete(optimistic);
   if (!result) {
+    // E3: say what was not saved; the words stay in the box and the same pick saves it once.
+    const choice = verdict === 'select' ? String(text || '').split('\n\n')[0]
+      : verdict === 'accept' ? 'Approve' : verdict === 'reject' ? 'Reject' : null;
+    const notSaved = 'Not saved' + (choice ? ': your choice “' + choice + '”' : '') +
+      (said ? '. Your words are still in the box' : '') + '. Try again.';
     if (c) {
       if (holder && holder.decision === optimistic) holder.decision = prior;
       if (was.changing) decisionChanging[id] = true;
       if (was.docChanging) DOC_CARD.changing[id] = true;
       if (was.expanded) cardExpanded[id] = true;
       // Kept as state: the document redraws its card after this returns.
-      decisionHint[id] = { msg: 'Failed to send — try again.', error: true };
+      decisionHint[id] = { msg: notSaved, error: true };
       renderDrawer();
       sendCommentCountsToFrame();
       updateSendState();
     }
-    setDecisionFeedback(root, id, 'Failed to send — try again.', true);
+    setDecisionFeedback(root, id, notSaved, true);
     setDecisionButtonsDisabled(root, id, false);
     return null;
   }
@@ -4821,8 +4813,27 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [], saved = [];
-  for (const c of flattenAll(false).filter(c => hasSayDraft(c) || strandedSay(c))) {
+  const failed = [], saved = [], held = new Set();
+  // A save whose answer never came goes again as it was: its id lets the server store it once,
+  // where posting the draft anew could store the same words twice.
+  for (const unsure of [...unsureSaves.values()]) {
+    const c = (unsure.kind === 'decision' || unsure.kind === 'reply') && findCommentById(unsure.card);
+    if (!c || docOf(c) !== DOC) continue;
+    wrote++;
+    const r = await saveRequest(unsure.kind, unsure.card, unsure.url, unsure.method, unsure.payload);
+    const words = String(unsure.payload.text || '').trim();
+    // The comment box's part of what it saved: a choice's words follow its label.
+    const at = words.indexOf('\n\n'), carried = unsure.payload.verdict === 'select' ? (at === -1 ? '' : words.slice(at + 2).trim()) : words;
+    if (r) {
+      keepConfirmed(c.anchor_id, r);
+      clearSayDraft(c.id, carried);
+      const reply = replyDraft(c); // a failed reply's words went back into its box, ahead of any typed since
+      if (reply === words) setDraft(c.id, '');
+      else if (reply.startsWith(words) && /^\s/.test(reply.slice(words.length))) setDraft(c.id, reply.slice(words.length).trim());
+      saved.push(c.id);
+    } else { ok = false; failed.push(c.id); held.add(c.id); }
+  }
+  for (const c of flattenAll(false).filter(c => !held.has(c.id) && (hasSayDraft(c) || strandedSay(c)))) {
     wrote++;
     const target = feedbackTarget(c), said = sayDraft(c);
     const r = isUnresolvedDecision(target)
@@ -4830,7 +4841,7 @@ async function prepareDocCore() {
     // em5q: the saved card shows, and is what this Send counts, even if the read after it fails.
     if (r) { keepConfirmed(target.anchor_id, r); clearSayDraft(c.id, said); delete decisionChanging[c.id]; saved.push(c.id); } else { ok = false; failed.push(c.id); }
   }
-  for (const c of flattenAll(false).filter(replyDraft)) {
+  for (const c of flattenAll(false).filter(c => !held.has(c.id) && replyDraft(c))) {
     wrote++;
     const target = feedbackTarget(c), sent = replyDraft(c);
     const r = await apiReply(target.id, sent);
@@ -4885,7 +4896,8 @@ async function submitPage(alsoPending, receipt) {
   // The version he is looking at, as the round records it, whatever reads during this Send bring.
   const shownVersion = withDoc('review', () => CURRENT_VERSION);
   // Saves on their way land first, so a draft one carries is not posted again (B1).
-  await inTime(Promise.allSettled([...postsInFlight]), SEND_MS);
+  // Each save ends within its own limit; a save that ended without an answer is replayed below.
+  await inTime(Promise.allSettled([...postsInFlight]), SAVE_MS + 2000);
   const shownDrafts = withIdIndex(() => lines.flatMap(it => {
     if (!it.id || !DOCS.includes(it.cat)) return [];
     const keys = withDoc(it.cat, () => {
@@ -4922,33 +4934,18 @@ async function submitPage(alsoPending, receipt) {
   }
   const failed = lines.filter(it => it.id && failedIds.has(it.cat + '|' + it.id));
   const sent = [];
-  // Library lines carry no kind: its comments read "Comment: …".
-  const kindOf = (it) => it.kind || (/^Comment: /.test(it.answer || '') ? 'push' : 'round');
-  let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
-  let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
+  const roundLines = lines.filter(it => !failed.includes(it));
   // uzd.10: the store read above is current unless a draft was saved since.
   if (wrote) await inTime(pollStore(), SEND_READ_MS);
   applyLive();
-  // The round carries open comments with new activity (general feedback,
-  // replies), so a Send wakes the owner once; push only when there is no round.
-  const pending = pageRoundPending() > 0 || alsoPending;
-  let doPush = !pending && flattenStore(false).some(needsPush);
-  // The store shown may be behind: with lines to send, the server says what is pending.
-  const doRound = pending || (!doPush && lines.length > 0);
-  // A line whose own call is not needed goes with the other call.
-  if (!doRound) { pushLines = roundLines.concat(pushLines); roundLines = []; }
-  if (!doPush) { roundLines = roundLines.concat(pushLines); pushLines = []; }
+  // One Send is one round: it carries every answer the server holds as pending for him and his
+  // open comments with new activity, so a Send wakes the owner once and nothing stays behind,
+  // even when the store on screen is old (the server works it out under its lock).
+  const doRound = lines.length > 0 || pageRoundPending() > 0 || alsoPending || flattenStore(false).some(needsPush);
   if (doRound) {
     const j = await withDocAsync('review', () => apiRoundSubmit(null, Object.assign(receiptPayload(roundLines, sendId), shownVersion ? { version: shownVersion } : {})));
     if (j) { last = j; sentCount += (j.comment_count || 0) + (j.edit_count || 0); delivered = delivered || j.delivery === 'active_monitor'; sent.push(...roundLines); } else failed.push(...roundLines);
-    // Activity arriving during this Send waits for the next manual Send.
-    doPush = false;
   }
-  if (doPush) {
-    const j = await apiPushAll(Object.assign(receiptPayload(pushLines, sendId), shownVersion ? { version: shownVersion } : {}));
-    if (j) { last = j; sentCount += j.flagged_count || 0; delivered = delivered || j.delivery === 'active_monitor'; sent.push(...pushLines); } else failed.push(...pushLines);
-  }
-  if (!doRound && !doPush) sent.push(...roundLines);
   if (last) {
     SESSION_MONITOR = { active: delivered, monitor_count: last.monitor_count || 0, delivery: last.delivery || 'queued', owner: last.monitor_owner || null };
   }

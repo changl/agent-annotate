@@ -397,6 +397,26 @@ def _now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# One save from the page carries one id, the same on every try of it, so a try whose
+# answer was lost is not stored twice; a new save of the same words gets a new id.
+_SAVE_ID = re.compile(r"[A-Za-z0-9-]{8,64}\Z", re.ASCII)
+_SAVE_IDS_KEPT = 20
+
+
+def _save_id(payload) -> str | None:
+    value = payload.get("save_id") if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and _SAVE_ID.fullmatch(value) else None
+
+
+def _saved_before(comment: dict, save_id: str | None) -> bool:
+    return bool(save_id) and save_id in (comment.get("save_ids") or [])
+
+
+def _note_save(comment: dict, save_id: str | None) -> None:
+    if save_id:
+        comment["save_ids"] = [*(comment.get("save_ids") or []), save_id][-_SAVE_IDS_KEPT:]
+
+
 _RECEIPTS: dict = {}
 
 
@@ -3106,20 +3126,27 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         identity = self._identity()
         author = identity["email"] or "anonymous"
 
+        save_id = _save_id(payload)
         try:
             with _locked_store(self.artifact_dir):
                 meta = self._read_meta()
                 store = self._v2_load()
-                comment = self._new_comment_from_payload(payload, identity, meta, store)
-                _assign_item_number(store, comment, comment.get("number"))
-                store["anchors"].setdefault(anchor_id, []).append(comment)
-                self._v2_save(store)
+                # The page asked again for a save whose answer it lost: the comment it made then.
+                earlier = next((c for c in store["anchors"].get(anchor_id, []) if _saved_before(c, save_id)), None)
+                if earlier is None:
+                    comment = self._new_comment_from_payload(payload, identity, meta, store)
+                    _note_save(comment, save_id)
+                    _assign_item_number(store, comment, comment.get("number"))
+                    store["anchors"].setdefault(anchor_id, []).append(comment)
+                    self._v2_save(store)
         except DecisionRequestError as exc:
             self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             return
         except (OSError, ValueError) as exc:
             self._respond(500, json.dumps({"error": f"write error: {exc}"}).encode())
             return
+        if earlier is not None:
+            return self._respond(200, json.dumps(earlier, ensure_ascii=False).encode(), "application/json")
 
         version = comment["version"]
         session = self._session_fields()
@@ -3561,6 +3588,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 self._respond(404, b'{"error":"not found"}')
                 return
             anchor_id, c = found
+            if _saved_before(c, _save_id(payload)):  # the page asked again for an edit whose answer it lost
+                return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
             local_authoring = (self._is_direct_loopback_request() and not self.headers.get("Origin")
                                and not self.headers.get("Sec-Fetch-Site"))
             if not local_authoring and (
@@ -3701,6 +3730,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     c["anchor_label"] = payload["anchor_label"]
                 anchor_id = new_anchor
                 repinned = True
+            _note_save(c, _save_id(payload))
             c["edited_at"] = _now_iso()
             c["edited_by"] = author
             c["edited_by_email"] = identity["email"]
@@ -3770,6 +3800,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             **({} if author.startswith("agent:") else {"sent_at": None}),
         }
 
+        save_id = _save_id(payload)
         with _locked_store(self.artifact_dir):
             store = self._v2_load()
             found = None
@@ -3778,8 +3809,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             answered_by_reply = None
             for anchor_id, items in store["anchors"].items():
                 for c in items:
+                    if c.get("id") == comment_id and _saved_before(c, save_id):
+                        # The page asked again for a save whose answer it lost: the card as it is.
+                        return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
                     if c.get("id") == comment_id:
                         remember(c, author)
+                        _note_save(c, save_id)
                         c.setdefault("replies", []).append(reply)
                         # T9: a USER reply on an agent-addressed comment is
                         # itself the reopen signal — the user shouldn't need
@@ -4288,6 +4323,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not found:
                 return defer(404, b'{"error":"not found"}')
             anchor_id, c = found
+            save_id = _save_id(payload)
+            if _saved_before(c, save_id):  # the page asked again for a save whose answer it lost
+                return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None,
+                                              "monitor_count": 0, "monitor_owner": None}).encode())
             now = _now_iso()
             old_status = c.get("status")
 
@@ -4310,6 +4349,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     and prior_evidence.get("version") == evidence.get("version")):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None,
                     "monitor_count": 0, "monitor_owner": None}).encode())
+            _note_save(c, save_id)
             is_revision = prior_decision is not None
             if is_revision:
                 c.setdefault("decision_history", []).append(prior_decision)
