@@ -142,8 +142,11 @@ def test_a_save_finished_on_another_tab_clears_its_own_documents_draft(tmp_path)
 
 
 # ── F4: confirmed cards and older reads ────────────────────────────────────
-def test_a_deleted_comment_never_comes_back_when_an_older_read_lands(tmp_path):
+@pytest.mark.parametrize("action", ["delete", "archive"])
+def test_a_deleted_or_archived_comment_never_comes_back_when_an_older_read_lands(tmp_path, action):
     directory = _directory(tmp_path)
+    words = f"A note I then {action}"
+    open_card = f"() => window.AnnotateDocs.comments().some(c => c.text === '{words}' && c.status !== 'archived')"
     with _session(tmp_path, directory) as (page, base):
         page.evaluate(NET)
         feedback(page)
@@ -163,18 +166,62 @@ def test_a_deleted_comment_never_comes_back_when_an_older_read_lands(tmp_path):
         page.wait_for_function("() => !!window.__net.release")
         page.evaluate("() => { window.__net.failReads = true; }")
         frame.locator('[data-anchor-id="s:checks"] h2').click(position={"x": 10, "y": 5})
-        page.locator("#pop-ta").fill("A note I then delete")
+        page.locator("#pop-ta").fill(words)
         page.locator("#pop-save").click()
-        page.wait_for_function("() => window.AnnotateDocs.comments().some(c => c.text === 'A note I then delete' && !c.pending)")
+        page.wait_for_function(f"() => window.AnnotateDocs.comments().some(c => c.text === '{words}' && !c.pending)")
         page.on("dialog", lambda d: d.accept())
-        card = page.locator("#comment-list .citem", has_text="A note I then delete")
+        card = page.locator("#comment-list .citem", has_text=words)
         card.locator('[data-action="menu"]').click()
-        card.locator('[data-action="delete"]').click()
-        page.wait_for_function("() => !window.AnnotateDocs.comments().some(c => c.text === 'A note I then delete')")
+        card.locator(f'[data-action="{action}"]').click()
+        page.wait_for_function(f"() => !({open_card})()")
         page.evaluate("() => window.__net.release()")
         page.wait_for_timeout(600)
         page.evaluate("async () => { window.AnnotateDocs.park(); await window.AnnotateDocs.activate('review', null, true); }")
-        assert not page.evaluate("() => window.AnnotateDocs.comments().some(c => c.text === 'A note I then delete')")
+        assert not page.evaluate(open_card)
+        stored = [c for items in _store(directory).get("archived", {}).values() for c in items if c.get("text") == words]
+        assert len(stored) == (1 if action == "archive" else 0)
+
+
+def test_two_notes_whose_answers_cross_both_stay_when_an_older_read_lands(tmp_path):
+    # The first note's answer comes back after the second's: the map must keep the newer card.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base):
+        page.evaluate(NET)
+        feedback(page)
+        _answer_words(page, "First words")
+        card = page.locator(CARD)
+        if card.locator('[data-action="open-card"]').count():
+            card.locator('[data-action="open-card"]').click()
+        page.evaluate("""() => { const n = window.__net, real = window.fetch; n.hold = true; let replies = 0;
+            window.fetch = async (u, o) => {
+                const method = (o && o.method) || 'GET';
+                if (n.hold && method === 'GET' && /comments\\.json/.test(String(u))) {
+                    n.hold = false; const r = await real(u, o), body = await r.text();
+                    await new Promise(go => { n.release = go; });
+                    return new Response(r.status === 304 ? null : body, { status: r.status, headers: r.headers });
+                }
+                if (method === 'POST' && /\\/reply/.test(String(u)) && ++replies === 1) {
+                    const r = await real(u, o); await new Promise(go => setTimeout(go, 1500)); return r;
+                }
+                return real(u, o);
+            }; }""")
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("() => !!window.__net.release")
+        page.evaluate("() => { window.__net.failReads = true; }")
+        for words in ("Note one", "Note two"):
+            _say(page).first.fill(words)
+            card.locator('[data-note-action="add"]').click()
+            page.wait_for_timeout(300)
+        page.wait_for_timeout(2000)  # both answers are back, the first one last
+        page.evaluate("() => window.__net.release()")
+        page.wait_for_timeout(600)
+        # Send's own read fails too, so it goes on with the store it holds: the older read, patched.
+        _send(page)
+        _sent(page, timeout=20000)
+        texts = page.evaluate(f"() => (({QUESTION})().replies || []).map(r => r.text)")
+        assert "Note one" in texts and "Note two" in texts, texts
+        stored = [r["text"] for r in _q11(directory)["replies"]]
+        assert stored.count("Note one") == 1 and stored.count("Note two") == 1, stored
 
 
 def test_a_card_the_agent_moved_shows_once_at_its_new_anchor_right_after_the_save(tmp_path):
