@@ -289,11 +289,13 @@
     const fail = (msg) => { const el = $('#f-feedback'); if (el) { el.textContent = msg; el.classList.add('is-error'); } };
     on('f-change', () => { changing = true; renderRail(); });
     rail.querySelectorAll('[data-opt]').forEach(b => b.addEventListener('click', async () => {
-      const o = optionOf(f, b.dataset.opt);
+      // The "Comment (optional)" words go with the choice, as on a Review card (agent-annotate-ri7p).
+      const o = optionOf(f, b.dataset.opt), box = $('#f-compose'), t = box ? box.value.trim() : '';
       busy = true;
-      const r = await D().decide(f.id, 'select', o.label);
+      const r = await D().decide(f.id, 'select', o.label + (t ? '\n\n' + t : ''));
       busy = false;
       if (!r) { fail('Failed to send — try again.'); return; }
+      if (t) clearSent($('#f-compose'), 'compose', f.id, t);
       changing = false;
       await D().refreshStore();
     }));

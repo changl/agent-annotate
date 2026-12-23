@@ -45,6 +45,28 @@ def test_a_retried_send_gets_the_round_it_recorded_and_never_delivers_twice(serv
     assert other["delivery"] == "noop" and "already_sent" not in other
 
 
+def test_a_retried_send_with_a_save_since_is_the_recorded_round_and_the_save_waits(server):
+    # em5q repair 2, F1: B saved between the two tries is not sent by the retry; it stays pending.
+    httpd, directory, bus = server
+    _, a = _call(httpd, "POST", "/api/comments", _card(prompt="CHA-1: ship?"))
+    _, b = _call(httpd, "POST", "/api/comments", _card(anchor="s:b", prompt="CHA-2: hold?"))
+    _call(httpd, "POST", f"/api/comments/{a['id']}/decision", {"verdict": "accept", "text": "Ship it", "defer_push": True}, author="r@example.com")
+    send = {"version": "v1", "send_id": "send-retried-2"}
+    _, first = _call(httpd, "POST", "/api/rounds/submit", send, author="r@example.com")
+    _call(httpd, "POST", f"/api/comments/{b['id']}/decision", {"verdict": "reject", "text": "Hold it", "defer_push": True}, author="r@example.com")
+    status, again = _call(httpd, "POST", "/api/rounds/submit", send, author="r@example.com")
+    assert status == 200 and again["already_sent"] is True and again["delivery_id"] == first["delivery_id"]
+    assert again["comment_count"] == 1
+    assert len(_events(bus, "round_submitted")) == 1 and len(_events(bus, "session_push")) == 1
+    assert _store(directory)["anchors"]["s:b"][0]["decision"]["round_pending"] is True
+    # Another reviewer's Send that reuses the id is not his round.
+    _, other = _call(httpd, "POST", "/api/rounds/submit", send, author="someone-else@example.com")
+    assert "already_sent" not in other
+    # His next Send takes B.
+    _, nxt = _call(httpd, "POST", "/api/rounds/submit", {"version": "v1", "send_id": "send-next-2"}, author="r@example.com")
+    assert nxt["comment_count"] == 1 and len(_events(bus, "round_submitted")) == 2
+
+
 def test_history_read_does_not_mutate_comments_meta_or_pending_answers(server):
     httpd, directory, _ = server
     originals = {name: (directory / name).read_bytes() for name in ("comments.json", "current.meta.json")}

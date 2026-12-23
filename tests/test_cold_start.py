@@ -310,6 +310,22 @@ def test_a_slow_line_names_a_fixed_route_never_a_value_from_the_path(tmp_path, s
         assert label in out, out
 
 
+def test_a_handler_that_fails_after_the_headers_is_never_logged_as_a_stalled_body(tmp_path, sandbox, monkeypatch, capsys):
+    # em5q repair 2, F10: the line says what is known, not "stalled in the body".
+    httpd, _ = sandbox(_page(tmp_path / "p"), "proj")
+    monkeypatch.setattr(sync_server.AnnotateHandler, "_slow_logged", 0)
+    monkeypatch.setattr(sync_server, "SLOW_REQUEST_SECONDS", 0)
+
+    def fails(self, *args):
+        raise RuntimeError("handler failed after reading the request")
+    monkeypatch.setattr(sync_server.AnnotateHandler, "_v2_post_comments", fails)
+    capsys.readouterr()
+    with pytest.raises(Exception):
+        request(httpd, "/api/comments", "POST", {"anchor_id": "s:x", "text": "words"})
+    line = next(line for line in _slow_lines(capsys) if "POST /api/comments " in line)
+    assert "(no answer, after the headers)" in line and "body" not in line, line
+
+
 def test_a_request_the_parser_rejects_still_logs_and_never_raises(tmp_path, sandbox, monkeypatch, capsys):
     httpd, _ = sandbox(_page(tmp_path / "p"), "proj")
     monkeypatch.setattr(sync_server.AnnotateHandler, "_slow_logged", 0)

@@ -794,9 +794,10 @@
     submitBtn.innerHTML = submitHtml;
     sending = false;
     if (r?.nothingNew && !(r.failed || []).length) {
-      // The server had nothing pending and no record of this Send: an earlier Send took it.
+      // The server had nothing pending and no record of this Send. Why is not known (an earlier
+      // Send, or the card was archived or answered meanwhile), so the note says only that (em5q F8).
       close();
-      setNote('Nothing new to send: it went out with an earlier Send.', 'is-success');
+      setNote('Nothing new to send.', 'is-success');
       await docs.reload(r.readBack);
       AA.changed();
       return;

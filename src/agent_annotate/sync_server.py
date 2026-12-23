@@ -1469,8 +1469,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         method = self.command if self.command in _LOG_METHODS else "other"  # a rejected request's is any text
         line = (f"  slow {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {method} {route}{view}"
                 f" {wall:.2f}s lock {waited:.2f}s status {self._status or '-'} {self._sent or '-'}B")
-        if self._status is None:  # never answered: the client stopped sending, or hung up
-            line += " (no answer: stalled in the " + ("body" if getattr(self, "headers", None) is not None else "headers") + ")"
+        if self._status is None:  # never answered: the client stopped sending or hung up, or the handler failed
+            # Past the headers it is not known whether the body stalled or the handler failed after reading it.
+            line += " (no answer, " + ("after the headers" if getattr(self, "headers", None) is not None else "stalled in the headers") + ")"
         if count == SLOW_REQUEST_LINES:
             line += f" (last slow line from this server: {SLOW_REQUEST_LINES} logged)"
         try:
@@ -4528,6 +4529,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
+            # A retry of this reviewer's Send whose answer was lost is the round it recorded, even when
+            # more was saved since: that stays pending, on screen, for the next Send.
+            earlier = send.get("send_id") and next((r for r in reversed(receipts) if r.get("send_id") == send["send_id"]
+                                                    and r.get("by") in reviewer_authors), None)
+            if earlier:
+                return defer(200, json.dumps({"ok": True, "already_sent": True, "delivery": earlier.get("delivery") or "queued",
+                                              "delivery_id": earlier.get("id"), "comment_count": len(earlier.get("answers") or []),
+                                              "edit_count": len(earlier.get("edits") or []), **skipped}).encode())
             pending = []
             reopens = []
             # status: "approved" is the reviewer's approval of base_revision as
@@ -4577,13 +4586,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not comment_ids and not edits and not note:
                 if cleared_archived:
                     self._v2_save(store)
-                # A retry of a Send whose answer was lost: the round it recorded, not "nothing to send".
-                earlier = send.get("send_id") and next((r for r in reversed(receipts) if r.get("send_id") == send["send_id"]), None)
-                if earlier:
-                    return defer(200, json.dumps({"ok": True, "already_sent": True, "delivery": earlier.get("delivery") or "queued",
-                                                  "delivery_id": earlier.get("id"), "comment_count": len(earlier.get("answers") or []),
-                                                  "edit_count": len(earlier.get("edits") or []), "undecided_count": len(undecided_ids),
-                                                  "undecided_ids": undecided_ids, **skipped}).encode())
                 return defer(200, json.dumps({"ok": True, "delivery": "noop", "comment_count": 0,
                                               "comment_ids": [], "verdict_counts": verdict_counts,
                                               "undecided_count": len(undecided_ids),
