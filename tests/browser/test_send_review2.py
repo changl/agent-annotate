@@ -8,7 +8,6 @@ import json
 import urllib.request
 
 import pytest
-from review_fixtures import complete
 from single_page import browser_page, feedback, go
 from test_fix_ui_findings import findings, open_finding  # noqa: F401
 from test_keep_drafts import REPLY, SAY, SLOW_POSTS, _agent, _directory, _drafts, _reply, _say
@@ -16,8 +15,6 @@ from test_saved_answer_stays import CARD, _answer, _session, _with_plan
 from test_send_after_update import publish_next
 from test_send_first_time import NET, _outbox, _q11, _rounds, _send, _sent, _store
 from test_single_page_acceptance import workspace  # noqa: F401
-
-from agent_annotate.pagegen import generate
 
 playwright = pytest.importorskip("playwright.sync_api")
 
