@@ -465,6 +465,7 @@ async function pollStore(asked = ++storeAsked) {
       if (asked > kept.at) confirmedCards.delete(id);
       else placeCard(LIVE, kept.anchorId, kept.c);
     }
+    settleUnsure(LIVE);
     if (staleAfter && asked > staleAfter) { staleAfter = 0; applyLive(); showStore(); } // see readBack()
     return true;
   } catch { return false; }
@@ -864,12 +865,15 @@ function findCommentById(id) {
 // keeps its id: saving the same thing again, or Send posting it, sends that id and the server
 // stores it once. A save that was answered frees its id, so the same words later are a new save.
 const SAVE_MS = 15000;
-const unsureSaves = new Map(); // what a save sent -> { saveId, kind, card, url, method, payload }
-async function saveRequest(kind, card, url, method, payload, win = window) {
+// what a save sent -> { saveId, kind, card, url, method, payload, inFlight, box, said }
+// `box`: a choice or answer made from the card's comment box, whose words (`said`) are part of it (G).
+const unsureSaves = new Map();
+async function saveRequest(kind, card, url, method, payload, win = window, extra = {}) {
   const key = method + ' ' + url + ' ' + JSON.stringify(payload);
   // A different save of the same card replaces one still waiting for its answer (never replayed over it).
   if (card && !unsureSaves.has(key)) for (const [k, u] of unsureSaves) if (u.card === card && u.kind === kind) unsureSaves.delete(k);
   const unsure = unsureSaves.get(key) || { saveId: newSendId(), kind, card, url, method, payload };
+  Object.assign(unsure, extra, { inFlight: true });
   unsureSaves.set(key, unsure);
   try {
     const r = await win.fetch(apiUrl(url), {
@@ -879,13 +883,57 @@ async function saveRequest(kind, card, url, method, payload, win = window) {
     });
     if (r.ok) { unsureSaves.delete(key); return await r.json(); }
     if (r.status < 500) unsureSaves.delete(key); // refused: nothing was stored
-  } catch {}
+  } catch {} finally { unsure.inFlight = false; }
   return null;
+}
+// G5: a read that shows an unconfirmed save did land makes it an ordinary saved card. A choice
+// whose words he has changed since stays unconfirmed: Send sends it as it now reads (a revision).
+const LANDED = []; // what settleUnsure found stored, in order (submitPage checks what it listed)
+function isMine(a) {
+  return !!a && (a === AUTHOR || !!(IDENTITY && (a === IDENTITY.email || (IDENTITY.reviewer_authors || []).includes(a))));
+}
+function unsureLanded(u, store) {
+  const same = (a, b) => String(a || '').trim() === String(b || '').trim();
+  if (u.kind === 'create') {
+    return (store.anchors[u.payload.anchor_id] || []).find(x => same(x.text, u.payload.text) && isMine(x.author)) || null;
+  }
+  let c = null;
+  for (const area of [store.anchors, store.archived]) {
+    for (const [aid, items] of Object.entries(area || {})) {
+      const x = !c && items.find(y => y.id === u.card);
+      if (x) c = Object.assign({}, x, { anchor_id: x.anchor_id || aid });
+    }
+  }
+  if (!c) return null;
+  if (u.kind === 'decision') {
+    const d = c.decision;
+    return d && d.verdict === u.payload.verdict && same(d.text, u.payload.text) && (d.option_id || null) === (u.payload.option_id || null) && isMine(d.by) ? c : null;
+  }
+  if (u.kind === 'reply') return (c.replies || []).some(r => same(r.text, u.payload.text) && isMine(r.author)) ? c : null;
+  if (u.kind === 'edit') return ('text' in u.payload ? same(c.text, u.payload.text) : c.status === u.payload.status) ? c : null;
+  return null;
+}
+function settleUnsure(store) {
+  const from = LANDED.length;
+  for (const [k, u] of [...unsureSaves]) {
+    const c = !u.inFlight && unsureLanded(u, store);
+    if (!c) continue;
+    const doc = u.kind === 'create' ? null : docOf(c);
+    const inDoc = fn => (doc && DOCS.includes(doc) ? withDoc(doc, fn) : fn());
+    if (u.kind === 'decision' && u.box && inDoc(() => unconfirmedAnswer(c) && unconfirmedText(c, u) !== String(u.payload.text || '').trim())) continue;
+    unsureSaves.delete(k);
+    LANDED.push(u);
+    if (u.kind === 'decision') { delete decisionHint[u.card]; if (u.box) inDoc(() => clearSayDraft(u.card, u.said || '')); }
+    if (u.kind === 'reply') inDoc(() => clearReplyDraft(u.card, String(u.payload.text || '').trim()));
+    if (u.kind !== 'create') keepConfirmed(c.anchor_id, c);
+  }
+  if (LANDED.length > from) { renderDrawer(); sendCommentCountsToFrame(); updateSendState(); } // its message goes
 }
 // `extra` carries a Library/Findings comment's category; a Plans comment
 // names its plan document.
 function apiCreateComment(anchorId, anchorLabel, text, version, target, extra) {
-  return saveRequest('create', null, './api/comments' + authorQuery(), 'POST', {
+  // One unsure new comment per place: a later save there, made or answered, supersedes it.
+  return saveRequest('create', 'create:' + anchorId, './api/comments' + authorQuery(), 'POST', {
     anchor_id: anchorId,
     anchor_label: anchorLabel,
     text,
@@ -949,8 +997,8 @@ async function apiRestore(id) {
 }
 
 // `win`: the window of the document the card is in, which sends it (a card in
-// the document posts from the document, as it always has).
-function apiDecision(id, verdict, text, optionId, win = window) {
+// the document posts from the document, as it always has). `extra`: see unsureSaves.
+function apiDecision(id, verdict, text, optionId, win = window, extra = {}) {
   return saveRequest('decision', id, './api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery(), 'POST', {
     verdict,
     text: text || undefined,
@@ -960,7 +1008,7 @@ function apiDecision(id, verdict, text, optionId, win = window) {
     author_name: IDENTITY && IDENTITY.name,
     author_email: IDENTITY && IDENTITY.email,
     defer_push: true,
-  }, win);
+  }, win || window, extra);
 }
 
 // ── Page capabilities + review rounds ───────────────────────────────
@@ -1974,8 +2022,11 @@ function draftAfter(now, sent) {
   return now === sent ? '' : now.startsWith(sent) && /^\s/.test(now.slice(sent.length)) ? now.slice(sent.length).trim() : null;
 }
 // A save during Send took `sent`: the words as pressed lose it too, so no later step posts it again.
+// PRESSING: the latest Send's words as pressed, also while its reads run (a read that shows a save
+// landed takes the words out too).
+let PRESSING = null;
 function takeFromPressed(drafts, key, sent) {
-  const at = PRESSED && PRESSED.get(drafts);
+  const at = (PRESSED || PRESSING) && (PRESSED || PRESSING).get(drafts);
   if (!at || typeof at[key] !== 'string') return;
   const rest = draftAfter(at[key], sent);
   if (rest !== null) at[key] = rest;
@@ -2030,7 +2081,47 @@ function sayIsNew(c) {
 // The card keeps showing it, and Send posts it as a reply (Chang lost these
 // as the orchestrator loaded new cards, 2026-10-30).
 function strandedSay(c) {
-  return sayIsNew(c) && !hasSayDraft(c) && c.status !== 'archived';
+  return sayIsNew(c) && !hasSayDraft(c) && c.status !== 'archived' && !unconfirmed(c);
+}
+// G: an answer made from the card whose save was not confirmed (it failed, or its answer was
+// lost), and is not on its way now. Send lists it and sends it: its choice with the words in the
+// box as Send is pressed. Words-only and emptied: nothing to send.
+function unconfirmed(c) {
+  for (const u of unsureSaves.values()) if (u.kind === 'decision' && u.box && u.card === c.id && !u.inFlight) return u;
+  return null;
+}
+function unconfirmedText(c, u = unconfirmed(c)) {
+  const text = String(u.payload.text || '').trim(), said = u.said || '';
+  const choice = said && text.endsWith(said) ? text.slice(0, text.length - said.length).trim() : text;
+  return [choice, sayDraft(c)].filter(Boolean).join('\n\n');
+}
+function unconfirmedAnswer(c) {
+  const u = unconfirmed(c);
+  return !!u && (!!unconfirmedText(c, u) || !['comment', 'changes'].includes(u.payload.verdict));
+}
+// How Send treats an unconfirmed save, from what the summary listed (see submitPage):
+// 'asis' listed as it was saved, so it goes again with its id; 'revise' a choice listed with the
+// words now in its box, sent as a new answer; 'risky' not listed as it would go (emptied words,
+// a reply rewritten, an edit, a new comment, Findings or Library), so it must not go unseen.
+let SEND_MODES = null;
+function unsureMode(u) {
+  const c = (u.kind === 'decision' || u.kind === 'reply') && findCommentById(u.card);
+  const doc = c && docOf(c);
+  if (!doc || !DOCS.includes(doc)) return 'risky';
+  return withDoc(doc, () => {
+    if (u.kind === 'decision') {
+      if (!u.box || !unconfirmedAnswer(c)) return 'risky';
+      return unconfirmedText(c, u) === String(u.payload.text || '').trim() ? 'asis' : 'revise';
+    }
+    const now = replyDraft(c), sent = String(u.payload.text || '').trim();
+    return now === sent || (now.startsWith(sent) && /^\s/.test(now.slice(sent.length))) ? 'asis' : 'risky';
+  });
+}
+// The card as it would be once that answer is saved (for its summary line).
+function unconfirmedCard(c) {
+  const u = unconfirmed(c);
+  return Object.assign({}, c, { decision: { verdict: u.payload.verdict, option_id: u.payload.option_id,
+    text: unconfirmedText(c, u) || undefined, round_pending: true } });
 }
 function strandedSayHtml(c) {
   return `<div class="decision-stranded">
@@ -2044,7 +2135,7 @@ function isChangingAnswer(c) {
 function sectionOf(c) {
   if (pageReadOnly()) return 'archived';
   if (c.status === 'archived') return 'archived';
-  if (isRoundPending(c) || userNeedsSend(c) || strandedSay(c) || replyDraft(c)) return 'ready';
+  if (isRoundPending(c) || userNeedsSend(c) || strandedSay(c) || replyDraft(c) || unconfirmedAnswer(c)) return 'ready';
   if (isSetAside(c)) return 'later';
   const cls = classify(c);
   return cls === 'review' ? 'needs' : cls === 'waiting' ? 'waiting' : 'done';
@@ -2058,7 +2149,7 @@ function sectionOf(c) {
 function sendPlan() {
   const round = [], answers = [], push = [];
   for (const c of flattenAll(false)) {
-    if (hasSayDraft(c)) answers.push(c);
+    if (unconfirmedAnswer(c) || hasSayDraft(c)) answers.push(c);
     else if (isRoundPending(c)) round.push(c);
     else if (needsPush(c) || strandedSay(c) || replyDraft(c)) push.push(c);
   }
@@ -3135,7 +3226,7 @@ async function saveNote(root, id, key, text) {
     const d = decisionAnswer(c);
     const verdict = d.verdict;
     const body = verdict === 'select' ? choiceLabel(c) + '\n\n' + text : text;
-    return !!(await keepingAddNoteDraft(id, () => submitDecision(root, id, verdict, body, d.option_id)));
+    return !!(await keepingAddNoteDraft(id, () => submitDecision(root, id, verdict, body, d.option_id, '', false)));
   }
   const n = cardNotes(c).find(n => n.key === key);
   // A save on its way: Send waits for it (em5q F5). The same words again store the same note.
@@ -3673,7 +3764,9 @@ function decisionCommentText(root, id) {
 // puts the card back as it was, text included.
 // `said`: the comment box's words this answer carries, as the caller took them (none when
 // editing a saved answer's words), cleared from the drafts of the document it was made in.
-async function submitDecision(root, id, verdict, text, optionId, said = '') {
+// `box`: made from the card's comment box (not a saved answer's edit box), so the box's words
+// are part of it if its save is not confirmed (G).
+async function submitDecision(root, id, verdict, text, optionId, said = '', box = true) {
   setDecisionButtonsDisabled(root, id, true);
   setDecisionFeedback(root, id, 'Sending…', false);
   const drafts = DRAFTS;
@@ -3696,14 +3789,17 @@ async function submitDecision(root, id, verdict, text, optionId, said = '') {
     sendCommentCountsToFrame();
     updateSendState();
   }
-  const result = await settlePending(apiDecision(id, verdict, text, optionId, (root.ownerDocument || root).defaultView || window));
+  const result = await settlePending(apiDecision(id, verdict, text, optionId, (root.ownerDocument || root).defaultView || window, { box, said }));
   pendingEdits.delete(optimistic);
   if (!result) {
     // E3: say what was not saved; the words stay in the box and the same pick saves it once.
     const choice = verdict === 'select' ? String(text || '').split('\n\n')[0]
       : verdict === 'accept' ? 'Approve' : verdict === 'reject' ? 'Reject' : null;
-    const notSaved = 'Not saved' + (choice ? ': your choice “' + choice + '”' : '') +
-      (said ? '. Your words are still in the box' : '') + '. Try again.';
+    // G2: not confirmed (it may have been stored): it goes with the next Send, listed there.
+    const notSaved = unconfirmed({ id })
+      ? 'Not confirmed as saved: ' + (choice ? 'your choice “' + choice + '”' + (said ? ' with the words in the box' : '') : 'your answer in words') +
+        '. It goes with your next Send, or ' + (choice ? 'pick it' : 'save it') + ' again to try now.'
+      : 'Not saved' + (choice ? ': your choice “' + choice + '”' : '') + (said ? '. Your words are still in the box' : '') + '. Try again.';
     if (c) {
       if (holder && holder.decision === optimistic) holder.decision = prior;
       if (was.changing) decisionChanging[id] = true;
@@ -4705,7 +4801,8 @@ function renderSummaryInto(list, editable) {
   const rest = flattenAll(false).filter(c => hasDecisionRequest(c) && !inSend.has(c.id))
     .sort((a, b) => restTs(b) - restTs(a) || byNum(b, a));
   const doc = DOC;
-  const decisionRow = (c) => {
+  const decisionRow = (card) => {
+    const c = unconfirmedAnswer(card) ? unconfirmedCard(card) : card; // G: what this Send sends for it
     const num = NUM_MAP[c.id];
     const answered = !!decisionAnswer(c);
     const draft = hasSayDraft(c);
@@ -4856,7 +4953,8 @@ function sendItems() {
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
     const last = (c.replies || []).filter(r => !isAgentAuthor(r.author)).slice(-1)[0];
     const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
-    const answer = p.push.includes(c) ? sendCommentText(c) : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
+    const answer = p.push.includes(c) ? sendCommentText(c) : unconfirmedAnswer(c) ? answerLabel(unconfirmedCard(c)).text
+      : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
     // UI-2: `kind` says which call carries the line (the round or the push)
     // and `id` lets a failed draft drop its line; neither goes to the server.
     return { label: '#' + (NUM_MAP[c.id] || '') + ' · ' + label, answer, kind: p.push.includes(c) ? 'push' : 'round', id: c.id };
@@ -4872,25 +4970,34 @@ function sendItems() {
 async function prepareDocCore() {
   const items = sendItems();
   let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
-  const failed = [], saved = [], held = new Set();
-  // A save whose answer never came goes again as it was: its id lets the server store it once,
-  // where posting the draft anew could store the same words twice.
+  const failed = [], saved = [], held = new Set(), answered = new Set();
+  // G: a save whose answer never came goes as the summary listed it. Unchanged ('asis'): again
+  // with its id, so the server stores it once. A choice whose words changed ('revise'): one answer
+  // as it now reads, under a new id; if the first was stored after all, this one revises it.
   for (const unsure of [...unsureSaves.values()]) {
-    const c = (unsure.kind === 'decision' || unsure.kind === 'reply') && findCommentById(unsure.card);
+    const mode = SEND_MODES && SEND_MODES.get(unsure);
+    const c = (mode === 'asis' || mode === 'revise') && findCommentById(unsure.card);
     if (!c || docOf(c) !== DOC) continue;
     wrote++;
-    const r = await saveRequest(unsure.kind, unsure.card, unsure.url, unsure.method, unsure.payload);
-    const words = String(unsure.payload.text || '').trim();
-    // The comment box's part of what it saved: a choice's words follow its label.
-    const at = words.indexOf('\n\n'), carried = unsure.payload.verdict === 'select' ? (at === -1 ? '' : words.slice(at + 2).trim()) : words;
-    if (r) {
-      keepConfirmed(c.anchor_id, r);
-      clearSayDraft(c.id, carried);
-      if (unsure.kind === 'reply') clearReplyDraft(c.id, words); // a failed reply's words went back into its box
-      saved.push(c.id);
-    } else { ok = false; failed.push(c.id); held.add(c.id); }
+    if (unsure.kind === 'decision') {
+      answered.add(c.id);
+      const words = sayDraft(c), text = unconfirmedText(c, unsure);
+      const r = mode === 'asis' ? await saveRequest(unsure.kind, unsure.card, unsure.url, unsure.method, unsure.payload)
+        : await saveRequest('decision', c.id, unsure.url, 'POST', Object.assign({}, unsure.payload, { text: text || undefined }), window, { box: true, said: words });
+      if (r) {
+        keepConfirmed(c.anchor_id, r);
+        clearSayDraft(c.id, words);
+        delete decisionHint[c.id];
+        delete decisionChanging[c.id];
+        saved.push(c.id);
+      } else { ok = false; failed.push(c.id); held.add(c.id); }
+    } else { // a reply whose box still starts with its words: they go once, what follows goes after
+      const sent = String(unsure.payload.text || '').trim();
+      const r = await saveRequest(unsure.kind, unsure.card, unsure.url, unsure.method, unsure.payload);
+      if (r) { keepConfirmed(c.anchor_id, r); clearReplyDraft(c.id, sent); saved.push(c.id); } else { ok = false; failed.push(c.id); held.add(c.id); }
+    }
   }
-  for (const c of flattenAll(false).filter(c => !held.has(c.id) && (hasSayDraft(c) || strandedSay(c)))) {
+  for (const c of flattenAll(false).filter(c => !held.has(c.id) && !answered.has(c.id) && !unconfirmed(c) && (hasSayDraft(c) || strandedSay(c)))) {
     wrote++;
     const target = feedbackTarget(c), said = sayDraft(c);
     const r = isUnresolvedDecision(target)
@@ -4954,6 +5061,7 @@ async function submitPage(alsoPending, receipt) {
   // F6: the words on screen as Send is pressed are the ones it sends.
   const pressed = new Map();
   for (const doc of DOCS) withDoc(doc, () => pressed.set(DRAFTS, Object.assign({}, DRAFTS)));
+  PRESSING = pressed;
   // Saves on their way land first, so a draft one carries is not posted again (B1).
   // Each save ends within its own limit; a save that ended without an answer is replayed below.
   await inTime(Promise.allSettled([...postsInFlight]), SAVE_MS + 2000);
@@ -4975,10 +5083,28 @@ async function submitPage(alsoPending, receipt) {
     });
     return keys.length ? [{ it, keys }] : [];
   }));
+  // G: each save still unconfirmed, as the summary listed it (the words as pressed).
+  PRESSED = pressed;
+  const modes = new Map();
+  try { for (const u of unsureSaves.values()) if (!u.inFlight) modes.set(u, unsureMode(u)); } finally { PRESSED = null; }
+  const landedFrom = LANDED.length;
   // A fresh read if it comes in time; else the store as shown: the server works out what is
   // pending under its lock (Chang #40059). A newer version never holds a Send up; the round
   // is recorded against the version on screen.
-  await inTime(pollStore(), SEND_READ_MS);
+  const fresh = !!(await inTime(pollStore(), SEND_READ_MS));
+  // G1: a save the summary did not list as it would go ('risky') must not reach the agent unseen.
+  // Found stored after all, or not known (no fresh read): nothing is sent; the next summary shows it.
+  const risky = [...modes].filter(([u, m]) => m === 'risky' && [...unsureSaves.values()].includes(u)).map(([u]) => u);
+  if (LANDED.slice(landedFrom).some(u => modes.get(u) === 'risky') || (!fresh && risky.length)) {
+    return { ok: false, sent: [], failed: lines.slice(), sentCount: 0, delivered: false, automatic: true, any: false,
+      blocked: true, readBack: readBack() };
+  }
+  // Known not stored: a reply or answer changed or emptied since goes as its box now reads, or not at all.
+  for (const u of risky) {
+    if (u.kind !== 'reply' && !(u.kind === 'decision' && u.box)) continue;
+    for (const [k, v] of unsureSaves) if (v === u) unsureSaves.delete(k);
+    if (u.kind === 'decision') delete decisionHint[u.card];
+  }
   // The same id on every try, so the server answers a repeat with the round it recorded.
   const sendId = newSendId();
   const failedIds = new Set(), savedIds = new Set();
@@ -4989,6 +5115,7 @@ async function submitPage(alsoPending, receipt) {
   if (STORE.partial && DOCS.some(doc => withDoc(doc, unknownDraft))) await inTime(wantFullStore(), SEND_READ_MS);
   let wrote = 0;
   PRESSED = pressed;
+  SEND_MODES = modes;
   try {
     for (const doc of DOCS) {
       const r = await withDocAsync(doc, prepareDocCore);
@@ -4996,7 +5123,7 @@ async function submitPage(alsoPending, receipt) {
       (r.saved || []).forEach(id => savedIds.add(doc + '|' + id));
       wrote += r.wrote;
     }
-  } finally { PRESSED = null; }
+  } finally { PRESSED = null; SEND_MODES = null; }
   // A refreshed projection can omit a card whose draft was in the summary. Words typed
   // during this Send on a card it saved are the next Send's (A5).
   for (const { it, keys } of shownDrafts) {

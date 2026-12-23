@@ -808,7 +808,10 @@
     if (!sent.length) {
       btns.forEach(b => { b.disabled = false; });
       if (r) { await docs.reload(r.readBack); AA.changed(); }
-      $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
+      // em5q G1: an earlier save could not be confirmed, so Send sent nothing rather than send it unseen.
+      $('#round-confirm-sub').textContent = r?.blocked
+        ? 'Nothing was sent: an earlier save could not be confirmed. Check your cards, then send again.'
+        : 'Failed to submit — try again.';
       return;
     }
     const n = sent.length;

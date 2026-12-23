@@ -202,7 +202,9 @@ def test_a_save_that_fails_keeps_the_words_and_says_which_choice_was_not_saved(t
         _answer(page, "choice")
         error = page.locator(CARD).locator(".decision-feedback.is-error")
         error.wait_for()
-        assert label and label in error.inner_text() and "Your words are still in the box" in error.inner_text()
+        # G2 (part G): not confirmed, so it says it goes with the next Send, words included.
+        assert label and label in error.inner_text() and "with the words in the box" in error.inner_text()
+        assert "next Send" in error.inner_text()
         assert _say(page).first.input_value() == SAY and _drafts(page).get("say:question-11") == SAY
         assert not _q11(directory).get("decision")
 
