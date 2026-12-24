@@ -629,6 +629,58 @@ def _unanswered_copies(store: dict, card: dict, order: dict) -> list[dict]:
     return [c for c in _later_copies(store, card, order) if takes(c) and _same_question(c, card)]
 
 
+def _gather_unsent(store: dict, card: dict, authors: set[str], order: dict, note_ts: str | None = None) -> bool:
+    """#40100: one question holds one unsent answer per reviewer, on the copy they are writing on.
+
+    A publication carries an unsent answer to the new copy while the page still shows it on the old one. Before
+    `authors` write on `card`, their unsent answers on its other copies come to it with their notes; an answer
+    that another one replaces stays in `decision_history`. Only the same question, or an answer given on this very
+    copy. `note_ts`: also the copy holding their note of that time (its edit or delete names it).
+    Another reviewer's answers and notes are never touched. True if anything moved."""
+    from .cold import anchor_items
+    def mine(c):
+        d = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+        return bool(d.get("round_pending") and d.get("by") in authors)
+    def unsent(c):
+        return [r for r in c.get("replies") or [] if r.get("author") in authors and _note_unsent(c, r)]
+    def given_here(c):
+        return bool(card.get("version")) and (c["decision"].get("evidence") or {}).get("version") == card["version"]
+    def gathers(c):
+        return ((mine(c) and (_same_question(c, card) or given_here(c)))
+                or (note_ts and any(r.get("ts") == note_ts for r in unsent(c))))
+    if type(card.get("number")) is not int or ((card.get("decision") or {}).get("round_pending") and not mine(card)):
+        return False
+    root = card.get("origin_id") or card["id"]
+    copies = anchor_items(store, card.get("anchor_id"), lambda c: (
+        c is not card and (c.get("origin_id") or c["id"]) == root and c.get("doc") == card.get("doc")
+        and c.get("number") == card["number"] and c.get("status") != "archived" and bool(gathers(c))))
+    for other in sorted(copies, key=lambda c: _iso_timestamp((c.get("decision") or {}).get("ts"))):
+        author = other["decision"]["by"] if mine(other) else unsent(other)[0]["author"]
+        remember(card, author)
+        remember(other, author)
+        times = (note_ts, other["decision"].get("ts") if mine(other) else None)  # a changed question keeps its other notes
+        notes = [r for r in unsent(other) if _same_question(other, card) or r.get("ts") in times]
+        other["replies"] = [r for r in other.get("replies") or [] if r not in notes]
+        card.setdefault("replies", []).extend({**r, "sent_at": None} for r in notes)
+        if not mine(other):
+            continue
+        answer, own, submitted = other["decision"], card.get("decision") or {}, comment_view(other) or {}
+        newer = not mine(card) or _iso_timestamp(own.get("ts")) <= _iso_timestamp(answer.get("ts"))
+        if own.get("verdict") or not newer:
+            card.setdefault("decision_history", []).append(own if newer else answer)
+        if newer:
+            card["decision"] = answer
+            card["status"] = "user_confirmed" if answer.get("verdict") == "accept" else "open"
+            if str(card.get("response_text") or "").startswith("Asked again in "):
+                card.pop("response_text")
+        other["decision"] = submitted.get("decision")
+        if other.get("status") in ("open", "user_confirmed"):  # a card the agent resolved keeps its status and explanation
+            other["status"] = submitted.get("status") or "open"
+            if other["status"] == "open" and _published_after(card, other, order):
+                other.update(status="addressed_by_agent", response_text=f"Asked again in {card['version']}.")
+    return bool(copies)
+
+
 def _inheriting_copies(store: dict, card: dict, order: dict) -> list[dict]:
     """Newer copies that show this card's sent answer; they follow its resolution."""
     sent = _decision_key(_sent_decision(card))
@@ -2185,6 +2237,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         with _locked_store(self.artifact_dir):
             store = self._v2_load()
             c = next((c for items in store["anchors"].values() for c in items if c.get("id") == cid), None)
+            if c is not None and human(author):  # #40100: a publication may have carried the note to a newer copy
+                before = len(c.get("replies") or [])
+                here = 0 <= index < before and c["replies"][index].get("ts") == ts
+                _gather_unsent(store, c, self._reviewer_authors(author), self._version_order(), None if here else ts)
+                if not here:
+                    index = next((i for i, r in enumerate(c.get("replies") or []) if i >= before and r.get("ts") == ts
+                                  and not _GENERATED_REPLY.match(str(r.get("text", "")))), -1)
             replies = (c or {}).get("replies") or []
             if c is None or not 0 <= index < len(replies) or replies[index].get("ts") != ts:
                 return self._respond(404, b'{"error":"note not found"}')
@@ -3844,6 +3903,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
+                        gathered = human(author) and _gather_unsent(store, c, self._reviewer_authors(author), self._version_order())
                         same = _same_unsent_note(c, author, text)
                         if same:
                             found = (anchor_id, c)
@@ -3890,6 +3950,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 self._respond(404, b'{"error":"not found"}')
                 return
             if same:
+                if gathered:
+                    self._v2_save(store)
                 return self._respond(200, json.dumps(found[1], ensure_ascii=False).encode(), "application/json")
             self._v2_save(store)
 
@@ -4364,6 +4426,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             old_status = c.get("status")
 
             remember(c, author)
+            if human(author):
+                _gather_unsent(store, c, self._reviewer_authors(author), self._version_order())
             if c.get("withdrawn") and verdict == "comment" and human(author):  # em5q: words on a withdrawn question are a note
                 if not _same_unsent_note(c, author, text):
                     c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
@@ -4571,6 +4635,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
+            # #40100: two unsent answers to one question (stored before _gather_unsent, or by two devices): the newest goes.
+            order = self._version_order()
+            unsent = [c for items in store.get("anchors", {}).values() for c in items if (c.get("decision") or {}).get("round_pending")
+                      and c["decision"].get("by") in reviewer_authors and c.get("status") != "archived"]
+            for c in sorted(unsent, key=lambda c: _iso_timestamp(c["decision"].get("ts")), reverse=True):
+                if (c.get("decision") or {}).get("round_pending"):
+                    _gather_unsent(store, c, reviewer_authors, order)
             pending = []
             reopens = []
             # status: "approved" is the reviewer's approval of base_revision as
@@ -4606,7 +4677,6 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         reopens.append(c)
             comment_ids = list(dict.fromkeys(c["id"] for c in pending + reopens))
             # An answer sent on an older copy also answers its newer copy (below).
-            order = self._version_order()
             sharing = {c["id"]: _unanswered_copies(store, c, order) for c in pending}
             shared_ids = {other["id"] for copies in sharing.values() for other in copies}
             undecided_ids = [i for i in undecided_ids if i not in shared_ids]
