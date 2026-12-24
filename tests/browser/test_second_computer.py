@@ -102,6 +102,50 @@ def test_an_open_question_of_an_older_version_shows_its_answer_too(tmp_path, mon
         assert b.evaluate("() => window.AnnotateDocs.findComment('left-open').decision?.text") == "Still yes"
 
 
+# Of the cards drawn now, those whose elements are added, removed or changed in the list from now on.
+WATCH = """() => { window.__touched = new Set();
+  window.__drawn = new Set([...document.querySelectorAll("#comment-list [data-comment-id]")].map(e => e.dataset.commentId));
+  const ids = n => n.nodeType !== 1 ? [] : [n, ...n.querySelectorAll('[data-comment-id]')].map(e => e.dataset.commentId).filter(Boolean);
+  new MutationObserver(all => all.forEach(m => {
+    [...m.addedNodes, ...m.removedNodes].flatMap(ids).forEach(i => window.__touched.add(i));
+    const card = m.target.closest('[data-comment-id]');
+    if (card) window.__touched.add(card.dataset.commentId);
+  })).observe(document.getElementById('comment-list'), { childList: true, attributes: true, subtree: true }); }"""
+
+
+def test_answers_from_elsewhere_touch_only_their_own_cards_in_a_long_list(tmp_path, monkeypatch):
+    """With 26,000 cards open, drawing or colouring all of them again stopped the page for seconds."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, _sends):
+        path = directory / "comments.json"
+        store = json.loads(path.read_text())
+        said = {"id": "d", "verdict": "comment", "text": "Fine.", "by": "reviewer@example.com", "ts": "2026-09-01T10:00:00Z"}
+        store["anchors"]["s:old"] = [
+            {"id": f"old-{i}", "anchor_id": "s:old", "number": 1000 + i, "version": "v0", "author": "agent:old", "status": "addressed_by_agent",
+             "created_at": "2026-09-01T09:00:00Z", "text": "Settled long ago.", "decision": said, "flagged_for_session": True,
+             "flagged_at": "2026-09-01T11:00:00Z", "decision_request": {"prompt": f"Old question {i}?"}, "replies": []} for i in range(1000)]
+        path.write_text(json.dumps(store))
+        meta = json.loads((directory / "current.meta.json").read_text())
+        meta["history"] = [{"version": "v0"}, *meta.get("history", [])]
+        (directory / "current.meta.json").write_text(json.dumps(meta))
+        b = computer()
+        # The older cards further down are still to be drawn, as they are for a while after opening.
+        b.evaluate("() => { const later = window.setTimeout; window.setTimeout = (f, ...rest) => f.name === 'step' ? 0 : later(f, ...rest); }")
+        b.locator('#comment-list [data-section-toggle="earlier"]').click()
+        b.wait_for_function("() => !window.AnnotateDocs.store().partial && document.querySelector('#comment-list .earlier-block[data-block]')")
+        b.wait_for_timeout(500)
+        b.evaluate(WATCH)
+        for n in range(1, 11):
+            _reviewer(base, f"api/comments/question-{n}/decision", {"verdict": "comment", "text": f"Answer {n}", "defer_push": True})
+        _reviewer(base, "api/rounds/submit", {"note": ""})
+        _polls(b, 4)
+        assert b.evaluate("() => window.AnnotateDocs.counts('review').needs") == N - 10
+        for n in range(1, 11):
+            playwright.expect(b.locator(f'#comment-list [data-comment-id="question-{n}"]')).to_have_count(1)
+        assert b.evaluate("() => [...window.__touched].filter(i => window.__drawn.has(i)).sort()") == sorted(f"question-{n}" for n in range(1, 11))
+        order = b.evaluate("() => [...document.querySelectorAll('#comment-list [data-section=\"waiting\"] [data-comment-id]')].map(e => e.dataset.commentId)")
+        assert order == [f"question-{n}" for n in range(1, 11)]
+
+
 def test_a_note_saved_after_the_send_stays_unsent_beside_the_sent_answer(tmp_path, monkeypatch):
     with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, sends):
         a = computer()
