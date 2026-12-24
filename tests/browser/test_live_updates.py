@@ -117,8 +117,9 @@ def test_a_new_version_waits_on_the_refresh_button_while_the_reviewer_types(tmp_
         page.wait_for_function("() => document.getElementById('content-frame').dataset.version === 'v2'")
         page.locator("#comment-list", has_text="New question 12?").wait_for()
         page.wait_for_function("() => document.getElementById('aa-fresh').dataset.state === 'idle'")
-        shown = page.evaluate("() => [...document.querySelectorAll('#comment-list textarea')].map(t => t.value)")
-        assert TYPED + MORE in shown
+        assert TYPED + MORE in page.locator("#comment-list").inner_text() + "".join(page.locator("#comment-list textarea").evaluate_all("els => els.map(t => t.value)"))
+        # The withdrawn question is on an old version: its card is read by its id, the words stand above the list until then.
+        playwright.expect(page.locator('#comment-list [data-decision-say-ta="question-11"]')).to_have_value(TYPED + MORE)
 
 
 def test_a_question_asked_on_the_version_on_screen_waits_too(tmp_path):
