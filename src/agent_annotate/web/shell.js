@@ -1280,8 +1280,9 @@ function flattenStore(includeArchived) {
   return all;
 }
 // The comments of the document whose state is loaded (DOC).
+const isListed = c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c));
 function flattenAll(includeArchived) {
-  return flattenStore(includeArchived).filter(c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c))).map(withQuestion);
+  return flattenStore(includeArchived).filter(isListed).map(withQuestion);
 }
 
 function withdrawnQuestions() {
@@ -4380,9 +4381,21 @@ const TYPED = {
     try { stored = JSON.parse(localStorage.getItem(draftsKey(DOC)) || '{}') || {}; } catch {}
     // A note edit counts only while the card still has that note: without it no editor opens.
     const c = r.card && storedComment(id), notes = c ? cardNotes(c).map(n => 'note:' + id + '|' + n.key) : [];
-    const keys = !r.card ? [r.kind] : ['say:' + id, id, 'edit:' + id, ...notes];
+    const keys = !r.card ? [r.kind] : c && c.status === 'archived' ? ['edit:' + id] : ['say:' + id, id, 'edit:' + id, ...notes];
     return keys.flatMap(k => [DRAFTS[k], stored[k]]).map(d => (d && d.text) || d || '').filter(d => typeof d === 'string');
   },
+  // Drafts of the document on screen whose card is here but draws no box for them (archived, or their note is gone),
+  // and that no Send takes. Asked of the card's own markup, so it follows every rule there is for a box.
+  hidden: () => !VIEW_DOC || pageReadOnly() ? [] : withDoc(VIEW_DOC, () => {
+    const goes = c => (hasSayDraft(c) || strandedSay(c) || replyDraft(c)) && (STORE.anchors[c.anchor_id] || []).some(x => x.id === c.id); // sendPlan's rule
+    return Object.keys(DRAFTS).filter(key => draftCard(key) && String(DRAFTS[key] || '').trim()).map(key => {
+      const id = draftCard(key), c = findCommentById(id), part = key.split('|')[1];
+      const box = key.startsWith('note:') ? `data-note-edit="${escAttr(id)}" data-key="${escAttr(part)}"`
+        : `data-${key.startsWith('say:') ? 'decision-say-ta' : key.startsWith('edit:') ? 'edit-for' : 'reply-for'}="${escAttr(id)}"`;
+      if (!c || (!/^(note|edit):/.test(key) && goes(c)) || (isListed(c) && renderCItem(c).includes(box))) return null;
+      return { card: id, n: NUM_MAP[id], text: String(DRAFTS[key]).trim() };
+    }).filter(Boolean);
+  }),
   hasRow() { const lost = lostDrafts(); return r => !!r.card && lost.some(([, id, text]) => typedIds(r).includes(id) && text.includes(r.text.trim())); },
   ahead: () => serverAhead,
   canPutBack: r => !pageReadOnly() && (r.card ? !!TYPED.putAt(r) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
@@ -4390,7 +4403,7 @@ const TYPED = {
   // new note, never an answer. null: there is no such box now, so the text stays where it is shown.
   putAt(r) {
     let c = findCommentById(typedIds(r).find(i => typedCards().ids.has(i)));
-    if (!c) return null;
+    if (!c || (c.status === 'archived' && r.kind !== 'edit')) return null;
     if (c.withdrawn) c = Object.assign({}, c, { decision_request: c.withdrawn.decision_request });
     const changed = (r.q || 0) !== questionMark(c);
     const note = r.kind === 'note' && !changed && cardNotes(c).find(n => n.key === r.part);

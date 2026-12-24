@@ -321,27 +321,37 @@ function drawList() {
   full.hidden = !bad;
   const hasRow = shell() ? shell().hasRow() : () => false;
   const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !hasRow(r)))).sort((a, b) => b.at - a.at);
+  // Drafts from before this list, in no box any more. Hidden when the server has these words on the card, or a row has them.
+  const old = !shell() ? [] : shell().hidden().filter(d => !shell().words(d).some(w => holds(words(w.text), words(d.text)))
+    && !rows.some(r => (r.card === d.card || (d.n && r.n === d.n)) && holds(words(r.text), words(d.text))));
   const lost = rows.filter(r => isLost(r, document)).length;
-  const now = JSON.stringify([bad, isOpen, lost, rows.length, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
+  const now = JSON.stringify([bad, isOpen, lost, rows.length, old, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
   if (host.dataset.drawn === now) return;
   host.dataset.drawn = now;
-  host.hidden = !rows.length && !bad;
+  host.hidden = !rows.length && !old.length && !bad;
   const row = button(document, 'gf-row' + (lost ? ' has-text' : ''), 'Typed on this device', () => { isOpen = !isOpen; draw(); });
   row.setAttribute('aria-expanded', String(isOpen));
-  row.append(el(document, 'span', 'typed-n', lost ? lost + ' not saved' : String(rows.length)));
+  row.append(el(document, 'span', 'typed-n', lost ? lost + ' not saved' : String(rows.length + old.length)));
   const list = el(document, 'div', 'typed-list');
   if (isOpen) for (const r of rows) {
     const it = el(document, 'div', 'typed-item');
     const foot = el(document, 'div', 'gf-ft');
     if (canPutBack(r)) foot.append(button(document, 'btn btn-ghost btn-xs', 'Put it back', () => putBack(r, false)));
-    foot.append(button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(r.text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; })));
+    foot.append(copyButton(r.text));
     it.append(el(document, 'div', 'typed-say', [r.n ? '#' + r.n : '', r.label, clock(r.at), stateOf(r)].filter(Boolean).join(' · ')),
       el(document, 'div', 'typed-words', r.text), foot);
+    list.append(it);
+  }
+  if (isOpen) for (const d of old) {
+    const it = el(document, 'div', 'typed-item'), foot = el(document, 'div', 'gf-ft');
+    foot.append(copyButton(d.text));
+    it.append(el(document, 'div', 'typed-say', '#' + d.n + ' · typed earlier, not known whether it was sent'), el(document, 'div', 'typed-words', d.text), foot);
     list.append(it);
   }
   host.replaceChildren(...(bad ? [Object.assign(el(document, 'div', 'decision-feedback is-error', full.textContent.trim()), { role: 'alert' })] : []), row, ...(isOpen ? [list] : []));
 }
 const canPutBack = r => !r.saved && !onItsWay(r) && !inBox(r, document) && !!shell() && shell().canPutBack(r);
+const copyButton = text => button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; }));
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { /* asks for https or a permission */ }
   const ta = document.body.appendChild(Object.assign(el(document, 'textarea'), { value: text }));
@@ -422,4 +432,5 @@ setInterval(() => {
   if (look || open.length || (shell() && shell().store() !== seen)) soon();
 }, 1000);
 document.addEventListener('DOMContentLoaded', soon);
+document.addEventListener('annotate:store', soon); // also with no record at all: old drafts
 })();
