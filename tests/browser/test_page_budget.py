@@ -459,16 +459,14 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         poll("comments.json?view=page")  # #40118: the short list goes on meanwhile, and sees the new note
         with page.expect_response(lambda r: r.url.endswith(full_url) and r.headers["etag"] != initial.headers["etag"]) as again:
             route.fulfill(response=initial)  # older than what the page has seen: read again
-        newer = again.value
+        assert again.value.ok
         playwright.expect(page.locator('#comment-list [data-comment-id="old-0"]')).to_be_visible()
         badge = page.locator("#aa-fresh .aa-fresh-n")
         playwright.expect(badge).to_have_text("1")
 
         assert page.request.delete(comment_url + "/temporary").ok
-        assert page.request.get(base + full_url).headers["etag"] == initial.headers["etag"]
-        after_delete = poll()
-        assert after_delete.request.headers["if-none-match"] == newer.headers["etag"]
-        assert after_delete.status == 200
+        after_delete = poll("comments.json?view=changed")  # from here on only what changed since the newer one
+        assert after_delete.status == 200 and "temporary" not in after_delete.text()
         playwright.expect(badge).to_be_hidden()
         page.locator("#aa-fresh").click()
         assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
@@ -535,7 +533,7 @@ def test_earlier_feedback_keeps_history_when_a_restart_expires_its_mark(tmp_path
             playwright.expect(rail.locator('[data-comment-id="old-0"]')).to_be_visible()
             playwright.expect(note).to_be_visible()
 
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")):
+        with page.expect_response(lambda r: r.url.endswith("comments.json?view=changed")):
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         playwright.expect(archived).to_be_visible()
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_be_hidden()

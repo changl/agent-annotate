@@ -1587,6 +1587,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
     _page_marks = {}
+    _list_revision = None  # (signature, mark, revision, lists, orders) as of the last _whole_lists
+    _list_marks = {}  # mark -> the revision a tab with that whole list has
+    _changed_max = 5000  # cards one view=changed answer may hold: it is written under the store lock (FLD: 850 cards, 55 ms)
     _count_rows = (None, None, {})
     _plans_listed = (None, None)
     _categories_answers = {}
@@ -2656,21 +2659,82 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         store = _page_store(store, numbers, docs, rows)
         return store, marks
 
-    def _whole_snapshot(self, meta, signature, since) -> tuple:
+    def _whole_snapshot(self, meta, signature, since, view, agent) -> tuple:
         """Under the store lock, what a whole read is built from later without it: the file's bytes, the cold index
         (never changed) and what changed since the tab's mark. The cached store's own objects belong to the next writer."""
-        from .cold import KEY, ordered
-        from .review_versions import visible_store
-        hot = self._v2_load(read_only=True)
         fields = {}
-        if since:
-            split = KEY in hot and hot.index is not None
-            store = visible_store(self.artifact_dir, ordered(hot) if split else hot, meta)
-            store = {area: {aid: [{k: v for k, v in c.items() if k != "carry_history"} for c in items] for aid, items in store.get(area, {}).items()}
-                     for area in ("anchors", "archived")}
-            fields = self._since_fields(since, self._store_cards(signature, store, hot if split else None))
+        if view == "poll" and not agent:
+            _, _, marks = self._whole_lists(meta, signature)
+            fields = {**self._since_fields(since, marks), "store_mark": marks[0]}
+        index = self._v2_load(read_only=True).index  # first: it refuses an unreadable file
         path = self._store_path()
-        return path.read_bytes() if path.exists() else None, hot.index, fields
+        return path.read_bytes() if path.exists() else None, index, fields
+
+    def _whole_lists(self, meta, signature) -> tuple:
+        """The whole list as its readers get it, with the archive's cards left as their index: (the store,
+        {(area, anchor): its cards in order}, the marks of _store_cards). Notes which lists changed in this revision."""
+        from .cold import AREAS, KEY, _keys, _merge_list, ordered, phantoms
+        from .review_versions import visible_store
+        cls = type(self)
+        hot = self._v2_load(read_only=True)
+        split = KEY in hot and hot.index is not None
+        store, copies = visible_store(self.artifact_dir, ordered(hot) if split else hot, meta), {}
+        store = {**store, "current_version": meta.get("current"), **{area: {aid: [
+            copies.setdefault(id(c), {k: v for k, v in c.items() if k != "carry_history"}) for c in items]
+            for aid, items in store.get(area, {}).items()} for area in AREAS}}
+        marks = self._store_cards(signature, store, hot if split else None)
+        # Label migration must not look like a content change to the shell.
+        _pin_item_numbers(store, phantoms(hot) if split else None)
+        lists = {}
+        for area in AREAS:
+            for aid in _keys(hot, area) if split else store[area]:
+                items = (hot.get(area) or {}).get(aid) or []
+                tokens = hot[KEY]["lists"][area].get(aid) if split else None
+                lists[area, aid] = [c if isinstance(c, int) else copies[id(c)] for c in (
+                    _merge_list(tokens, None, items, take=int) if tokens else items) if isinstance(c, int) or id(c) in copies]
+        last = cls._list_revision
+        if last is None or last[0] != signature:
+            revision, previous, orders = last[2] + 1 if last else 0, last[3] if last else {}, last[4] if last else {}
+
+            def shows(area, aid, c):  # not the card's stamp alone: that leaves out the number and the agent's saved view
+                if isinstance(c, int):
+                    return hot.index.stamp(area, aid, c), hot.index.brief(area, aid, c).get("number")
+                return hashlib.blake2b(json.dumps(c).encode(), digest_size=12).digest()
+            now = {}
+            for (area, aid), items in lists.items():
+                key, old = tuple(shows(area, aid, c) for c in items), previous.get((area, aid))
+                now[area, aid] = old if old and old[0] == key else (key, revision)
+            order = {area: tuple(aid for at, aid in lists if at == area) for area in AREAS}
+            orders = {area: orders[area] if area in orders and orders[area][0] == order[area] else (order[area], revision) for area in AREAS}
+            cls._list_revision = (signature, marks[0], revision, now, orders)
+        cls._list_marks[marks[0]] = cls._list_revision[2]
+        if len(cls._list_marks) > 4096:
+            del cls._list_marks[next(iter(cls._list_marks))]
+        return store, lists, marks
+
+    def _changed_since(self, meta, signature, since) -> bytes | None:
+        """view=changed: every anchor list that differs from the whole list a tab got with the mark `since`, whole and in
+        order, and the order of the anchors when that differs. None: the tab needs the whole list."""
+        cls = type(self)
+        if since not in cls._list_marks:
+            return None
+        last = cls._list_revision
+        if last[0] == signature and last[1] == since:
+            return json.dumps({"changed_from": since, "store_mark": since}).encode()
+        store, lists, _ = self._whole_lists(meta, signature)
+        _, mark, _, now, orders = cls._list_revision
+        base = cls._list_marks[since]
+        places = [place for place in lists if now[place][1] > base]
+        if sum(len(lists[place]) for place in places) > cls._changed_max:
+            return None
+        index = self._v2_load(read_only=True).index
+        out = {k: v for k, v in store.items() if k != "approved_plans"}  # the server's own: the browser never reads it (FLD: 75 KB)
+        out.update(anchors={}, archived={}, changed_from=since, store_mark=mark,
+                   order={area: aids for area, (aids, changed) in orders.items() if changed > base})
+        for area, aid in places:
+            out[area][aid] = [{k: v for k, v in index.lists[area][aid][c].items() if k != "carry_history"} if isinstance(c, int) else c
+                              for c in lists[area, aid]]
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()
 
     def _build_whole(self, snapshot, view, agent, meta, compressed) -> tuple:
         """The whole store for one reader, from a _whole_snapshot. Holds no lock: saves and Sends go on meanwhile."""
@@ -2739,14 +2803,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _v2_get_store(self, parsed=None):
         view = (urllib.parse.parse_qs(parsed.query).get("view") or [None])[0] if parsed else None
-        poll = view in ("poll", "page")
+        poll = view in ("poll", "page", "changed")
         agent = self._agent_reader()
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         named = (urllib.parse.parse_qs(parsed.query).get("also") or [""])[0] if view == "page" and not agent else ""
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         job = None
-        if also:  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
+        if also or view == "changed":  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
             with _locked_store(self.artifact_dir, write=False):
                 index = self._v2_load(read_only=True).index
             if index is not None:
@@ -2772,6 +2836,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 if cache.get("signature") != signature:
                     cache.clear()
                     cache["signature"] = signature
+                if view == "changed":
+                    body = cache.get(("changed", since)) if since else None
+                    if body is None and since:
+                        body = cache["changed", since] = self._changed_since(meta, signature, since)
+                    if body is not None:
+                        packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
+                        representation = (packed, compressed) if len(packed) < len(body) else (body, False)
+                        break
+                    view, since = "poll", ""  # a mark from before a restart, or too much to compare: the whole list
                 # Keep one marked variant per view and encoding, even when tabs sent different marks.
                 key = (view if poll else None, compressed, agent)
                 if since:
@@ -2788,7 +2861,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     build = type(self)._store_builds.get(job)
                     mine = build is None
                     if mine:
-                        snapshot = self._whole_snapshot(meta, signature, since)
+                        snapshot = self._whole_snapshot(meta, signature, since, view, agent)
                         build = type(self)._store_builds[job] = Future()
                     break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
@@ -5695,6 +5768,8 @@ def make_handler(
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}
     BoundHandler._page_marks = {}
+    BoundHandler._list_revision = None
+    BoundHandler._list_marks = {}
     BoundHandler._count_rows = (None, None, {})
     BoundHandler._plans_listed = (None, None)
     BoundHandler._categories_answers = {}
