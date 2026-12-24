@@ -1495,6 +1495,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _page_marks = {}
     _list_revision = None  # (signature, mark, revision, lists, orders) as of the last _whole_lists
     _list_marks = {}  # mark -> the revision a tab with that whole list has
+    _cold_hidden = (None, frozenset())  # (generation and publications, its cards {(area, anchor, i)} of an unpublished version)
     _changed_max = 5000  # cards one view=changed answer may hold: it is written under the store lock (FLD: 850 cards, 55 ms)
     _count_rows = (None, None, {})
     _plans_listed = (None, None)
@@ -2590,13 +2591,20 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         marks = self._store_cards(signature, store, hot if split else None)
         # Label migration must not look like a content change to the shell.
         _pin_item_numbers(store, phantoms(hot) if split else None)
-        lists = {}
+        lists, at = {}, split and (hot.index.gen, hot.index.digest, signature[1:])
+        if split and cls._cold_hidden[0] != at:
+            cold = hot.index.lists
+            shown = {id(c) for area in visible_store(self.artifact_dir, cold, meta).values() for items in area.values() for c in items}
+            cls._cold_hidden = at, frozenset((area, aid, i) for area in AREAS for aid, items in cold[area].items()
+                                             for i, c in enumerate(items) if id(c) not in shown)
+        hidden = cls._cold_hidden[1] if split else ()
         for area in AREAS:
             for aid in _keys(hot, area) if split else store[area]:
                 items = (hot.get(area) or {}).get(aid) or []
                 tokens = hot[KEY]["lists"][area].get(aid) if split else None
                 lists[area, aid] = [c if isinstance(c, int) else copies[id(c)] for c in (
-                    _merge_list(tokens, None, items, take=int) if tokens else items) if isinstance(c, int) or id(c) in copies]
+                    _merge_list(tokens, None, items, take=int) if tokens else items)
+                    if ((area, aid, c) not in hidden if isinstance(c, int) else id(c) in copies)]
         last = cls._list_revision
         if last is None or last[0] != signature:
             revision, previous, orders = last[2] + 1 if last else 0, last[3] if last else {}, last[4] if last else {}
@@ -2621,14 +2629,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """view=changed: every anchor list that differs from the whole list a tab got with the mark `since`, whole and in
         order, and the order of the anchors when that differs. None: the tab needs the whole list."""
         cls = type(self)
-        if since not in cls._list_marks:
+        base = cls._list_marks.get(since)  # now: this revision's own mark may push the oldest one out
+        if base is None:
             return None
         last = cls._list_revision
         if last[0] == signature and last[1] == since:
             return json.dumps({"changed_from": since, "store_mark": since}).encode()
         store, lists, _ = self._whole_lists(meta, signature)
         _, mark, _, now, orders = cls._list_revision
-        base = cls._list_marks[since]
         places = [place for place in lists if now[place][1] > base]
         if sum(len(lists[place]) for place in places) > cls._changed_max:
             return None
@@ -2715,7 +2723,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         job = None
-        if also or view == "changed":  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
+        if also or view in ("poll", "changed"):  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
             with _locked_store(self.artifact_dir, write=False):
                 index = self._v2_load(read_only=True).index
             if index is not None:
@@ -2742,12 +2750,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     cache.clear()
                     cache["signature"] = signature
                 if view == "changed":
-                    body = cache.get(("changed", since)) if since else None
-                    if body is None and since:
-                        body = cache["changed", since] = self._changed_since(meta, signature, since)
+                    asked, cached = (since, compressed), cache.get(view)
+                    if cached is not None and cached[0] == asked:
+                        representation = cached[1]
+                        break
+                    body = self._changed_since(meta, signature, since) if since else None
                     if body is not None:
                         packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                         representation = (packed, compressed) if len(packed) < len(body) else (body, False)
+                        if since != type(self)._list_revision[1]:  # one answer is kept: a poll asks for its ETag, then reads it
+                            cache[view] = asked, representation
                         break
                     view, since = "poll", ""  # a mark from before a restart, or too much to compare: the whole list
                 # Keep one marked variant per view and encoding, even when tabs sent different marks.
@@ -5684,6 +5696,7 @@ def make_handler(
     BoundHandler._page_marks = {}
     BoundHandler._list_revision = None
     BoundHandler._list_marks = {}
+    BoundHandler._cold_hidden = (None, frozenset())
     BoundHandler._count_rows = (None, None, {})
     BoundHandler._plans_listed = (None, None)
     BoundHandler._categories_answers = {}
