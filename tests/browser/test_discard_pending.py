@@ -1,6 +1,7 @@
 """x2s0: Discard pending on the page: nothing of it is sent, counted or lost, and page and server judge every card alike."""
 
 import json
+import time
 
 import pytest
 from single_page import CHROME, feedback
@@ -186,3 +187,53 @@ def test_history_has_what_the_round_held_when_the_tab_could_not_read(tmp_path, m
         assert _last_round(directory) == ([NOTE], [NOTE])
         assert b.locator("#round-confirm-sub").text_content() == "Nothing new to send: #2 had already gone or been discarded."
         assert "(1)" in b.locator("#send-note").text_content()
+
+
+@pytest.mark.parametrize("changes", [1, 2])
+@pytest.mark.parametrize("where", ["another tab", "the tab of the discard"])
+def test_an_open_note_editor_saves_its_own_note_after_a_discard(tmp_path, monkeypatch, where, changes):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+        def answer(text):
+            _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": text, "defer_push": True})
+        answer("The first one")
+        _reviewer(base, "api/rounds/submit", {})
+        time.sleep(1.1)  # times are whole seconds; the discarded line shows for a change newer than the answer
+        answer("Change one")
+        for text in ("Note one", "Note two"):
+            _reviewer(base, "api/comments/question-1/reply", {"text": text})
+        if changes == 2:
+            answer("Change two")
+        wait_sends(sends, 1)
+        a = computer()
+        editing = computer() if where == "another tab" else a
+        _box(editing, "question-1")
+        card = editing.locator('#comment-list [data-comment-id="question-1"]')
+        card.locator(".answer-note", has_text="Note one").locator('[data-note-action="edit"]').click()
+        card.locator("[data-note-edit]").fill("Note one, better")
+        _discard(a, 1440)
+        if where == "another tab":
+            _send(a, 1440, sends, 2)
+            _polls(editing)
+        assert card.locator("[data-note-edit]").input_value() == "Note one, better"
+        card.locator('[data-note-action="save"]').click()
+        playwright.expect(card.locator("[data-note-edit]")).to_have_count(0)
+        stored = next(c for c in _store(directory) if c["id"] == "question-1")
+        assert [r["text"] for r in stored["replies"] if r["text"].startswith("Note")] == ["Note one, better", "Note two"]
+        assert "Change" not in card.locator(".answer-notes").inner_text() and card.get_by_text("Change one").count() + card.get_by_text("Change two").count() == 1
+
+
+def test_the_agents_question_back_still_needs_him_after_a_discard(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, _sends):
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "The first one", "defer_push": True})
+        _reviewer(base, "api/rounds/submit", {})
+        path = directory / "comments.json"
+        store = json.loads(path.read_text())
+        card = next(c for items in store["anchors"].values() for c in items if c["id"] == "question-1")
+        card["replies"].append({"author": "agent:test", "text": "Which green?", "ts": card["decision"]["ts"]})
+        path.write_text(json.dumps(store))
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "No, blue", "defer_push": True})
+        a = computer()
+        needs = "() => window.AnnotateDocs.counts('review').needs"
+        assert _count(a) == "1" and a.evaluate(needs) == N - 1
+        _discard(a, 1440)
+        assert _count(a) == "0" and a.evaluate(needs) == N

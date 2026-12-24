@@ -428,7 +428,8 @@ def _mapping(value) -> dict:
 
 def _replies(comment: dict) -> list[dict]:
     replies = comment.get("replies")
-    return [reply for reply in replies if isinstance(reply, dict)] if isinstance(replies, list) else []
+    # The message of a discarded answer is no word of the conversation: the reply before it is still the last one.
+    return [reply for reply in replies if isinstance(reply, dict) and not reply.get("discarded_at")] if isinstance(replies, list) else []
 
 
 def comment_needs_reviewer(comment: dict) -> bool:

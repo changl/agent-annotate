@@ -1283,7 +1283,7 @@ function isAgentAuthor(a) {
   return !!a && a.indexOf('agent:') === 0;
 }
 function lastReplyAuthor(c) {
-  const replies = c.replies || [];
+  const replies = (c.replies || []).filter(r => !r.discarded_at);
   return replies.length ? replies[replies.length - 1].author : null;
 }
 function classify(c) {
@@ -5149,7 +5149,7 @@ function renderSummaryInto(list, editable) {
   };
   const commentRow = (c) => {
     const num = NUM_MAP[c.id];
-    const last = (c.replies || []).filter(r => !isAgentAuthor(r.author)).slice(-1)[0];
+    const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const text = sendCommentText(c);
     const key = strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
     // Words typed on an answer that went out meanwhile go as a note: their box stays.
@@ -5254,7 +5254,7 @@ function submitRound() { if (window.AA) return window.AA.send.submit(); }
 function sendItems() {
   const p = sendPlan();
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
-    const last = (c.replies || []).filter(r => !isAgentAuthor(r.author)).slice(-1)[0];
+    const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
     const answer = p.push.includes(c) ? sendCommentText(c) : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
     // UI-2: `kind` says which call carries the line (the round or the push)
