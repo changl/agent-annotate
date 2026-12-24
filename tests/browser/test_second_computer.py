@@ -259,3 +259,48 @@ def test_a_card_that_asks_something_else_now_says_so_and_stays(tmp_path, monkeyp
         line.locator("[data-news-refresh]").click()
         b.wait_for_function("() => window.AnnotateDocs.findComment('question-1').decision_request.prompt.includes('for good')")
         assert b.locator("[data-news-refresh]").count() == 0
+
+
+def _ask(directory, card_id, prompt, answered=True):
+    """The agent words the question anew under the same id."""
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    card = next(c for cards in store["anchors"].values() for c in cards if c["id"] == card_id)
+    card["decision_request"]["prompt"] = prompt
+    if not answered:
+        for key in ("decision", "decision_history", "flagged_at", "flagged_for_session", "delivery_id"):
+            card.pop(key, None)
+        card["status"] = "open"
+    path.write_text(json.dumps(store))
+
+
+def test_the_line_above_the_words_belongs_to_the_very_question_that_was_answered(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, _base, sends):
+        b = computer()
+        box = _box(b, "question-2")
+        box.click()
+        b.keyboard.type("My own words", delay=10)
+        b.wait_for_timeout(500)
+        line = b.locator("#comment-list [data-answered-elsewhere]")
+        # What was answered is another question than the one on this screen.
+        _ask(directory, "question-2", "Delete the bravo part for good?")
+        a = computer()
+        _add(a, "question-2", "Yes, for good")
+        _send(a, 1440, sends, 1)
+        _polls(b)
+        assert b.evaluate("() => window.AnnotateDocs.findComment('question-2').decision_request.prompt") == "Ship the bravo part?"
+        assert box.input_value() == "My own words" and line.count() == 0
+        # And a question asked anew after the answer is open: the words are its answer again.
+        box = _box(b, "question-3")
+        box.click()
+        b.keyboard.type("Words on three", delay=10)
+        b.wait_for_timeout(500)
+        _add(a, "question-3", "Fine")
+        _send(a, 1440, sends, 2)
+        _polls(b)
+        playwright.expect(line).to_have_count(1)
+        _ask(directory, "question-3", "Ship the charlie part twice?", answered=False)
+        b.evaluate("() => window.AnnotateDocs.reload()")
+        b.wait_for_function("() => window.AnnotateDocs.findComment('question-3').decision_request.prompt.includes('twice')")
+        assert _box(b, "question-3").input_value() == "Words on three" and line.count() == 0
+        playwright.expect(b.locator('#comment-list [data-say-hint="question-3"]')).to_contain_text("it counts as your answer")
