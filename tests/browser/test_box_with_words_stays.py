@@ -2,10 +2,11 @@
 there and to be seen after everything a read can bring. Each place a box can stand, each thing that can happen elsewhere."""
 
 import pytest
-from agent_annotate import delivery
 from single_page import CHROME, feedback
 from test_send_small_fix import N, _agent, _publish, _reviewer, _rounds, _store
 from test_send_window_rows import _box, _computers, _open, _polls, _send
+
+from agent_annotate import delivery
 
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
