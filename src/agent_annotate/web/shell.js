@@ -552,17 +552,23 @@ function markGone(c, now, gone) {
 }
 // Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
 const ANSWERED = new Set();
-function sayAnswered(root) {
-  root?.querySelectorAll('[data-decision-say-ta]').forEach(ta => {
-    const at = ta.closest('.add-note, .annotate-add-note') || ta;
-    if (!ANSWERED.has(ta.dataset.decisionSayTa) || !ta.value.trim() || at.previousElementSibling?.matches('[data-answered-elsewhere]')) return;
-    const line = ta.ownerDocument.createElement('div');
+const sayAnswered = root => root?.querySelectorAll('[data-decision-say-ta]').forEach(syncSayHint);
+// The line follows the words: the very words that went out do not go again.
+function syncAnswered(ta) {
+  const at = ta.closest('.add-note, .annotate-add-note') || ta;
+  let line = at.previousElementSibling?.matches('[data-answered-elsewhere]') ? at.previousElementSibling : null;
+  if (!ta.value.trim()) return line?.remove();
+  if (!line) {
+    line = ta.ownerDocument.createElement('div');
     line.dataset.answeredElsewhere = '';
     line.className = ta.ownerDocument === document ? 'decision-feedback' : 'annotate-typed-say';
     line.setAttribute('role', 'status');
-    line.textContent = 'This question was answered in another tab or on another computer. Your words here are kept and go as a note.';
     at.before(line);
-  });
+  }
+  const c = findCommentById(ta.dataset.decisionSayTa);
+  const text = c && !sayIsNew(c) ? 'The same words were already sent from another tab or computer.'
+    : 'This question was answered in another tab or on another computer. Your words here are kept and go as a note.';
+  if (line.textContent !== text) line.textContent = text;
 }
 // These cards are drawn again, no other one. One he is typing in, or with an open editor, waits for a later read; its number is right at once.
 const LATER = new Set();
@@ -3123,9 +3129,11 @@ function normText(s) {
 }
 // The hint under the comment box says what typed text will do.
 function syncSayHint(ta) {
+  const answered = ANSWERED.has(ta.dataset.decisionSayTa);
+  if (answered) syncAnswered(ta);
   const hint = ta.closest('.decision-block, .annotate-decision-item')?.querySelector('[data-say-hint]');
   if (!hint) return;
-  hint.textContent = (ta.value || '').trim()
+  hint.textContent = !answered && (ta.value || '').trim()
     ? 'Saved with your choice. With no choice picked, it counts as your answer when you send.'
     : '';
 }
