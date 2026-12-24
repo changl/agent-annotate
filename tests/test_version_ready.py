@@ -526,6 +526,19 @@ def test_words_on_a_withdrawn_question_are_a_note(round_server):
     assert _reviewer_post(httpd, "/api/push-session", {})[1]["comment_ids"] == ["q"]
 
 
+def test_words_on_a_withdrawn_question_replace_its_unsent_choice(round_server):
+    directory, httpd = round_server
+    card = dict(_card(), id="q", version="v1", author="agent:test", status="open")
+    sync_server._withdraw_decision(card, "not asked again", "agent:test")
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    _reviewer_post(httpd, "/api/comments/q/decision", {"verdict": "accept"})
+    _reviewer_post(httpd, "/api/comments/q/decision", {"verdict": "comment", "text": "Not yet"})
+    (stored,) = _stored(directory)
+    assert (stored["decision"]["verdict"], stored["decision"]["text"]) == ("comment", "Not yet")
+    assert [h["verdict"] for h in stored["decision_history"]] == ["accept"]
+    assert _reviewer_post(httpd, "/api/rounds/submit", {})[1]["comment_ids"] == ["q"]
+
+
 # em5q repair 3, D3: words on a withdrawn question posted again are that note, by either route.
 @pytest.mark.parametrize("routes", [("decision", "decision"), ("decision", "reply"), ("reply", "decision")])
 def test_the_same_words_on_a_withdrawn_question_are_one_note(round_server, routes):

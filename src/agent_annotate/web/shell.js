@@ -848,14 +848,18 @@ function withIdIndex(fn) {
   }
   try { return fn(); } finally { ID_INDEX = null; }
 }
+// #40100: a question withdrawn just before its answer or note was saved keeps its place, with its
+// question, until that is sent: the server sends it (_comment_needs_push), so the page shows and counts it.
+const holdsUnsent = c => isRoundPending(c) || needsPush(c);
+const withQuestion = c => c.withdrawn && holdsUnsent(c) ? Object.assign({}, c, { decision_request: c.withdrawn.decision_request }) : c;
 function findCommentById(id) {
   if (ID_INDEX) {
     const hit = ID_INDEX.get(id);
-    return hit ? Object.assign({}, hit[0], { anchor_id: hit[1] }) : null;
+    return hit ? withQuestion(Object.assign({}, hit[0], { anchor_id: hit[1] })) : null;
   }
   for (const area of [STORE.anchors, STORE.archived]) {
     for (const [aid, items] of Object.entries(area || {})) {
-      for (const c of items) if (c.id === id) return Object.assign({}, c, { anchor_id: aid });
+      for (const c of items) if (c.id === id) return withQuestion(Object.assign({}, c, { anchor_id: aid }));
     }
   }
   return null;
@@ -1115,7 +1119,7 @@ function flattenStore(includeArchived) {
 }
 // The comments of the document whose state is loaded (DOC).
 function flattenAll(includeArchived) {
-  return flattenStore(includeArchived).filter(c => docOf(c) === DOC && (!c.withdrawn || strandedSay(c) || replyDraft(c)));
+  return flattenStore(includeArchived).filter(c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c))).map(withQuestion);
 }
 
 function withdrawnQuestions() {
@@ -1859,7 +1863,7 @@ async function setAnswerLater(id, on) {
   refreshStore(id);
 }
 function isUnresolvedDecision(c) {
-  return !!(c && c.decision_request && !decisionAnswer(c) &&
+  return !!(c && c.decision_request && !c.withdrawn && !decisionAnswer(c) &&
     c.status !== 'archived' && c.status !== 'resolved_in_version' &&
     c.status !== 'addressed_by_agent');
 }
@@ -2157,13 +2161,13 @@ function renderDrawerNow(id, previousId) {
     for (const key of SECTION_ORDER) groups[key] = groups[key].filter(c => c.id !== id && c.id !== previousId);
     const c = findCommentById(id);
     if (c && docOf(c) === DOC && !isNewerThanViewed(c)) {
-      const key = inScope(c) || hasUnsentText(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
+      const key = inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
       groups[key].push(c);
     }
   } else {
     for (const c of flattenAll(false)) {
-      // Unsent text stays in view after a version switch, not in Earlier feedback.
-      if (inScope(c) || hasUnsentText(c)) groups[sectionOf(c)].push(c);
+      // Unsent text, typed or saved, stays in view after a version switch, not in Earlier feedback.
+      if (inScope(c) || hasUnsentText(c) || needsPush(c)) groups[sectionOf(c)].push(c);
       else if (earlier(c)) groups.earlier.push(c);
     }
     for (const [aid, items] of Object.entries(STORE.archived || {})) {
@@ -2739,7 +2743,7 @@ function renderDecisionBlock(c) {
       <span class="badge badge-soft badge-ghost decision-verdict-chip">Resolved in ${esc(c.resolved_in_version || 'later version')}</span>
     </div>`;
   }
-  if (c.status === 'addressed_by_agent' && !decisionAnswer(c)) {
+  if (c.status === 'addressed_by_agent' && !decisionAnswer(c) && !c.withdrawn) {
     return `<div class="decision-block decision-resolved">
       <div class="decision-prompt">${ticketsHTML(displayPrompt(c))}</div>
       <span class="badge badge-soft badge-ghost decision-verdict-chip">Addressed by agent &mdash; no answer needed</span>
@@ -2747,7 +2751,7 @@ function renderDecisionBlock(c) {
   }
   if (foldsInDoc(c)) return foldedHtml(c);
   const changing = !!S.changing[c.id];
-  if (decisionAnswer(c) && !changing) return answerBlockHtml(c);
+  if ((decisionAnswer(c) || c.withdrawn) && !changing) return answerBlockHtml(c);
   // Changing the choice: the options only; your notes stay as they are.
   // Changing keeps every way to answer, words included (Chang, 2026-10-31).
   const opts = withAnswerInWords(decisionOptions(dr));
@@ -3040,7 +3044,7 @@ function cardNotes(c) {
 }
 // The card shows the add-note box itself, so typed text is a note, not stranded.
 function hasAddNoteBox(c) {
-  return !pageReadOnly() && !!c.decision_request && !!decisionAnswer(c) && c.status !== 'archived' && c.status !== 'resolved_in_version';
+  return !pageReadOnly() && !!c.decision_request && !!(decisionAnswer(c) || c.withdrawn) && c.status !== 'archived' && c.status !== 'resolved_in_version';
 }
 function stateTag(pending, c) {
   const cls = k('send-state', 'annotate-send-state');
@@ -3236,7 +3240,7 @@ function agentResponded(c) {
 }
 function isLineCard(c) {
   if (cardExpanded[c.id] || decisionChanging[c.id] || strandedSay(c)) return false;
-  if (!c.decision_request || c.status === 'archived') return false;
+  if (!c.decision_request || c.status === 'archived' || (c.withdrawn && !decisionAnswer(c))) return false;
   return !!decisionAnswer(c) || c.status === 'resolved_in_version' || c.status === 'addressed_by_agent';
 }
 
@@ -4682,7 +4686,7 @@ function summarySentence() {
 function summaryWarning() {
   const plan = sendPlan();
   const roundN = plan.round.length + plan.answers.length;
-  const undecided = flattenAll(false).filter(c => hasDecisionRequest(c) && !decisionAnswer(c) && !hasSayDraft(c) && !isSetAside(c)).length + omitted().rest_missing;
+  const undecided = flattenAll(false).filter(c => hasDecisionRequest(c) && !c.withdrawn && !decisionAnswer(c) && !hasSayDraft(c) && !isSetAside(c)).length + omitted().rest_missing;
   if (undecided > 0 && roundN > 0) {
     return undecided + (undecided === 1 ? ' question is' : ' questions are') + ' still unanswered; the agent will see ' + (undecided === 1 ? 'it' : 'them') + ' as open.';
   }
@@ -5316,16 +5320,16 @@ function sendCommentCountsToFrame(onlyAnchor, commentId) {
     // F9: unresolved decision cards get a pin + strip on whichever version
     // is being viewed (adapter.js skips the strip if the anchor no longer
     // exists in this version's document).
-    const list = items.map(c => Object.assign({}, c, { anchor_id: aid }))
+    const list = items.map(c => withQuestion(Object.assign({}, c, { anchor_id: aid })))
       .filter(c => docOf(c) === DOC).filter(onCurrentVersion).filter(c => !isNewerThanViewed(c));
     if (!list.length) continue;
     counts[aid] = list.length;
     pins[aid] = list
       .map(c => {
-        const withdrawn = c.status === 'addressed_by_agent' && !decisionAnswer(c);
+        const withdrawn = c.status === 'addressed_by_agent' && !decisionAnswer(c) && !c.withdrawn;
         const hasDecisionRequest = !!(c.decision_request && !withdrawn &&
           c.status !== 'archived' && c.status !== 'resolved_in_version');
-        const decisionPending = hasDecisionRequest && !decisionAnswer(c);
+        const decisionPending = hasDecisionRequest && !c.withdrawn && !decisionAnswer(c);
         const decisionResolved = !!(decisionAnswer(c) &&
           c.status !== 'archived' && c.status !== 'resolved_in_version');
         return {
@@ -5365,7 +5369,7 @@ function sendCommentCountsToFrame(onlyAnchor, commentId) {
   };
   for (const [aid, items] of Object.entries(STORE.anchors || {})) {
     if (onlyAnchor && aid !== onlyAnchor) continue;
-    items.forEach(c => noteCard(Object.assign({}, c, { anchor_id: aid }), false));
+    items.forEach(c => noteCard(withQuestion(Object.assign({}, c, { anchor_id: aid })), false));
   }
   for (const [aid, items] of Object.entries(STORE.archived || {})) {
     if (onlyAnchor && aid !== onlyAnchor) continue;
