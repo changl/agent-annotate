@@ -74,6 +74,7 @@ def test_one_press_sends_everything_once_and_both_browsers_show_it(tmp_path, mon
         _poll(other)
         other.wait_for_timeout(1500)
         for tab in (first, other):
+            playwright.expect(tab.locator("#send-count")).to_have_text("0", timeout=5000)
             assert tab.locator("#send-count").text_content() == "0"
             assert tab.locator('#comment-list [data-section="ready"]').count() == 0
             assert LEFT not in tab.evaluate("() => [...document.querySelectorAll('textarea')].map(t => t.value).join(' ')")
@@ -422,4 +423,5 @@ def test_the_tabs_own_change_never_hides_another_one_of_the_same_card(tmp_path, 
         assert kept == whole
         if own == "comment" and there != "nothing":
             playwright.expect(card(cid)).to_have_count(0)
+            playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
             assert page.locator("#send-count").text_content() == "0"

@@ -1659,6 +1659,7 @@ def test_an_answer_changed_on_the_open_page_after_it_was_carried_goes_once(tmp_p
             card.locator('[data-decision-action="custom"][data-option-id="later"]').click()
         page.wait_for_timeout(1000)
         want = "Changed words" if how == "words" else "Ship later"
+        playwright.expect(page.locator("#send-count")).to_have_text("1", timeout=5000)
         assert want in card.inner_text() and page.locator("#send-count").text_content() == "1"
         _open_send(page, width)
         assert "1 answer." in page.locator("#round-confirm-sub").text_content()

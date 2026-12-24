@@ -7,7 +7,7 @@ import pytest
 from single_page import CHROME, feedback
 from test_explicit_send_browser import wait_sends
 from test_send_small_fix import N, _reviewer, _store
-from test_send_window_rows import WIDTHS, _add, _box, _computers, _count, _open, _polls, _send
+from test_send_window_rows import WIDTHS, _add, _box, _computers, _count, _open, _polls, _send, _shows
 
 from agent_annotate.sync_server import _comment_needs_push
 
@@ -45,6 +45,7 @@ def test_a_discarded_answer_leaves_the_send_and_stays_on_its_card(tmp_path, monk
         _discard(a, width)
         _polls(b)
         for page in (a, b):  # the other computer follows without a Refresh
+            _shows(page, "0")
             assert _count(page) == "0" and page.evaluate("() => window.AnnotateDocs.counts('review').needs") == N
             assert _alike(page, directory) == []
             for card, words in (("question-1", "Yes, the green one"), ("question-2", "Ship later — After the holiday")):
@@ -72,6 +73,7 @@ def test_a_discarded_change_shows_beside_the_answer_the_agent_has(tmp_path, monk
         _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "No, blue", "defer_push": True})
         a.evaluate("() => window.AnnotateDocs.reload()")
         a.wait_for_timeout(800)
+        _shows(a, "1")
         assert _count(a) == "1"
         _discard(a, 1440)
         a.evaluate("() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click())")
@@ -80,6 +82,7 @@ def test_a_discarded_change_shows_beside_the_answer_the_agent_has(tmp_path, monk
             card.locator('[data-action="open-card"]').click()
         playwright.expect(card.locator("[data-discarded]")).to_have_text(SAID + "No, blue")
         playwright.expect(card.locator(".answer-notes")).to_contain_text("Yes, the green one")
+        _shows(a, "0")
         assert _count(a) == "0" and _alike(a, directory) == []
 
 
@@ -98,6 +101,7 @@ def test_page_and_server_agree_on_a_note_and_on_a_card_discarded_before(tmp_path
         a = computer()
         assert _alike(a, directory) == ["question-1", "question-2"] and _count(a) == "2"
         _discard(a, 1440)  # nothing else is pending: the button takes the old card, not the note
+        _shows(a, "1")
         assert _alike(a, directory) == ["question-1"] and _count(a) == "1"
         playwright.expect(a.locator('#comment-list [data-comment-id="question-2"] [data-discarded]')).to_have_text(SAID + "Answer 2")
 
@@ -150,6 +154,7 @@ def test_a_discard_elsewhere_arrives_beside_a_note_that_still_waits(tmp_path, mo
         assert _alike(b, directory) == ["question-1"]
         _send(b, 1440, sends, before + 1)
         assert _last_round(directory) == ([NOTE], [NOTE])
+        _shows(b, "0")
         assert _count(b) == "0" and _alike(b, directory) == []
 
 
@@ -169,6 +174,7 @@ def test_words_typed_on_that_card_stay_when_the_discard_arrives(tmp_path, monkey
         words = "Still typing here" if cursor == "in the box" else "Still typing"
         assert _box(b, "question-1").input_value() == words
         assert NOTE in b.evaluate("() => window.AnnotateDocs.findComment('question-1').replies.map(r => r.text)")
+        _shows(b, "1")
         assert _count(b) == "1" and not b.evaluate("() => !!window.AnnotateDocs.findComment('question-1').decision.round_pending")
 
 
@@ -236,4 +242,5 @@ def test_the_agents_question_back_still_needs_him_after_a_discard(tmp_path, monk
         needs = "() => window.AnnotateDocs.counts('review').needs"
         assert _count(a) == "1" and a.evaluate(needs) == N - 1
         _discard(a, 1440)
+        _shows(a, "0")
         assert _count(a) == "0" and a.evaluate(needs) == N

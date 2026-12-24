@@ -59,6 +59,11 @@ def _polls(page, times=2):
         page.wait_for_timeout(700)
 
 
+def _shows(page, n, at="#send-count"):
+    """Exactly this number, at the latest 5 s after a Send, a save or a poll: it may need the read that follows."""
+    playwright.expect(page.locator(at)).to_have_text(n, timeout=5000)
+
+
 def _count(page):
     return page.locator("#send-count").text_content()
 
@@ -95,6 +100,7 @@ def test_the_open_window_follows_a_send_and_a_save_elsewhere(tmp_path, monkeypat
         assert (number, going) == ("2", ["question-1", "question-2"]) and "Yes, the green one" in words
         _send(a, width, sends, 1)
         _polls(b)
+        _shows(b, "0", "#sum-send-n")
         number, says, going, _ = _window(b)
         assert (number, going) == ("0", []) and "Going to the agent" not in says
         # General feedback is being typed while the other computer saves an answer: it stays, with the cursor.
@@ -104,8 +110,10 @@ def test_the_open_window_follows_a_send_and_a_save_elsewhere(tmp_path, monkeypat
         _polls(b, 1)
         b.keyboard.type(", more", delay=10)
         assert b.locator("#sum-gf-ta").input_value() == "While this is open, more"
+        _shows(b, "2", "#sum-send-n")
         number, says, going, words = _window(b)
         assert (number, going) == ("2", ["question-3"]) and "After the holiday" in words and "general feedback" in says
+        _shows(b, "2")
         assert _count(b) == "2"
 
 
@@ -124,6 +132,7 @@ def test_an_answer_being_changed_in_the_window_keeps_its_box(tmp_path, monkeypat
         _polls(b, 1)
         b.keyboard.type("tence", delay=10)
         assert box.input_value() == "Half a sentence"
+        _shows(b, "2", "#sum-send-n")
         number, _, going, _ = _window(b)
         assert (number, going) == ("2", ["question-1", "question-3"])
 
@@ -143,6 +152,7 @@ def test_the_row_being_changed_follows_a_send_elsewhere(tmp_path, monkeypatch, w
             b.keyboard.type("Half a sen", delay=10)
         _send(a, width, sends, 1)
         _polls(b)
+        _shows(b, "1" if typed else "0", "#sum-send-n")
         number, says, going, _ = _window(b)
         if typed:  # they go as a note now, and he can type on
             b.keyboard.type("tence", delay=10)
@@ -150,6 +160,7 @@ def test_the_row_being_changed_follows_a_send_elsewhere(tmp_path, monkeypatch, w
             assert (number, going) == ("1", ["question-1"]) and "1 comment" in says
         else:
             assert (number, going) == ("0", []) and "Going to the agent" not in says
+        _shows(b, number)
         assert _count(b) == number
 
 
@@ -168,6 +179,7 @@ def test_words_typed_in_a_row_move_it_when_the_cursor_has_left(tmp_path, monkeyp
         assert box.get_attribute("data-same") == "1"  # never moved away under his hands
         b.locator("#sum-gf-ta").click()
         _polls(b, 1)
+        _shows(b, "2", "#sum-send-n")
         number, _, going, _ = _window(b)
         assert (number, going) == ("2", ["question-1", "question-3"])
 
@@ -263,4 +275,5 @@ def test_words_on_an_older_copy_are_never_called_gone_when_the_question_was_sent
         assert [line["answer"] for line in last["receipt"]] == [x["text"] for x in last["answers"]] == [
             "Saved note\n\nDraft words" if older.startswith("a draft") else "Saved note"]
         assert ("(2)" if older.startswith("a draft") else "(1)") in a.locator("#send-note").text_content()
+        _shows(a, "0")
         assert _count(a) == "0"
