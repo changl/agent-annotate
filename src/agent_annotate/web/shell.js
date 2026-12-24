@@ -522,7 +522,7 @@ function sentElsewhere() {
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   if (!here.length) return [];
   const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
-  const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [];
+  const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [], take = [];
   let ask = false;
   for (const c of here) {
     const gone = mine(c).filter(part => !waits.has(part));
@@ -531,13 +531,14 @@ function sentElsewhere() {
     // Replaced there by another unsent one: nothing went out.
     if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
     if (now && isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.add(c.id);
-    if (now && now.version === c.version && questionKey(now) === questionKey(c)) { adoptCards([c.id]); out.push(c.id); }
+    if (now && now.version === c.version && questionKey(now) === questionKey(c)) take.push(c.id);
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
     else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ALSO_READ.add(c.id); ask = true; }
   }
   if (ask) pollStore();
-  return out;
+  adoptCards(take);
+  return [...take, ...out];
 }
 // The answers and notes on this card that the server has as sent.
 const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
@@ -571,13 +572,12 @@ function drawCards(ids) {
   now.forEach(id => LATER.delete(id));
   if (LATER.size) for (const root of [document, frameDoc()]) sayAnswered(root);
   if (!VIEW_DOC || !(ids.length || now.length)) return;
-  withDoc(VIEW_DOC, () => withIdIndex(() => now.forEach(id => {
-    const c = findCommentById(id);
-    if (!c) return renderDrawer(); // no card here: its text had a line above the list
-    if (docOf(c) !== DOC) return;
-    renderDrawer(id);
-    sendCommentCountsToFrame(c.anchor_id, id);
-  })));
+  withDoc(VIEW_DOC, () => withIdIndex(() => {
+    const cards = now.map(findCommentById), here = cards.filter(c => c && docOf(c) === DOC);
+    if (cards.includes(null)) renderDrawer(); // no card here: its text had a line above the list
+    else if (here.length) renderDrawer(here.map(c => c.id));
+    here.forEach(c => sendCommentCountsToFrame(c.anchor_id, c.id));
+  }));
   document.dispatchEvent(new CustomEvent('annotate:store'));
   updateSendState();
 }
@@ -629,7 +629,7 @@ function adoptCards(ids) {
   const have = new Set(ids);
   const now = Object.values(LIVE.anchors || {}).concat(Object.values(LIVE.archived || {})).flat().filter(c => have.has(c.id));
   if (STORE.partial && LIVE.numbers) STORE.numbers = Object.assign({}, STORE.numbers, Object.fromEntries(now.filter(c => LIVE.numbers[c.id]).map(c => [c.id, LIVE.numbers[c.id]])));
-  now.forEach(c => adoptLive(c.id));
+  if (now.length) takeLive(now.map(c => c.id));
 }
 // em5q C2: STORE has its own cards and notes lists, so a pending edit never changes a read
 // (pollJson keeps it for its 304). `SHOWN`: the read STORE was last made from.
@@ -653,25 +653,26 @@ async function loadStore() {
 }
 // After the reviewer's own action on a card: that card as the server has it
 // now; every other card stays as shown.
-function adoptLive(id) {
+const adoptLive = id => takeLive([id]);
+// One pass over each list and one numbering, however many cards (FLD: 26,000 in the list).
+function takeLive(ids) {
   if (!LIVE || LIVE === SHOWN) return;
   waiting = null;
-  const find = (store) => {
-    for (const area of ['anchors', 'archived']) {
-      for (const [aid, items] of Object.entries(store[area] || {})) {
-        const i = items.findIndex(c => c.id === id);
-        if (i !== -1) return { area, aid, i };
-      }
+  const want = new Set(ids);
+  const places = store => {
+    const at = new Map();
+    for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(store[area] || {})) for (const c of items) {
+      if (want.has(c.id) && !at.has(c.id)) at.set(c.id, { area, aid, c });
     }
-    return null;
+    return at;
   };
-  const was = find(STORE), now = find(LIVE);
-  const c = now && ownCard(LIVE[now.area][now.aid][now.i]);
-  if (was && now && was.area === now.area && was.aid === now.aid) STORE[was.area][was.aid][was.i] = c;
-  else {
+  const shown = places(STORE), live = places(LIVE);
+  for (const id of want) {
+    const was = shown.get(id), now = live.get(id), c = now && ownCard(now.c);
+    const list = was && STORE[was.area][was.aid], i = was ? list.indexOf(was.c) : -1;
+    if (was && now && was.area === now.area && was.aid === now.aid) { list[i] = c; continue; }
     if (was) {
-      const list = STORE[was.area][was.aid];
-      list.splice(was.i, 1);
+      list.splice(i, 1);
       if (!list.length) delete STORE[was.area][was.aid];
     }
     if (now) ((STORE[now.area] = STORE[now.area] || {})[now.aid] = STORE[now.area][now.aid] || []).push(c);
@@ -2085,17 +2086,18 @@ function numChipHtml(c, cls) {
 }
 // A receipt arriving turns a sent item's chip yellow where it stands; nothing else re-renders.
 function recolourChips(root) {
-  root.querySelectorAll('[data-num-for]').forEach(chip => {
+  withIdIndex(() => root.querySelectorAll('[data-num-for]').forEach(chip => {
     const c = findCommentById(chip.dataset.numFor);
     if (!c) return;
-    const st = numState(c), cls = chip.className.replace(/\s*is-(needs|pending|working|done)\b/g, '');
-    chip.className = cls + (st ? ' is-' + st : '');
+    const st = numState(c), cls = chip.className.replace(/\s*is-(needs|pending|working|done)\b/g, '') + (st ? ' is-' + st : '');
+    if (chip.className === cls) return;
+    chip.className = cls;
     if (st) {
       chip.setAttribute('role', 'img');
       chip.setAttribute('aria-label', '#' + NUM_MAP[c.id] + ', ' + NUM_STATE_TEXT[st] + (readStateOf(c) !== 'read' ? ', unread' : ''));
       chip.title = NUM_STATE_TEXT[st][0].toUpperCase() + NUM_STATE_TEXT[st].slice(1);
     } else ['role', 'aria-label', 'title'].forEach(a => chip.removeAttribute(a));
-  });
+  }));
 }
 // Cards that follow the reviewer to whichever version is on screen: open
 // questions, plus verdicts still pending in the current round (so the
@@ -2305,9 +2307,11 @@ function renderCounts() {
 
 let drawerGroups = null;
 function renderDrawer(id, previousId) { return withIdIndex(() => renderDrawerNow(id, previousId)); }
+// `id`: the one card, or the few cards, to draw again; without it the whole list.
 function renderDrawerNow(id, previousId) {
   if (DOC !== VIEW_DOC) return;
-  if (!drawerGroups || drawerGroups.doc !== DOC || drawerGroups.version !== CURRENT_VERSION) id = null;
+  let ids = id ? [].concat(id) : null;
+  if (!drawerGroups || drawerGroups.doc !== DOC || drawerGroups.version !== CURRENT_VERSION) ids = null;
   renderCounts();
   const listEl = document.getElementById('comment-list');
   const empty = document.getElementById('drawer-empty');
@@ -2349,7 +2353,7 @@ function renderDrawerNow(id, previousId) {
   // note edit on its way is not unsent text (as above); the card's other drafts are.
   const drafted = new Set(draftCardIds(k => !(k.startsWith('note:') && notesSaving.has(k.slice(5)))));
   const hasUnsentText = c => drafted.has(c.id);
-  for (const c of id ? [findCommentById(id)].filter(Boolean) : flattenAll(false)) {
+  for (const c of ids ? ids.map(findCommentById).filter(Boolean) : flattenAll(false)) {
     if (!hasUnsentText(c)) continue;
     cardExpanded[c.id] = true;
   }
@@ -2363,19 +2367,19 @@ function renderDrawerNow(id, previousId) {
   const above = (stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
     : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>' : '')
     + lost.map(([k, cid, text]) => `<div class="kept-draft"><div class="kept-draft-say">Kept on this device, not sent. ${keptWhy(cid)}</div><p>${esc(text)}</p>${stillLoading(cid) ? '' : `<button type="button" class="btn btn-xs btn-ghost" data-kept-delete="${escAttr(k)}">Delete this text</button>`}</div>`).join('');
-  if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) id = null; // drawn whole
-  if (id && unfilledEarlierBlocks().length) id = null; // a card not drawn yet has no place to patch
-  const groups = id ? drawerGroups.groups : { later: [], needs: [], ready: [], waiting: [], done: [], earlier: [], archived: [] };
+  if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) ids = null; // drawn whole
+  const sectionFor = c => inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
+  const redrawn = new Set(ids ? [...ids, previousId] : []);
+  // An Earlier card not drawn yet has no place to patch, and the blocks count on the places of the others.
+  if (ids && unfilledEarlierBlocks().length && (drawerGroups.groups.earlier.some(c => redrawn.has(c.id))
+    || ids.map(findCommentById).some(c => c && sectionFor(c) === 'earlier'))) ids = null;
+  const groups = ids ? drawerGroups.groups : { later: [], needs: [], ready: [], waiting: [], done: [], earlier: [], archived: [] };
   // Feedback given on earlier versions stays listed, collapsed under
   // "Earlier feedback", instead of vanishing when a version is published.
   const earlier = (c) => !inScope(c) && !isNewerThanViewed(c);
-  if (id) {
-    for (const key of SECTION_ORDER) groups[key] = groups[key].filter(c => c.id !== id && c.id !== previousId);
-    const c = findCommentById(id);
-    if (c && docOf(c) === DOC && !isNewerThanViewed(c)) {
-      const key = inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
-      groups[key].push(c);
-    }
+  if (ids) {
+    for (const key of SECTION_ORDER) groups[key] = groups[key].filter(c => !redrawn.has(c.id));
+    for (const c of ids.map(findCommentById)) if (c && docOf(c) === DOC && !isNewerThanViewed(c)) groups[sectionFor(c)].push(c);
   } else {
     for (const c of flattenAll(false)) {
       // Unsent text, typed or saved, stays in view after a version switch, not in Earlier feedback.
@@ -2392,7 +2396,7 @@ function renderDrawerNow(id, previousId) {
     }
   }
   drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups };
-  SECTION_ORDER.forEach(k => { if (!id || groups[k].some(c => c.id === id)) groups[k].sort(byContentOrder); });
+  SECTION_ORDER.forEach(k => { if (!ids || groups[k].some(c => redrawn.has(c.id))) groups[k].sort(byContentOrder); });
 
   const count = k => groups[k].length + (k === 'earlier' ? omitted().earlier : 0);
   const anything = SECTION_ORDER.some(count) || above;
@@ -2414,13 +2418,13 @@ function renderDrawerNow(id, previousId) {
     if (loading) wantFullStore();
     return `<section class="sec sec-${k}" data-section="${k}">
       <button type="button" class="sec-hdr" data-section-toggle="${k}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${bodyId}">${ico('chevDown')}<span>${SECTION_LABEL[k]}</span><span class="badge badge-sm ${badgeCls}">${count(k)}</span></button>
-      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !id ? cardsHtml(k) : ''}</div>
+      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !ids ? cardsHtml(k) : ''}</div>
     </section>`;
   };
   // Earlier feedback goes in blocks, filled by fillEarlier().
   const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
     : Array.from({ length: Math.ceil(groups[k].length / EARLIER_BLOCK) }, (_, b) => `<div class="earlier-block" data-block="${b}"></div>`).join('');
-  if (!id) {
+  if (!ids) {
     // The blocks themselves are kept, so each keeps its height to the fraction
     // of a pixel and the rail its place (a measured copy drifted on FLD).
     const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
@@ -2435,37 +2439,45 @@ function renderDrawerNow(id, previousId) {
     });
     openMenuId = menu;
   } else {
-    const old = listEl.querySelector('[data-comment-id="' + cssEsc(previousId || id) + '"]');
-    let patched = null;
+    const old = Array.from(listEl.querySelectorAll([...redrawn].filter(Boolean).map(i => '[data-comment-id="' + cssEsc(i) + '"]').join()));
+    const sectionEl = key => Array.prototype.find.call(listEl.children, el => el.dataset.section === key);
+    const patched = [];
     for (const key of SECTION_ORDER) {
-      let section = listEl.querySelector('[data-section="' + key + '"]');
+      let section = sectionEl(key);
       if (!count(key)) { if (section) section.remove(); continue; }
       if (!section) {
         const t = document.createElement('template');
         t.innerHTML = sectionHtml(key);
         section = t.content.firstElementChild;
-        const next = SECTION_ORDER.slice(SECTION_ORDER.indexOf(key) + 1).map(k => listEl.querySelector('[data-section="' + k + '"]')).find(Boolean);
+        const next = SECTION_ORDER.slice(SECTION_ORDER.indexOf(key) + 1).map(sectionEl).find(Boolean);
         listEl.insertBefore(section, next || null);
       }
       section.querySelector('.sec-hdr .badge').textContent = count(key);
-      const index = groups[key].findIndex(c => c.id === id);
-      if (index === -1) continue;
       const body = section.querySelector('.sec-body');
+      if (body.hidden) continue;
       // A confirmed post keeps every other card (and its focused editor) alive.
-      if (!body.hidden) {
+      // From the last one up, each before the nearest later card that is on screen.
+      for (let i = groups[key].length - 1, left = groups[key].filter(c => redrawn.has(c.id)).length; left; i--) {
+        if (!redrawn.has(groups[key][i].id)) continue;
+        left--;
         const fresh = document.createElement('div');
-        fresh.innerHTML = renderCItem(groups[key][index]);
+        fresh.innerHTML = renderCItem(groups[key][i]);
         wireRailCards(fresh, listEl);
-        const next = groups[key].slice(index + 1).map(c => body.querySelector('[data-comment-id="' + cssEsc(c.id) + '"]')).find(Boolean);
-        patched = fresh.firstElementChild;
-        if (next) next.before(patched); else body.append(patched); // next may sit in an Earlier block
+        const card = fresh.firstElementChild;
+        let next = null;
+        for (let j = i + 1; j < groups[key].length && !next; j++) {
+          const at = body.querySelectorAll('[data-comment-id="' + cssEsc(groups[key][j].id) + '"]');
+          next = Array.prototype.find.call(at, el => !old.includes(el)) || null;
+        }
+        if (next) next.before(card); else body.append(card); // next may sit in an Earlier block
+        patched.push(card);
       }
     }
-    if (old) old.remove();
-    if (patched) syncExcerptClamps(patched);
+    old.forEach(el => el.remove());
+    patched.forEach(el => syncExcerptClamps(el));
   }
 
-  if (!id) wireRailCards(listEl);
+  if (!ids) wireRailCards(listEl);
   listEl.querySelectorAll('[data-kept-delete]').forEach(b => { b.onclick = () => {
     if (!confirm('Delete this text? It has not been sent.')) return;
     setDraft(b.dataset.keptDelete, '');
@@ -2485,7 +2497,7 @@ function renderDrawerNow(id, previousId) {
     renderDrawer();
   }; });
   if (drawerBodyEl) drawerBodyEl.scrollTop = savedScrollTop;
-  if (!id) {
+  if (!ids) {
     // Earlier feedback: the blocks on screen now, the rest in the background.
     const blocks = unfilledEarlierBlocks();
     const view = drawerBodyEl && drawerBodyEl.getBoundingClientRect();
