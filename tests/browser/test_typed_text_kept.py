@@ -165,7 +165,9 @@ def test_a_card_that_arrives_during_the_send_is_sent_or_named(tmp_path, monkeypa
         if in_time:
             mode[0] = "go"
             assert _press_send_open(page) is None
-            assert any(TEXTS[0] in t for t in _went(directory)) and _count(page) in ("0", "")
+            assert _went(directory) == ["An answer that is there", TEXTS[0]]  # each once
+            # The old card's answer came as a reply and has no id: it counts until the read after the Send lands (markSent).
+            page.wait_for_function("() => document.getElementById('send-count').textContent === '0'", timeout=5000)
             return
         mode[0] = "hold"
         page.route("**/api/rounds/submit*", lambda route: rounds.append(route))
