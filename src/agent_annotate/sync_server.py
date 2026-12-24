@@ -629,6 +629,30 @@ def _unanswered_copies(store: dict, card: dict, order: dict) -> list[dict]:
     return [c for c in _later_copies(store, card, order) if takes(c) and _same_question(c, card)]
 
 
+def _give_up_unsent(store: dict, card: dict, authors: set[str], order: dict) -> None:
+    """#40100: `authors` just answered `card`; their unsent answer on another copy of this question (or one given
+    on this very card, which a publication took along) goes to that copy's history. No note moves."""
+    from .cold import anchor_items
+    def gives_up(c):
+        d = c.get("decision")
+        if c is card or c.get("status") == "archived" or not (isinstance(d, dict) and d.get("round_pending") and d.get("by") in authors):
+            return False
+        given_here = card.get("version") and isinstance(d.get("evidence"), dict) and d["evidence"].get("version") == card["version"]
+        return ((c.get("origin_id") or c["id"]) == (card.get("origin_id") or card["id"]) and c.get("doc") == card.get("doc")
+                and type(c.get("number")) is int and c["number"] == card.get("number") and bool(given_here or _same_question(c, card)))
+    for other in anchor_items(store, card.get("anchor_id"), gives_up):
+        sent = comment_view(other) or {}
+        other["decision_history"] = [h for h in other.get("decision_history") or [] if h != sent.get("decision")] + [other["decision"]]
+        # The message the decision route wrote only repeats the answer; left unsent, it would still go.
+        other["replies"] = [r for r in other.get("replies") or [] if not (isinstance(r, dict) and r.get("author") in authors
+                            and _GENERATED_REPLY.match(str(r.get("text", ""))) and _note_unsent(other, r))]
+        other["decision"] = sent.get("decision")
+        if other.get("status") in ("open", "user_confirmed"):  # a card the agent resolved keeps its status and explanation
+            other["status"] = sent.get("status") or "open"
+            if not other["decision"] and _published_after(card, other, order):
+                other.update(status="addressed_by_agent", response_text=f"Asked again in {card['version']}.")
+
+
 def _inheriting_copies(store: dict, card: dict, order: dict) -> list[dict]:
     """Newer copies that show this card's sent answer; they follow its resolution."""
     sent = _decision_key(_sent_decision(card))
@@ -4410,6 +4434,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 c["decision"]["latency_s"] = latency_s
             if defer_push:
                 c["decision"]["round_pending"] = True
+                _give_up_unsent(store, c, self._reviewer_authors(author), self._version_order())
             else:
                 promote(self.artifact_dir, store, c)
 

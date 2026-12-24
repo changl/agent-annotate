@@ -1619,3 +1619,57 @@ def test_r2_a_note_delete_on_its_way_at_the_press_holds_its_card_if_it_fails(tmp
         wait_sends(sends, 1)
         assert _round_answers(directory) == [(3, "Words three")]
         assert "Note one" in _replies(page, 1)
+
+
+# #40100: answered on v1, v2 published (the answer goes with it), then worked on again on the v1 page still open.
+def _carried(tmp_path, page, directory, width, how):
+    page.set_viewport_size({"width": width, "height": 960})
+    page.set_default_timeout(15000)
+    feedback(page)
+    if how == "words":
+        _card(page, 1).locator('[data-decision-say-ta="question-1"]').fill(_words(1))
+    _answer(page, 1, how)
+    page.wait_for_timeout(1000)
+    _publish(tmp_path, directory, page.url.split("#")[0], "v2")
+    _poll(page)
+    _card(page, 2).click(position={"x": 60, "y": 8})  # another card; the open page keeps the answer in view
+    page.wait_for_timeout(400)
+    feedback(page)
+
+
+def _sent_answers(directory):
+    return [a["text"] for r in _rounds(directory) for a in r["answers"]]
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("how", ["choice", "words"])
+def test_an_answer_changed_on_the_open_page_after_it_was_carried_goes_once(tmp_path, monkeypatch, width, how):
+    directory = _page(tmp_path)
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+        _carried(tmp_path, page, directory, width, how)
+        card = _card(page, 1)
+        assert (_words(1) if how == "words" else "Ship now") in card.inner_text()
+        card.locator('[data-action="open-card"]').click()
+        if how == "words":
+            card.locator('[data-note-action="edit"]').click()
+            card.locator("[data-note-edit]").fill("Changed words")
+            card.locator('[data-note-action="save"]').click()
+        else:
+            card.locator('[data-decision-action="change"]').click()
+            card.locator('[data-decision-action="custom"][data-option-id="later"]').click()
+        page.wait_for_timeout(1000)
+        want = "Changed words" if how == "words" else "Ship later"
+        assert want in card.inner_text() and page.locator("#send-count").text_content() == "1"
+        _open_send(page, width)
+        assert "1 answer." in page.locator("#round-confirm-sub").text_content()
+        page.keyboard.press("Escape")
+        assert _press_send(page, width) is None
+        wait_sends(sends, 1)
+        assert _sent_answers(directory) == [want]
+        assert [c["decision"]["text"] for c in _store(directory) if c.get("number") == 1] == [want, want]
+        page.reload(wait_until="networkidle")
+        ready(page)
+        feedback(page)
+        newest = next(c["id"] for c in _store(directory) if c.get("number") == 1 and c["version"] == "v2")
+        shown = page.locator(f'#comment-list [data-comment-id="{newest}"]').inner_text()
+        assert want in shown and "Ship now" not in shown and _words(1) not in shown

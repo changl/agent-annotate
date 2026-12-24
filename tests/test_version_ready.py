@@ -873,3 +873,152 @@ def test_a_later_draft_cannot_replace_the_cards_of_the_round_being_published(tmp
     pagegen.generate(source, directory, 'v3')
     assert json.loads(first['cards_json'].read_text())[0]['decision_request']['prompt'] == 'Ship?'
     assert json.loads((directory / 'cards.json').read_text())[0]['decision_request']['prompt'] == 'A later question?'
+
+
+# #40100: a new answer on one copy of a question; the reviewer's unsent answer on another copy gives way.
+def _pick(httpd, cid, option):
+    status, _ = _reviewer_post(httpd, f"/api/comments/{cid}/decision",
+                               {"verdict": "select", "option_id": option, "text": option.title()})
+    assert status == 200
+
+
+def _unsent(directory):
+    return [(c["id"], c["decision"]["text"]) for c in _stored(directory) if (c.get("decision") or {}).get("round_pending")]
+
+
+def _went(directory):
+    return [(a["comment_id"], a["text"]) for line in (directory / "rounds.ndjson").read_text().splitlines()
+            for a in json.loads(line)["answers"]]
+
+
+def _answered_then_published(round_server, tmp_path, before, prompt=None, **prior):
+    """Question 1 on v1, `before(httpd)` works on it as "prior", then v2 asks it again (`prompt`: changed); returns v2's id."""
+    directory, httpd = round_server
+    card = {**_card(), "id": "prior", "version": "v1", "author": "agent:test", "status": "open", **prior}
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    before(httpd)
+    again = _card()
+    if prompt:
+        again["decision_request"]["prompt"] = prompt
+    _, draft = _stage_round(directory, tmp_path, cards=[again])
+    assert _ready(httpd, draft, [again])[0] == 200
+    return _stored(directory)[1]["id"]
+
+
+@pytest.mark.parametrize("words", [False, True], ids=["choice", "words"])
+def test_a_new_answer_on_the_open_copy_replaces_the_carried_one(round_server, tmp_path, words):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: _pick(httpd, "prior", "yes"))
+    assert _unsent(directory) == [(new, "Yes")]
+    _reviewer_post(httpd, "/api/comments/prior/decision",
+                   {"verdict": "comment", "text": "Not before QA"} if words else {"verdict": "select", "option_id": "no", "text": "No"})
+    want = "Not before QA" if words else "No"
+    assert _unsent(directory) == [("prior", want)]  # also when both were saved in the same second
+    copy = _stored(directory)[1]
+    assert copy["status"] == "open" and [h["text"] for h in copy["decision_history"]] == ["Yes"]
+    assert _reviewer_post(httpd, "/api/rounds/submit")[1]["comment_ids"] == ["prior"]
+    assert _went(directory) == [("prior", want)]
+    assert [c["decision"]["text"] for c in _stored(directory)] == [want, want]
+
+
+def test_a_new_answer_on_the_newer_copy_replaces_the_late_one_on_the_older(round_server, tmp_path):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: None)
+    _pick(httpd, "prior", "yes")
+    _pick(httpd, new, "no")
+    old = _stored(directory)[0]
+    assert _unsent(directory) == [(new, "No")] and (old["status"], old["response_text"]) == ("addressed_by_agent", "Asked again in v2.")
+    _reviewer_post(httpd, "/api/rounds/submit")
+    assert _went(directory) == [(new, "No")]
+
+
+def test_a_sent_answer_comes_back_on_the_copy_that_gives_its_change_up(round_server, tmp_path):
+    directory, httpd = round_server
+    def answered(httpd):
+        _pick(httpd, "prior", "yes")
+        _reviewer_post(httpd, "/api/rounds/submit")
+    new = _answered_then_published(round_server, tmp_path, answered)
+    _pick(httpd, new, "no")
+    _reviewer_post(httpd, "/api/comments/prior/decision", {"verdict": "comment", "text": "Not before QA"})
+    copy = _stored(directory)[1]
+    assert _unsent(directory) == [("prior", "Not before QA")]
+    assert copy["decision"]["text"] == "Yes" and [h["text"] for h in copy["decision_history"]] == ["No"]
+    _reviewer_post(httpd, "/api/rounds/submit")
+    assert _went(directory) == [("prior", "Yes"), ("prior", "Not before QA")]
+    assert [c["decision"]["text"] for c in _stored(directory)] == ["Not before QA"] * 2
+
+
+def test_an_answer_to_a_changed_question_stays(round_server, tmp_path):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: None, prompt="Ship to production?")
+    _pick(httpd, new, "yes")
+    _pick(httpd, "prior", "no")
+    assert _unsent(directory) == [("prior", "No"), (new, "Yes")]
+
+
+def test_words_the_publication_took_to_a_changed_question_give_way_where_they_were_given(round_server, tmp_path):
+    directory, httpd = round_server
+    def first(httpd):
+        _reviewer_post(httpd, "/api/comments/prior/decision", {"verdict": "comment", "text": "First words"})
+    new = _answered_then_published(round_server, tmp_path, first, prompt="Ship to production?")
+    assert _unsent(directory) == [(new, "First words")]
+    _reviewer_post(httpd, "/api/comments/prior/decision", {"verdict": "comment", "text": "Second words"})
+    assert _unsent(directory) == [("prior", "Second words")]
+
+
+def test_a_copy_the_agent_resolved_keeps_its_explanation(round_server, tmp_path):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: _pick(httpd, "prior", "yes"))
+    store = json.loads((directory / "comments.json").read_text())
+    store["anchors"]["d:q1"][1].update(status="addressed_by_agent", response_text="Shipped in build 12.")
+    sync_server._atomic_write_json(directory / "comments.json", store)
+    _pick(httpd, "prior", "no")
+    copy = _stored(directory)[1]
+    assert copy["id"] == new and (copy["status"], copy["response_text"]) == ("addressed_by_agent", "Shipped in build 12.")
+    _reviewer_post(httpd, "/api/rounds/submit")
+    assert _went(directory) == [("prior", "No")]
+
+
+@pytest.mark.parametrize("on", ["older", "newer"])
+def test_a_follow_up_note_stays_on_its_copy_and_goes_once(round_server, tmp_path, on):
+    directory, httpd = round_server
+    def answered(httpd):
+        _pick(httpd, "prior", "yes")
+        _reviewer_post(httpd, "/api/rounds/submit")
+    new = _answered_then_published(round_server, tmp_path, answered)
+    noted, other = ("prior", new) if on == "older" else (new, "prior")
+    _reviewer_post(httpd, f"/api/comments/{noted}/reply", {"text": "Follow-up"})
+    before = {c["id"]: c["replies"] for c in _stored(directory)}
+    _pick(httpd, other, "no")
+    now = {c["id"]: c["replies"] for c in _stored(directory)}
+    assert now[noted] == before[noted] and "Follow-up" not in json.dumps(now[other])
+    _reviewer_post(httpd, "/api/rounds/submit")
+    assert sorted(_went(directory)[1:]) == sorted([(other, "No"), (noted, "Follow-up")])
+
+
+def test_a_note_on_the_open_copy_never_drops_the_choice_carried_from_it(round_server, tmp_path):
+    # The open v1 page still shows the choice, so this is a note to it; the store makes it v1's answer in words.
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: _pick(httpd, "prior", "yes"))
+    _reviewer_post(httpd, "/api/comments/prior/reply", {"text": "One more thing"})
+    _reviewer_post(httpd, "/api/rounds/submit")
+    assert sorted(_went(directory)) == sorted([(new, "Yes"), ("prior", "One more thing")])
+
+
+def test_another_reviewers_unsent_answer_stays_on_its_copy():
+    theirs, mine = (_copy(cid, "2026-11-10T01:00:00Z", "select", "Yes", "yes", **extra) for cid, extra in (("old", {}), ("new", {"origin_id": "old"})))
+    store = {"anchors": {"d:q1": [theirs, mine]}, "archived": {}}
+    before = json.dumps(theirs)
+    sync_server._give_up_unsent(store, mine, {"someone@example.com"}, {"v1": 0, "v2": 1})
+    assert json.dumps(theirs) == before
+
+
+@pytest.mark.parametrize("odd", [{"decision": "accept"}, {"decision": None, "replies": None}, {"replies": ["hi"]}, {"replies": "hi"}])
+def test_an_oddly_stored_copy_never_stops_an_answer_or_a_send(round_server, odd):
+    directory, httpd = round_server
+    card = dict(_card(), id="new", version="v2", origin_id="old", author="agent:test", status="open")
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [{**card, "id": "old", "version": "v1", **odd}, card]}, "archived": {}}))
+    _pick(httpd, "new", "yes")
+    assert _reviewer_post(httpd, "/api/rounds/submit")[1]["comment_ids"] == ["new"]
+    assert _stored(directory)[0].get("decision") == odd.get("decision")
