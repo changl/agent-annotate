@@ -506,24 +506,31 @@ function unsentParts(c) {
   return out;
 }
 const commentPart = c => needsPush(c) ? ['comment|' + c.id] : [];
-// #40118: what is shown as unsent here and is not waiting on the server any more went out from another tab or computer.
+// #40118: what went out from another tab or computer: a card whose last Send on the server is newer than the one shown here
+// (a question answered there is still open here), or what is shown as unsent here and is not waiting on the server any more.
 // Such a card is shown as the server has it, with anything newer on it. Returns the ids of the cards to draw.
+let sentSeen = null; // the read last looked through for them
 const NEWS = new Set(); // cards that keep the question on screen while the server has another one there
 function sentElsewhere() {
-  if (!LIVE || LIVE === SHOWN || pendingEdits.size) return [];
+  if (!LIVE || LIVE === SHOWN || LIVE === sentSeen || pendingEdits.size) return [];
+  if (!cardSaves.size) sentSeen = LIVE;
   const mine = c => { const parts = unsentParts(c); return parts.length ? parts : commentPart(c); };
-  const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && mine(c).length);
+  const live = new Map([LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).map(c => [c.id, c]));
+  // The short list has every open question of its version, so one that is gone from it was settled.
+  const settled = LIVE.current_version === STORE.current_version;
+  const sent = c => { const now = live.get(c.id); return now ? now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0 : settled && isUnresolvedDecision(c); };
+  const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   if (!here.length) return [];
-  const ids = new Set(here.map(c => c.id)), numbers = new Set(here.map(liveNumber).filter(Boolean));
-  const live = [LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).filter(c => ids.has(c.id) || numbers.has(liveNumber(c)));
-  const waits = new Set(live.flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [];
+  const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
+  const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [];
   let ask = false;
   for (const c of here) {
     const gone = mine(c).filter(part => !waits.has(part));
-    if (!gone.length) continue;
-    const now = live.find(x => x.id === c.id);
+    if (!gone.length && !sent(c)) continue;
+    const now = live.get(c.id);
     // Replaced there by another unsent one: nothing went out.
-    if (now && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
+    if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
+    if (now && isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.add(c.id);
     if (now && now.version === c.version && questionKey(now) === questionKey(c)) { adoptCards([c.id]); out.push(c.id); }
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
@@ -542,12 +549,27 @@ function markGone(c, now, gone) {
   c.replies = (c.replies || []).map(r => went(noteKey(r)) ? Object.assign({}, r, { sent_at: now.flagged_at }) : r);
   Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
 }
+// Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
+const ANSWERED = new Set();
+function sayAnswered(root) {
+  root?.querySelectorAll('[data-decision-say-ta]').forEach(ta => {
+    const at = ta.closest('.add-note, .annotate-add-note') || ta;
+    if (!ANSWERED.has(ta.dataset.decisionSayTa) || !ta.value.trim() || at.previousElementSibling?.matches('[data-answered-elsewhere]')) return;
+    const line = ta.ownerDocument.createElement('div');
+    line.dataset.answeredElsewhere = '';
+    line.className = ta.ownerDocument === document ? 'decision-feedback' : 'annotate-typed-say';
+    line.setAttribute('role', 'status');
+    line.textContent = 'This question was answered in another tab or on another computer. Your words here are kept and go as a note.';
+    at.before(line);
+  });
+}
 // These cards are drawn again, no other one. One he is typing in, or with an open editor, waits for a later read; its number is right at once.
 const LATER = new Set();
 function drawCards(ids) {
   ids.forEach(id => LATER.add(id));
   const now = [...LATER].filter(id => !typingOn(id));
   now.forEach(id => LATER.delete(id));
+  if (LATER.size) for (const root of [document, frameDoc()]) sayAnswered(root);
   if (!VIEW_DOC || !(ids.length || now.length)) return;
   withDoc(VIEW_DOC, () => withIdIndex(() => now.forEach(id => {
     const c = findCommentById(id);
@@ -2578,6 +2600,7 @@ function wireRailCards(root, scope = root) {
   wireCardActions(root, scope);
   wireDecisionActions(root, scope);
   wireNoteActions(root, scope);
+  sayAnswered(root);
   if (root.isConnected) syncExcerptClamps(root);
 }
 
@@ -3200,6 +3223,7 @@ function stripCard(doc, id, x) {
   el.querySelectorAll('[data-note-edit]').forEach(ta => { ta.value = DOC_CARD.editing[id + '|' + ta.dataset.key] || ''; });
   wireDecisionActions(el, doc);
   wireNoteActions(el, doc);
+  sayAnswered(el);
   return el;
 }
 // A read-only page has no questions to answer, only their answers.

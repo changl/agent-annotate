@@ -6,7 +6,7 @@ import urllib.request
 
 import pytest
 from single_page import CHROME
-from test_send_small_fix import N, _publish, _reviewer
+from test_send_small_fix import N, _publish, _reviewer, _store
 from test_send_window_rows import _add, _box, _computers, _count, _polls, _send
 
 playwright = pytest.importorskip("playwright.sync_api")
@@ -33,6 +33,73 @@ def test_everything_sent_on_one_computer_shows_as_sent_on_the_other(tmp_path, mo
         for page in (a, b):
             assert _count(page) == "0"
             assert page.locator('#comment-list [data-section="ready"] .citem').count() == 0
+
+
+SAID = "This question was answered in another tab or on another computer."
+
+
+@pytest.mark.parametrize("place", ["list", "document"])
+@WIDTHS
+def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, monkeypatch, width, place):
+    """Both pages are open when the first one answers and sends: the other never had anything unsent on these cards."""
+    with _computers(tmp_path, monkeypatch, width) as (computer, directory, _base, sends):
+        a, b = computer(), computer()
+        for page in (a, b):
+            assert page.evaluate("() => window.AnnotateDocs.counts('review').needs") == N
+        in_document = b.frame_locator("#content-frame")
+        if place == "document":
+            b.evaluate("() => window.AnnotateDocs.setMobileSheetOpen(false)")
+            card = in_document.locator('[data-strip-item="question-2"]')
+        else:
+            _box(b, "question-2")
+            card = b.locator('#comment-list [data-comment-id="question-2"]')
+        box = card.locator('[data-decision-say-ta="question-2"]')
+        box.click()  # he is typing on question 2 all the while
+        b.keyboard.type("My own words", delay=10)
+        b.wait_for_timeout(500)
+        box.evaluate("ta => { ta.dataset.same = '1'; }")
+        _add(a, "question-1", "Yes, the green one")
+        _box(a, "question-2").fill("No, too late")  # typed only: the Send saves it
+        _send(a, width, sends, 1)
+        _polls(b)
+        for n, text in ((1, "Yes, the green one"), (2, "No, too late")):
+            seen = b.evaluate("id => { const d = window.AnnotateDocs.findComment(id).decision; return d && [d.text, !!d.round_pending]; }", f"question-{n}")
+            assert seen == [text, False]
+        assert b.evaluate("() => window.AnnotateDocs.counts('review').needs") == N - 2
+        assert b.locator('#comment-list [data-section="needs"] [data-comment-id="question-1"]').count() == 0
+        playwright.expect(b.locator('#comment-list [data-comment-id="question-1"]')).to_contain_text("Yes, the green one")
+        assert in_document.locator('[data-strip-item="question-1"] [data-decision-action="custom"]').count() == 0
+        # His words and the very box stay, with the cursor, and the card says what happened.
+        b.keyboard.type(", and more", delay=10)
+        assert box.input_value() == "My own words, and more" and box.get_attribute("data-same") == "1"
+        playwright.expect(card).to_contain_text(SAID)
+        assert _count(b) == "1"
+        # Once he has left it, the card shows the answer that went out, and his words below it as a new note.
+        b.evaluate("() => { for (const d of [document, document.getElementById('content-frame').contentDocument]) d.activeElement && d.activeElement.blur(); }")
+        _polls(b, 1)
+        for text in ("No, too late", SAID):
+            playwright.expect(card).to_contain_text(text)
+        assert card.locator("[data-answered-elsewhere]").count() == 1
+        assert box.input_value() == "My own words, and more"
+        _send(b, width, sends, 2)
+        c = next(c for c in _store(directory) if c["id"] == "question-2")
+        assert c["decision"]["text"] == "No, too late" and [r["text"] for r in c["replies"]][-1] == "My own words, and more"
+
+
+def test_an_open_question_of_an_older_version_shows_its_answer_too(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+        _publish(tmp_path, directory, base, "v2")
+        path = directory / "comments.json"
+        store = json.loads(path.read_text())
+        left = next(c for cards in store["anchors"].values() for c in cards if c["id"] == "question-9")
+        store["anchors"]["d:left"] = [{**{k: left[k] for k in ("author", "created_at", "text", "decision_request")}, "id": "left-open",
+                                       "anchor_id": "d:left", "number": 90, "version": "v1", "status": "open"}]
+        path.write_text(json.dumps(store))
+        a, b = computer(), computer()
+        _add(a, "left-open", "Still yes")
+        _send(a, 1440, sends, 1)
+        _polls(b, 3)
+        assert b.evaluate("() => window.AnnotateDocs.findComment('left-open').decision?.text") == "Still yes"
 
 
 def test_a_note_saved_after_the_send_stays_unsent_beside_the_sent_answer(tmp_path, monkeypatch):
