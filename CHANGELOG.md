@@ -7,6 +7,7 @@
 - History lists what a Send really held: the choice and each note, in their exact words. A comment deleted elsewhere before the Send is not listed as sent.
 - With "Earlier feedback" open, a tab reads only what changed since its last read instead of the whole list.
 - Ten answers sent from another computer no longer block a page with 26,000 older cards for seconds: about 0.3 s instead of 3.6 s.
+- A box with typed words, or with the cursor in it, stays where it is on the screen when a read draws around it: in the list, the Send window and the document.
 - A question the agent withdrew is not open on another computer any more, unless the reviewer has words on it: then it waits for Refresh. And an answer discarded elsewhere never says "Waiting for the agent".
 - The lines above kept words belong to the very question that was answered and do not contradict each other.
 - In the open Send window the row being changed follows its card, and general feedback keeps the cursor.
