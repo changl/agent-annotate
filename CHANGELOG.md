@@ -1,5 +1,10 @@
 # agent-annotate — changelog
 
+## Unreleased
+
+- With 26,000 cards loaded, a key in the open Send window takes about 0.06 s instead of 0.3 to 0.8 s (phone size 0.12 s instead of 0.35 to 0.6 s). The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
+- An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
+
 ## 2.43.5
 
 - A discarded answer no longer goes out with the next Send. It stays on its card as "Discarded, not sent", leaves the count, and a separate note on the card stays. Discard also takes an answer that was discarded before this version, when pressed again (agent-annotate-x2s0).

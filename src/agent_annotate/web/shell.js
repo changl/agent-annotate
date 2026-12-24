@@ -198,8 +198,10 @@ function readDrafts(doc) {
 }
 // Two tabs on one page share the key: a write changes only its own entry in
 // what is stored, so one tab never erases what the other typed.
+let typedAt = -1000; // when a typed text last changed
 function setDraft(key, value, drafts = DRAFTS) {
   if ((drafts[key] || '') === (value || '')) return;
+  typedAt = performance.now();
   const mine = JSON.stringify(drafts[key]);
   if (value) drafts[key] = value;
   else delete drafts[key];
@@ -496,8 +498,8 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
-    if (fresh.length || more.length || cleared.includes('')) showStore(); // '': general feedback
-    drawCards([...gone, ...cleared.filter(Boolean)]);
+    if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
+    drawCards([...gone, ...more, ...cleared.filter(Boolean)]);
     if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
     held();
     return true;
@@ -645,9 +647,10 @@ function typingOn(id) {
 const liveNumber = c => c.number || (LIVE.numbers || {})[c.id];
 // Typed text whose card is not in the list: [draft key, card id, text]. Never hidden, never counted as sent.
 function lostDrafts() {
-  if (!draftCardIds().length) return [];
-  const known = new Set(flattenStore(true).map(c => c.id));
-  return Object.keys(DRAFTS).map(k => [k, draftCard(k), String(DRAFTS[k] || '').trim()]).filter(([, id, text]) => id && text && !known.has(id));
+  const lost = new Set(draftCardIds());
+  if (!lost.size) return [];
+  for (const area of [STORE.anchors, STORE.archived]) for (const items of Object.values(area || {})) for (const c of items) lost.delete(c.id);
+  return Object.keys(DRAFTS).map(k => [k, draftCard(k), String(DRAFTS[k] || '').trim()]).filter(([, id, text]) => id && text && lost.has(id));
 }
 // Texts another tab on this page cleared, by document and draft key: sent there, or deleted by hand.
 const CLEARED = new Map();
@@ -1083,9 +1086,6 @@ let ID_INDEX = null;
 function withIdIndex(fn) {
   if (ID_INDEX) return fn();
   ID_INDEX = new Map();
-  for (const area of [STORE.anchors, STORE.archived]) {
-    for (const [aid, items] of Object.entries(area || {})) for (const c of items) if (!ID_INDEX.has(c.id)) ID_INDEX.set(c.id, [c, aid]);
-  }
   try { return fn(); } finally { ID_INDEX = null; }
 }
 // #40100: a question withdrawn just before its answer or note was saved keeps its place, with its
@@ -1094,6 +1094,9 @@ const holdsUnsent = c => isRoundPending(c) || needsPush(c);
 const withQuestion = c => c.withdrawn && holdsUnsent(c) ? Object.assign({}, c, { decision_request: c.withdrawn.decision_request }) : c;
 function findCommentById(id) {
   if (ID_INDEX) {
+    if (!ID_INDEX.size) for (const area of [STORE.anchors, STORE.archived]) { // made for the first card asked for
+      for (const [aid, items] of Object.entries(area || {})) for (const c of items) if (!ID_INDEX.has(c.id)) ID_INDEX.set(c.id, [c, aid]);
+    }
     const hit = ID_INDEX.get(id);
     return hit ? withQuestion(Object.assign({}, hit[0], { anchor_id: hit[1] })) : null;
   }
@@ -1366,7 +1369,22 @@ function flattenStore(includeArchived) {
 // The comments of the document whose state is loaded (DOC).
 const isListed = c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c));
 function flattenAll(includeArchived) {
-  return flattenStore(includeArchived).filter(isListed).map(withQuestion);
+  const all = () => flattenStore(includeArchived).filter(isListed).map(withQuestion);
+  return includeArchived ? all() : counted('cards', all);
+}
+// vi0u: a count goes through every card (FLD: 26,885), and one key asked for a dozen of them. While `fn` runs nothing
+// changes, so each is worked out once per document.
+let COUNTED = null;
+function countOnce(fn) {
+  if (COUNTED) return fn();
+  COUNTED = new Map();
+  try { return fn(); } finally { COUNTED = null; }
+}
+function counted(what, make) {
+  if (!COUNTED) return make();
+  const key = [what, DOC, PLAN_ID].join('|');
+  if (!COUNTED.has(key)) COUNTED.set(key, make());
+  return COUNTED.get(key);
 }
 
 function withdrawnQuestions() {
@@ -2299,7 +2317,8 @@ function sectionOf(c) {
 // every other open item with unsent activity is pushed — the same rule 2.20's
 // "Push to session" counted, so open cards are never stranded; general
 // feedback becomes one more pushed item.
-function sendPlan() {
+function sendPlan() { return counted('plan', sendPlanNow); }
+function sendPlanNow() {
   const round = [], answers = [], push = [];
   for (const c of flattenAll(false)) {
     if (hasSayDraft(c)) answers.push(c);
@@ -2584,7 +2603,7 @@ function renderDrawerNow(id, previousId) {
 // laying out blocks off screen (content-visibility, shell.css); each keeps the
 // height measured when it was filled, so scrolling and jumps land as before.
 function unfilledEarlierBlocks() {
-  return Array.prototype.filter.call(document.getElementById('comment-list').getElementsByClassName('earlier-block'), b => 'block' in b.dataset);
+  return [...document.getElementById('sec-body-earlier')?.children || []].filter(b => b.hasAttribute('data-block'));
 }
 function fillEarlier(blocks) {
   blocks = blocks.filter(b => 'block' in b.dataset);
@@ -2630,6 +2649,7 @@ function fillEarlierSoon() {
   clearTimeout(earlierFillTimer);
   earlierFillTimer = setTimeout(function step() {
     const t = performance.now();
+    if (t - typedAt < 500) { earlierFillTimer = setTimeout(step, 250); return; } // his typing goes first
     withIdIndex(() => {
       for (const b of unfilledEarlierBlocks()) {
         if (performance.now() - t > 10) { earlierFillTimer = setTimeout(step, 0); return; } // keep frames and input flowing
@@ -5145,8 +5165,7 @@ function renderSummaryInto(list, editable) {
   const inSend = new Set([...plan.round, ...plan.answers, ...plan.push].map(c => c.id));
   // Not in this Send: newest first, by when it was sent or answered; card number when neither (Chang 2026-10-31).
   const restTs = c => Math.max(Date.parse(c.flagged_at) || 0, Date.parse(c.decision && c.decision.ts) || 0);
-  const rest = flattenAll(false).filter(c => hasDecisionRequest(c) && !inSend.has(c.id))
-    .sort((a, b) => restTs(b) - restTs(a) || byNum(b, a));
+  const rest = flattenAll(false).filter(c => hasDecisionRequest(c) && !inSend.has(c.id));
   const doc = DOC;
   const decisionRow = (c) => {
     const num = NUM_MAP[c.id];
@@ -5238,7 +5257,7 @@ function renderSummaryInto(list, editable) {
     html += `<button type="button" class="sec-hdr sum-group sum-rest-hdr" data-sum-rest="${doc}" aria-expanded="${open ? 'true' : 'false'}">${ico('chevDown')}<span>Not in this Send</span><span class="badge badge-sm badge-ghost">${rest.length + left.rest}</span>${missing ? `<span class="sum-rest-missing">· ${missing} not answered</span>` : ''}</button>`;
     // Its older questions are read when it is opened.
     if (open && left.rest) { wantFullStore(); html += '<div class="vrail-empty" role="status">Loading…</div>'; }
-    else if (open) html += rest.map(decisionRow).join('');
+    else if (open) html += rest.sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
   }
   list.innerHTML = html;
   list.querySelectorAll('[data-sum-rest]').forEach(btn => btn.addEventListener('click', () => {
@@ -5265,7 +5284,6 @@ function renderSummaryInto(list, editable) {
       if (box) box.value = gta.value;
       renderGeneralFeedback();
       updateSendState();
-      syncSummaryCounts();
       grow();
     });
     // At once, for hold() measures after this draw; a frame later when the window is only now opening and has no size yet.
@@ -5291,7 +5309,6 @@ function renderSummaryInto(list, editable) {
   }));
 }
 function renderSummary() { if (window.AA) window.AA.send.render(); }
-function syncSummaryCounts() { if (window.AA) window.AA.send.syncCounts(); }
 function openRoundConfirm() { sumEditing = null; if (window.AA) window.AA.send.open(); }
 function closeRoundConfirm() { sumEditing = null; if (window.AA) window.AA.send.close(); }
 function isRoundConfirmOpen() { return !!(window.AA && window.AA.send.isOpen()); }
@@ -6471,6 +6488,7 @@ window.AnnotateDocs = {
   counts: (doc) => withDoc(doc, docCounts),
   olderShown: (doc) => withDoc(doc, () => !!CURRENT_VERSION && !!latestVersion() && CURRENT_VERSION !== latestVersion()),
   roundStats: (doc) => withDoc(doc, roundStats),
+  countOnce,
   sendables: (doc) => withDoc(doc, sendables),
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),

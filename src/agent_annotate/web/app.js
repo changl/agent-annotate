@@ -160,6 +160,8 @@
     return out;
   }
 
+  // What `fn` reads of the documents is worked out once (countOnce, shell.js).
+  const once = fn => DOCS() ? DOCS().countOnce(fn) : fn();
   // One change notification for the whole page; renders once per frame.
   const listeners = [];
   let scheduled = false;
@@ -168,8 +170,10 @@
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      const k = counts();
-      listeners.forEach(fn => { try { fn(k); } catch (e) { console.error(e); } });
+      once(() => {
+        const k = counts();
+        listeners.forEach(fn => { try { fn(k); } catch (e) { console.error(e); } });
+      });
     });
   }
   function onChange(fn) { listeners.push(fn); }
@@ -294,7 +298,7 @@
   }
 
   window.AA = {
-    ALL_TABS, get TABS() { return tabs(); }, tab, isDoc, provider, providers, counts, changed, onChange,
+    ALL_TABS, get TABS() { return tabs(); }, tab, isDoc, provider, providers, counts, once, changed, onChange,
     go, route, params, noteVersion, versionFor, docTitle, setTitle, shortcut,
     get view() { return view; },
     esc: UI.esc,
@@ -640,7 +644,8 @@
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
-  function refresh(counts) {
+  function refresh(counts) { AA.once(() => refreshNow(counts)); }
+  function refreshNow(counts) {
     const k = counts || AA.counts(), p = plan(k);
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
@@ -687,7 +692,7 @@
     const sub = $('#round-bar-sub');
     sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
-    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(); }
+    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(p); }
   }
   function setNote(text, cls, ms) {
     note = { text, cls: cls || '', until: Date.now() + (ms || 6000) };
@@ -734,8 +739,8 @@
       win.style.cssText = `align-self:flex-start;margin-top:${y}px;max-height:${high - y - edge}px`;
     };
   }
-  function render() {
-    if (!open) return;
+  function render() { if (open) AA.once(renderNow); }
+  function renderNow() {
     const back = place(), held = holdTop();
     const p = plan();
     const docs = window.AnnotateDocs;
@@ -790,13 +795,12 @@
     back();
     drawnOwn = null;
     drawnFor = contents(p);
-    syncCounts();
+    syncCounts(p);
   }
-  function syncCounts() {
-    const p = plan();
+  function syncCounts(p) {
     $('#round-submit-btn').disabled = p.total === 0 || sending;
     $('#sum-send-n').textContent = p.loading ? '…' : String(p.total);
-    p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
+    p.tabs.forEach(t => { const b = $(`#sum-list [data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
   }
@@ -966,14 +970,15 @@
   $('#round-discard-btn').addEventListener('click', discard);
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
   // Out of the row being changed, by a click or a key: it takes its place now, after what the click itself does.
-  for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, () => { if ($('#sum-list .sum-edit')) setTimeout(refresh); });
+  // Tab is the key that leaves it; a letter is counted by its own `input`.
+  for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, e => { if ($('#sum-list .sum-edit') && (ev === 'click' || e.key === 'Tab')) setTimeout(refresh); });
   window.addEventListener('resize', () => { $('#round-confirm').style.cssText = ''; }); // holdTop measured the old screen
-  $('#round-confirm-backdrop').addEventListener('compositionstart',() => { composing = true; });
+  $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
   $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 
   AA.onChange(refresh);
   AA.send = {
-    open: openSummary, close, isOpen: () => open, submit, render, syncCounts, note: setNote, receipts, refresh, plan, delivery,
+    open: openSummary, close, isOpen: () => open, submit, render, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
     locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };
