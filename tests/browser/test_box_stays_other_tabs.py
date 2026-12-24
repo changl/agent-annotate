@@ -120,5 +120,6 @@ def test_a_slow_whole_list_moves_nothing_in_findings(tmp_path, findings, width):
         page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         page.wait_for_timeout(700)
         assert not box.get_attribute("data-old")  # it was drawn again
+        assert page.evaluate("() => document.querySelector('#rail-findings .fix-proof-img img').naturalWidth") > 0  # and its proof shows
         assert _moves(page) == "ok"
         assert box.input_value() == "My own words"
