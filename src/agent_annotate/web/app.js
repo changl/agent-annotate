@@ -130,20 +130,22 @@
 
   // The one count model: the server's counts per tab (needs you, waiting,
   // unread); what each tab would send is counted here, drafts included.
+  // `loading`: what the tab would send is not known yet (sendables). Each count goes through every
+  // card, so one change counts once and hands the numbers on.
   const ZERO = { needs: 0, unread: 0, pending: 0, waiting: 0 };
   function sendCount(id) {
     const d = DOCS();
     try {
-      if (isDoc(id)) return d && d.docs.includes(id) ? d.sendables(id).total : 0;
+      if (isDoc(id)) { const s = d && d.docs.includes(id) ? d.sendables(id) : null; return { pending: s ? s.total : 0, loading: !!(s && s.loading) }; }
       const p = providers[id];
-      return p && p.pending ? p.pending().length : 0;
-    } catch (e) { console.warn('[annotate] send count', id, e); return 0; }
+      return { pending: p && p.pending ? p.pending().length : 0, loading: false };
+    } catch (e) { console.warn('[annotate] send count', id, e); return { pending: 0, loading: false }; }
   }
   function counts() {
     const cats = DOCS() && DOCS().categories();
     const out = {};
     ALL_TABS.forEach(t => {
-      const c = cats && cats.categories.find(x => x.id === t.id);
+      const c = cats && cats.categories.find(x => x.id === t.id), sent = sendCount(t.id);
       let k = c ? c.counts : null;
       // UI-26 (final/): a document shown at an older version or revision
       // counts that version's cards, as its rail does.
@@ -153,7 +155,7 @@
         k = Object.assign({}, k, { needs_you: own.needs, unread: own.unread, waiting: own.waiting });
       }
       out[t.id] = Object.assign({}, ZERO, k ? { needs: k.needs_you, unread: k.unread, waiting: k.waiting } : {},
-        { pending: k ? sendCount(t.id) : 0, known: !!k });
+        sent, k ? {} : { pending: 0 }, { known: !!k });
     });
     return out;
   }
@@ -626,22 +628,20 @@
     refresh();
   }
   // What each tab would send now.
-  function plan() {
+  function plan(k = AA.counts()) {
     const out = [];
     let total = 0;
-    const k = AA.counts();
     AA.TABS.forEach(t => {
       const n = k[t.id].pending;
       out.push({ id: t.id, label: t.label, n });
       total += n;
     });
-    const docs = window.AnnotateDocs;
-    return { tabs: out, total, loading: !!docs && docs.docs.some(d => docs.sendables(d).loading) };
+    return { tabs: out, total, loading: Object.values(k).some(t => t.loading) };
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
   function refresh(counts) {
-    const p = plan();
+    const k = counts || AA.counts(), p = plan(k);
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
     $('#send-count').textContent = p.loading ? '…' : String(p.total);
@@ -683,7 +683,6 @@
     const fb = $('#round-finish-btn');
     fb.disabled = btn.disabled;
     fb.title = btn.title;
-    const k = counts || AA.counts();
     const elsewhere = AA.TABS.filter(t => t.id !== AA.view && k[t.id].needs).map(t => t.label + ' ' + k[t.id].needs);
     const sub = $('#round-bar-sub');
     sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');

@@ -133,6 +133,46 @@ def test_a_send_reads_the_whole_list_once_before_and_once_after_the_round(tmp_pa
         assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == ["Go now"]
 
 
+SHOWN = """() => { const n = id => document.getElementById(id).textContent.trim();
+    return { button: n('send-count'), bar: n('round-pending-n'), tab: window.AA.counts().review.pending, window: window.AA.send.plan().total }; }"""
+
+
+def test_every_number_agrees_and_one_key_counts_the_cards_once(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(15000)
+        feedback(page)
+
+        def agree(n):
+            page.wait_for_function("n => document.getElementById('send-count').textContent === n", arg=str(n))
+            assert page.evaluate(SHOWN) == {"button": str(n), "bar": str(n), "tab": n, "window": n}
+            page.wait_for_function("n => document.querySelectorAll('#comment-list [data-section=ready] .citem').length === n", arg=ready_cards[n])
+
+        ready_cards = {0: 0, 1: 0, 2: 1, 3: 2}
+        box = page.locator('#comment-list [data-decision-say-ta="question-1"]')
+        agree(0)
+        _type(page, box, "Go now")
+        agree(1)
+        # One key: every card is looked at once per document for the numbers, and once for "x of n decided".
+        page.evaluate("""() => { window.__n = 0; const real = window.AnnotateDocs.sendables;
+            window.AnnotateDocs.sendables = d => { __n++; return real(d); }; }""")
+        page.keyboard.type("!")
+        page.wait_for_timeout(500)
+        assert page.evaluate("() => __n") == page.evaluate("() => window.AnnotateDocs.docs.length")
+        page.locator('#comment-list [data-comment-id="question-2"] .decision-btn').first.click()
+        agree(2)
+        # Another computer answers a question: the number counts it after the page's next read.
+        assert page.evaluate("""() => fetch('./api/comments/question-3/decision', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ verdict: 'comment', text: 'From the other one', defer_push: true }) }).then(r => r.status)""") == 200
+        _poll(page)
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '3'")
+        assert page.evaluate(SHOWN) == {"button": "3", "bar": "3", "tab": 3, "window": 3}
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        agree(0)
+
+
 def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
     """Two tabs share the device: the second still holds the old text when the first types a new one."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
