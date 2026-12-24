@@ -164,3 +164,77 @@ def test_words_being_typed_stay_when_the_card_changes_elsewhere(tmp_path, monkey
         page.keyboard.type("tence", delay=10)
         assert box.input_value() == "Half a sentence"
         assert "New note" in _row(page, "question-1") and "Old note" not in _row(page, "question-1")
+
+
+SHELVES = pytest.mark.parametrize("view", ["findings", "library"])
+
+
+def _tab(page, view):
+    return page.locator(f'#sum-list [data-sum-tab="{view}"]').inner_text()
+
+
+@WIDTHS
+@SHELVES
+@pytest.mark.parametrize("window", ["open", "opened-later", "sent-before-a-read"])
+def test_an_answer_given_elsewhere_in_another_tab_is_shown_and_listed(tmp_path, monkeypatch, width, view, window):
+    """agent-annotate-f53p: a finding, and the Library's question."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        rows._shelves(directory)
+        _answer(base, "question-1", "Ship now", "now")
+        page = computer()
+        rows._shows(page, "1")
+        if window != "opened-later":
+            rows._open(page, width)
+            page.wait_for_timeout(2100)  # the Send reads for itself again
+        _answer(base, f"{view}-1", "Do it", "yes")
+        _note(base, f"{view}-1", "But small")
+        if window != "sent-before-a-read":
+            rows._polls(page)
+            rows._shows(page, "2")
+            if window == "opened-later":
+                rows._open(page, width)
+            rows._shows(page, "2", "#sum-send-n")
+            assert "Do it" in _tab(page, view) and "But small" in _tab(page, view)
+        _press(page)
+        words, lines = _went(directory)
+        assert words[f"{view}-1"].endswith("Do it\n\nBut small") and sorted(lines) == ["Do it\n\nBut small", "Ship now"]
+        rows._shows(page, "0")
+        page.evaluate("() => { window.AA.rail.setTab('history'); window.AA.rail.setFilter('all'); }")
+        playwright.expect(page.locator("#history-body")).to_contain_text("But small")
+
+
+@WIDTHS
+@SHELVES
+def test_an_answer_changed_elsewhere_in_another_tab_reads_as_it_goes(tmp_path, monkeypatch, width, view):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        rows._shelves(directory)
+        _answer(base, f"{view}-1", "Do it", "yes")
+        page = computer()
+        rows._open(page, width)
+        assert "Do it" in _tab(page, view)
+        _answer(base, f"{view}-1", "Leave it", "no")
+        rows._polls(page)
+        assert page.locator(f'#sum-list [data-sum-tab="{view}"] .rl-note').all_inner_texts() == ["Leave it"]
+        rows._shows(page, "1", "#sum-send-n")
+        _press(page)
+        assert _went(directory)[1] == ["Leave it"]
+
+
+@WIDTHS
+@pytest.mark.parametrize("place", ["finding:1", "copy:item1", "d:q1", "general:v1"])
+def test_a_comment_made_elsewhere_is_shown_and_listed(tmp_path, monkeypatch, width, place):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        rows._shelves(directory)
+        page = computer()
+        rows._shows(page, "0")
+        kind = {"category": "findings"} if place.startswith("finding") else {}
+        _reviewer(base, "api/comments", {"anchor_id": place, "text": "First line\nSecond line", "version": "v1", **kind})
+        rows._polls(page)
+        rows._shows(page, "1")
+        rows._open(page, width)
+        assert "Second line" in page.locator("#sum-list").inner_text()
+        rows._shows(page, "1", "#sum-send-n")
+        _press(page)
+        words, lines = _went(directory)
+        assert list(words.values()) == lines == ["First line\nSecond line"]
+        rows._shows(page, "0")

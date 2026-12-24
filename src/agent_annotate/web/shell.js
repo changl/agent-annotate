@@ -495,7 +495,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
-    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, changedElsewhere)).map(c => c.id) : [];
+    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? changedCards() : [];
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
@@ -2340,34 +2340,50 @@ function sendables() {
 }
 // This document's cards with something unsent on the server that the list here does not show as unsent.
 let liveUnsent = null;
-function savedElsewhere() {
+function unsentThere() {
   if (!LIVE || LIVE === SHOWN) return [];
   if (!liveUnsent || liveUnsent.live !== LIVE) {
-    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(unsentMine).map(c => ({ ...c, anchor_id: aid }))) };
+    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(c => unsentMine(c) || ownUnsent(c)).map(c => ({ ...c, anchor_id: aid }))) };
   }
-  if (!liveUnsent.cards.length) return [];
+  // A comment on its way from here may be on the server already, and is shown here under another id.
+  return pendingEdits.size ? liveUnsent.cards.filter(unsentMine) : liveUnsent.cards;
+}
+const ownUnsent = c => isMine(c.author) && needsPush(c);
+// All that goes out with card `c`, to see whether two copies of it differ: also the words of a comment of his own.
+const partsOf = c => [...unsentParts(c), ...(ownUnsent(c) && !pendingEdits.size ? ['comment|' + c.text] : [])].sort().join('\n');
+function savedElsewhere() {
+  const cards = unsentThere();
+  if (!cards.length) return [];
   const p = sendPlan(), mine = [...p.round, ...p.answers, ...p.push], here = new Set(mine.map(c => c.id));
   const numbers = new Set(mine.map(liveNumber).filter(Boolean)); // the same question's other copy: listed already
-  return liveUnsent.cards.filter(c => docOf(c) === DOC && !here.has(c.id) && !numbers.has(liveNumber(c)));
+  return cards.filter(c => docOf(c) === DOC && !here.has(c.id) && !numbers.has(liveNumber(c)));
 }
 // Those, and the cards listed here whose unsent answer or notes are others on the server (ffbu, f53p): edited, added or
 // deleted there. One that keeps another question here waits (NEWS), and one being saved here has its own words.
 function changedElsewhere() {
   const out = savedElsewhere();
-  if (!LIVE || LIVE === SHOWN) return out;
   const p = sendPlan(), listed = new Map([...p.round, ...p.answers, ...p.push].map(c => [c.id, c]));
-  const parts = c => unsentParts(c).sort().join('\n');
-  return [...out, ...liveUnsent.cards.filter(now => {
+  return [...out, ...unsentThere().filter(now => {
     const c = listed.get(now.id);
-    return c && !cardSaves.has(c.id) && now.version === c.version && questionKey(now) === questionKey(c) && parts(now) !== parts(c);
+    return c && !cardSaves.has(c.id) && now.version === c.version && questionKey(now) === questionKey(c) && partsOf(now) !== partsOf(c);
   })];
 }
+// Findings and the Library: the cards there with other unsent words than the copy shown here. `unlisted`: not in the tab's list at all.
+const TABS = ['findings', 'library'];
+function tabElsewhere(tab, unlisted) {
+  return unsentThere().filter(now => {
+    if (commentCategory(now) !== tab || cardSaves.has(now.id)) return false;
+    const c = findCommentById(now.id), had = c ? partsOf(c) : '';
+    return unlisted ? !had : had !== partsOf(now);
+  });
+}
+const changedCards = () => [...DOCS.flatMap(doc => withDoc(doc, changedElsewhere)), ...countOnce(() => TABS.flatMap(tab => tabElsewhere(tab)))].map(c => c.id);
 // The Send summary opens on what the server has now: answers saved in another tab join the list.
 let summaryRead = { at: 0, done: null };
 async function readUnsent() {
   summaryRead = { at: Date.now(), done: pollStore() };
   await summaryRead.done;
-  const ids = DOCS.flatMap(doc => withDoc(doc, changedElsewhere)).map(c => c.id);
+  const ids = changedCards();
   if (!ids.length) return;
   adoptCards(ids);
   showStore();
@@ -5474,6 +5490,13 @@ async function submitPage(alsoPending, receipt) {
     const late = new Set(savedElsewhere().map(c => c.id));
     if (late.size) { adoptCards([...late]); lines.push(...sendItems().filter(it => late.has(it.id)).map(it => ({ cat: doc, ...it }))); }
   });
+  for (const tab of TABS) {
+    const late = new Set(tabElsewhere(tab).map(c => c.id));
+    if (!late.size) continue;
+    adoptCards([...late]);
+    const its = window.AA.providers[tab]?.pending() || [];
+    lines.push(...its.filter(it => late.has(it.id) && !lines.some(l => l.cat === tab && l.id === it.id)).map(it => ({ cat: tab, ...it })));
+  }
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   for (const doc of Object.keys(taken)) withDoc(doc, () => {
@@ -6512,6 +6535,9 @@ window.AnnotateDocs = {
   roundStats: (doc) => withDoc(doc, roundStats),
   countOnce,
   sendables: (doc) => withDoc(doc, sendables),
+  elsewhere: (tab) => tabElsewhere(tab, true).length,
+  goingNotes,
+  sendCommentText,
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),
   openQuestions: (doc) => withDoc(doc, () => flattenAll(false).filter(isOpenQuestion).length),

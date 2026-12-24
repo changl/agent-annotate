@@ -613,14 +613,26 @@ def _round_words(answers: list[dict], cards: list[dict], authors: set[str]) -> d
     return words
 
 
-def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, dict]:
+def _sent_line(card: dict, said: str) -> dict:
+    """The receipt line of a card the sending tab did not list."""
+    from .categories import comment_category
+    title = ((card.get("finding") or {}).get("title") or (card.get("decision_request") or {}).get("prompt")
+             or ("General feedback" if str(card.get("anchor_id") or "").startswith("general:") else str(card.get("text") or "").split("\n")[0]))
+    number = f"#{card['number']} · " if card.get("number") else ""
+    return {"cat": comment_category(card), "label": (number + str(title))[:300], "answer": said[:600],
+            **({"doc": card["doc"]} if card.get("doc") else {})}
+
+
+def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dict]) -> tuple[dict, dict]:
     """(what History keeps of the summary, the cards whose line is left out: `gone_ids`, this round has nothing of the
     question; `unlisted_ids`, it has another copy of it, without these words).
-    A tab may be behind: a line that names its card says what the round holds, not what the tab believed.
+    A tab may be behind: a line that names its card says what the round holds, not what the tab believed, and what goes
+    out of `cards` without a line gets one.
     em5q H4: lines of cards held back are left out too; ids are never stored."""
     if "receipt" not in send:
         return send, {"gone_ids": [], "unlisted_ids": []}
-    numbers = {cid: place[2] for cid, place in _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words}).items()}
+    places = _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words})
+    numbers = {cid: place[2] for cid, place in places.items()}
     lines = [dict(line) for line in send["receipt"] if line.get("id") not in held]
     # Each part of the round stands in one line: first that of the very card, then, of what is left, that of another copy.
     left, took = dict(words), {}
@@ -636,6 +648,12 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
                 if key in left:
                     took[i] = left.pop(key)
     named = {lines[i]["id"] for i in took}
+    said_already = {(places[lines[i]["id"]], said) for i, said in took.items()}
+    # A line of general feedback or of a comment just posted names no card yet: its words are its card's.
+    unnamed = [str(line.get("answer") or "").strip() for line in lines if str(line.get("id") or "").startswith(("gf:", "pending-"))]
+    # A page from before lines had ids cannot tell which cards it listed; a Library edit never has one.
+    if any(not line.get("id") and line["cat"] != "library" for line in lines):
+        left = {}
     kept, gone, unlisted = [], [], []
     for i, line in enumerate(lines):
         cid = line.pop("id", None)
@@ -652,6 +670,12 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
         if took.get(i):
             line["answer"] = took[i][:600]
         kept.append(line)
+    by_id = {c["id"]: c for c in cards}
+    for (cid, _), said in left.items():
+        if (text := said[:600].strip()) in unnamed:
+            unnamed.remove(text)
+        elif numbers.get(cid) is None or (places[cid], said) not in said_already:  # else: another copy's line says it
+            kept.append(_sent_line(by_id[cid], said))
     return {**send, "receipt": kept}, {"gone_ids": gone, "unlisted_ids": unlisted}
 
 
@@ -4544,7 +4568,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
                 mine = self._reviewer_authors(author)
-                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store)
+                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store, feedback)
                 self._queue_feedback_delivery(delivery, feedback, author, send=lines)
                 for items in store["anchors"].values():
                     for c in items:
@@ -5066,7 +5090,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                          "verdict": "reopen", "text": unsent_reopen_text(c),
                          "by": c["reopened"][-1]["by"], "ts": c["reopened"][-1]["ts"]} for c in reopens]
             answers += _push_answers(pushed, reviewer_authors)
-            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store)
+            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store, pending + reopens + pushed)
             _bus_append(self.bus_dir, self.slug, {"event": "round_submitted", "by": author,
                                                 "round_id": delivery["delivery_id"], "version": version, "answers": answers, **event})
             from .delivery import outbox_lock
