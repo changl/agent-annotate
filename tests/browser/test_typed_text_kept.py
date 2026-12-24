@@ -8,6 +8,8 @@ from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
 from test_send_small_fix import _open_send, _page, _poll, _press_send, _publish, _rounds, _store
 
+from agent_annotate.categories import publish_plan_revision
+
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 
@@ -213,6 +215,27 @@ def _two(page, width):
 
 def _box(tab, cid):
     return tab.locator(f'#comment-list [data-decision-say-ta="{cid}"]').first
+
+
+def test_feedback_sent_for_the_review_never_empties_a_plans_box(tmp_path, monkeypatch):
+    directory = _old_page(tmp_path)
+    publish_plan_revision(directory, "alpha", "<h1>Alpha</h1><p>First plan.</p>", title="Alpha")
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, _sends):
+        _open(tmp_path, page, directory, 1440, {"gf": GENERAL})
+        other = _two(page, 1440)
+        other.evaluate("() => window.AA.go({ view: 'plans', plan: 'alpha' })")
+        playwright.expect(other.frame_locator("#content-frame").locator("h1")).to_have_text("Alpha")
+        ready(other)
+        feedback(other)
+        if not other.locator("#gf-ta").is_visible():
+            other.locator("#general-feedback-toggle").click()
+        other.locator("#gf-ta").fill(GENERAL)
+        assert _press_send(page, 1440) is None
+        other.wait_for_timeout(600)
+        _poll(other)
+        other.wait_for_timeout(1000)
+        assert other.evaluate("() => (JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')).gf") is None
+        assert other.locator("#gf-ta").input_value() == GENERAL
 
 
 def test_the_other_tab_keeps_a_text_until_the_server_has_it(tmp_path, monkeypatch):
