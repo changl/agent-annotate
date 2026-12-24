@@ -210,7 +210,7 @@ _NO_STORE = "no-store, max-age=0, must-revalidate"
 _WEB_ASSETS = frozenset({"shell.js", "shell.css", "content.css", "daisyui.css", "adapter.js", "diagram-plot.js",
                          "quill.js", "quill.snow.css",
                          "RobotoVariable.woff2", "RobotoVariable-Italic.woff2",
-                         "app.js", "app.css", "library.js", "findings.js"})
+                         "app.js", "app.css", "library.js", "findings.js", "typed.js"})
 _ASSET_PATH_RE = re.compile(r"^/assets/(\d+)/(" + "|".join(re.escape(name) for name in sorted(_WEB_ASSETS)) + r")$")
 _COMPRESSIBLE = frozenset({"text/javascript", "application/javascript", "text/css", "text/html",
                            "application/json", "image/svg+xml"})
@@ -1677,7 +1677,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET" and preview_version(self.artifact_dir, route):
                 return True  # The short-lived capability reads only this draft, never the APIs.
             bootstrap_assets = {"shell.js", "shell.css", "content.css", "daisyui.css", "quill.js", "quill.snow.css",
-                                "RobotoVariable.woff2", "RobotoVariable-Italic.woff2", "app.js", "app.css", "library.js", "findings.js"}
+                                "RobotoVariable.woff2", "RobotoVariable-Italic.woff2", "app.js", "app.css", "library.js", "findings.js", "typed.js"}
             bootstrap = (self.command == "GET" and ((route == "/") or route.lstrip("/") in bootstrap_assets
                          or ((match := _ASSET_PATH_RE.fullmatch(route)) and match[2] in bootstrap_assets)))
             session = self.command == "POST" and route == "/api/reviewer/session"
