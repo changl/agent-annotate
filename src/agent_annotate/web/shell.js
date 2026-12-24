@@ -527,6 +527,7 @@ function wantFullStore(startup = false) {
       // The first frame still opens on the Review version selected from the partial read.
       adoptFull(new Set());
     } else applyLive();
+    takeSent();
     if (VIEW_DOC) withDoc(VIEW_DOC, renderAll);
     document.dispatchEvent(new CustomEvent('annotate:store'));
     if (window.AA) { window.AA.changed(); if (window.AA.rail && window.AA.rail.tab === 'history') window.AA.rail.renderHistory(); }
@@ -592,7 +593,9 @@ function omitted() {
 function draftCardIds(keep = () => true) {
   const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
     : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
-  return Object.keys(DRAFTS).filter(k => keep(k) && String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
+  // #40123: words the agent already has never bring their card back into view.
+  const went = k => { const c = k.startsWith('say:') && findCommentById(k.slice(4)); return !!c && savedWords(c).some(w => w.sent && holdsWords(w, DRAFTS[k].trim())); };
+  return Object.keys(DRAFTS).filter(k => keep(k) && String(DRAFTS[k] || '').trim() && !went(k)).map(cardOf).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
 function needsFullStore() {
@@ -1979,8 +1982,55 @@ function sayDraft(c) {
   return (DRAFTS['say:' + c.id] || '').trim();
 }
 function replyDraft(c) {
-  return (DRAFTS[c.id] || '').trim();
+  const text = (DRAFTS[c.id] || '').trim();
+  return text && postedElsewhere(c.id, () => cardsOnServer(c.id).some(x => (x.replies || []).some(r => isMine(r.author) && !r.pending && String(r.text || '').trim() === text))) ? '' : text;
 }
+// #40123: a reply or general feedback another tab posted: this tab's copy of the
+// stored draft is gone and the server has the text. The same words typed again
+// here are stored again, so they are new.
+function postedElsewhere(key, onServer) {
+  try { if ((JSON.parse(localStorage.getItem(DRAFTS_KEY.get(DRAFTS) || draftsKey(DOC)) || '{}') || {})[key]) return false; } catch { return false; }
+  return onServer();
+}
+// Card `id` as shown and as last read (a poll's read is not shown until Refresh).
+function cardsOnServer(id) {
+  const out = [];
+  eachSaved((x) => { if (x.id === id) out.push(x); });
+  return out;
+}
+function eachSaved(fn) {
+  for (const store of LIVE && LIVE !== SHOWN ? [LIVE, STORE] : [STORE]) {
+    for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(store[area] || {})) for (const x of items) fn(x, aid);
+  }
+}
+// #40123: the reviewer's own words the server holds on card `c`'s question, on
+// any copy of it: { text, sent, past }. `past`: an earlier answer, held only
+// if it was sent (one replaced before a Send never reached the agent). Words
+// typed on a copy that is still open are a new answer to it, whatever was said
+// before, unless a newer copy has them.
+function savedWords(c) {
+  const key = c.number && questionKey(c), copies = [];
+  let own = null;
+  eachSaved(x => {
+    if (x.id === c.id) own = own || x;
+    if (x.id === c.id || (key && x.number === c.number && questionKey(x) === key)) copies.push(x);
+  });
+  const open = isUnresolvedDecision(own || c), at = versionIndex(c.version), out = [];
+  for (const x of copies) {
+    if (open && versionIndex(x.version) <= at) continue;
+    const went = d => !!(d.delivery_id || x.delivery_id || x.flagged_for_session);
+    [x.decision, ...(x.decision_history || [])].forEach((d, i) => {
+      if (!d || d.pending || d.discarded || !isMine(d.by) || (d.round_pending ? i : !went(d))) return;
+      out.push({ text: decisionNote({ decision: d }), sent: !d.round_pending, past: i > 0 });
+    });
+    for (const r of x.replies || []) {
+      if (isMine(r.author) && !r.pending && !GENERATED_REPLY.test(r.text || '')) out.push({ text: String(r.text || '').trim(), sent: !noteUnsent(x, r) });
+    }
+  }
+  return out;
+}
+// The whole text, or one whole part of a joined answer (pickOption joins with a blank line).
+const holdsWords = (w, text) => ('\n\n' + w.text + '\n\n').includes('\n\n' + text + '\n\n');
 // Reissued questions keep their number. Follow the draft forward within this
 // document, only to the same question (em5q): `c` is the card as it was when
 // the words were taken; without a question on either side, they stay with it.
@@ -2019,7 +2069,8 @@ function hasSayDraft(c) {
 // Change opens with the saved words in the box; only different text is new.
 function sayIsNew(c) {
   const d = decisionAnswer(c);
-  return !!sayDraft(c) && sayDraft(c) !== String((d && d.text) || '').trim();
+  const text = sayDraft(c);
+  return !!text && text !== String((d && d.text) || '').trim() && !savedWords(c).some(w => holdsWords(w, text));
 }
 // Text typed on a question the agent then answered, withdrew or replaced.
 // The card keeps showing it, and Send posts it as a reply (Chang lost these
@@ -2067,7 +2118,12 @@ function sendables() {
     total: p.round.length + p.answers.length + p.push.length + (gf ? 1 : 0) };
 }
 function gfDraft() {
-  return CURRENT_VERSION ? (DRAFTS.gf || '').trim() : '';
+  const text = CURRENT_VERSION ? (DRAFTS.gf || '').trim() : '';
+  return text && postedElsewhere('gf', () => {
+    let found = false;
+    eachSaved((x, aid) => { found = found || (isGeneralAnchor(aid) && isMine(x.author) && !x.pending && String(x.text || '').trim() === text); });
+    return found;
+  }) ? '' : text;
 }
 
 // final/: one count model for the whole page. docCounts() is what the
@@ -5085,6 +5141,62 @@ function markSent(ids, deliveryId, left) {
   computeNumbers();
   showStore();
 }
+// #40123: a Send in another tab. Every card this tab still shows as unsent, and
+// the last read has as sent with nothing unsent on it, turns sent here without
+// Refresh; its words and every other card stay as shown. A card with a save on
+// its way, an open editor or newer typed text waits. A read of the latest
+// version leaves out only cards with nothing unsent (the server's _page_rules).
+// Drafts the agent already has leave their boxes, never one being typed in.
+function takeSent() {
+  if (!LIVE || (window.AA && window.AA.send.locked())) return { cards: [], dropped: false };
+  const cards = [], drafts = JSON.stringify(DRAFTS);
+  const shown = LIVE === SHOWN ? [] : flattenStore(true).filter(c => !c.pending && holdsUnsent(c));
+  if (shown.length) {
+    const read = new Map();
+    for (const area of ['anchors', 'archived']) for (const items of Object.values(LIVE[area] || {})) for (const x of items) read.set(x.id, x);
+    const edited = id => editingComment[id] || [...Object.keys(editingNote), ...Object.keys(DOC_CARD.editing)].some(k => k.startsWith(id + '|'));
+    for (const c of shown) {
+      const x = read.get(c.id), d = c.decision;
+      if (cardSaves.has(c.id) || (d && d.pending) || (c.replies || []).some(r => r.pending) || edited(c.id) || sayIsNew(c) || replyDraft(c)) continue;
+      if (x ? holdsUnsent(x) || !x.flagged_for_session : !LIVE.partial) continue;
+      if (x && d && [x.decision, ...(x.decision_history || [])].some(h => h && h.id && h.id === d.id && h.discarded)) continue;
+      cards.push(c);
+      const at = (x && x.flagged_at) || stamp(c);
+      const own = storedComment(c.id);
+      Object.assign(own, { flagged_for_session: true, flagged_at: since(at, stamp(c)) > 0 ? at : stamp(c), delivery_id: (x && x.delivery_id) || c.delivery_id });
+      delete own.round_pending;
+      if (d && d.round_pending) own.decision = Object.assign({}, d, { round_pending: undefined });
+      own.replies = (c.replies || []).map(r => r.sent_at === null ? Object.assign({}, r, { sent_at: at }) : r);
+    }
+  }
+  const typingIn = sel => [document, frameDoc()].some(doc => doc && doc.hasFocus() && doc.activeElement && doc.activeElement.matches(sel));
+  for (const doc of DOCS) withDoc(doc, () => {
+    for (const k of Object.keys(DRAFTS)) {
+      const text = String(DRAFTS[k] || '').trim(), id = k.startsWith('say:') ? k.slice(4) : k;
+      if (!text || typeof DRAFTS[k] !== 'string' || /^(note|edit|sending):/.test(k)) continue;
+      const c = k !== 'gf' && findCommentById(id);
+      if (k.startsWith('say:')) {
+        if (c && !typingIn('[data-decision-say-ta="' + cssEsc(id) + '"]') && savedWords(c).some(w => w.sent && !w.past && holdsWords(w, text))) clearSayDraft(id, DRAFTS[k]);
+      } else if (k === 'gf' ? !gfDraft() && CURRENT_VERSION : c && !replyDraft(c)) {
+        const boxes = k === 'gf' ? '#gf-ta, #sum-gf-ta' : '[data-reply-for="' + cssEsc(id) + '"]';
+        if (typingIn(boxes)) continue;
+        document.querySelectorAll(boxes).forEach(ta => { if (ta.value === DRAFTS[k]) ta.value = ''; });
+        setDraft(k, '');
+      }
+    }
+  });
+  return { cards, dropped: drafts !== JSON.stringify(DRAFTS) };
+}
+// The page after a poll's sent marks: the list, the numbers and those cards in the document only.
+function showSent({ cards, dropped }) {
+  if (!(cards.length || dropped) || !VIEW_DOC) return;
+  withDoc(VIEW_DOC, () => {
+    renderDrawer();
+    updateSendState();
+    cards.forEach(c => sendCommentCountsToFrame(c.anchor_id, c.id));
+  });
+  if (isRoundConfirmOpen()) syncSummaryCounts();
+}
 function newSendId() {
   return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
 }
@@ -5588,6 +5700,7 @@ async function reloadPage(back) {
   showStore();
 }
 function showStore() {
+  takeSent();
   if (VIEW_DOC) withDoc(VIEW_DOC, renderAll);
   document.dispatchEvent(new CustomEvent('annotate:store'));
   if (window.AA) window.AA.changed();
@@ -5884,6 +5997,7 @@ async function init() {
   const linkId = cardLinkId();
   if (STORE.partial && ((linkId && !findCommentById(linkId)) || DOCS.some(doc => withDoc(doc, needsFullStore)))) await wantFullStore(true);
   takeCardLink();
+  takeSent();
   DOCS_LOADED_resolve();
   document.dispatchEvent(new CustomEvent('annotate:store'));
   if (window.AA) window.AA.changed();
@@ -5934,6 +6048,7 @@ async function init() {
       gated(gate, loadBoard);
       pollReads = [...new Set(gate.reads)];
       changed = pollChanged;
+      showSent(takeSent());
       if (changed) {
         if (onDoc) renderVersionRail();
         if (window.AA) window.AA.changed();
