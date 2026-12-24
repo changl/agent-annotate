@@ -116,6 +116,7 @@ import types
 import urllib.error
 import urllib.parse
 import uuid
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1008,6 +1009,18 @@ def _page_keep(store: dict, docs: dict, rules=None) -> set:
     return keep
 
 
+def _store_json(store: dict) -> bytes:
+    """The store as json.dumps writes it, one anchor at a time: one call over the whole list (FLD: 49 MB)
+    holds the interpreter, and with it every other request, until it is done."""
+    def dump(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def area(groups):
+        return "{" + ",".join(f"{dump(aid)}:{dump(items)}" for aid, items in groups.items()) + "}"
+    return ("{" + ",".join(f"{dump(k)}:{area(v) if k in ('anchors', 'archived') and isinstance(v, dict) else dump(v)}"
+                           for k, v in store.items()) + "}").encode()
+
+
 _RULES: list = [None]  # (documents, their _page_rules, their _docs_sig), the last ones asked for
 
 
@@ -1469,6 +1482,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
+    _store_builds = {}  # whole reads being built: (store signature, view, mark) -> Future, joined by the next reader
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
     _page_marks = {}
@@ -2496,53 +2510,87 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         changed = [cid for cid, (_, changed_at) in cards.items() if changed_at > base]
         return {"changed_after": changed} if changed else {}
 
-    def _store_base(self, view, agent, meta, signature, *, split=True):
-        """The store response before any tab's mark: (store, marks or None); None when the page
-        view first needs a new cold split (cold.py) and `split` allows one."""
+    def _store_base(self, agent, meta, signature, *, split=True):
+        """The page view before any tab's mark: (store, marks or None); None when it first
+        needs a new cold split (cold.py) and `split` allows one."""
         from .cold import KEY, live_keys, ordered, phantoms
         from .review_versions import visible_store
         hot = self._v2_load(read_only=True)
-        fast = False
-        if view == "page":
-            docs = self._cold_docs(hot, meta)
-            sig = _docs_sig(docs)
-            if split and not agent and self._split_due(hot, sig):
-                return None
-            # Cold items are what this view leaves out, so it reads comments.json alone.
-            fast = not agent and KEY in hot and hot.index is not None and hot[KEY].get("docs") == sig
+        docs = self._cold_docs(hot, meta)
+        sig = _docs_sig(docs)
+        if split and not agent and self._split_due(hot, sig):
+            return None
+        # Cold items are what this view leaves out, so it reads comments.json alone.
+        fast = not agent and KEY in hot and hot.index is not None and hot[KEY].get("docs") == sig
         store = visible_store(self.artifact_dir, ordered(hot) if fast else self._v2_load(read_only=True, merged=True), meta)
         if agent:
             store = store_view(store)
         marks = None
-        if view in ("poll", "page"):
+        # Carry provenance remains on disk and in full comments.json;
+        # the shell does not render it. Decision history is rendered.
+        store = {**store, "current_version": meta.get("current"), **{area: {anchor: [{k: v for k, v in comment.items() if k != "carry_history"}
+                                            for comment in items]
+                                   for anchor, items in store.get(area, {}).items()}
+                             for area in ("anchors", "archived")}}
+        if not agent:
+            marks = self._store_cards(signature, store, hot if fast else None)
+            store["store_mark"] = marks[0]
+            cls = type(self)
+            cls._page_marks[marks[0]] = marks[1]
+            if len(cls._page_marks) > 4096:
+                del cls._page_marks[next(iter(cls._page_marks))]
+        # Label migration must not look like a content change to the shell.
+        numbers = _pin_item_numbers(store, phantoms(hot) if fast else None)
+        rows = ()
+        if fast:
+            index = hot.index
+
+            def by_place():  # {area: {anchor: [row or None per item]}}: JSON, for the open record
+                derived = index.derived(sig, _page_rules(docs))["rows"]
+                return {area: {aid: [derived.get((area, aid, i)) for i in range(len(items))]
+                               for aid, items in index.lists[area].items()} for area in ("anchors", "archived")}
+            placed = index.memo("rows", sig, by_place)
+            rows = [row for area, aid, i in live_keys(hot) if (row := placed[area][aid][i])]
+        store = _page_store(store, numbers, docs, rows)
+        return store, marks
+
+    def _whole_snapshot(self, meta, signature, since) -> tuple:
+        """Under the store lock, what a whole read is built from later without it: the file's bytes, the cold index
+        (never changed) and what changed since the tab's mark. The cached store's own objects belong to the next writer."""
+        from .cold import KEY, ordered
+        from .review_versions import visible_store
+        hot = self._v2_load(read_only=True)
+        fields = {}
+        if since:
+            split = KEY in hot and hot.index is not None
+            store = visible_store(self.artifact_dir, ordered(hot) if split else hot, meta)
+            store = {area: {aid: [{k: v for k, v in c.items() if k != "carry_history"} for c in items] for aid, items in store.get(area, {}).items()}
+                     for area in ("anchors", "archived")}
+            fields = self._since_fields(since, self._store_cards(signature, store, hot if split else None))
+        path = self._store_path()
+        return path.read_bytes() if path.exists() else None, hot.index, fields
+
+    def _build_whole(self, snapshot, view, agent, meta, compressed) -> tuple:
+        """The whole store for one reader, from a _whole_snapshot. Holds no lock: saves and Sends go on meanwhile."""
+        from .cold import Hot, merge
+        from .review_versions import visible_store
+        body, index, fields = snapshot
+        own = _validate_store(json.loads(body)) if body is not None else {"schema_version": 2, "anchors": {}, "archived": {}}
+        store = visible_store(self.artifact_dir, merge(Hot(own, index=index)), meta)
+        if agent:
+            store = store_view(store)
+        if view == "poll":
             # Carry provenance remains on disk and in full comments.json;
             # the shell does not render it. Decision history is rendered.
-            store = {**store, "current_version": meta.get("current"), **{area: {anchor: [{k: v for k, v in comment.items() if k != "carry_history"}
-                                                for comment in items]
-                                       for anchor, items in store.get(area, {}).items()}
-                                 for area in ("anchors", "archived")}}
-            if view == "page" and not agent:
-                marks = self._store_cards(signature, store, hot if fast else None)
-                store["store_mark"] = marks[0]
-                cls = type(self)
-                cls._page_marks[marks[0]] = marks[1]
-                if len(cls._page_marks) > 4096:
-                    del cls._page_marks[next(iter(cls._page_marks))]
+            store = {**store, "current_version": meta.get("current"),
+                     **{area: {aid: [{k: v for k, v in c.items() if k != "carry_history"} for c in items]
+                               for aid, items in store.get(area, {}).items()} for area in ("anchors", "archived")}}
             # Label migration must not look like a content change to the shell.
-            numbers = _pin_item_numbers(store, phantoms(hot) if fast else None)
-            if view == "page":
-                rows = ()
-                if fast:
-                    index = hot.index
-
-                    def by_place():  # {area: {anchor: [row or None per item]}}: JSON, for the open record
-                        derived = index.derived(sig, _page_rules(docs))["rows"]
-                        return {area: {aid: [derived.get((area, aid, i)) for i in range(len(items))]
-                                       for aid, items in index.lists[area].items()} for area in ("anchors", "archived")}
-                    placed = index.memo("rows", sig, by_place)
-                    rows = [row for area, aid, i in live_keys(hot) if (row := placed[area][aid][i])]
-                store = _page_store(store, numbers, docs, rows)
-        return store, marks
+            _pin_item_numbers(store)
+            store = {**store, **fields}
+        body = _store_json(store)
+        packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
+        return (packed, compressed) if len(packed) < len(body) else (body, False)
 
     @contextmanager
     def _store_response(self):
@@ -2565,6 +2613,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         agent = self._agent_reader()
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        job = None
         for attempt in range(2):
             with _locked_store(self.artifact_dir, write=False):
                 meta = self._read_meta()
@@ -2590,17 +2639,27 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 key = (view if poll else None, compressed, agent)
                 if since:
                     key += ("marked",)
-                variant = (projection, since)
+                variant = (signature, projection, since)  # with the signature: an entry kept after a save never matches
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
                     representation = cached[1]
                     break
+                if view != "page":
+                    # #40118: the whole list takes seconds to build. Only its snapshot is taken here; a reader
+                    # that asks for the same list meanwhile waits for that build instead of starting another.
+                    job = (signature, key, since)
+                    build = type(self)._store_builds.get(job)
+                    mine = build is None
+                    if mine:
+                        snapshot = self._whole_snapshot(meta, signature, since)
+                        build = type(self)._store_builds[job] = Future()
+                    break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
-                base = cache.get(("page", agent)) if view == "page" else None
+                base = cache.get(("page", agent))
                 if base is None or base[0] != projection:
-                    built = self._store_base(view, agent, meta, signature, split=attempt == 0)
+                    built = self._store_base(agent, meta, signature, split=attempt == 0)
                     base = None if built is None else (projection, built)
-                    if base is not None and view == "page":
+                    if base is not None:
                         cache["page", agent] = base
                 if base is not None:
                     store, marks = base[1]
@@ -2615,6 +2674,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 self._split_store()
             except (OSError, ValueError) as exc:  # every step left a whole store; serve it unsplit
                 print(f"  cold split failed: {exc}", flush=True)
+        if job:
+            if mine:
+                try:
+                    build.set_result(self._build_whole(snapshot, view, agent, meta, compressed))
+                    if cache.get("signature") == signature:  # else a save has made it old: not worth its memory
+                        cache[key] = (variant, build.result())
+                except BaseException as exc:
+                    build.set_exception(exc)
+                    raise
+                finally:
+                    del type(self)._store_builds[job]
+            representation = build.result()
         self._respond(200, b"", "application/json", conditional=True, representation=representation,
                       extra_headers={"Vary": "X-Annotate-Store-Mark"} if poll else None)
 
@@ -5487,6 +5558,7 @@ def make_handler(
     BoundHandler.trusted_access_origins = trusted_access_origins
     # Cache the current revision per view, encoding and reader, with a separate marked variant.
     BoundHandler._store_responses = {}
+    BoundHandler._store_builds = {}
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None
     BoundHandler._cold_declined = {}

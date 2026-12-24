@@ -1,9 +1,13 @@
 """A review round is visible once, only after its page and cards are ready."""
 import argparse
+import contextlib
+import gzip
 import http.client
 import http.server
 import json
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -1051,3 +1055,100 @@ def test_an_oddly_stored_copy_never_stops_an_answer_or_a_send(round_server, odd)
     _pick(httpd, "new", "yes")
     assert _reviewer_post(httpd, "/api/rounds/submit")[1]["comment_ids"] == ["new"]
     assert _stored(directory)[0].get("decision") == odd.get("decision")
+
+
+def _timed(call):
+    started = time.monotonic()
+    got = call()
+    return time.monotonic() - started, got
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-file", "split"])
+def test_a_slow_whole_read_never_holds_up_a_save_a_send_or_a_short_read(round_server, monkeypatch, split):
+    # #40118: the whole list (FLD: 49 MB, 75 s on a busy Mac) was built inside the page's one lock, so every save waited.
+    from agent_annotate import cold
+    if split:
+        monkeypatch.setattr(cold, "MIN_ITEMS", 1)
+    directory, httpd = round_server
+    old = [dict(_card(n), id=f"old-{n}", version="v1", author="agent:test", status="addressed_by_agent") for n in (2, 3)]
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
+        "anchors": {"d:q1": [dict(_card(), id="now", version="v1", author="agent:test", status="open"), *old]}}))
+    _get(httpd, "/comments.json?view=page")
+    building, go, builds, compress = threading.Event(), threading.Event(), [], sync_server.gzip.compress
+
+    def slow(data, *args, **kwargs):
+        if b'"anchors"' in data and b'"partial"' not in data:
+            builds.append(data)
+            if len(builds) == 1:
+                building.set()
+                go.wait(15)
+        return compress(data, *args, **kwargs)
+    monkeypatch.setattr(sync_server.gzip, "compress", slow)
+    before = json.loads((directory / "comments.json").read_text())["anchors"]["d:q1"][0]
+    with ThreadPoolExecutor(3) as pool:
+        whole = [pool.submit(_get, httpd, "/comments.json?view=poll")]
+        try:
+            assert building.wait(5)
+            whole.append(pool.submit(_get, httpd, "/comments.json?view=poll"))  # a second tab joins the build
+            time.sleep(0.2)
+            for call in (lambda: _pick(httpd, "now", "yes"), lambda: _get(httpd, "/comments.json?view=page"),
+                         lambda: _reviewer_post(httpd, "/api/rounds/submit")):
+                took, _ = _timed(call)
+                assert took < 1
+            assert _went(directory) == [("now", "Yes")]
+        finally:
+            go.set()
+        first, second = (read.result(20) for read in whole)
+    assert len(builds) == 1 and first == second
+    cards = {c["id"]: c for c in first[1]["anchors"]["d:q1"]}
+    assert sorted(cards) == ["now", "old-2", "old-3"]
+    assert not cards["now"].get("decision") and cards["now"]["status"] == before["status"]  # one state: before the save
+    _, after = _get(httpd, "/comments.json?view=poll")
+    assert next(c for c in after["anchors"]["d:q1"] if c["id"] == "now")["decision"]["text"] == "Yes" and len(builds) == 2
+
+
+def test_a_list_built_before_a_save_and_kept_after_it_is_never_served(round_server):
+    # A build ends without the lock: a save, and a reader after it, can come between its check and its entry in the cache.
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
+        "anchors": {"d:q1": [dict(_card(), id="now", version="v1", author="agent:test", status="open")]}}))
+    _get(httpd, "/comments.json?view=poll")
+    cache = httpd.RequestHandlerClass._store_responses
+    late = {key: entry for key, entry in cache.items() if key[0] == "poll"}
+    assert late
+    _pick(httpd, "now", "yes")
+    _get(httpd, "/comments.json?view=page")  # the cache now stands for the store after the save
+    cache.update(late)
+    assert _get(httpd, "/comments.json?view=poll")[1]["anchors"]["d:q1"][0]["decision"]["text"] == "Yes"
+
+
+def test_a_whole_read_that_fails_to_build_is_built_again(round_server, monkeypatch):
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
+        "anchors": {"d:q1": [dict(_card(), id="now", version="v1", author="agent:test", status="open")]}}))
+    build, failed = sync_server._store_json, []
+
+    def once(store):
+        if not failed:
+            failed.append(1)
+            raise OSError("build failed")
+        return build(store)
+    monkeypatch.setattr(sync_server, "_store_json", once)
+    with contextlib.suppress(OSError, http.client.HTTPException, ValueError):
+        _get(httpd, "/comments.json?view=poll")
+    assert failed and not httpd.RequestHandlerClass._store_builds
+    assert _get(httpd, "/comments.json?view=poll")[1]["anchors"]["d:q1"][0]["id"] == "now"
+
+
+def test_the_whole_list_is_written_as_json_dumps_writes_it():
+    store = {"schema_version": 2, "anchors": {"d:q1": [{"id": "ä", "n": 1}], "d:none": []}, "archived": {}, "numbers": {"a": 1}, "current_version": None}
+    assert sync_server._store_json(store) == json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def _get(httpd, path):
+    conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=20)
+    conn.request('GET', path, headers={"Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin"})  # the reviewer's browser
+    response = conn.getresponse()
+    body = response.read()
+    conn.close()
+    return response.status, json.loads(gzip.decompress(body) if response.getheader("Content-Encoding") == "gzip" else body)
