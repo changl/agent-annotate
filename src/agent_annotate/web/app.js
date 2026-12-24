@@ -722,9 +722,21 @@
       if (caret) back.setSelectionRange(...caret);
     };
   }
+  // #40118: the window is centred, so rows that come or go would move all of it. With the cursor or words in one of its
+  // boxes its top stays, unless it would no longer fit: then it goes up by what is missing. Centred again when opened anew.
+  function holdTop() {
+    const win = $('#round-confirm'), top = win.getBoundingClientRect().top;
+    if (!win.offsetHeight || ![...win.querySelectorAll('textarea')].some(t => t === document.activeElement || t.value.trim())) return () => {};
+    return () => {
+      win.style.cssText = '';
+      const high = win.parentNode.clientHeight, edge = (high - parseFloat(getComputedStyle(win).maxHeight)) / 2;
+      const y = Math.max(edge, Math.min(top, high - win.offsetHeight - edge));
+      win.style.cssText = `align-self:flex-start;margin-top:${y}px;max-height:${high - y - edge}px`;
+    };
+  }
   function render() {
     if (!open) return;
-    const back = place();
+    const back = place(), held = holdTop();
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
@@ -773,6 +785,7 @@
     $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
+    held(); // before the scroll: it sets the height of the list
     list.scrollTop = scroll;
     back();
     drawnOwn = null;
@@ -803,6 +816,7 @@
     open = false;
     shownFor = null;
     $('#round-confirm-backdrop').classList.remove('vis');
+    $('#round-confirm').style.cssText = ''; // holdTop
     document.body.classList.remove('has-summary');
     const p = AA.params();
     if (p.get('send') || p.get('sumedit')) { p.delete('send'); p.delete('sumedit'); history.replaceState(null, '', '#' + p.toString()); }
@@ -953,7 +967,8 @@
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
   // Out of the row being changed, by a click or a key: it takes its place now, after what the click itself does.
   for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, () => { if ($('#sum-list .sum-edit')) setTimeout(refresh); });
-  $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
+  window.addEventListener('resize', () => { $('#round-confirm').style.cssText = ''; }); // holdTop measured the old screen
+  $('#round-confirm-backdrop').addEventListener('compositionstart',() => { composing = true; });
   $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 
   AA.onChange(refresh);
