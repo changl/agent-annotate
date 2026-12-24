@@ -481,11 +481,12 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     also.forEach(id => ALSO_READ.add(id));
     if (fresh) adoptCards(also);
     const gone = sentElsewhere();
-    if (gone.length) adoptCards(gone);
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
     const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
     if (more.length) adoptCards(more);
-    if (clearSentDrafts() || fresh || gone.length || more.length) showStore();
+    const cleared = clearSentDrafts();
+    if (fresh || more.length || cleared.includes('')) showStore(); // '': general feedback
+    drawCards([...gone, ...cleared.filter(Boolean)]);
     return true;
   } catch { return readFailed(also); }
 }
@@ -495,13 +496,73 @@ function readFailed(also) {
 }
 // The reviewer's own answer or note on this card has not been sent.
 const unsentMine = c => isRoundPending(c) || (c.replies || []).some(r => r.sent_at === null && isMine(r.author));
-// Cards shown as unsent here that another tab has sent: they never count again.
+// What the reviewer has not sent on card `c`, each by the server's own identity: an answer (its _decision_key), a note,
+// a reopened finding. Without any of them, the comment itself.
+const answerKey = d => ['answer', d.id || '', d.by, d.ts, d.verdict].join('|');
+function unsentParts(c) {
+  const out = (c.replies || []).filter(r => r.sent_at === null && isMine(r.author)).map(noteKey);
+  if (isRoundPending(c)) out.push(answerKey(c.decision));
+  if (isReopenPending(c)) out.push(['reopen', c.id, c.reopened.slice(-1)[0].ts].join('|'));
+  return out;
+}
+const commentPart = c => needsPush(c) ? ['comment|' + c.id] : [];
+// #40118: what is shown as unsent here and is not waiting on the server any more went out from another tab or computer.
+// Such a card is shown as the server has it, with anything newer on it. Returns the ids of the cards to draw.
+const NEWS = new Set(); // cards that keep the question on screen while the server has another one there
 function sentElsewhere() {
   if (!LIVE || LIVE === SHOWN || pendingEdits.size) return [];
-  const here = new Set(flattenStore(false).filter(c => unsentMine(c) && !cardSaves.has(c.id)).map(c => c.id));
-  if (!here.size) return [];
-  const live = Object.values(LIVE.anchors || {}).flat(), moved = new Set(live.filter(unsentMine).map(liveNumber).filter(Boolean));
-  return live.filter(c => here.has(c.id) && !unsentMine(c) && !moved.has(liveNumber(c))).map(c => c.id);
+  const mine = c => { const parts = unsentParts(c); return parts.length ? parts : commentPart(c); };
+  const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && mine(c).length);
+  if (!here.length) return [];
+  const ids = new Set(here.map(c => c.id)), numbers = new Set(here.map(liveNumber).filter(Boolean));
+  const live = [LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).filter(c => ids.has(c.id) || numbers.has(liveNumber(c)));
+  const waits = new Set(live.flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [];
+  let ask = false;
+  for (const c of here) {
+    const gone = mine(c).filter(part => !waits.has(part));
+    if (!gone.length) continue;
+    const now = live.find(x => x.id === c.id);
+    // Replaced there by another unsent one: nothing went out.
+    if (now && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
+    if (now && now.version === c.version && questionKey(now) === questionKey(c)) { adoptCards([c.id]); out.push(c.id); }
+    else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
+    // The short list leaves out an older card with nothing unsent on it: the next read names it.
+    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ALSO_READ.add(c.id); ask = true; }
+  }
+  if (ask) pollStore();
+  return out;
+}
+// The answers and notes on this card that the server has as sent.
+const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
+  ...[c.decision, ...(c.decision_history || [])].filter(d => d && !d.round_pending && !d.discarded).map(answerKey)]);
+// Only what went out turns to sent; the rest of the card stays.
+function markGone(c, now, gone) {
+  const d = c.decision, sent = sentParts(now), went = part => gone.has(part) && sent.has(part);
+  if (d && went(answerKey(d))) c.decision = Object.assign({}, d, { round_pending: undefined });
+  c.replies = (c.replies || []).map(r => went(noteKey(r)) ? Object.assign({}, r, { sent_at: now.flagged_at }) : r);
+  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
+}
+// These cards are drawn again, no other one. One he is typing in, or with an open editor, waits for a later read; its number is right at once.
+const LATER = new Set();
+function drawCards(ids) {
+  ids.forEach(id => LATER.add(id));
+  const now = [...LATER].filter(id => !typingOn(id));
+  now.forEach(id => LATER.delete(id));
+  if (!VIEW_DOC || !(ids.length || now.length)) return;
+  withDoc(VIEW_DOC, () => withIdIndex(() => now.forEach(id => {
+    const c = findCommentById(id);
+    if (!c) return renderDrawer(); // no card here: its text had a line above the list
+    if (docOf(c) !== DOC) return;
+    renderDrawer(id);
+    sendCommentCountsToFrame(c.anchor_id, id);
+  })));
+  document.dispatchEvent(new CustomEvent('annotate:store'));
+  updateSendState();
+}
+function typingOn(id) {
+  if (editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id) || editingComment[id]) return true;
+  const at = document.activeElement, box = at && at.id === 'content-frame' ? frameDoc()?.activeElement : at;
+  return !!box && box.matches('textarea') && !!box.closest(`[data-comment-id="${cssEsc(id)}"], [data-strip-item="${cssEsc(id)}"]`);
 }
 // A publication moves an unsent answer to the question's new copy, which has the same number: that is not a Send.
 const liveNumber = c => c.number || (LIVE.numbers || {})[c.id];
@@ -515,14 +576,14 @@ function lostDrafts() {
 const CLEARED = new Map();
 // Such a text goes here too once the server's list shows it, and only while this tab holds exactly that text.
 function clearSentDrafts() {
-  let hit = false;
+  const hit = []; // their cards, '' for general feedback
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
     if (!window.AnnotateTyped?.posted({ key, card: id, doc, text })) return;
     CLEARED.delete(at);
     delete DRAFTS[key];
-    hit = true;
+    hit.push(id);
     const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(id) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
     if (key === 'gf' && doc !== VIEW_DOC) return; // the box on screen is another document's
     for (const root of [document, frameDoc()]) root?.querySelectorAll(box).forEach(ta => { if (ta.value === text) ta.value = ''; });
@@ -555,6 +616,7 @@ const ownCard = c => Object.assign({}, c, c.replies && { replies: c.replies.map(
 function applyLive() {
   if (!LIVE || LIVE === SHOWN) return;
   waiting = null;
+  NEWS.clear();
   STORE = mapCards(LIVE, ownCard);
   SHOWN = LIVE;
   // Posts still on their way stay on screen (v9o).
@@ -1525,7 +1587,7 @@ async function loadDelivery() {
     const got = (data.deliveries || []).filter(r => r.delivered).map(r => r.id).join(',');
     const recolour = got !== deliveredIds;
     deliveredIds = got;
-    if (recolour && VIEW_DOC) sendCommentCountsToFrame();
+    if (recolour && VIEW_DOC) sendCommentCountsToFrame(undefined, undefined, true); // the cards' chips change in place, below
     for (const root of [document, document.getElementById('content-frame')?.contentDocument]) {
       if (recolour && root) recolourChips(root);
       root?.querySelectorAll('[data-delivery-ids]').forEach(label => {
@@ -2389,7 +2451,7 @@ function renderDrawerNow(id, previousId) {
   }; });
   if (focusedTa) {
     const ta = listEl.querySelector(focusedTa);
-    if (ta) {
+    if (ta && ta !== document.activeElement) {
       ta.focus({ preventScroll: true }); // the rail stays where the reviewer left it
       if (unifiedCaret) ta.setSelectionRange(...unifiedCaret); else ta.selectionStart = ta.selectionEnd = ta.value.length;
     }
@@ -2511,6 +2573,7 @@ function wireRailCards(root, scope = root) {
       goToCommentLocation(btn.dataset.anchor, btn.dataset.version, btn.dataset.id);
     });
   });
+  root.querySelectorAll('[data-news-refresh]').forEach(btn => btn.addEventListener('click', (e) => { e.stopPropagation(); freshTap(); }));
   wireCardActions(root, scope);
   wireDecisionActions(root, scope);
   wireNoteActions(root, scope);
@@ -3388,9 +3451,10 @@ function isLineCard(c) {
 // U-10: an open card from a newer version than the one on screen says so,
 // with the way to its version; one-line cards too, as in final/ (UI-19).
 function newerLocationHtml(c) {
-  return isNewerThanViewed(c) && followsViewer(c)
+  const news = NEWS.has(c.id) ? '<div class="citem-loc" role="status">Something new on this card — <button type="button" class="btn btn-link btn-xs" data-news-refresh>Refresh</button></div>' : '';
+  return news + (isNewerThanViewed(c) && followsViewer(c)
     ? `<div class="citem-loc unified-newer-location">Not in ${esc(CURRENT_VERSION)} — <button type="button" class="btn btn-link btn-xs" data-action="goto" data-id="${escAttr(c.id)}" data-anchor="${escAttr(c.anchor_id)}" data-version="${escAttr(c.version)}">open ${esc(c.version)}</button></div>`
-    : '';
+    : '');
 }
 // UI-23: a long comment is clamped to a few lines in its card; final/'s
 // "Show more" / "Show less" (as on quoted excerpts) appears only when the
@@ -5584,7 +5648,7 @@ function wireBridge() {
   });
 }
 
-function sendCommentCountsToFrame(onlyAnchor, commentId) {
+function sendCommentCountsToFrame(onlyAnchor, commentId, pinsOnly) {
   const frame = document.getElementById('content-frame');
   if (!frame || !frame.contentWindow || DOC !== VIEW_DOC) return;
   const counts = {};
@@ -5651,7 +5715,7 @@ function sendCommentCountsToFrame(onlyAnchor, commentId) {
       noteCard(Object.assign({}, c, { anchor_id: aid, status: 'archived' }), true));
   }
   const board = boardLink();
-  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, counts, pins, cardStates,
+  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, pinsOnly, counts, pins, cardStates,
     board: board ? { url: board.url, prefix: PROJECT.board.prefix } : null });
 }
 
