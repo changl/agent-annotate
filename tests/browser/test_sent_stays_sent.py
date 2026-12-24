@@ -140,12 +140,13 @@ S2 = "my comments have gone again, so i'm typing them over again. Take the first
 
 @WIDTHS
 def test_a_text_saved_as_a_note_and_sent_in_a_joined_answer_never_comes_back(tmp_path, monkeypatch, width):
-    """#40117: the retyped text is back in its box after it was saved as a note, goes in a
-    joined answer, and another tab still holds it. The agent then resolves the card."""
+    """#40117: the retyped text was saved as a note, goes once more in a joined answer,
+    and another tab still holds it. The agent then resolves the card."""
     with _tabs(tmp_path, monkeypatch, width) as (tab, directory, base, sends):
         a = tab()
         _add(a, 1, S1)
         _type(a, _box(a, 1), S2)
+        b = tab()  # opened now, it holds the text for good
         card = _card(a, 1)
         card.locator('[data-note-action="edit"][data-key="decision"]').click()
         _type(a, card.locator("[data-note-edit]"), MORE)
@@ -159,9 +160,8 @@ def test_a_text_saved_as_a_note_and_sent_in_a_joined_answer_never_comes_back(tmp
         c = _stored(directory, 1)
         assert c["decision"]["text"] == S1 + MORE
         assert [r["text"] for r in c["replies"]].count(S2) == 1
-        assert _drafts(a).get("say:question-1") == S2, "the saved note is back in its box"
-        b = tab()
-        _box(a, 1)
+        assert "say:question-1" not in _drafts(a), "the saved note is not put back in its box"
+        _type(a, _box(a, 1), S2)  # typed again, as he did
         card.locator('[data-decision-action="change"]').first.click()
         card.locator('[data-options] [data-decision-action="comment"]').click()
         a.wait_for_timeout(1500)

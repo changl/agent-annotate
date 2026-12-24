@@ -591,7 +591,7 @@ function omitted() {
   return (STORE.partial && key && STORE.omitted && STORE.omitted[key]) || { earlier: 0, rest: 0, rest_missing: 0 };
 }
 function draftCardIds(keep = () => true) {
-  const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
+  const cardOf = k => k.startsWith('from:') ? '' : /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
     : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
   // #40123: words the agent already has never bring their card back into view.
   const went = k => { const c = k.startsWith('say:') && findCommentById(k.slice(4)); return !!c && savedWords(c).some(w => w.sent && holdsWords(w, DRAFTS[k].trim())); };
@@ -2186,6 +2186,11 @@ function renderDrawerNow(id, previousId) {
   // drawn now are this document's (its plan's, if the one shown was withdrawn).
   ownDrafts();
   CARD_DRAFTS = DRAFTS;
+  for (const k of new Set([...Object.keys(editingNote), ...Object.keys(DOC_CARD.editing), ...Object.keys(DRAFTS).filter(k => k.startsWith('note:')).map(k => k.slice(5))])) {
+    const [id, key] = k.split('|'), c = key === 'decision' && !notesSaving.has(k) && findCommentById(id);
+    if (DRAFTS['note:' + k] && !notesSaving.has(k)) editingNote[k] = true; // its draft reopens it below: here first, to know whose it is
+    if (c) closeReplacedEditor(c);
+  }
   for (const k of Object.keys(DRAFTS)) if (k.startsWith('note:') && DRAFTS[k] && !notesSaving.has(k.slice(5))) editingNote[k.slice(5)] = true;
   // An edit left open survives a reload: its draft reopens the editor.
   for (const k of Object.keys(DRAFTS)) if (k.startsWith('edit:') && DRAFTS[k]) editingComment[k.slice(5)] = true;
@@ -2864,6 +2869,7 @@ function renderDecisionBlock(c) {
     <div class="${k('decision-btns', 'annotate-decision-btns')}${hasCons ? ' has-consequences' : ''}" data-options>${btns}</div>
     ${S.doc ? '' : '<div class="decision-later-row">'}${decisionAnswer(c) ? '' : `<button type="button" class="${k('btn btn-ghost btn-sm decision-later', 'annotate-decision-btn annotate-decision-later')}" data-decision-action="later" data-later="${isSetAside(c) ? '0' : '1'}" data-id="${id}">${isSetAside(c) ? 'Back to Needs you' : 'Answer later'}</button>`}
     ${renderDecisionEvidence(c, dr)}${S.doc ? '' : '</div>'}
+    ${looseEditorHtml(c)}
     ${cmtHtml}
     ${feedbackHtml(c)}
   </div>`;
@@ -2874,7 +2880,7 @@ function renderDecisionBlock(c) {
 // (load, Send, his own actions), never by a poll; a tap opens it, and a card
 // with unsent typed text never folds.
 function foldsInDoc(c) {
-  return S.doc && !S.open[c.id] && !S.changing[c.id] && !(decisionHint[c.id] && decisionHint[c.id].error)
+  return S.doc && !S.open[c.id] && !S.changing[c.id] && !editorOn(S.editing, c.id) && !(decisionHint[c.id] && decisionHint[c.id].error)
     && !String(DRAFTS['say:' + c.id] || '').trim() && (!!decisionAnswer(c) || isSetAside(c));
 }
 function foldedHtml(c) {
@@ -3009,6 +3015,38 @@ function editBoxHtml(c) {
 const GENERATED_REPLY = /^(💬 Answer in words: |☑ Selected: |↻ Changes requested: |✓ Accepted|✗ Rejected|↺ Changed to )/;
 const editingNote = {}; // 'id|key' while that note's editor is open
 const notesSaving = new Set(); // 'id|key' while that note's edit is on its way
+// #40118: the note editor is open on card `id`, here (`editing`: the list's or the document's).
+const editorOn = (editing, id) => Object.keys(editing).some(k => k.startsWith(id + '|'));
+// An answer whose save failed: its open note editor stays, and Save sends its choice with it.
+const failedAnswer = {};
+const answerOf = c => decisionAnswer(c) || failedAnswer[c.id] || { verdict: 'comment' };
+// The answer's texts an open editor belongs to: the one it was opened on and those it saved. Any
+// other answer has replaced that one. Kept beside the draft, so a reload knows it too.
+function editorTexts(k, add) {
+  let texts = [];
+  try { texts = JSON.parse(DRAFTS['from:' + k] || '[]'); } catch {}
+  if (add === undefined || texts.includes(add)) return texts;
+  setDraft('from:' + k, JSON.stringify(texts.concat(add)));
+  return texts.concat(add);
+}
+// The texts go with the last editor open on them (the list's or the document's).
+function forgetEditor(k) {
+  if (!editingNote[k] && DOC_CARD.editing[k] === undefined) setDraft('from:' + k, '');
+}
+// An editor whose answer was replaced closes instead of covering the newer answer, unless he is typing
+// in it. typed.js then offers its text on the card ("Put it back"); without that list it stays open.
+function closeReplacedEditor(c) {
+  const k = c.id + '|decision', now = decisionNote(c);
+  if (!now || !(editingNote[k] || DOC_CARD.editing[k] !== undefined)) return;
+  if (!editorTexts(k).length) { editorTexts(k, now); return; }
+  if (editorTexts(k).includes(now) || !(window.AnnotateDocs && window.AnnotateDocs.typed)) return;
+  const sel = '[data-note-edit="' + cssEsc(c.id) + '"][data-key="decision"]', doc = frameDoc();
+  if ([document, document.activeElement && document.activeElement.id === 'content-frame' ? doc : null].some(d => d && d.activeElement && d.activeElement.matches(sel))) return;
+  delete editingNote[k];
+  delete DOC_CARD.editing[k];
+  setDraft('note:' + k, '');
+  setDraft('from:' + k, '');
+}
 
 // ── One question card in two places ──────────────────────────────────
 // The rail and the document draw a question card with this one builder
@@ -3045,6 +3083,7 @@ function stripCard(doc, id, x) {
   const c = findCommentById(id);
   if (!c || !c.decision_request) return null;
   DOC_CARD.x = x || {};
+  closeReplacedEditor(c);
   const t = doc.createElement('template');
   t.innerHTML = withSurface(DOC_CARD, () => renderDecisionBlock(c));
   const el = t.content.firstElementChild;
@@ -3107,6 +3146,11 @@ function stateTag(pending, c) {
   return pending ? `<span class="${cls} is-pending" title="Saved here. Goes to the agent when you press Send.">Pending</span>`
     : `<span class="${cls}" title="Owner session delivery">${deliveryHtml(c && c.delivery_id)}</span>`;
 }
+// The answer's open editor while the card shows no such note (its save failed).
+function looseEditorHtml(c) {
+  const k = c.id + '|decision';
+  return S.editing[k] !== undefined && !cardNotes(c).some(n => n.key === 'decision') ? noteHtml(c, { key: 'decision', text: '' }) : '';
+}
 function noteHtml(c, n) {
   const id = escAttr(c.id), key = escAttr(n.key);
   const btn = (action, rail, doc, label) => `<button type="button" class="${k(rail, 'annotate-decision-btn ' + doc)}" data-note-action="${action}" data-id="${id}" data-key="${key}"${label || ''}>`;
@@ -3141,7 +3185,7 @@ function answerBlockHtml(c) {
   return `<div class="${k('decision-block decision-answered', 'annotate-decision-item annotate-decision-resolved annotate-answered')}"${docItemAttr(c)}>
       ${promptHtml(c)}
       <div class="${k('answer-row', 'annotate-answer-row')}"><span class="${lbl}">Your choice</span>${choiceHtml}${choice ? stateTag(!!(d.round_pending || d.pending), d) : ''}${canChangeAnswer(c) ? `<button type="button" class="${k('btn btn-ghost btn-xs', 'annotate-decision-btn annotate-answer-change')}" data-decision-action="change" data-id="${escAttr(c.id)}">${choice ? 'Change' : 'Choose'}</button>` : ''}</div>
-      ${notes.length ? `<div class="${k('answer-notes', 'annotate-answer-notes')}"><span class="${lbl}">Your notes</span>${notes.map(n => noteHtml(c, n)).join('')}</div>` : ''}
+      ${notes.length ? `<div class="${k('answer-notes', 'annotate-answer-notes')}"><span class="${lbl}">Your notes</span>${notes.map(n => noteHtml(c, n)).join('')}</div>` : ''}${looseEditorHtml(c)}
       ${addNoteHtml(c)}
       ${feedbackHtml(c)}
       ${c.catalog_plan && !S.doc ? `<a href="#view=plans&plan=${encodeURIComponent(c.catalog_plan)}">Filed in Plans</a>` : ''}
@@ -3156,13 +3200,6 @@ async function apiReplyNote(id, idx, ts, text) {
       : await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ts, text }), signal: AbortSignal.timeout(SAVE_LIMIT) });
     return r.ok;
   } catch { return false; }
-}
-// A decision re-posted with new words keeps whatever the box under it holds.
-async function keepingAddNoteDraft(id, fn) {
-  const keep = DRAFTS['say:' + id] || '';
-  const r = await fn();
-  if (keep && !DRAFTS['say:' + id]) { setDraft('say:' + id, keep); mirrorSay(id); renderDrawer(); }
-  return r;
 }
 async function addNote(root, id) {
   const c = findCommentById(id);
@@ -3183,10 +3220,12 @@ async function saveNote(root, id, key, text) {
   const c = findCommentById(id);
   if (!c || !text) return false;
   if (key === 'decision') {
-    const d = decisionAnswer(c);
+    const d = answerOf(c);
     const verdict = d.verdict;
-    const body = verdict === 'select' ? choiceLabel(c) + '\n\n' + text : text;
-    return !!(await keepingAddNoteDraft(id, () => submitDecision(root, id, verdict, body, d.option_id)));
+    const body = verdict === 'select' ? choiceLabel({ ...c, decision: d }) + '\n\n' + text : text;
+    editorTexts(id + '|decision', text);
+    // No box text goes with it, so the add-note box keeps what it holds.
+    return !!(await submitDecision(root, id, verdict, body, d.option_id));
   }
   const n = cardNotes(c).find(n => n.key === key);
   const ok = n && await saveInTurn(id, null, () => apiReplyNote(id, n.idx, n.ts, text));
@@ -3211,12 +3250,13 @@ function wireNoteActions(root, scope = root) {
     if (surfaceOf(btn).doc) return docNoteAction(btn, scope, id, key, action);
     if (action === 'edit') {
       editingNote[k] = true;
+      if (key === 'decision') editorTexts(k, decisionNote(findCommentById(id) || {}));
       renderDrawer();
       const ta = document.querySelector('#comment-list [data-note-edit="' + cssEsc(id) + '"][data-key="' + cssEsc(key) + '"]');
       if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; }
       return;
     }
-    if (action === 'cancel') { delete editingNote[k]; typeDraft('note:' + k, ''); return renderDrawer(); }
+    if (action === 'cancel') { delete editingNote[k]; typeDraft('note:' + k, ''); forgetEditor(k); return renderDrawer(); }
     if (action === 'save') {
       const ta = scope.querySelector('[data-note-edit="' + cssEsc(id) + '"][data-key="' + cssEsc(key) + '"]');
       const text = (ta && ta.value || '').trim();
@@ -3228,7 +3268,7 @@ function wireNoteActions(root, scope = root) {
       notesSaving.add(k);
       let ok = false;
       try { ok = await saveNote(scope, id, key, text); } finally { notesSaving.delete(k); }
-      if (ok) { if (drafts['note:' + k] === typed) setDraft('note:' + k, '', drafts); else renderDrawer(); }
+      if (ok) { if (drafts['note:' + k] === typed) { setDraft('note:' + k, '', drafts); forgetEditor(k); } else renderDrawer(); }
       else {
         setDraft('note:' + k, text);
         editingNote[k] = true;
@@ -3256,8 +3296,10 @@ async function docNoteAction(btn, scope, id, key, action) {
   if (action === 'edit') {
     const n = cardNotes(findCommentById(id) || {}).find(n => n.key === key);
     DOC_CARD.editing[k] = n ? n.text : '';
+    if (key === 'decision') editorTexts(k, DOC_CARD.editing[k]);
   } else if (action === 'cancel') {
     delete DOC_CARD.editing[k];
+    forgetEditor(k);
   } else if (action === 'save') {
     const ta = btn.closest('[data-strip-item]').querySelector('[data-note-edit][data-key="' + cssEsc(key) + '"]');
     const text = (ta && ta.value || '').trim();
@@ -3268,7 +3310,8 @@ async function docNoteAction(btn, scope, id, key, action) {
       setDecisionFeedback(scope, id, 'Could not save the note. Your text is still here; try again.', true);
       return;
     }
-    delete DOC_CARD.editing[k];
+    // Words typed on while the save was on its way stay in the editor.
+    if ((DOC_CARD.editing[k] || '').trim() === text) { delete DOC_CARD.editing[k]; forgetEditor(k); }
   }
   redrawCard(btn);
 }
@@ -3295,7 +3338,7 @@ function agentResponded(c) {
   return !c.decision_request && isAgentAuthor(c.author);
 }
 function isLineCard(c) {
-  if (cardExpanded[c.id] || decisionChanging[c.id] || strandedSay(c)) return false;
+  if (cardExpanded[c.id] || decisionChanging[c.id] || strandedSay(c) || editorOn(editingNote, c.id)) return false;
   if (!c.decision_request || c.status === 'archived' || (c.withdrawn && !decisionAnswer(c))) return false;
   return !!decisionAnswer(c) || c.status === 'resolved_in_version' || c.status === 'addressed_by_agent';
 }
@@ -3760,6 +3803,7 @@ async function submitDecision(root, id, verdict, text, optionId, typed = null) {
       if (was.changing) decisionChanging[id] = true;
       if (was.docChanging) DOC_CARD.changing[id] = true;
       if (was.expanded) cardExpanded[id] = true;
+      failedAnswer[id] = optimistic;
       // Kept as state: the document redraws its card after this returns.
       decisionHint[id] = { msg: 'Failed to send — try again.', error: true };
       renderDrawer();
@@ -3774,6 +3818,7 @@ async function submitDecision(root, id, verdict, text, optionId, typed = null) {
   delete DOC_CARD.changing[id];
   delete cardExpanded[id];
   delete decisionHint[id];
+  delete failedAnswer[id];
   keepSaved(result);
   clearSayDraft(id, typed, drafts);
   await refreshStore(id);
@@ -5154,7 +5199,7 @@ function takeSent() {
   if (shown.length) {
     const read = new Map();
     for (const area of ['anchors', 'archived']) for (const items of Object.values(LIVE[area] || {})) for (const x of items) read.set(x.id, x);
-    const edited = id => editingComment[id] || [...Object.keys(editingNote), ...Object.keys(DOC_CARD.editing)].some(k => k.startsWith(id + '|'));
+    const edited = id => editingComment[id] || editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id);
     for (const c of shown) {
       const x = read.get(c.id), d = c.decision;
       if (cardSaves.has(c.id) || (d && d.pending) || (c.replies || []).some(r => r.pending) || edited(c.id) || sayIsNew(c) || replyDraft(c)) continue;
@@ -5173,7 +5218,7 @@ function takeSent() {
   for (const doc of DOCS) withDoc(doc, () => {
     for (const k of Object.keys(DRAFTS)) {
       const text = String(DRAFTS[k] || '').trim(), id = k.startsWith('say:') ? k.slice(4) : k;
-      if (!text || typeof DRAFTS[k] !== 'string' || /^(note|edit|sending):/.test(k)) continue;
+      if (!text || typeof DRAFTS[k] !== 'string' || /^(note|edit|sending|from):/.test(k)) continue;
       const c = k !== 'gf' && findCommentById(id);
       if (k.startsWith('say:')) {
         if (c && !typingIn('[data-decision-say-ta="' + cssEsc(id) + '"]') && savedWords(c).some(w => w.sent && !w.past && holdsWords(w, text))) clearSayDraft(id, DRAFTS[k]);
