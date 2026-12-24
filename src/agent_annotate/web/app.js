@@ -716,7 +716,7 @@
       .map(k => '#sum-list [data-' + k.replace(/[A-Z]/g, x => '-' + x.toLowerCase()) + '="' + CSS.escape(d[k]) + '"]')[0]);
     const caret = sel && at.selectionStart != null ? [at.selectionStart, at.selectionEnd, at.selectionDirection] : null;
     return () => {
-      const back = sel && !at.isConnected && document.activeElement === document.body && $(sel);
+      const back = sel && !at.isConnected && $(sel); // also when the redraw has focused a new box itself
       if (!back) return;
       back.focus({ preventScroll: true });
       if (caret) back.setSelectionRange(...caret);

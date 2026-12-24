@@ -167,3 +167,25 @@ def test_words_typed_in_a_row_move_it_when_the_cursor_has_left(tmp_path, monkeyp
         _polls(b, 1)
         number, _, going, _ = _window(b)
         assert (number, going) == ("2", ["question-1", "question-3"])
+
+
+def test_general_feedback_keeps_the_cursor_when_the_window_is_drawn_again(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, _sends):
+        a, b = computer(), computer()
+        b.evaluate("() => window.AA.go({ view: 'review', send: '1', sumedit: 'gf' })")  # Edit on its row in another document
+        box = b.locator("#sum-gf-ta")
+        playwright.expect(box).to_be_focused()
+        b.keyboard.type("one two three", delay=10)
+        for _ in range(5):
+            b.keyboard.press("ArrowLeft")
+        box.evaluate("ta => { ta.dataset.same = '1'; }")
+        _add(a, "question-3", "After the holiday")
+        _polls(b, 1)
+        assert box.get_attribute("data-same") is None  # it was drawn again
+        b.keyboard.type("and ", delay=10)
+        assert box.input_value() == "one two and three"
+        # The box takes the cursor only once: on the button it stays.
+        b.locator("#round-submit-btn").focus()
+        _add(a, "question-4", "Yes")
+        _polls(b, 1)
+        playwright.expect(b.locator("#round-submit-btn")).to_be_focused()

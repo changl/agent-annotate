@@ -5204,7 +5204,7 @@ function renderSummaryInto(list, editable) {
     });
     // Not focused on open: that would raise the iPad keyboard.
     requestAnimationFrame(grow);
-    if (sumEditing === 'gf') gta.focus(); // Edit from another tab
+    if (sumEditing === 'gf') { gta.focus(); if (document.activeElement === gta) sumEditing = null; } // Edit from another tab, once
   }
   list.querySelectorAll('[data-decision-say-ta]').forEach(ta => {
     ta.value = DRAFTS['say:' + ta.dataset.decisionSayTa] || '';
