@@ -221,3 +221,22 @@ def test_history_shows_each_kind_of_answer_in_the_pages_words(server, kind):
     _answer(httpd, cid, kind)
     _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1 · Rename?", "answer": "stale", "id": cid}]}, author=ME)
     assert _lines(slug_dir) == [(kind or {"text": OLD}).get("text", "Accepted")]
+
+
+@pytest.mark.parametrize("change", [k for k in KINDS if KINDS[k]])  # a reply on an answered card is a note, no change
+def test_a_discard_moves_no_reply_and_the_agents_word_stays_the_last_one(server, change):
+    """An open note editor saves by its place in the list."""
+    httpd, slug_dir, _ = server
+    cid = _asked(httpd)
+    _answer(httpd, cid, {"verdict": "select", "text": "Sent one", "option_id": "s"})
+    _send(httpd)
+    _call(httpd, "POST", f"/api/comments/{cid}/reply", {"text": "Which colour?", "author": "agent:test"}, author="agent:test")
+    asked = comment_section(_stored(slug_dir))
+    _answer(httpd, cid, {"verdict": "comment", "text": "between"})
+    _answer(httpd, cid, KINDS[change])
+    before = [r["text"] for r in _stored(slug_dir)["replies"]]
+    _discard(httpd)
+    card = _stored(slug_dir)
+    assert [r["text"] for r in card["replies"]] == before and len(before) == 4
+    assert [bool(r.get("discarded_at")) for r in card["replies"]] == [False, False, True, True]
+    assert comment_section(card) == asked == "needs_you" and not _comment_needs_push(card)

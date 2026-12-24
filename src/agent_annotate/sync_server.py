@@ -478,11 +478,11 @@ def _discarded_before(comment: dict, authors: set[str]) -> bool:
 
 def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
     """The unsent answer of `authors` on this card, and those it replaced before any Send, do not go out. They stay
-    on the card, marked; an answer that was sent before is the card's answer again. No note of theirs changes."""
+    on the card, marked; an answer that was sent before is the card's answer again. No note of theirs changes,
+    and no reply leaves the list: an open note editor saves by its place in it."""
     decision, history = comment["decision"], comment.get("decision_history") or []
     dropped = [d for d in [*history, decision] if isinstance(d, dict) and d.get("by") in authors
                and (d.get("round_pending") or d is decision)]
-    messages = []
     for d in dropped:
         # A reply that gave an answer replaced since then goes as a note: it stays one.
         message = None if d is not decision and d.get("via") == "reply" else _answer_message(comment, d)
@@ -490,16 +490,14 @@ def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
         d.update(discarded=True, discarded_at=now)
         if message:
             message["discarded_at"] = now
-            messages.append(message)
     sent = next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
                  and not h.get("round_pending") and not h.get("discarded")), None)
     if sent is None:
         return
-    # UI-14: the card shows what the agent has. The messages of the change only repeat what the history keeps.
+    # UI-14: the card shows what the agent has.
     history.remove(sent)
     history.append(decision)
     comment["decision"] = sent
-    comment["replies"] = [r for r in comment.get("replies") or [] if not any(r is m for m in messages)]
 
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
