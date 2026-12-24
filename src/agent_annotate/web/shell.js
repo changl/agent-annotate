@@ -5476,7 +5476,8 @@ async function submitPage(alsoPending, receipt) {
     if (j === false) { failed.push(...its); return; }
     last = j; delivered = delivered || j.delivery === 'active_monitor';
     const kept = new Set(j.held_ids || []), gone = new Set(j.gone_ids || []); // gone: sent or discarded in another tab
-    its.forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
+    const unlisted = new Set(j.unlisted_ids || []); // another copy of the question went, without these words: nothing is said of them
+    its.filter(it => !unlisted.has(it.id)).forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
   };
   if (doRound) {
     // The version is passed in: the round needs nothing from the document on screen, so no document job waits for it.

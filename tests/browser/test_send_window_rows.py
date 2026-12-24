@@ -3,11 +3,12 @@
 import json
 import urllib.request
 from contextlib import contextmanager
+from urllib.parse import quote
 
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
-from test_send_small_fix import _open_send, _page, _poll, _press_send, _reviewer, _store
+from test_send_small_fix import _open_send, _page, _poll, _press_send, _publish, _reviewer, _store
 
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
@@ -223,3 +224,43 @@ def test_an_accept_and_its_note_both_stand_in_history(tmp_path, monkeypatch):
         assert [line["answer"] for line in last["receipt"]] == ["Accepted\n\nComment: only on weekdays"]
         shown = a.evaluate("() => window.AnnotateDocs.sentRounds()[0].items.map(i => i.answer)")
         assert shown == ["Accepted\n\nComment: only on weekdays"]
+
+
+@pytest.mark.parametrize("older", ["a draft that is sent", "a note deleted elsewhere"])
+def test_words_on_an_older_copy_are_never_called_gone_when_the_question_was_sent(tmp_path, monkeypatch, older):
+    """Review 18. The draft goes to the newest copy and stands in that copy's line."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+        def answered(card_id):
+            _reviewer(base, f"api/comments/{card_id}/decision", {"verdict": "accept", "defer_push": True})
+            _reviewer(base, "api/rounds/submit", {})
+        answered("question-1")
+        a = computer()
+        if older.startswith("a draft"):
+            _box(a, "question-1").click()
+            a.keyboard.type("Draft words", delay=5)
+            a.wait_for_timeout(600)
+        _publish(tmp_path, directory, base, "v2")
+        newest = next(c["id"] for c in _store(directory) if c.get("number") == 1 and c["version"] == "v2")
+        answered(newest)
+        _reviewer(base, f"api/comments/{newest}/reply", {"text": "Saved note"})
+        if not older.startswith("a draft"):
+            _reviewer(base, "api/comments/question-1/reply", {"text": "Older note"})
+        a.reload(wait_until="networkidle")
+        ready(a)
+        feedback(a)
+        assert _count(a) == "2"
+        wait_sends(sends, 2)
+        _open(a, 1440)
+        if not older.startswith("a draft"):
+            replies = next(c for c in _store(directory) if c["id"] == "question-1")["replies"]
+            at = next(i for i, r in enumerate(replies) if r["text"] == "Older note")
+            urllib.request.urlopen(urllib.request.Request(
+                f"{base}api/comments/question-1/replies/{at}?ts={quote(replies[at]['ts'])}", method="DELETE")).close()
+        a.locator("#round-submit-btn").click()
+        a.locator("#round-confirm-backdrop").wait_for(state="hidden")  # nothing is reported as gone or failed
+        wait_sends(sends, 3)
+        last = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])
+        assert [line["answer"] for line in last["receipt"]] == [x["text"] for x in last["answers"]] == [
+            "Saved note\n\nDraft words" if older.startswith("a draft") else "Saved note"]
+        assert ("(2)" if older.startswith("a draft") else "(1)") in a.locator("#send-note").text_content()
+        assert _count(a) == "0"

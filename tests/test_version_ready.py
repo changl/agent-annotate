@@ -622,7 +622,7 @@ def test_a_held_copy_with_a_long_id_keeps_its_words_out(round_server, send):
 
 
 @pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
-@pytest.mark.parametrize("case", ["the older note was deleted elsewhere", "both are sent", "words of the older one went to its new copy"])
+@pytest.mark.parametrize("case", ["the older note was deleted elsewhere", "both are sent", "words of the older one went to its new copy", "a draft on the older one joined the newer note"])
 def test_two_versions_of_a_question_never_share_one_sent_note(round_server, case, send):
     """Review 17: the line of an old copy may only take what no line of the very card has taken."""
     directory, httpd = round_server
@@ -632,15 +632,21 @@ def test_two_versions_of_a_question_never_share_one_sent_note(round_server, case
     old["replies"][0]["text"], new["replies"][0]["text"] = "Older note", "Newer note"
     if case != "both are sent":
         old["replies"] = []
+    if case.startswith("a draft"):  # feedbackTarget: the page posts it to the newest copy
+        new["replies"].append({**new["replies"][0], "text": "Draft words"})
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [old, new]}, "archived": {}}))
     lines = [_line("old", "Older note"), _line("new", "Newer note")]
     if case.startswith("words"):
         lines = [_line("old", "Newer note")]
+    if case.startswith("a draft"):
+        lines[0]["answer"] = "Draft words"
     status, sent = _reviewer_post(httpd, send, {"send_id": "send-0001", "receipt": lines})
-    went, listed, gone = {"the older note was deleted elsewhere": (["new"], ["Newer note"], ["old"]),
-                          "both are sent": (["old", "new"], ["Older note", "Newer note"], []),
-                          "words of the older one went to its new copy": (["new"], ["Newer note"], [])}[case]
-    assert status == 200 and (sent["comment_ids"], sent["gone_ids"]) == (went, gone), sent
+    went, listed, unlisted = {"the older note was deleted elsewhere": (["new"], ["Newer note"], ["old"]),
+                              "both are sent": (["old", "new"], ["Older note", "Newer note"], []),
+                              "words of the older one went to its new copy": (["new"], ["Newer note"], []),
+                              "a draft on the older one joined the newer note": (["new"], ["Newer note\n\nDraft words"], [])}[case]
+    # Review 18: the round has something of this question, so nothing of it is called gone.
+    assert status == 200 and (sent["comment_ids"], sent["gone_ids"], sent["unlisted_ids"]) == (went, [], unlisted), sent
     assert [line["answer"] for line in _saved_lines(directory)] == listed
 
 

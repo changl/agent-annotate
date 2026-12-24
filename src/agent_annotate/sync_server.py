@@ -570,12 +570,13 @@ def _round_words(answers: list[dict], cards: list[dict], authors: set[str]) -> d
     return words
 
 
-def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, list]:
-    """(what History keeps of the summary, the cards whose line is left out because this round has nothing of them).
+def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, dict]:
+    """(what History keeps of the summary, the cards whose line is left out: `gone_ids`, this round has nothing of the
+    question; `unlisted_ids`, it has another copy of it, without these words).
     A tab may be behind: a line that names its card says what the round holds, not what the tab believed.
     em5q H4: lines of cards held back are left out too; ids are never stored."""
     if "receipt" not in send:
-        return send, []
+        return send, {"gone_ids": [], "unlisted_ids": []}
     numbers = {cid: place[2] for cid, place in _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words}).items()}
     lines = [dict(line) for line in send["receipt"] if line.get("id") not in held]
     # Each part of the round stands in one line: first that of the very card, then, of what is left, that of another copy.
@@ -592,18 +593,23 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
                 if key in left:
                     took[i] = left.pop(key)
     named = {lines[i]["id"] for i in took}
-    kept, gone = [], []
+    kept, gone, unlisted = [], [], []
     for i, line in enumerate(lines):
         cid = line.pop("id", None)
         # General feedback, a comment still being saved at the press and a Library edit name no card yet: their lines stay.
         if cid and i not in took and not cid.startswith(("gf:", "pending-")):
             if cid not in named:
-                gone.append(cid)
+                # A draft on an older copy goes with the newest one (feedbackTarget) and stands in that line.
+                same = [said for (k, _), said in words.items() if numbers.get(cid) is not None and numbers.get(k) == numbers[cid]]
+                if not same:
+                    gone.append(cid)
+                elif not any(str(line.get("answer") or "") in said for said in same):
+                    unlisted.append(cid)
             continue
         if took.get(i):
             line["answer"] = took[i][:600]
         kept.append(line)
-    return {**send, "receipt": kept}, gone
+    return {**send, "receipt": kept}, {"gone_ids": gone, "unlisted_ids": unlisted}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
@@ -4484,12 +4490,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         flagged_count += 1
                         flagged_ids.append(c.get("id"))
             delivery = self._compute_delivery()
-            gone = []
+            left_out = {"gone_ids": [], "unlisted_ids": []}
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
                 mine = self._reviewer_authors(author)
-                lines, gone = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store)
+                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store)
                 self._queue_feedback_delivery(delivery, feedback, author, send=lines)
                 for items in store["anchors"].values():
                     for c in items:
@@ -4506,7 +4512,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
             "held_ids": sorted(held),
-            "gone_ids": gone,
+            **left_out,
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -5011,7 +5017,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                          "verdict": "reopen", "text": unsent_reopen_text(c),
                          "by": c["reopened"][-1]["by"], "ts": c["reopened"][-1]["ts"]} for c in reopens]
             answers += _push_answers(pushed, reviewer_authors)
-            lines, gone = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store)
+            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store)
             _bus_append(self.bus_dir, self.slug, {"event": "round_submitted", "by": author,
                                                 "round_id": delivery["delivery_id"], "version": version, "answers": answers, **event})
             from .delivery import outbox_lock
@@ -5047,7 +5053,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         self._respond(200, json.dumps({"ok": True, **delivery,
                                       "comment_count": len(comment_ids), **event,
-                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), "gone_ids": gone, **skipped},
+                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **left_out, **skipped},
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
