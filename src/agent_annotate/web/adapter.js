@@ -1272,6 +1272,23 @@ function buildStripEl(anchorId, items, x) {
   return wrap;
 }
 
+// A question no longer asked (withdrawn) leaves the document as a redraw would show it; the other cards stay.
+function dropStripCard(card, anchorId) {
+  const keep = keepPlaceOf(), strip = card.closest('[data-annotate-strip]');
+  card.remove();
+  if (strip && !strip.querySelector('[data-strip-item]')) {
+    strip.remove();
+    staticCardsFor(anchorId).forEach(printed => {
+      printed.classList.remove('annotate-card-replaced');
+      delete printed.dataset.annotateReplaced;
+      const moved = printed.closest('[data-annotate-moved]');
+      if (moved) { moved.classList.remove('annotate-questions-moved'); delete moved.dataset.annotateMoved; }
+    });
+  }
+  renderCardStates();
+  restorePlace(keep);
+}
+
 // Rebuilds the feedback queue from latestPins. Called only from the
 // 'annotate:comment-counts' handler (see wireBridge) — i.e. once per actual
 // data change, never on the resize/scroll-driven badge-refresh cadence, so
@@ -2358,6 +2375,10 @@ function wireBridge() {
         const api = cardApi();
         const fresh = old && api && api.stripCard(document, data.commentId, lastExcerpts);
         if (fresh) { const typeOn = typingPlace(); old.replaceWith(fresh); syncAllExcerptClamps(fresh); typeOn(); }
+        else if (old && !latestPins[aid].some(p => p.id === data.commentId && (p.decisionRequest || p.decisionVerdict))) {
+          if (!(data.cardStates || {})[aid]) delete latestCardStates[aid];
+          dropStripCard(old, aid);
+        }
         renderBadges(aid);
         viewerPins(aid);
         return;

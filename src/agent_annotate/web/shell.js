@@ -518,7 +518,9 @@ function sentElsewhere() {
   const live = new Map([LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).map(c => [c.id, c]));
   // The short list has every open question of its version, so one that is gone from it was settled.
   const settled = LIVE.current_version === STORE.current_version;
-  const sent = c => { const now = live.get(c.id); return now ? now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0 : settled && isUnresolvedDecision(c); };
+  // Withdrawn by the agent on the version he reads. With a new version, it waits for his Refresh like the rest.
+  const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn;
+  const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   if (!here.length) return [];
   const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
@@ -530,7 +532,7 @@ function sentElsewhere() {
     const now = live.get(c.id);
     // Replaced there by another unsent one: nothing went out.
     if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
-    if (now && now.version === c.version && questionKey(now) === questionKey(c)) {
+    if (now && now.version === c.version && (pulled(now, c) || questionKey(now) === questionKey(c))) {
       if (isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.set(c.id, questionKey(c));
       take.push(c.id);
     }
@@ -2390,7 +2392,7 @@ function renderDrawerNow(id, previousId) {
   const earlier = (c) => !inScope(c) && !isNewerThanViewed(c);
   if (ids) {
     for (const key of SECTION_ORDER) groups[key] = groups[key].filter(c => !redrawn.has(c.id));
-    for (const c of ids.map(findCommentById)) if (c && docOf(c) === DOC && !isNewerThanViewed(c)) groups[sectionFor(c)].push(c);
+    for (const c of ids.map(findCommentById)) if (c && isListed(c) && !isNewerThanViewed(c)) groups[sectionFor(c)].push(c);
   } else {
     for (const c of flattenAll(false)) {
       // Unsent text, typed or saved, stays in view after a version switch, not in Earlier feedback.
