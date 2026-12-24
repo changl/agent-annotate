@@ -361,7 +361,8 @@ window.AnnotateTyped = {
     for (const r of mine) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
     const as = mine.map(r => r.text);
     return () => {
-      mine.forEach((r, i) => { if (r.text === as[i] && records.has(r.id)) write(Object.assign(r, { saved: Date.now() })); });
+      // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
+      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.text === as[i]) write(Object.assign(r, { saved: Date.now() })); });
       look = true;
       soon();
     };

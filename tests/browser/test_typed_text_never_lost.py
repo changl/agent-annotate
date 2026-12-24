@@ -209,6 +209,23 @@ def test_two_tabs_never_lose_each_others_words(typed, width):
     playwright.expect(_box(page, 1)).to_have_value(FIRST + "\n\n" + SECOND)  # nothing in the box is overwritten
 
 
+def test_a_save_never_marks_newer_words_when_another_tab_replaced_the_record(typed):
+    """Review 12: the first save's answer comes after another tab touched the record and typing went on."""
+    page = typed
+    _type(page, _box(page, 1), FIRST)
+    page.evaluate("""text => {
+        const card = document.querySelector('#comment-list [data-decision-say-ta]').dataset.decisionSayTa;
+        window.saved = window.AnnotateTyped.going({ card, text });
+        const [key, newValue] = Object.entries(localStorage).find(([, v]) => { try { return JSON.parse(v).text === text; } catch { return false; } });
+        window.record = key;
+        window.dispatchEvent(new StorageEvent('storage', { key, newValue }));
+    }""", FIRST)
+    page.keyboard.type(MORE)
+    page.evaluate("() => window.saved()")
+    kept = json.loads(page.evaluate("() => localStorage.getItem(window.record)"))
+    assert kept["text"] == FIRST + MORE and not kept.get("saved")
+
+
 @WIDTHS
 def test_every_kind_of_box_is_covered(typed, width):
     page, frame = typed, typed.frame_locator("#content-frame")
