@@ -224,6 +224,23 @@ def test_a_save_never_marks_newer_words_when_another_tab_replaced_the_record(typ
     page.evaluate("() => window.saved()")
     kept = json.loads(page.evaluate("() => localStorage.getItem(window.record)"))
     assert kept["text"] == FIRST + MORE and not kept.get("saved")
+    # The other tab's newer words are on the device, and its storage event is not here yet: at the press, and at the answer.
+    now = page.evaluate("""([text, newer]) => {
+        const card = document.querySelector('#comment-list [data-decision-say-ta]').dataset.decisionSayTa;
+        const put = words => localStorage.setItem(window.record, JSON.stringify({ ...JSON.parse(localStorage.getItem(window.record)), text: words }));
+        const read = () => { const r = JSON.parse(localStorage.getItem(window.record)); return [r.text, !!r.saved]; };
+        put(newer);
+        const early = window.AnnotateTyped.going({ card, text });
+        const press = read();
+        early();
+        const first = read();
+        put(text);
+        const late = window.AnnotateTyped.going({ card, text });
+        put(newer);
+        late();
+        return [press, first, read()];
+    }""", [FIRST + MORE, FIRST + MORE + SECOND])
+    assert now == [[FIRST + MORE + SECOND, False]] * 3
 
 
 @WIDTHS

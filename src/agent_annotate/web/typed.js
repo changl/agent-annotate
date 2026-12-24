@@ -362,11 +362,13 @@ window.AnnotateTyped = {
   going({ kind, card, doc, text }) {
     if (!shell() || !words(text)) return () => {};
     const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
-    for (const r of mine) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
+    // Another tab's newer words may be on the device before its storage event is here: never write over them.
+    const same = (id, was) => { try { const d = localStorage.getItem(PAGE + id); return !d || JSON.parse(d).text === was; } catch { return true; } };
+    for (const r of mine) if (same(r.id, r.text)) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
     const as = mine.map(r => r.text);
     return () => {
       // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
-      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.text === as[i]) write(Object.assign(r, { saved: Date.now() })); });
+      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.text === as[i] && same(r.id, as[i])) write(Object.assign(r, { saved: Date.now() })); });
       look = true;
       soon();
     };
