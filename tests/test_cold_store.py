@@ -1436,3 +1436,106 @@ def test_a_held_cold_source_holds_its_carried_copy(tmp_path, sandbox, monkeypatc
     assert status == 200 and "dst" not in sent["comment_ids"] and "other" in sent["comment_ids"], sent
     assert sent["held_ids"] == ["dst", "src"], sent
     assert "src" not in _ids(_raw(root))  # never promoted
+
+
+class _Tab:
+    """A tab with the whole list that asks only for what changed, as shell.js takeChanged does."""
+
+    def __init__(self, httpd):
+        self.httpd, self.wholes, self.sent = httpd, 0, []
+        self.list = json.loads(request(httpd, "/comments.json?view=poll")[2])
+
+    def read(self):
+        status, _, body = request(self.httpd, "/comments.json?view=changed", headers={"X-Annotate-Store-Mark": self.list["store_mark"]})
+        assert status == 200, body[:300]
+        got = json.loads(body)
+        if "changed_from" not in got:
+            self.wholes, self.list = self.wholes + 1, got
+        elif got["changed_from"] != got["store_mark"]:
+            assert got.pop("changed_from") == self.list["store_mark"]
+            order = got.pop("order")
+            self.sent.append(_ids(got))
+            for area in cold.AREAS:
+                lists = {**self.list[area], **got[area]}
+                got[area] = {aid: lists[aid] for aid in order[area]} if area in order else lists
+            self.list = got
+        return self.list
+
+
+def _exactly(tab, httpd):
+    """The tab's list is a fresh whole read, card for card and in order."""
+    fresh, mine = json.loads(request(httpd, "/comments.json?view=poll")[2]), dict(tab.read())
+    for data in (fresh, mine):
+        data.pop("approved_plans", None)
+    assert json.dumps(mine, sort_keys=True) == json.dumps(fresh, sort_keys=True)
+    for area in cold.AREAS:
+        assert json.dumps(mine[area]) == json.dumps(fresh[area]), area
+
+
+@pytest.mark.parametrize("backend", ["json", "sqlite"])
+@pytest.mark.parametrize("split", [True, False])
+def test_what_changed_makes_the_whole_list_card_for_card(tmp_path, sandbox, backend, split):
+    root = _page(tmp_path / "p")
+    if backend == "sqlite":
+        store.import_page(root, project="p", slug="page")
+    httpd, _ = sandbox(root, "proj", split=split)
+    request(httpd, "/comments.json?view=page")
+    assert _split(root) == split
+    every, late = _Tab(httpd), _Tab(httpd)  # one tab reads after each change, one only at the end
+    step = lambda: _exactly(every, httpd)  # noqa: E731
+    step()
+    assert every.sent == []  # nothing changed: no card is sent
+
+    _writes(httpd, sandbox, step)
+    assert "settled" in every.sent[0] and "now" not in every.sent[0]  # only that card's list
+    agent = {"X-Annotate-Agent": "agent:test"}
+
+    def call(method, path, payload=None, headers=None):
+        status, _, body = request(httpd, path, method, payload, headers)
+        assert status in (200, 201, 204), (path, body[:300])
+        step()
+        return json.loads(body) if body else {}
+    note = call("POST", "/api/comments", {"anchor_id": "s:own", "text": "Mine", "version": "v3"})
+    call("PUT", f"/api/comments/{note['id']}", {"text": "Mine, edited"})
+    call("POST", "/api/comments/now/decision", {"verdict": "accept"})
+    call("DELETE", f"/api/comments/{note['id']}")  # its anchor may go with it
+    call("POST", "/api/comments", {"anchor_id": "s:own", "text": "Again", "version": "v3"})  # and comes back at the end
+    call("POST", "/api/comments/batch", {"items": [{"anchor_id": "s:agent", "text": "From the agent", "version": "v3"}]}, agent)
+    call("POST", "/api/rounds/submit", {})
+    _publish_v4(root)  # shows the hidden v4 question and splits the page again
+    request(httpd, "/comments.json?view=page")
+    step()
+    call("POST", "/api/comments/old-n-2/reply", {"text": "Back from the archive"})
+    # A writer without the server: another order of the anchors, a card gone, a card without its number.
+    if backend == "json":
+        data = _raw(root)
+        assert (cold.KEY in data) == split
+        data["anchors"]["d:now"] = data["anchors"].pop("d:now")
+        data["anchors"]["s:note"].pop(0)
+        data["anchors"]["d:open-old"][0].pop("number")
+        store.write_text(root / "comments.json", json.dumps(data))
+        step()
+    assert every.wholes == 0
+    _exactly(late, httpd)
+    assert late.wholes == 0 and len(late.sent) == 1
+
+
+def test_a_tab_whose_mark_the_server_does_not_know_gets_the_whole_list(tmp_path, sandbox, monkeypatch):
+    root = _page(tmp_path / "p")
+    first, _ = sandbox(root, "one")
+    tab = _Tab(first)
+    second, handler = sandbox(root, "two")  # a restarted server
+    tab.httpd = second
+    tab.read()
+    assert tab.wholes == 1
+    request(second, "/api/comments/now/reply", "POST", {"text": "More"})
+    _exactly(tab, second)
+    assert tab.wholes == 1  # from then on only what changed
+    monkeypatch.setattr(handler, "_changed_max", 0)  # too much at once
+    request(second, "/api/comments/now/reply", "POST", {"text": "And more"})
+    _exactly(tab, second)
+    assert tab.wholes == 2
+    # An agent's reader never gets another reader's view of the changes.
+    agent = {"X-Annotate-Agent": "agent:test"}
+    whole = json.loads(request(second, "/comments.json?view=changed", headers={**agent, "X-Annotate-Store-Mark": tab.list["store_mark"]})[2])
+    assert "changed_from" not in whole and whole == json.loads(request(second, "/comments.json?view=poll", headers=agent)[2])
