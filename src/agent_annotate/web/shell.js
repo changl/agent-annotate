@@ -3099,27 +3099,26 @@ function editorTexts(k, add) {
 function forgetEditor(k) {
   if (!editingNote[k] && DOC_CARD.editing[k] === undefined) try { localStorage.removeItem(editorKey(k)); } catch {}
 }
+// The page takes words out of a note editor by itself only once typed.js has them on the device: a text
+// typed before it recorded every key has no record yet. False: not stored, so they must stay.
+const handOver = (id, part, texts) => [...new Set(texts)].every(text => !(text || '').trim()
+  || !!window.AnnotateTyped && window.AnnotateTyped.keep({ kind: 'note', card: id, part, text }));
 // An editor whose answer was replaced closes instead of covering the newer answer, unless he is typing
-// in it. typed.js then offers its text on the card ("Put it back"); without that list it stays open.
+// in it. typed.js then offers its text on the card ("Put it back"); without a record of it, it stays open.
 function closeReplacedEditor(c) {
   const k = c.id + '|decision', now = decisionNote(c);
   if (!now || !(editingNote[k] || DOC_CARD.editing[k] !== undefined)) return;
   if (!editorTexts(k).length) { editorTexts(k, now); return; }
-  if (editorTexts(k).includes(now) || !(window.AnnotateDocs && window.AnnotateDocs.typed)) return;
+  if (editorTexts(k).includes(now)) return;
   const sel = '[data-note-edit="' + cssEsc(c.id) + '"][data-key="decision"]', doc = frameDoc();
   if ([document, document.activeElement && document.activeElement.id === 'content-frame' ? doc : null].some(d => d && d.activeElement && d.activeElement.matches(sel))) return;
+  // An unchanged text is an answer the server has already.
+  const typed = [DRAFTS['note:' + k], DOC_CARD.editing[k]].filter(t => !editorTexts(k).includes((t || '').trim()));
+  if (!handOver(c.id, 'decision', typed)) return;
   delete editingNote[k];
   delete DOC_CARD.editing[k];
-  dropDraft('note:' + k);
+  setDraft('note:' + k, '');
   forgetEditor(k);
-}
-// This tab lets go of a draft. The shared copy goes only while it still reads
-// the same: another tab may have typed on since.
-function dropDraft(key) {
-  let stored;
-  try { stored = (JSON.parse(localStorage.getItem(DRAFTS_KEY.get(DRAFTS) || draftsKey(DOC)) || '{}') || {})[key]; } catch {}
-  if (stored === undefined || stored === DRAFTS[key]) setDraft(key, '');
-  else delete DRAFTS[key];
 }
 
 // ── One question card in two places ──────────────────────────────────
@@ -4355,8 +4354,11 @@ const TYPED = {
     // An edit of a note that has changed or gone since never replaces what is there now: it goes in the box for a new note.
     const note = r.kind === 'note' && cardNotes(findCommentById(id)).find(n => n.key === r.part);
     if (r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim())) {
+      const open = [...document.querySelectorAll(`#comment-list [data-note-edit="${cssEsc(id)}"][data-key="${cssEsc(r.part)}"]`)];
+      const other = [typedDrafts('note:')['note:' + id + '|' + r.part], ...open.map(t => t.value)].filter(t => ![r.text, note && note.text].includes(t));
+      if (!handOver(id, r.part, other)) return;
       delete editingNote[id + '|' + r.part];
-      document.querySelectorAll(`#comment-list [data-note-edit="${cssEsc(id)}"][data-key="${cssEsc(r.part)}"]`).forEach(t => { t.value = ''; });
+      open.forEach(t => { t.value = ''; });
       typeDraft('note:' + id + '|' + r.part, '');
       r = Object.assign({}, r, { kind: 'say' });
     }

@@ -361,18 +361,18 @@ window.AnnotateTyped = {
     const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
     return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
   },
-  // True only when the device has it: read back, not assumed.
+  // True once the text can be read back from the device; until then the page must not let go of it.
   keep({ kind = 'say', card, part, text }) {
+    if (!words(text)) return true;
     const s = shell(), now = Date.now(), n = s && s.number(card);
     const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);
     const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n,
       label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
-    if (!words(text)) return false;
     for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
     write(Object.assign(r, { cut: undefined }));
     look = true;
     soon();
-    try { return JSON.parse(localStorage.getItem(PAGE + r.id)).text === r.text; } catch { return false; }
+    try { return words(JSON.parse(localStorage.getItem(PAGE + r.id)).text) === words(text); } catch { return false; }
   },
 };
 setInterval(() => {
