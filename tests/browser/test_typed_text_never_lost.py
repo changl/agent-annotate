@@ -21,6 +21,8 @@ from test_send_small_fix import (
     _store,
 )
 
+from agent_annotate.categories import publish_plan_revision
+
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 
@@ -522,6 +524,53 @@ def test_sent_and_saved_records_make_room_for_a_draft_and_unsaved_ones_stay(type
     assert "unsaved" in left and "sent" not in left
     _reload(page)
     playwright.expect(_box(page, 1)).to_have_value(LONG)
+
+
+def test_making_room_never_removes_what_another_tab_typed(typed):
+    page = typed
+    cid = _box(page, 1).get_attribute("data-decision-say-ta")
+    page.evaluate("""([cid, text]) => { const now = Date.now(); localStorage.setItem('annotate:drafts:/:review', JSON.stringify({ ['say:' + cid]: text }));
+        localStorage.setItem('annotate:typed:/:other', JSON.stringify({ id: 'other', kind: 'say', card: cid, doc: 'review', label: 'Answer or note', text, start: now, at: now, tab: 'other' })); }""",
+        [cid, FIRST])
+    _reload(page)
+    playwright.expect(_box(page, 1)).to_have_value(FIRST)
+    page.evaluate(FILL, 0)
+    _box(page, 1).click()
+    _box(page, 1).evaluate("t => t.setSelectionRange(t.value.length, t.value.length)")
+    page.keyboard.insert_text(" " + SECOND)  # fits where the other record is, and begins with its words
+    page.wait_for_timeout(500)
+    assert FIRST in page.evaluate("() => localStorage.getItem('annotate:typed:/:other') || ''")
+    playwright.expect(_box(page, 1)).to_have_value(FIRST + " " + SECOND)
+    playwright.expect(page.locator("#typed-here [role=alert]").first).to_contain_text("storage is full or blocked")
+
+
+def test_the_same_words_posted_in_a_plan_do_not_prove_general_feedback(typed):
+    page = typed
+    publish_plan_revision(page.directory, "alpha", "<h1>Alpha</h1><p>First plan.</p>", title="Alpha")
+    page.locator("#general-feedback-toggle").click()
+    _type(page, page.locator("#gf-ta"), FIRST)
+    page.wait_for_timeout(3500)  # past any doubt about the clocks
+    assert page.evaluate("""text => fetch('./api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
+        { anchor_id: 'general:v1', anchor_label: 'General feedback', text, version: 'v1', category: 'plans', doc: 'plan:alpha' }) }).then(r => r.status)""", FIRST) == 201
+    _poll(page)
+    page.wait_for_timeout(1500)
+    assert "Not saved" in _states(page)[0]
+
+
+def test_an_earlier_note_with_the_same_words_does_not_prove_a_new_one(typed):
+    page = typed
+    words = "Looks good to me"
+    _type(page, _box(page, 1), words)
+    _card(page, 1).locator('[data-note-action="add"]').click()
+    page.wait_for_function("id => { const d = window.AnnotateDocs.comments().find(c => c.id === id).decision; return d && !d.pending; }", arg="question-1")
+    _card(page, 1).locator('[data-action="open-card"]').click()
+    _type(page, _box(page, 1), words)  # within the three seconds the clocks may differ
+    page.wait_for_timeout(3500)
+    states = _states(page)
+    assert "Not saved" in states[0] and "Saved" in states[1], states
+    _card(page, 1).locator('[data-note-action="add"]').click()
+    page.wait_for_timeout(2500)
+    assert all("Saved" in s for s in _states(page)[:2]), _states(page)
 
 
 def test_keep_says_yes_only_when_the_device_has_the_text(typed):

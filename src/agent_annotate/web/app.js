@@ -847,7 +847,7 @@
       r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
       already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
-      keptSay(docs),
+      keptSay(docs, r && r.late),
     ].filter(Boolean).join(' ');
     if (!sent.length) {
       // em5q: the result never waits for a read; while the summary shows this Send, every redraw keeps its line.
@@ -877,10 +877,12 @@
     afterSend(r);
   }
   // #40118: what this Send left behind, and why.
-  function keptSay(docs) {
+  function keptSay(docs, late) {
     const kept = docs.docs.flatMap(d => docs.lostDrafts(d));
-    const loading = kept.filter(k => k.loading).length, gone = kept.length - loading;
+    const loading = kept.filter(k => k.loading).length, over = kept.filter(k => k.over).length, gone = kept.length - loading - over;
     return [loading && loading + ' kept on this device, not sent: ' + (loading === 1 ? 'its card is' : 'their cards are') + ' not loaded yet.',
+      late && late + ' kept on this device, not sent: ' + (late === 1 ? 'its card' : 'their cards') + ' loaded while this was being sent. Press Send again.',
+      over && over + ' kept on this device, not sent: more than 200 older cards have text.',
       gone && gone + ' kept on this device, not sent: ' + (gone === 1 ? 'its card is' : 'their cards are') + ' no longer on this page.'].filter(Boolean).join(' ');
   }
   // em5q: the read-back lands when it lands; the result above does not wait for

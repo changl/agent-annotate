@@ -42,29 +42,27 @@ function free(r) {
 const retry = () => { for (const id of [...refused]) if (!store(records.get(id))) return; };
 // What the server has makes room first: the sent ones, then the saved ones, the oldest first.
 const spare = not => [...records.values()].filter(x => x !== not && (x.sent || x.saved)).sort((a, b) => !a.sent - !b.sent || a.at - b.at);
-// The draft on the device, from which a reload fills the box, holds the words.
-function drafted(r) {
-  try {
-    const d = JSON.parse(localStorage.getItem('annotate:drafts:' + location.pathname + ':' + r.doc) || '{}')[
-      { say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind];
-    return !!d && String(d.text || d).includes(r.text);
-  } catch { return false; }
-}
 function write(r) {
   records.set(r.id, r);
   if (store(r) || spare(r).some(x => free(x) && store(r))) { blocked = false; retry(); }
-  else if (drafted(r)) free(r); // an older part of it only takes the draft's room
 }
-// The device refused a draft (`again` writes it): the records make room for it, those of words the
-// server has, then second copies of a draft. A text that is only in its record stays.
-function room(again) {
+// The device refused the draft `key` of this text (`again` writes it): records of words the server has make room.
+// Of the unsaved ones only this tab's own record of this very text, which begins the new one and is written again.
+function room(again, key, text) {
   const done = () => { try { again(); return true; } catch { return false; } };
-  if (spare().some(x => free(x) && done())) return true;
-  const copies = [...records.values()].filter(x => !x.saved && drafted(x)).sort((a, b) => b.at - a.at);
-  const ok = copies.some(x => free(x) && (refused.add(x.id), done()));
-  if (!ok) retry();
+  if (spare().some(x => free(x) && done())) return;
+  for (const { id } of live.values()) {
+    const r = records.get(id);
+    if (!r || ({ say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind) !== key) continue;
+    try {
+      const was = localStorage.getItem(PAGE + id);
+      if (!was || !text.startsWith(JSON.parse(was).text)) continue;
+      free(r);
+      refused.add(id);
+      if (!done()) localStorage.setItem(PAGE + id, was);
+    } catch { /* blocked */ }
+  }
   soon();
-  return ok;
 }
 function remove(id) {
   records.delete(id);
@@ -142,7 +140,7 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
     if (!c.cut && (c.gone > CUT || !v.trim())) { keepCut(c.peak); c.cut = true; }
   }
   c.text = v;
-  if (v.trim()) write(Object.assign(r, { text: v, at: now }));
+  if (v.trim()) write(Object.assign(r, { text: v, at: now, had: undefined }));
   else { remove(r.id); live.delete(key); }
   if (made % 20 === 0) prune();
   soon();
@@ -194,8 +192,11 @@ function settle() {
     let saved = false, sent = false, pending = false;
     for (const w of s.words(r, r.tab === TAB && Date.now() - r.at < 60000)) {
       // Saved after its last key: an older "OK" never stands for a new one. A cut text may have been saved before the cut.
-      if (!(Date.parse(w.ts) - s.ahead() >= (r.cut ? r.start : r.at) - 3000) || !holds(words(w.text), text)) continue;
+      const after = Date.parse(w.ts) - s.ahead() - (r.cut ? r.start : r.at); // the clocks agree within 3 s
+      if (!(after >= -3000) || !holds(words(w.text), text)) continue;
       if (w.pending) { pending = true; continue; }
+      // Within those 3 s only words that came after its own save left (`had`: what the server had by then).
+      if (!r.saved && after < 3000 && !(r.had && !r.had.includes(w.ts))) continue;
       saved = true; sent = sent || w.sent;
       if (!r.card) r.n = r.n || w.n;
     }
@@ -297,7 +298,8 @@ function drawList() {
   if (!host || !full) return;
   const bad = blocked || refused.size > 0;
   full.hidden = !bad;
-  const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !(shell() && shell().hasRow(r))))).sort((a, b) => b.at - a.at);
+  const hasRow = shell() ? shell().hasRow() : () => false;
+  const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !hasRow(r)))).sort((a, b) => b.at - a.at);
   const lost = rows.filter(r => isLost(r, document)).length;
   const now = JSON.stringify([bad, isOpen, lost, rows.length, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
   if (host.dataset.drawn === now) return;
@@ -352,6 +354,18 @@ listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
   room,
+  // A save with this text leaves now; the function returned is called when the server has it.
+  going({ kind, card, doc, text }) {
+    if (!shell() || !words(text)) return () => {};
+    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
+    for (const r of mine) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
+    const as = mine.map(r => r.text);
+    return () => {
+      mine.forEach((r, i) => { if (r.text === as[i] && records.has(r.id)) write(Object.assign(r, { saved: Date.now() })); });
+      look = true;
+      soon();
+    };
+  },
   // Whether this very text, as last typed in this box, is on the server. Without a record of it: not known, so no.
   posted({ key, card, doc, text }) {
     boxes = new Map();

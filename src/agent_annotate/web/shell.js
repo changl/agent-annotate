@@ -208,7 +208,7 @@ function setDraft(key, value, drafts = DRAFTS) {
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
-    try { put(); } catch { window.AnnotateTyped?.room(put); }
+    try { put(); } catch { if (value) window.AnnotateTyped?.room(put, key, value.text || value); }
   } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
@@ -458,7 +458,7 @@ let storeNew = 0;
 async function pollStore(asked = ++storeAsked, whole = false) {
   const view = whole ? 'poll' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
-  const also = [...ALSO].sort().slice(0, 200); // the server's limit; text on any others stays marked as loading
+  const also = alsoNow();
   try {
     const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), false,
       baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, view === 'poll' ? 60000 : 10000); // the whole list: FLD 12 s
@@ -525,8 +525,10 @@ function clearSentDrafts() {
   });
   return hit;
 }
-const stillLoading = id => !!STORE.partial && !ALSO_READ.has(id);
-const keptWhy = id => stillLoading(id) ? (alsoFailed ? 'Its card is not loaded yet.' : 'Loading its card…') : 'Its card is no longer on this page.';
+const alsoNow = () => [...ALSO].sort().slice(0, 200); // the server's limit
+const overLimit = id => !!STORE.partial && ALSO.size > 200 && !ALSO_READ.has(id) && !alsoNow().includes(id);
+const stillLoading = id => !!STORE.partial && !ALSO_READ.has(id) && !overLimit(id);
+const keptWhy = id => overLimit(id) ? 'More than 200 older cards have text; this one is not loaded. Kept on this device, not sent.' : stillLoading(id) ? (alsoFailed ? 'Its card is not loaded yet.' : 'Loading its card…') : 'Its card is no longer on this page.';
 // Ask for their cards by id. A read that fails is asked again by the page's next poll.
 function wantDraftCards() {
   if (!STORE.partial) return;
@@ -960,8 +962,11 @@ function planFields() {
 }
 // em5q: a save, a round or a push the server has not answered in 15 s has failed; its text stays.
 const SAVE_LIMIT = 15000;
+// #40118: tells typed.js which texts this save carries, then that the server has them.
+const going = post => window.AnnotateTyped ? window.AnnotateTyped.going(post) : () => {};
 // A save returns null with no answer, false when refused; `ms`: what is left of a Send's one limit (em5q D2).
 async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, ms = SAVE_LIMIT) {
+  const has = going({ kind: anchorId.startsWith('general:') ? 'gf' : 'pop', doc: (extra && extra.doc) || 'review', text });
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
@@ -980,13 +985,14 @@ async function apiCreateComment(anchorId, anchorLabel, text, version, target, ex
       }),
       signal: AbortSignal.timeout(ms),
     });
-    if (r.ok) return await r.json();
+    if (r.ok) { has(); return await r.json(); }
     return false;
   } catch {}
   return null;
 }
 
 async function apiPutComment(id, patch) {
+  const has = going({ card: id, text: patch.text });
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + authorQuery()), {
       method: 'PUT',
@@ -998,12 +1004,13 @@ async function apiPutComment(id, patch) {
       }, patch)),
       signal: AbortSignal.timeout(SAVE_LIMIT),
     });
-    if (r.ok) return await r.json();
+    if (r.ok) { has(); return await r.json(); }
   } catch {}
   return null;
 }
 
 async function apiReply(id, text, ms = SAVE_LIMIT) {
+  const has = going({ card: id, text });
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
@@ -1016,7 +1023,7 @@ async function apiReply(id, text, ms = SAVE_LIMIT) {
         author_email: IDENTITY && IDENTITY.email,
       }),
     });
-    if (r.ok) return await r.json();
+    if (r.ok) { has(); return await r.json(); }
     return false;
   } catch {}
   return null;
@@ -1057,6 +1064,7 @@ async function apiRestore(id) {
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
 async function apiDecision(id, verdict, text, optionId, win = window, ms = SAVE_LIMIT) {
+  const has = going({ card: id, text });
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
@@ -1073,7 +1081,7 @@ async function apiDecision(id, verdict, text, optionId, win = window, ms = SAVE_
         defer_push: true,
       }),
     });
-    if (r.ok) return await r.json();
+    if (r.ok) { has(); return await r.json(); }
     return false;
   } catch {}
   return null;
@@ -3266,11 +3274,13 @@ function answerBlockHtml(c) {
     </div>`;
 }
 async function apiReplyNote(id, idx, ts, text) {
+  const has = going({ card: id, text });
   try {
     const url = apiUrl('./api/comments/' + encodeURIComponent(id) + '/replies/' + idx + authorQuery());
     const r = text == null
       ? await fetch(url + (url.includes('?') ? '&' : '?') + 'ts=' + encodeURIComponent(ts), { method: 'DELETE', signal: AbortSignal.timeout(SAVE_LIMIT) })
       : await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ts, text }), signal: AbortSignal.timeout(SAVE_LIMIT) });
+    if (r.ok) has();
     return r.ok;
   } catch { return false; }
 }
@@ -4334,7 +4344,9 @@ const TYPED = {
     }
     const kept = r.card ? [typedLive.ids.get(r.card), ...(typedLive.numbers.get(r.n) || [])] : typedLive.own;
     const now = !recent ? [] : r.card ? typedIds(r).map(storedComment) : flattenStore(false).filter(c => c.pending);
-    return [...new Set([...kept, ...now])].filter(Boolean).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number })));
+    // General feedback and a new comment are proved only by words in their own document.
+    const here = c => r.card || r.kind.startsWith('f-') || (commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc;
+    return [...new Set([...kept, ...now])].filter(c => c && here(c)).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number })));
   },
   drafts(r, id) {
     let stored = {};
@@ -4344,7 +4356,7 @@ const TYPED = {
     const keys = !r.card ? [r.kind] : ['say:' + id, id, 'edit:' + id, ...notes];
     return keys.flatMap(k => [DRAFTS[k], stored[k]]).map(d => (d && d.text) || d || '').filter(d => typeof d === 'string');
   },
-  hasRow: r => lostDrafts().some(([, id, text]) => (r.card ? typedIds(r).includes(id) : false) && text.includes(r.text.trim())),
+  hasRow() { const lost = lostDrafts(); return r => !!r.card && lost.some(([, id, text]) => typedIds(r).includes(id) && text.includes(r.text.trim())); },
   ahead: () => serverAhead,
   canPutBack: r => !pageReadOnly() && (r.card ? typedIds(r).some(id => typedCards().ids.has(id)) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
   // The text returns to its box, above anything that is in it now: nothing is overwritten.
@@ -5228,6 +5240,8 @@ async function submitPage(alsoPending, receipt) {
   // version never stops it). The page takes no input until the result shows (app.js).
   const taken = Object.fromEntries(DOCS.map(doc => [doc, withDoc(doc, takeDrafts)]));
   const version = withDoc('review', () => CURRENT_VERSION);
+  // #40118: texts whose card is not loaded at the press. They go with this Send if it arrives in time; else the result names them.
+  const waiting = Object.fromEntries(DOCS.map(doc => [doc, withDoc(doc, () => new Map(lostDrafts().map(([key]) => [key, DRAFTS[key]])))]));
   // Saves on their way finish first (15 s at most); an unconfirmed one holds its card back.
   const held = new Set(cardSaves.keys());
   const saving = cardSaves.size + posting.size > 0;
@@ -5249,6 +5263,14 @@ async function submitPage(alsoPending, receipt) {
   });
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
+  for (const doc of Object.keys(taken)) withDoc(doc, () => {
+    const now = waiting[doc].size ? takeDrafts() : { says: [], replies: [] };
+    const says = now.says.filter(x => waiting[doc].get('say:' + x.c.id) === x.text), replies = now.replies.filter(x => waiting[doc].get(x.c.id) === x.text);
+    taken[doc].says.push(...says);
+    taken[doc].replies.push(...replies);
+    const come = new Set([...says, ...replies].map(x => x.c.id));
+    if (come.size) lines.push(...sendItems().filter(it => come.has(it.id) && !lines.some(l => l.cat === doc && l.id === it.id)).map(it => ({ cat: doc, ...it })));
+  });
   let wrote = 0;
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // every draft of this Send: 15 s in all, waiting for its turn included
   try {
@@ -5334,7 +5356,10 @@ async function submitPage(alsoPending, receipt) {
       delivered = data.latest?.id === last.delivery_id && data.latest.delivered === true;
     } catch {}
   }
-  return { ok: !failed.length && !unconfirmed.length, sent, failed, unconfirmed, already, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  // Its card arrived too late: neither sent nor failed, and no longer among the texts without a card.
+  const late = Object.keys(taken).flatMap(doc => withDoc(doc, () => { const lost = new Set(lostDrafts().map(([key]) => key));
+    return [...waiting[doc]].filter(([key, text]) => DRAFTS[key] === text && !lost.has(key) && !failedIds.has(doc + '|' + draftCard(key))); })).length;
+  return { ok: !failed.length && !unconfirmed.length, late, sent, failed, unconfirmed, already, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
 }
 // em5q: the activity each card showed when a Send's request left (`leaving`):
 // on the answer, the cards it names show that activity as sent at once; anything
@@ -6274,7 +6299,7 @@ window.AnnotateDocs = {
   isArchivePlan,
   submitPage,
   readUnsent,
-  lostDrafts: (doc) => withDoc(doc, () => lostDrafts().map(([, id, text]) => ({ text, loading: stillLoading(id), why: keptWhy(id) }))),
+  lostDrafts: (doc) => withDoc(doc, () => lostDrafts().map(([, id, text]) => ({ text, loading: stillLoading(id), over: overLimit(id), why: keptWhy(id) }))),
   cardsStuck: () => alsoFailed && DOCS.some(doc => withDoc(doc, lostDrafts).some(([, id]) => stillLoading(id))),
   discardPage,
   pageRoundPending,

@@ -142,6 +142,63 @@ def test_a_send_says_what_stayed_behind_and_why(tmp_path, monkeypatch, width):
         assert sorted(stored) == TEXTS
 
 
+@pytest.mark.parametrize("in_time", [True, False], ids=["in time", "too late"])
+def test_a_card_that_arrives_during_the_send_is_sent_or_named(tmp_path, monkeypatch, in_time):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, _sends):
+        mode, reads, rounds = ["fail"], [], []
+
+        def read(route):
+            if mode[0] == "hold":
+                reads.append(route)
+            elif mode[0] == "fail":
+                route.abort()
+            else:
+                route.continue_()
+
+        page.route("**/comments.json?*also=*", read)
+        _open(tmp_path, page, directory, 1440, {"say:old-1": TEXTS[0]})
+        page.locator("#comment-list [data-decision-say-ta]").first.fill("An answer that is there")
+        _open_send(page, 1440)
+        page.wait_for_timeout(2300)  # the summary's own read no longer counts
+        if in_time:
+            mode[0] = "go"
+            assert _press_send_open(page) is None
+            assert any(TEXTS[0] in t for t in _went(directory)) and _count(page) in ("0", "")
+            return
+        mode[0] = "hold"
+        page.route("**/api/rounds/submit*", lambda route: rounds.append(route))
+        page.locator("#round-submit-btn").click()
+        for _ in range(200):
+            if rounds:
+                break
+            page.wait_for_timeout(50)
+        mode[0] = "go"
+        reads[0].continue_()
+        page.wait_for_function("() => window.AnnotateDocs.comments(true).some(c => c.id === 'old-1')")
+        rounds[0].continue_()
+        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("1 kept on this device, not sent: its card loaded while this was being sent")
+        assert TEXTS[0] in _rail(page) and not any(TEXTS[0] in t for t in _went(directory))
+
+
+def _press_send_open(page):
+    page.locator("#round-submit-btn").click()
+    page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis') || /kept|Failed|Not confirmed/.test(document.getElementById('round-confirm-sub').textContent)")
+    return page.locator("#round-confirm-sub").text_content() if page.locator("#round-confirm-backdrop.vis").count() else None
+
+
+def test_texts_past_the_two_hundredth_card_are_named_as_kept(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, _sends):
+        many = {f"say:gone-{n:03}": f"Text {n}" for n in range(200)}  # sorted before old-1
+        _open(tmp_path, page, directory, 1440, {**many, "say:old-1": TEXTS[0]})
+        row = page.locator("#comment-list", has_text=TEXTS[0])
+        playwright.expect(row).to_contain_text("More than 200 older cards have text")
+        assert "Loading its card" not in _rail(page)
+        page.locator("#comment-list [data-decision-say-ta]").first.fill("An answer that is there")
+        _open_send(page, 1440)
+        said = _press_send_open(page)
+        assert "1 kept on this device, not sent: more than 200 older cards have text" in said
+
+
 def _two(page, width):
     with page.expect_popup() as popup:
         page.evaluate("() => { window.open(location.href); }")
