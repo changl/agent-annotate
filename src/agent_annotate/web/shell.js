@@ -392,7 +392,7 @@ function gated(gate, read) {
 // The ETag each of the last poll's reads has now, or null to make them all (an older server: 404).
 async function askPoll() {
   if (!pollBatched || !pollReads.length) return null;
-  const mark = STORE.partial ? STORE.store_mark : null;
+  const mark = STORE.partial ? STORE.store_mark : LIVE?.store_mark;
   const got = await pollJson('./api/poll?' + pollReads.map(u => 'u=' + encodeURIComponent(u)).join('&'), true,
     mark ? { 'X-Annotate-Store-Mark': mark } : {}).catch(() => ({ ok: false }));
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
@@ -456,22 +456,29 @@ let alsoFailed = false; // a read for them failed since the last one that answer
 // short list meanwhile. It lands unless something changed since it was asked (storeNew).
 let storeNew = 0;
 async function pollStore(asked = ++storeAsked, whole = false) {
-  const view = whole ? 'poll' : STORE_VIEW;
+  // A tab that shows the whole list asks for what changed since the one it read last; without its mark, for all of it.
+  const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && LIVE && !LIVE.partial && LIVE.store_mark ? LIVE : null;
+  const view = whole ? 'poll' : from ? 'changed' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
   const also = alsoNow();
   try {
-    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), false,
-      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, view === 'poll' ? 60000 : 10000); // the whole list: FLD 12 s
+    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), !!from,
+      from || baseMark ? { 'X-Annotate-Store-Mark': from ? from.store_mark : baseMark } : {}, view === 'page' ? 10000 : 60000); // the whole list: FLD 12 s
     if (!got.ok) return readFailed(also);
     // The 8 s poll and a read after Save can overlap; an older read that
     // answers last would put the card back as it was before the save.
     if (asked < (whole ? storeNew : storeTaken)) return 'skipped'; // em5q: callers that need this read's data read again
     if (!whole && got.data?.partial && LIVE && !LIVE.partial) return 'skipped'; // the whole list landed since: never back to the short one
+    let data = got.data;
+    if (data?.changed_from) {
+      data = takeChanged(LIVE, data);
+      if (!data) return LIVE === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
+    }
     storeTaken = Math.max(storeTaken, asked);
     if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
-    if (got.data !== LIVE) {
-      LIVE = got.data && got.data.schema_version === 2 ? got.data : { schema_version: 2, anchors: {}, archived: {} };
+    if (data !== LIVE) {
+      LIVE = data && data.schema_version === 2 ? data : { schema_version: 2, anchors: {}, archived: {} };
       storeNew = storeTaken;
       pollChanged = true;
     }
@@ -485,6 +492,21 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (clearSentDrafts() || fresh || gone.length) showStore();
     return true;
   } catch { return readFailed(also); }
+}
+// The whole list with what changed since (the server's _changed_since): each list it names is whole and in order;
+// `order`: an area's anchors, when they differ. Null when it was not made for this list or leaves an anchor without cards.
+function takeChanged(was, got) {
+  if (got.store_mark === was.store_mark) return was;
+  if (got.changed_from !== was.store_mark) return null;
+  const out = Object.assign({}, got);
+  for (const area of ['anchors', 'archived']) {
+    const lists = Object.assign({}, was[area], got[area]), order = got.order[area];
+    if (order && order.some(aid => !lists[aid])) return null;
+    out[area] = order ? Object.fromEntries(order.map(aid => [aid, lists[aid]])) : lists;
+  }
+  delete out.changed_from;
+  delete out.order;
+  return out;
 }
 function readFailed(also) {
   if (!alsoFailed && also.some(stillLoading)) { alsoFailed = true; showStore(); }
