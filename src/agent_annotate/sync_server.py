@@ -2286,6 +2286,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "version_guard": None if self._moved() else self._version_guard(),
             "archive": True,
             "held": True,  # em5q: rounds and pushes leave out the cards a Send holds back (`held`)
+            "receipt_ids": True,  # em5q H4: Send summary lines may name their card (`id`); held cards' lines are dropped
             "read_only": self._moved() is not None,
             "automatic_round_delivery": True,
             "private_share_links": self._is_funnel_origin(),

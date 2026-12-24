@@ -571,6 +571,64 @@ def test_held_words_never_reach_the_rounds_history(round_server, ids):
     assert all("id" not in line for line in saved["receipt"]) and [a["comment_id"] for a in saved["answers"]] == ["other"]
 
 
+# em5q repair 3c: a line's id is compared whole with the held ids and dropped; it is never cleaned or refused.
+def _saved_lines(directory):
+    return json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1]).get("receipt")
+
+
+def _line(cid, words):
+    return {"cat": "review", "label": "#1 · Ship?", "answer": words, "id": cid}
+
+
+def _with_notes(*cards):  # what a push sends: notes on open cards
+    for c in cards:
+        c.pop("decision")
+        c["replies"] = [{"author": "anonymous", "ts": "2026-11-10T01:00:00Z", "text": "A note", "sent_at": None}]
+
+
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_a_held_copy_with_a_long_id_keeps_its_words_out(round_server, send):
+    directory, httpd = round_server
+    long = "n" * 201
+    old = dict(_card(), id="old", version="v1", author="agent:test", status="archived")
+    new = _copy(long, "2026-11-10T01:00:00Z", "comment", "Held words", origin_id="old")
+    other = _copy("other", "2026-11-10T01:00:00Z", "comment", "Other words", number=2)
+    if send == "/api/push-session":
+        _with_notes(new, other)
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [new], "d:q2": [other]}, "archived": {"d:q1": [old]}}))
+    status, sent = _reviewer_post(httpd, send, {"held": ["old"], "send_id": "send-0001",
+                                                "receipt": [_line(long, "Held words"), _line("other", "Other words")]})
+    assert status == 200 and sent["comment_ids"] == ["other"] and long in sent["held_ids"], sent
+    assert [line["answer"] for line in _saved_lines(directory)] == ["Other words"]
+
+
+def test_ids_that_share_their_first_200_characters_are_different_cards(round_server):
+    directory, httpd = round_server
+    held, kept = "x" * 200, "x" * 200 + "b"
+    cards = [_copy(held, "2026-11-10T01:00:00Z", "comment", "Held words"),
+             _copy(kept, "2026-11-10T01:00:00Z", "comment", "Kept words", number=2)]
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": cards[:1], "d:q2": cards[1:]}, "archived": {}}))
+    status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"held": [held], "send_id": "send-0001",
+                                                                "receipt": [_line(held, "Held words"), _line(kept, "Kept words")]})
+    assert status == 200 and sent["comment_ids"] == [kept], sent
+    assert [line["answer"] for line in _saved_lines(directory)] == ["Kept words"]
+
+
+@pytest.mark.parametrize("cid", ["other\u0001", "", 5, None], ids=["control-character", "empty", "number", "null"])
+def test_an_odd_line_id_never_stops_the_send_and_no_id_is_stored(round_server, cid):
+    directory, httpd = round_server
+    other = _copy("other", "2026-11-10T01:00:00Z", "comment", "Other words", number=2)
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q2": [other]}, "archived": {}}))
+    status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"send_id": "send-0001", "receipt": [_line(cid, "Other words")]})
+    assert status == 200 and sent["comment_ids"] == ["other"], sent
+    assert _saved_lines(directory) == [{"cat": "review", "label": "#1 · Ship?", "answer": "Other words"}]
+
+
+def test_the_server_says_its_lines_may_name_their_card(round_server):
+    assert _http(round_server[1], "GET", "/api/capabilities")[1]["receipt_ids"] is True
+
+
 def test_a_carried_accept_moves_the_accepted_state(round_server, tmp_path):
     prior = _copy("prior", "2026-11-10T01:00:00Z", "accept", None, status="user_confirmed")
     old, fresh = _publish_over(round_server, tmp_path, prior)

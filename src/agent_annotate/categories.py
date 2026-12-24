@@ -410,9 +410,10 @@ def validate_send(payload: dict) -> dict:
                 if not (isinstance(doc, str) and doc.startswith("plan:") and _PLAN_ID.fullmatch(doc[5:])):
                     raise ValueError("receipt doc must be plan:<plan id>")
                 line["doc"] = doc
-            # em5q H4: the card the line is for; the server drops held cards' lines, then the ids.
-            if item.get("id") is not None:
-                line["id"] = _text(item["id"], "receipt id", 200)
+            # em5q H4: the card the line is for, as sent: only compared with the held ids, then dropped.
+            # Anything but a non-empty string is left off; it never refuses the Send.
+            if isinstance(item.get("id"), str) and item["id"]:
+                line["id"] = item["id"]
             lines.append(line)
         result["receipt"] = lines
     return result

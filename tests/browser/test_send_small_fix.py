@@ -1453,12 +1453,16 @@ def test_r2_v1_held_cards_and_a_server_without_holds_stop_the_send(tmp_path, mon
         assert rounds == [] and sends == []
 
 
-@pytest.mark.parametrize("holds", [False, True], ids=["older-server", "server-with-holds"])
-def test_r3b_line_ids_go_only_to_a_server_that_takes_them(tmp_path, monkeypatch, holds):
-    """Between an install and its restart, an older server hands out this page and refuses lines with an id."""
+@pytest.mark.parametrize("server", ["older", "held-only", "receipt-ids"],
+                         ids=["older-server", "server-with-holds-only", "server-with-receipt-ids"])
+def test_r3b_line_ids_go_only_to_a_server_that_takes_them(tmp_path, monkeypatch, server):
+    """Between an install and its restart, an older server hands out this page and refuses lines with an id
+    (repair 3c: a test build had `held` without `receipt_ids`)."""
+    ids = server == "receipt-ids"
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
-        if not holds:
-            _change_reply(page, "**/api/capabilities*", lambda body: body.pop("held"))
+        if not ids:
+            gone = ("held", "receipt_ids") if server == "older" else ("receipt_ids",)
+            _change_reply(page, "**/api/capabilities*", lambda body: [body.pop(k, None) for k in gone])
             page.reload()  # the page reads its server's capabilities again
             ready(page)
         feedback(page)
@@ -1466,7 +1470,7 @@ def test_r3b_line_ids_go_only_to_a_server_that_takes_them(tmp_path, monkeypatch,
 
         def submit(route):
             bodies.append(json.loads(route.request.post_data or "{}"))
-            if not holds and any("id" in line for line in bodies[-1].get("receipt") or []):  # as a server before 4f75558 answers
+            if not ids and any("id" in line for line in bodies[-1].get("receipt") or []):  # as a server before 4f75558 answers
                 return route.fulfill(status=400, body='{"error":"a receipt line needs cat and label (optional: answer, doc)"}')
             route.continue_()
         page.route("**/api/rounds/submit*", submit)
@@ -1474,7 +1478,7 @@ def test_r3b_line_ids_go_only_to_a_server_that_takes_them(tmp_path, monkeypatch,
         assert _send_done_after_click(page) is None
         wait_sends(sends, 1)
         lines = bodies[0].get("receipt") or []
-        assert len(bodies) == 1 and lines and all(("id" in line) == holds for line in lines), bodies
+        assert len(bodies) == 1 and lines and all(("id" in line) == ids for line in lines), bodies
         assert (1, _words(1)) in _round_answers(directory)
 
 
