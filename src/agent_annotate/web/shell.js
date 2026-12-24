@@ -5769,7 +5769,9 @@ function wireBridge() {
       EXCERPTS = data.excerpts;
       EXCERPTS_VERSION = data.version || CURRENT_VERSION;
       ANCHOR_ORDER = data.anchorOrder || {};
+      const held = holdBoxes(); // a slow document lands while he types in the list
       renderDrawer();
+      held();
     } else if (data.type === 'annotate:back-to-card') {
       // "Back to #N" on an evidence target the rail card sent the reader to.
       const c = data.commentId ? findCommentById(data.commentId) : null;
