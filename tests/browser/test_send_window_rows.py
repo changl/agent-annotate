@@ -206,23 +206,25 @@ def test_general_feedback_keeps_the_cursor_when_the_window_is_drawn_again(tmp_pa
         playwright.expect(b.locator("#round-submit-btn")).to_be_focused()
 
 
-def test_a_comment_deleted_elsewhere_with_this_window_open_is_not_listed_as_sent(tmp_path, monkeypatch):
-    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+@WIDTHS
+def test_a_comment_deleted_elsewhere_with_this_window_open_is_not_listed_as_sent(tmp_path, monkeypatch, width):
+    with _computers(tmp_path, monkeypatch, width) as (computer, directory, base, sends):
         for text in ("Keep this comment", "Delete this comment"):
             urllib.request.urlopen(urllib.request.Request(base + "api/comments", method="POST", headers={"Content-Type": "application/json"},
                                                           data=json.dumps({"anchor_id": "general:v1", "text": text}).encode())).close()
         deleted = next(c["id"] for c in _store(directory) if c.get("text") == "Delete this comment")
         a = computer()
         assert _count(a) == "2"
-        _open(a, 1440)
+        _open(a, width)
         request = urllib.request.Request(base + "api/comments/" + deleted, method="DELETE")
         assert urllib.request.urlopen(request).status == 200
         a.locator("#round-submit-btn").click()
         wait_sends(sends, 1)
-        a.wait_for_function("() => /Nothing new/.test(document.getElementById('round-confirm-sub').textContent)")
+        a.wait_for_function("() => /already been/.test(document.getElementById('round-confirm-sub').textContent)")
         last = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])
         assert [line["answer"] for line in last["receipt"]] == ["Keep this comment"] == [x["text"] for x in last["answers"]]
-        assert "had already gone or been discarded" in a.locator("#round-confirm-sub").text_content() and "(1)" in a.locator("#send-note").text_content()
+        assert a.locator("#round-confirm-sub").text_content() == "1 sent. #16 had already been sent, discarded or deleted."
+        assert a.locator("#round-confirm-sub").is_visible() and "(1)" in a.locator("#send-note").text_content()
 
 
 def test_an_accept_and_its_note_both_stand_in_history(tmp_path, monkeypatch):
