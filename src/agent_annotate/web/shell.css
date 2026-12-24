@@ -377,7 +377,7 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .rl-a{grid-column:2;grid-row:2;font-size:calc(13.5px * var(--aa-text, 1));line-height:1.5;color:var(--color-base-content);min-width:0}
 .rl-label{display:block;font-weight:600}
 .rl-note{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.rl-label + .rl-note{margin-top:3px}
+.rl-label + .rl-note,.rl-note + .rl-note{margin-top:3px}
 .rl-none{color:var(--muted);font-style:italic}
 .rl-sent{font-size:calc(11px * var(--aa-text, 1));color:var(--faint);margin-left:6px}
 .rl-row.is-sent .rl-a{color:var(--muted)}

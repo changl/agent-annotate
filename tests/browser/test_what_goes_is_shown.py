@@ -1,9 +1,13 @@
 """What goes out with Send is what stands on the card and in the Send window, and the receipt says the same."""
 
+import json
+import urllib.request
+from urllib.parse import quote
+
 import pytest
 import test_send_window_rows as rows
 from single_page import CHROME
-from test_send_small_fix import _agent, _rounds, _store
+from test_send_small_fix import _agent, _reviewer, _rounds, _store
 
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
@@ -65,3 +69,98 @@ def test_a_reply_that_is_the_answer_is_one_text(tmp_path, monkeypatch, width, ho
             playwright.expect(page.locator("#send-count")).to_have_text("0")
             assert page.locator('#comment-list', has_text="Old words").count() == 0
             assert not _rounds(directory) and not next(c for c in _store(directory) if c["id"] == "question-1").get("decision")
+
+
+def _answer(base, card, text, option=None):
+    _reviewer(base, f"api/comments/{card}/decision", {"verdict": "select" if option else "comment", "text": text, "option_id": option, "defer_push": True})
+
+
+def _note(base, card, text):
+    _reviewer(base, f"api/comments/{card}/reply", {"text": text})
+
+
+def _change(base, directory, card, old, new=None):
+    """A note of his edited on another computer, or deleted."""
+    replies = next(c for c in _store(directory) if c["id"] == card)["replies"]
+    i = next(i for i, r in enumerate(replies) if r["text"] == old)
+    url = f"{base}api/comments/{card}/replies/{i}" + ("" if new else "?ts=" + quote(replies[i]["ts"]))
+    body = json.dumps({"ts": replies[i]["ts"], "text": new}).encode() if new else None
+    with urllib.request.urlopen(urllib.request.Request(url, method="PUT" if new else "DELETE", data=body, headers={"Content-Type": "application/json"}), timeout=10) as out:
+        assert out.status == 200
+
+
+def _sent_before(base, card):
+    _answer(base, card, "Ship now", "now")
+    _reviewer(base, "api/rounds/submit", {})
+
+
+@WIDTHS
+@pytest.mark.parametrize("window", ["open", "opened-later"])
+def test_a_note_edited_elsewhere_reads_as_it_goes(tmp_path, monkeypatch, width, window):
+    """agent-annotate-ffbu"""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _sent_before(base, "question-1")
+        _note(base, "question-1", "Old note")
+        page = computer()
+        if window == "open":
+            rows._open(page, width)
+        _change(base, directory, "question-1", "Old note", "New note")
+        rows._polls(page)
+        if window != "open":
+            rows._open(page, width)
+        assert "New note" in _row(page, "question-1") and "Old note" not in _row(page, "question-1")
+        rows._shows(page, "1", "#sum-send-n")
+        _press(page)
+        assert _went(directory) == ({"question-1": "New note (edited)"}, ["New note (edited)"])
+
+
+@WIDTHS
+def test_a_card_listed_for_its_note_shows_the_answer_given_elsewhere(tmp_path, monkeypatch, width):
+    """agent-annotate-f53p, the Review part"""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _sent_before(base, "question-1")
+        _note(base, "question-1", "The note")
+        page = computer()
+        rows._open(page, width)
+        _answer(base, "question-1", "Ship later", "later")
+        rows._polls(page)
+        row = _row(page, "question-1")
+        assert "Ship later" in row and "The note" in row
+        assert "1 answer" in page.locator("#round-confirm-sub").inner_text()
+        rows._shows(page, "1", "#sum-send-n")
+        _press(page)
+        assert _went(directory) == ({"question-1": "Ship later\n\nThe note"}, ["Ship later\n\nThe note"])
+
+
+@WIDTHS
+def test_an_answer_and_its_notes_are_all_in_the_row(tmp_path, monkeypatch, width):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        page = computer()
+        rows._add(page, "question-1", "Said here")
+        rows._add(page, "question-1", "First note")
+        rows._add(page, "question-1", "Second note")
+        rows._open(page, width)
+        assert [w for w in ("Said here", "First note", "Second note") if w not in _row(page, "question-1")] == []
+        _change(base, directory, "question-1", "First note")  # deleted elsewhere, the rest still waits
+        rows._polls(page)
+        assert "First note" not in _row(page, "question-1") and "Second note" in _row(page, "question-1")
+        _press(page)
+        assert _went(directory) == ({"question-1": "Said here\n\nSecond note"}, ["Said here\n\nSecond note"])
+
+
+@WIDTHS
+def test_words_being_typed_stay_when_the_card_changes_elsewhere(tmp_path, monkeypatch, width):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _answer(base, "question-1", "Ship now", "now")
+        _note(base, "question-1", "Old note")
+        page = computer()
+        rows._open(page, width)
+        page.locator('#sum-list [data-sum-edit="question-1"]').click()
+        box = page.locator('#sum-list [data-decision-say-ta="question-1"]')
+        box.click()
+        page.keyboard.type("Half a sen", delay=10)
+        _change(base, directory, "question-1", "Old note", "New note")
+        rows._polls(page)
+        page.keyboard.type("tence", delay=10)
+        assert box.input_value() == "Half a sentence"
+        assert "New note" in _row(page, "question-1") and "Old note" not in _row(page, "question-1")

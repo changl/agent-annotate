@@ -495,7 +495,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
-    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
+    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, changedElsewhere)).map(c => c.id) : [];
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
@@ -2350,12 +2350,24 @@ function savedElsewhere() {
   const numbers = new Set(mine.map(liveNumber).filter(Boolean)); // the same question's other copy: listed already
   return liveUnsent.cards.filter(c => docOf(c) === DOC && !here.has(c.id) && !numbers.has(liveNumber(c)));
 }
+// Those, and the cards listed here whose unsent answer or notes are others on the server (ffbu, f53p): edited, added or
+// deleted there. One that keeps another question here waits (NEWS), and one being saved here has its own words.
+function changedElsewhere() {
+  const out = savedElsewhere();
+  if (!LIVE || LIVE === SHOWN) return out;
+  const p = sendPlan(), listed = new Map([...p.round, ...p.answers, ...p.push].map(c => [c.id, c]));
+  const parts = c => unsentParts(c).sort().join('\n');
+  return [...out, ...liveUnsent.cards.filter(now => {
+    const c = listed.get(now.id);
+    return c && !cardSaves.has(c.id) && now.version === c.version && questionKey(now) === questionKey(c) && parts(now) !== parts(c);
+  })];
+}
 // The Send summary opens on what the server has now: answers saved in another tab join the list.
 let summaryRead = { at: 0, done: null };
 async function readUnsent() {
   summaryRead = { at: Date.now(), done: pollStore() };
   await summaryRead.done;
-  const ids = DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id);
+  const ids = DOCS.flatMap(doc => withDoc(doc, changedElsewhere)).map(c => c.id);
   if (!ids.length) return;
   adoptCards(ids);
   showStore();
@@ -5093,6 +5105,11 @@ function needsPush(c) {
   if (!c.flagged_for_session) return true;
   return latest > flaggedAt;
 }
+// The notes that go out with an answer: every waiting one but the reply that is the answer itself.
+function goingNotes(c) {
+  const d = decisionAnswer(c);
+  return cardNotes(c).filter(n => n.pending && n.key !== 'decision' && !(d && d.via === 'reply' && n.ts === d.ts && n.text === d.text)).map(n => n.text);
+}
 function sendCommentText(c) {
   const notes = cardNotes(c).filter(n => n.pending).map(n => n.text);
   if (sayIsNew(c)) notes.push(sayDraft(c));
@@ -5209,6 +5226,7 @@ function renderSummaryInto(list, editable) {
       ans = (label ? `<span class="rl-label">${esc(label)}</span>` : '') + (note ? `<p class="rl-note">${esc(note)}</p>` : '');
       if (sent) ans += `<span class="rl-sent">${deliveryHtml(c.delivery_id)}</span>`;
     }
+    if (inSend.has(c.id)) ans += goingNotes(c).map(t => `<p class="rl-note">${esc(t)}</p>`).join('');
     return `<div class="sum-row rl-row${missing ? ' is-missing' : ''}${sent ? ' is-sent' : ''}" data-sum-id="${escAttr(c.id)}">
       <div class="rl-k">${num ? `<span class="rl-num">#${num}</span>` : '<span class="rl-num"></span>'}<span class="rl-q">${esc(displayPrompt(c))}</span></div>
       <div class="rl-a">${ans}</div>
@@ -5324,7 +5342,7 @@ function sendItems() {
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
-    const answer = p.push.includes(c) ? sendCommentText(c) : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
+    const answer = p.push.includes(c) ? sendCommentText(c) : [hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '', ...goingNotes(c)].filter(Boolean).join('\n\n');
     // UI-2: `kind` says which call carries the line (the round or the push)
     // and `id` lets a failed draft drop its line; neither goes to the server.
     return { label: '#' + (NUM_MAP[c.id] || '') + ' · ' + label, answer, kind: p.push.includes(c) ? 'push' : 'round', id: c.id };
