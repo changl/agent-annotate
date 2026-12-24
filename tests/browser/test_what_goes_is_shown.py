@@ -2,6 +2,7 @@
 
 import json
 import urllib.request
+import uuid
 from urllib.parse import quote
 
 import pytest
@@ -249,7 +250,7 @@ def test_a_library_edit_made_elsewhere_has_its_line(tmp_path, monkeypatch, width
         page = computer()
 
         def edit(n):
-            _reviewer(base, f"api/copy/item{n}/proposal", {"delta": {"ops": [{"insert": "Better copy.\n"}]}, "base_revision": "r1", "request_id": f"request-{n}000"})
+            _reviewer(base, f"api/copy/item{n}/proposal", {"delta": {"ops": [{"insert": "Better copy.\n"}]}, "base_revision": "r1", "request_id": str(uuid.uuid4())})
         if window == "opened-later":
             edit(1)
         rows._open(page, width)
