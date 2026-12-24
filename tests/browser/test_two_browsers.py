@@ -205,3 +205,22 @@ def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
         _poll(third)
         third.wait_for_timeout(1500)
         assert "Go now" in third.evaluate("() => [...document.querySelectorAll('#comment-list textarea')].map(t => t.value)")
+
+
+def test_a_reply_on_a_card_the_new_version_left_out_goes_with_one_press(tmp_path, monkeypatch):
+    """The read before the Send brings v2, whose short list has no such card: its saved reply is in no list."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(15000)
+        feedback(page)
+        page.evaluate("() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click())")
+        card = page.locator('#comment-list [data-comment-id="old-9"]')
+        if not card.locator("textarea").count():
+            card.locator(".citem-line-q").click()
+        _type(page, card.locator("textarea").first, LEFT)
+        _publish(tmp_path, directory, page.url.split("#")[0], "v2")
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == [LEFT]
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")

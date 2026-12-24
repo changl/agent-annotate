@@ -3943,7 +3943,7 @@ function keepSaved(answer) {
     const own = storedComment(card.id);
     if (own && own.delivery_id) card.delivery_id = own.delivery_id;
   }
-  keepConfirmed(card.anchor_id, card);
+  return keepConfirmed(card.anchor_id, card);
 }
 
 // Evidence "Go to" (2.20, unchanged).
@@ -4446,7 +4446,9 @@ const TYPED = {
 // only a new comment (`isNew`) is added, so a card archived, deleted or moved
 // meanwhile is never brought back, moved or shown twice. A store read asked
 // before this confirmation is skipped whenever it lands (see pollStore).
+// True when the list as last read now holds the card as saved.
 function keepConfirmed(anchorId, comment, isNew = false) {
+  let kept = false;
   const c = Object.assign({}, comment);
   delete c.carry_history;
   waiting = null;
@@ -4461,8 +4463,10 @@ function keepConfirmed(anchorId, comment, isNew = false) {
       if (x.id !== c.id) return x;
       found = true;
       const was = base || x;
-      return (was.status === 'archived' && c.status !== 'archived') || newer(was, c) ? copy(was) : copy(Object.assign({}, c, { anchor_id: x.anchor_id }));
+      kept = was.status !== 'archived' || c.status === 'archived';
+      return !kept || newer(was, c) ? copy(was) : copy(Object.assign({}, c, { anchor_id: x.anchor_id }));
     });
+    if (out && !found) kept = isNew;
     if (out && !found && isNew) out.anchors[anchorId] = (out.anchors[anchorId] || []).concat([copy(c)]);
     return out;
   };
@@ -4482,6 +4486,7 @@ function keepConfirmed(anchorId, comment, isNew = false) {
       sendCommentCountsToFrame(pending.anchor_id, pending.id);
     }
   } else computeNumbers();
+  return kept;
 }
 // em5q: a copy of a store with some cards replaced; the store itself is never
 // changed (a read keeps it for its 304).
@@ -5208,7 +5213,7 @@ function takeDrafts() {
 // was not confirmed, left out of the round; a held card's drafts stay in their boxes.
 // `by`: the Send's one limit for all its drafts ({ at, over }).
 async function prepareDocCore(taken, held, by) {
-  let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
+  let ok = true, wrote = 0; // `ok`: every save was answered and is in the list as read; `wrote`: saves tried (a failed one may still have landed)
   const failed = [];
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
@@ -5228,7 +5233,7 @@ async function prepareDocCore(taken, held, by) {
     wrote++;
     const r = await save(ms => isUnresolvedDecision(target)
       ? apiDecision(target.id, 'comment', text.trim(), undefined, window, ms) : apiReply(target.id, text.trim(), ms));
-    if (r) { keepSaved(r); clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
+    if (r) { ok = keepSaved(r) && ok; clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
     else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
   for (const { c: shown, text } of taken.replies) {
@@ -5241,7 +5246,7 @@ async function prepareDocCore(taken, held, by) {
       setDraft(shown.id, '', taken.drafts);
       document.querySelectorAll('[data-reply-for="' + cssEsc(shown.id) + '"]').forEach(ta => { if (ta.value === text) ta.value = ''; });
     }
-    if (r) keepSaved(r); else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
+    if (r) ok = keepSaved(r) && ok; else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
   const gf = taken.gf.trim();
   if (gf && here('gf', taken.gf)) {
@@ -5249,7 +5254,7 @@ async function prepareDocCore(taken, held, by) {
     const at = 'general:' + taken.version;
     const created = IDENTITY ? await save(ms => apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place, ms)) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
-    else { keepConfirmed(at, created, true); if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
+    else { ok = keepConfirmed(at, created, true) && ok; if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
@@ -5316,7 +5321,7 @@ async function submitPage(alsoPending, receipt) {
     const come = new Set([...says, ...replies].map(x => x.c.id));
     if (come.size) lines.push(...sendItems().filter(it => come.has(it.id) && !lines.some(l => l.cat === doc && l.id === it.id)).map(it => ({ cat: doc, ...it })));
   });
-  let unsure = 0; // saves tried in a document where one was refused or had no answer
+  let unsure = 0; // saves tried in a document where one was refused, had no answer or is on a card the list does not have
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // every draft of this Send: 15 s in all, waiting for its turn included
   try {
     for (const doc of Object.keys(taken)) {
@@ -5340,7 +5345,7 @@ async function submitPage(alsoPending, receipt) {
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
   // uzd.10: the store read above is current, and the server's answer to each save is in it (keepSaved).
-  // Only a save that failed may have changed more. The whole list takes 1.5 s to read (FLD).
+  // Read again only for a save that failed or whose card is not in it. The whole list takes 1.5 s to read (FLD).
   if (unsure) await inTime(pollStore());
   applyLive();
   // A round line asks the server even when the store read after the saves failed.
