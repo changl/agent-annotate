@@ -546,7 +546,8 @@ function sentElsewhere() {
   // The short list has every open question of its version, so one that is gone from it was settled.
   const settled = LIVE.current_version === STORE.current_version;
   // Withdrawn by the agent on the version he reads. With a new version, or with anything of his on it, it waits for his Refresh.
-  const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && !inHisHands(c);
+  // `sentSeen`: one that waits is looked at again at the next poll, so it goes once an empty box is left.
+  const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && (!inHisHands(c) || !!(sentSeen = null));
   const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   if (!here.length) return [];
@@ -634,7 +635,7 @@ function drawCards(ids) {
 function typingOn(id) {
   if (editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id) || editingComment[id]) return true;
   const at = document.activeElement, box = at && at.id === 'content-frame' ? frameDoc()?.activeElement : at;
-  return !!box && box.matches('textarea') && !!box.closest(`[data-comment-id="${cssEsc(id)}"], [data-strip-item="${cssEsc(id)}"]`);
+  return !!box && box.matches('textarea') && !!box.closest(`[data-comment-id="${cssEsc(id)}"], [data-strip-item="${cssEsc(id)}"], [data-sum-id="${cssEsc(id)}"]`);
 }
 // A publication moves an unsent answer to the question's new copy, which has the same number: that is not a Send.
 const liveNumber = c => c.number || (LIVE.numbers || {})[c.id];
@@ -2510,11 +2511,18 @@ function renderDrawerNow(id, previousId) {
       }
       section.querySelector('.sec-hdr .badge').textContent = count(key);
       const body = section.querySelector('.sec-body');
-      if (body.hidden) continue;
+      // A card with his words opens the closed section it moves to, as in a draw of the whole list.
+      const opens = body.hidden && groups[key].some(hasUnsentText);
+      if (body.hidden && !opens) continue;
+      if (opens) {
+        body.hidden = false;
+        section.querySelector('.sec-hdr').setAttribute('aria-expanded', 'true');
+      }
+      const drawnNow = c => opens || redrawn.has(c.id);
       // A confirmed post keeps every other card (and its focused editor) alive.
       // From the last one up, each before the nearest later card that is on screen.
-      for (let i = groups[key].length - 1, left = groups[key].filter(c => redrawn.has(c.id)).length; left; i--) {
-        if (!redrawn.has(groups[key][i].id)) continue;
+      for (let i = groups[key].length - 1, left = groups[key].filter(drawnNow).length; left; i--) {
+        if (!drawnNow(groups[key][i])) continue;
         left--;
         const fresh = document.createElement('div');
         fresh.innerHTML = renderCItem(groups[key][i]);
