@@ -3372,7 +3372,9 @@ function cardNotes(c) {
   const notes = [];
   const d = decisionAnswer(c);
   const dn = decisionNote(c);
-  if (dn && isMine(d.by)) notes.push({ key: 'decision', text: dn, delivery_id: d.delivery_id, pending: !!(d.round_pending || d.pending) });
+  // 5wxh: an answer given by a reply stands in that reply's row, with its Edit and Delete.
+  const inReply = dn && d.via === 'reply' && (c.replies || []).some(r => r.author === d.by && r.ts === d.ts && r.text === d.text && !r.discarded_at);
+  if (dn && isMine(d.by) && !inReply) notes.push({ key: 'decision', text: dn, delivery_id: d.delivery_id, pending: !!(d.round_pending || d.pending) });
   (c.replies || []).forEach((r, i) => {
     if (!isMine(r.author) || r.pending || r.discarded_at || GENERATED_REPLY.test(r.text || '')) return;
     const pending = noteUnsent(c, r);

@@ -473,6 +473,50 @@ def _answer_message(comment: dict, decision: dict) -> dict | None:
                  and (r.get("author"), r.get("ts")) == (decision.get("by"), decision.get("ts")) and repeats(r)), None)
 
 
+def _answering_reply(comment: dict) -> dict | None:
+    """The reply that gave this card's unsent answer (5wxh: the two are one text)."""
+    d = comment.get("decision")
+    if not (isinstance(d, dict) and d.get("via") == "reply" and d.get("round_pending")):
+        return None
+    same = [r for r in comment.get("replies") or [] if isinstance(r, dict) and (r.get("author"), r.get("ts")) == (d.get("by"), d.get("ts"))]
+    return next((r for r in same if r.get("text") == d.get("text")), same[0] if same else None)
+
+
+def _join_reply_answers(store: dict) -> None:
+    """Cards an earlier release left apart: the answer says what its reply says now. With the reply gone the words stay
+    to be read, and nothing goes out."""
+    for items in (store.get("anchors") or {}).values():
+        for c in items:
+            d = c.get("decision")
+            if not (isinstance(d, dict) and d.get("via") == "reply" and d.get("round_pending")):
+                continue
+            if reply := _answering_reply(c):
+                d["text"] = reply.get("text")
+            else:
+                d.pop("round_pending")
+                d.update(discarded=True, discarded_at=_now_iso())
+
+
+def _take_answer_back(comment: dict) -> None:
+    """Its reply was deleted: the reviewer's next unsent note answers the question now, else what answered it before, if anything."""
+    d, history = comment["decision"], comment.get("decision_history") or []
+    if note := next((r for r in _reviewer_notes(comment) if r.get("author") == d.get("by") and _note_unsent(comment, r)), None):
+        d.update(id=uuid.uuid4().hex, text=note.get("text"), ts=note.get("ts"))
+        return
+    if sent := _sent_before(history):
+        history.remove(sent)
+        comment["decision"] = sent
+    else:
+        comment.pop("decision")
+    if comment.get("status") == "open":
+        comment["status"] = (comment_view(comment) or {}).get("status") or "open"
+
+
+def _sent_before(history: list) -> dict | None:
+    return next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
+                 and not h.get("round_pending") and not h.get("discarded")), None)
+
+
 def _discarded_before(comment: dict, authors: set[str]) -> bool:
     """He discarded this answer before `discarded_at` was written, and it still goes out: pressing Discard again takes it."""
     d = comment.get("decision")
@@ -494,8 +538,7 @@ def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
         d.update(discarded=True, discarded_at=now)
         if message:
             message["discarded_at"] = now
-    sent = next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
-                 and not h.get("round_pending") and not h.get("discarded")), None)
+    sent = _sent_before(history)
     if sent is None:
         return
     # UI-14: the card shows what the agent has.
@@ -2358,6 +2401,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if reply.get("author") != author:
                 return self._respond(403, b'{"error":"only your own notes can be changed"}')
             remember(c, author)
+            answers = reply is _answering_reply(c)
             if method == "PUT":
                 text = str(payload.get("text") or "").strip()
                 if not text:
@@ -2366,10 +2410,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["edited_at"] = _now_iso()
                 reply["sent_at"] = None  # the edit goes with the next Send
                 reply.pop("discarded_at", None)  # also words he takes up again
+                if answers:
+                    c["decision"]["text"] = text
             else:
                 if not _note_unsent(c, reply):
                     return self._respond(409, b'{"error":"a sent note is edited, not deleted"}')
                 replies.pop(index)
+                if answers:
+                    _take_answer_back(c)
             self._v2_save(store)
         _bus_append(self.bus_dir, self.slug, {"event": "comment_reply_edited" if method == "PUT" else "comment_reply_deleted",
                                               "comment_id": cid, "reply_ts": ts, "author": author, **self._session_fields()})
@@ -2514,6 +2562,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # projection or ETag outlives the fault, and the next request reads again.
                 for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
                     store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
+                    _join_reply_answers(store)
                     before, signature = signature, self._store_signature()
                     if signature == before:
                         break
