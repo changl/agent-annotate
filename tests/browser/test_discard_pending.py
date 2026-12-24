@@ -183,9 +183,9 @@ def test_history_has_what_the_round_held_when_the_tab_could_not_read(tmp_path, m
         _open(b, 1440)
         b.locator("#round-submit-btn").click()
         wait_sends(sends, 1)
-        b.wait_for_function("() => /Nothing new/.test(document.getElementById('round-confirm-sub').textContent)", timeout=40000)
+        b.wait_for_function("() => /already been/.test(document.getElementById('round-confirm-sub').textContent)", timeout=40000)
         assert _last_round(directory) == ([NOTE], [NOTE])
-        assert b.locator("#round-confirm-sub").text_content() == "Nothing new to send: #2 had already gone or been discarded."
+        assert b.locator("#round-confirm-sub").text_content() == "1 sent. #2 had already been sent, discarded or deleted."
         assert "(1)" in b.locator("#send-note").text_content()
 
 

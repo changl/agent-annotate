@@ -1328,7 +1328,7 @@ def test_r2_t1_a_round_recorded_with_its_answer_lost_then_a_second_press(tmp_pat
         wait_sends(sends, 1)
         page.locator("#round-submit-btn").click()  # the reviewer presses again, on the page as it was
         page.wait_for_function("() => /Nothing new/.test(document.getElementById('round-confirm-sub').textContent)", timeout=40000)
-        assert page.locator("#round-confirm-sub").text_content() == "Nothing new to send: #1 had already gone or been discarded."
+        assert page.locator("#round-confirm-sub").text_content() == "Nothing new to send: #1 had already been sent, discarded or deleted."
         page.wait_for_timeout(1000)
         assert len(sends) == 1 and _round_answers(directory) == [(1, _words(1))]
         assert not re.search(r"Sent to session|Waiting for the agent", page.locator("#send-note").text_content() or "")
