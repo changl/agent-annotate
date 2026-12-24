@@ -238,3 +238,27 @@ def test_a_comment_made_elsewhere_is_shown_and_listed(tmp_path, monkeypatch, wid
         words, lines = _went(directory)
         assert list(words.values()) == lines == ["First line\nSecond line"]
         rows._shows(page, "0")
+
+
+@WIDTHS
+@pytest.mark.parametrize("window", ["opened-later", "sent-before-a-read"])
+def test_a_library_edit_made_elsewhere_has_its_line(tmp_path, monkeypatch, width, window):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        rows._shelves(directory)
+        _answer(base, "question-1", "Ship now", "now")
+        page = computer()
+
+        def edit(n):
+            _reviewer(base, f"api/copy/item{n}/proposal", {"delta": {"ops": [{"insert": "Better copy.\n"}]}, "base_revision": "r1", "request_id": f"request-{n}000"})
+        if window == "opened-later":
+            edit(1)
+        rows._open(page, width)
+        if window == "opened-later":
+            rows._shows(page, "2", "#sum-send-n")
+            assert "Item 1" in _tab(page, "library")
+        else:
+            edit(2)
+        _press(page)
+        last = _rounds(directory)[-1]
+        assert [e["block_id"] for e in last["edits"]] == ["item1" if window == "opened-later" else "item2"]
+        assert [(x["cat"], x["answer"]) for x in last["receipt"]] == [("review", "Ship now"), ("library", "Edited")]

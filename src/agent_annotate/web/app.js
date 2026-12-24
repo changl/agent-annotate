@@ -825,7 +825,8 @@
     $('#round-confirm-backdrop').classList.add('vis');
     const b = $('#round-submit-btn');
     if (!b.disabled) b.focus(); else $('#round-cancel-btn').focus();
-    // Answers saved in another tab since the last poll are listed too.
+    // Answers saved in another tab since the last poll are listed too, and Library edits.
+    if (AA.tab('library')) AA.providers.library?.check();
     window.AnnotateDocs?.readUnsent().then(() => { if (open && !sending) render(); });
   }
   function close() {

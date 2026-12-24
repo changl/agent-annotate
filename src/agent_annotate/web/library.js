@@ -131,7 +131,7 @@
   function pendingItems() {
     const d = D(), out = [];
     ITEMS.forEach(it => {
-      if (myPendingRevs(it).length) out.push({ item: it.id, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
+      if (myPendingRevs(it).length) out.push({ item: it.id, id: 'copy:' + it.id, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
       storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, id: c.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: d.commentLine(c.comment), kind: 'push' }));
     });
     const q = questionComment();
@@ -789,8 +789,8 @@
   });
   // The shell's refresh watches comments, not copy: while the Library is
   // open, look for new revisions (another browser, the agent) every 8 s.
-  async function checkCopy() {
-    if (!shown || document.hidden || saving) return;
+  async function checkCopy(asked) {
+    if ((!shown && asked !== true) || document.hidden || saving) return;
     let data;
     try { data = await UI.api('./api/copy'); } catch { return; }
     if (JSON.stringify(data) === copySig || saving) return;
@@ -805,6 +805,7 @@
   const ready = () => DATA ? Promise.resolve() : (loading ||= loadCopy().finally(() => { loading = null; }));
   AA.provider('library', {
     pending: () => (DATA ? pendingItems() : []),
+    check: () => checkCopy(true), // the Send window opens
     roundPending: () => ITEMS.some(it => myPendingRevs(it).length),
     async afterSend() { await loadCopy(); if (shown) renderAll(); },
     async show(h) { await ready(); shown = true; applyHash(h); },

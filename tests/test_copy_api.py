@@ -1,4 +1,5 @@
 """Real HTTP copy persistence, identity and owner-outbox behavior."""
+import json
 import uuid
 
 from test_decision_api import _call, _card, _events, _store
@@ -163,3 +164,23 @@ def test_ui3_edit_or_restore_on_an_older_revision_is_a_409(server):
     old = {"revision_id": "r1", "request_id": str(uuid.uuid4())}
     assert _call(httpd, "POST", "/api/copy/hero/restore", old, author="other@example.com")[0] == 200
     assert len(load_copy(directory)["blocks"][0]["revisions"]) == 4
+
+
+def test_every_library_edit_that_goes_has_one_line(server):
+    """agent-annotate-f53p: an edit saved on another computer, one this page listed, and one it listed that is not there."""
+    httpd, directory, _ = server
+    save_copy(directory, {"schema_version": 1, "blocks": [{"id": name, "title": name.title(), "current": "r1", "revisions": [
+        {"id": "r1", "created_at": "2026-10-02T00:00:00+00:00", "author": {"id": "agent:builder"}, "status": "draft",
+         "delta": {"ops": [{"insert": "Text\n"}]}}]} for name in ("hero", "terms", "footer")]})
+
+    def propose(name):
+        assert _call(httpd, "POST", f"/api/copy/{name}/proposal", {"delta": {"ops": [{"insert": f"New {uuid.uuid4()}\n"}]}, "base_revision": "r1",
+                     "request_id": str(uuid.uuid4())}, author="reviewer@example.com")[0] == 200
+    propose("hero")
+    propose("terms")
+    line = {"cat": "library", "label": "Hero · Copy", "answer": "Edited", "id": "copy:hero"}
+    status, result = _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [line, dict(line, label="Footer · Copy", id="copy:footer")]},
+                           author="reviewer@example.com")
+    assert status == 200 and result["edit_count"] == 2 and result["gone_ids"] == ["copy:footer"]
+    saved = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])["receipt"]
+    assert saved == [{"cat": "library", "label": "Hero · Copy", "answer": "Edited"}, {"cat": "library", "label": "Terms", "answer": "Edited"}]

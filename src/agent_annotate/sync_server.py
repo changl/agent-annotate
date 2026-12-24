@@ -639,11 +639,11 @@ def _sent_line(card: dict, said: str) -> dict:
             **({"doc": card["doc"]} if card.get("doc") else {})}
 
 
-def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dict]) -> tuple[dict, dict]:
+def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dict], edits: list[dict] = ()) -> tuple[dict, dict]:
     """(what History keeps of the summary, the cards whose line is left out: `gone_ids`, this round has nothing of the
     question; `unlisted_ids`, it has another copy of it, without these words).
     A tab may be behind: a line that names its card says what the round holds, not what the tab believed, and what goes
-    out of `cards` without a line gets one.
+    out of `cards` and of the Library's `edits` without a line gets one.
     em5q H4: lines of cards held back are left out too; ids are never stored."""
     if "receipt" not in send:
         return send, {"gone_ids": [], "unlisted_ids": []}
@@ -667,14 +667,17 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dic
     said_already = {(places[lines[i]["id"]], said) for i, said in took.items()}
     # A line of general feedback or of a comment just posted names no card yet: its words are its card's.
     unnamed = [str(line.get("answer") or "").strip() for line in lines if str(line.get("id") or "").startswith(("gf:", "pending-"))]
-    # A page from before lines had ids cannot tell which cards it listed; a Library edit never has one.
-    if any(not line.get("id") and line["cat"] != "library" for line in lines):
-        left = {}
+    edited = {"copy:" + e["block_id"]: {"cat": "library", "label": e["title"][:300] or e["block_id"], "answer": "Approved" if e["status"] == "approved" else "Edited"} for e in edits}
+    # A page from before lines had ids cannot tell what it listed.
+    if any(not line.get("id") for line in lines):
+        left, unlisted_edits = {}, []
+    else:
+        unlisted_edits = [line for key, line in edited.items() if key not in {line["id"] for line in lines}]
     kept, gone, unlisted = [], [], []
     for i, line in enumerate(lines):
         cid = line.pop("id", None)
-        # General feedback, a comment still being saved at the press and a Library edit name no card yet: their lines stay.
-        if cid and i not in took and not cid.startswith(("gf:", "pending-")):
+        # General feedback and a comment still being saved at the press name no card yet: their lines stay.
+        if cid and i not in took and cid not in edited and not cid.startswith(("gf:", "pending-")):
             if cid not in named:
                 # A draft on an older copy goes with the newest one (feedbackTarget) and stands in that line.
                 same = [said for (k, _), said in words.items() if numbers.get(cid) is not None and numbers.get(k) == numbers[cid]]
@@ -692,7 +695,7 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dic
             unnamed.remove(text)
         elif numbers.get(cid) is None or (places[cid], said) not in said_already:  # else: another copy's line says it
             kept.append(_sent_line(by_id[cid], said))
-    return {**send, "receipt": kept}, {"gone_ids": gone, "unlisted_ids": unlisted}
+    return {**send, "receipt": kept + unlisted_edits}, {"gone_ids": gone, "unlisted_ids": unlisted}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
@@ -5108,7 +5111,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                          "verdict": "reopen", "text": unsent_reopen_text(c),
                          "by": c["reopened"][-1]["by"], "ts": c["reopened"][-1]["ts"]} for c in reopens]
             answers += _push_answers(pushed, reviewer_authors)
-            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store, pending + reopens + pushed)
+            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store, pending + reopens + pushed, edits)
             _bus_append(self.bus_dir, self.slug, {"event": "round_submitted", "by": author,
                                                 "round_id": delivery["delivery_id"], "version": version, "answers": answers, **event})
             from .delivery import outbox_lock
