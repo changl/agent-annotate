@@ -62,6 +62,43 @@ def test_new_copy_moves_nothing_in_the_library(tmp_path, copy_site, width):  # n
 
 
 @WIDTHS
+def test_a_proof_that_failed_to_load_comes_with_the_next_read(tmp_path, findings, width):  # noqa: F811
+    """Review 23: the failed picture was kept as if it had loaded. When it comes, the box below it stays."""
+    _comments(findings, "finding:contrast", "findings", 12)
+    with browser_page(tmp_path, findings, width=width) as (page, _):
+        page.add_style_tag(content="* { overflow-anchor: none !important }")  # as in Safari: Chrome would hide a move
+        works, asked = [False], []
+
+        def proof(route):
+            asked.append(route.request.url)
+            picture = '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="240"><rect width="300" height="240"/></svg>'
+            route.fulfill(status=200, content_type="image/svg+xml", body=picture) if works[0] else route.fulfill(status=503)
+        page.route("**/attachments/proof.svg", proof)
+        go(page, "findings")
+        open_finding(page, "finding-21")
+        feedback(page)
+        wide = "() => document.querySelector('#rail-findings .fix-proof-img img').naturalWidth"
+        page.wait_for_function("() => document.querySelector('#rail-findings .fix-proof-img img').complete")
+        page.locator("#f-reopen").click()
+        box = page.locator("#f-reopen-ta")
+        page.evaluate("() => { document.getElementById('rail-findings').scrollTop += 60; }")  # room to scroll both ways
+        _type_and_leave(page, box)
+        for _ in range(2):  # it fails again and again
+            refresh_in_background(page)
+            page.wait_for_timeout(300)
+        assert page.evaluate(wide) == 0 and _moves(page) == "ok"
+        works[0] = True
+        refresh_in_background(page)
+        page.wait_for_function(f"() => ({wide})() === 300")
+        page.wait_for_timeout(300)
+        assert _moves(page) == "ok" and box.input_value() == "My own words"
+        loads = len(asked)
+        refresh_in_background(page)
+        page.wait_for_timeout(300)
+        assert len(asked) == loads and page.evaluate(wide) == 300  # it is there now and stays
+
+
+@WIDTHS
 def test_a_slow_whole_list_moves_nothing_in_findings(tmp_path, findings, width):  # noqa: F811
     _comments(findings, "finding:contrast", "findings", 12)
     _long_history(findings, 60)

@@ -276,7 +276,19 @@
     // A picture that is there stays: loaded again, it has no height for a moment and moves what is below it.
     rail.querySelectorAll('img').forEach(img => {
       const i = pictures.findIndex(was => was.outerHTML === img.outerHTML);
-      if (i >= 0) img.replaceWith(pictures.splice(i, 1)[0]);
+      if (i < 0) return;
+      const was = pictures.splice(i, 1)[0], lazy = img.loading === 'lazy';
+      img.replaceWith(was);
+      if (was.naturalWidth) return;
+      // It had failed: `img` tries again, and takes the place once it is there, so that the box below stays.
+      img.onload = () => {
+        if (lazy) img.loading = 'lazy';
+        if (!was.isConnected) return;
+        const held = window.AnnotateTyped?.hold(rail, rail);
+        was.replaceWith(img);
+        held?.();
+      };
+      if (lazy) img.loading = 'eager'; // outside the page a lazy picture never loads
     });
     if (typing) {
       const el = document.getElementById(typing.id);
