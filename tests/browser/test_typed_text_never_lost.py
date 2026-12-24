@@ -354,6 +354,63 @@ def test_ordinary_work_never_says_not_saved(typed):
     assert sum("Sent" in s for s in states) >= 4 and sum("removed by you" in s for s in states) == 1, states
 
 
+# Reads and saves as slow as the page is told; the whole list always takes 12 s. The page's own limits still apply.
+SLOW = """(() => { const real = window.fetch;
+  window.fetch = async (url, options = {}) => {
+    const u = String(url && url.url || url), at = window.top.__slow || {};
+    const ms = /comments\\.json.*view=poll/.test(u) ? 12000 : /comments\\.json/.test(u) ? at.read || 0 : options.method === 'POST' ? at.save || 0 : 0;
+    if (ms) await new Promise((go, stop) => { const t = setTimeout(go, ms), s = options.signal;
+      if (s) s.addEventListener('abort', () => { clearTimeout(t); stop(s.reason); }); });
+    return real(url, options);
+  }; })();"""
+# Every "Not saved" the page ever draws, however short, on a card or in the row above the list.
+WATCH = """() => { window.__said = [];
+  for (const d of [document, document.getElementById('content-frame').contentDocument]) new d.defaultView.MutationObserver(() => {
+    for (const n of d.querySelectorAll('[data-typed-lost], .typed-n')) if (/not saved/i.test(n.textContent)) {
+      const row = (d === document ? 'list: ' : 'document: ') + n.textContent; if (!__said.includes(row)) __said.push(row); }
+  }).observe(d, { childList: true, subtree: true, characterData: true }); }"""
+
+
+@pytest.mark.parametrize("read", [0, 2500], ids=["quick-read", "slow-read"])
+@pytest.mark.parametrize("save", [0, 1500], ids=["quick-save", "slow-save"])
+@pytest.mark.parametrize("where", ["list", "document"])
+def test_an_ordinary_save_never_says_not_saved_for_a_moment(typed, where, save, read):
+    """From the first key until after the last redraw: an answer in words, a choice with words, and a second note."""
+    page = typed
+    page.context.add_init_script(SLOW)
+    page.reload(wait_until="networkidle")
+    ready(page)
+    feedback(page)
+    page.evaluate(WATCH)
+    page.evaluate("slow => { window.__slow = slow; }", {"save": save, "read": read})
+    frame = page.frame_locator("#content-frame")
+
+    def card(n):
+        return _card(page, n) if where == "list" else frame.locator(f'[data-strip-item="question-{n}"]')
+
+    def words(n, text):
+        _type(page, card(n).locator(f'[data-decision-say-ta="question-{n}"]').first, text)
+
+    words(1, "In words, saved at once.")
+    if where == "list":
+        card(1).locator('[data-note-action="add"]').click()
+    else:
+        card(1).locator('[data-decision-action="comment"]').click()
+    words(2, "A choice with these words.")
+    card(2).locator('[data-decision-action="custom"][data-option-id="now"]').click()
+    page.wait_for_timeout(save + read + 1500)
+    if where == "document" and not card(2).locator("textarea").count():
+        card(2).locator('[data-decision-action="unfold"]').first.click()
+    elif where == "list":
+        _box(page, 2)
+    words(2, "And a second note.")
+    card(2).locator('[data-note-action="add"]').click()
+    page.wait_for_timeout(save + read + 2500)
+    assert page.evaluate("() => __said") == []
+    states = _states(page)
+    assert len(states) == 3 and all("Saved" in s for s in states), states
+
+
 def test_words_the_reviewer_deletes_are_listed_not_shown_on_the_card(typed):
     page = typed
     _type(page, _box(page, 1), FIRST)
