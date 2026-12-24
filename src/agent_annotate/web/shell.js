@@ -5132,9 +5132,12 @@ function renderSummaryInto(list, editable) {
     const last = (c.replies || []).filter(r => !isAgentAuthor(r.author)).slice(-1)[0];
     const text = sendCommentText(c);
     const key = strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
+    // Words typed on an answer that went out meanwhile go as a note: their box stays.
+    const box = editable && sumEditing === c.id && strandedSay(c);
     return `<div class="sum-row rl-row" data-sum-id="${escAttr(c.id)}">
       <div class="rl-k"><span class="rl-num">${num ? '#' + num : ''}</span><span class="rl-q">${esc(key)}</span></div>
-      <div class="rl-a"><p class="rl-note">${esc(text)}</p></div>
+      <div class="rl-a">${box ? '' : `<p class="rl-note">${esc(text)}</p>`}</div>
+      ${box ? `<div class="sum-edit"><textarea class="textarea textarea-sm sum-gf-ta" data-decision-say-ta="${escAttr(c.id)}" aria-label="Your note on #${num || ''}" rows="2"></textarea></div>` : ''}
     </div>`;
   };
   const group = (label, n) => `<div class="sum-group">${label}${n == null ? '' : ` <span class="badge badge-sm badge-ghost">${n}</span>`}</div>`;
