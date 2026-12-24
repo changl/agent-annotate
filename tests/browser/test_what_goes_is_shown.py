@@ -167,6 +167,34 @@ def test_words_being_typed_stay_when_the_card_changes_elsewhere(tmp_path, monkey
         assert "New note" in _row(page, "question-1") and "Old note" not in _row(page, "question-1")
 
 
+@WIDTHS
+@pytest.mark.parametrize("then", ["leaves-the-box", "presses-send"])
+def test_an_empty_box_stays_when_a_note_arrives_elsewhere(tmp_path, monkeypatch, width, then):
+    """The answer went out before, so only that note brings the card into this Send."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _sent_before(base, "question-1")
+        _answer(base, "question-2", "Waits")
+        page = computer()
+        rows._open(page, width)
+        rest = page.locator('#sum-list .sum-rest-hdr[aria-expanded="false"]')
+        if rest.count():
+            rest.click()
+        page.locator('#sum-list [data-sum-edit="question-1"]').click()
+        box = page.locator('#sum-list [data-decision-say-ta="question-1"]')
+        box.click()
+        _note(base, "question-1", "Noted there")
+        rows._polls(page)
+        assert box.evaluate("b => b === document.activeElement")
+        rows._shows(page, "2", "#sum-send-n")
+        if then == "leaves-the-box":
+            box.evaluate("b => b.blur()")
+            rows._polls(page)
+            assert "Noted there" in _row(page, "question-1")
+        _press(page)
+        words, lines = _went(directory)
+        assert words == {"question-1": "Noted there", "question-2": "Waits"} and sorted(lines) == ["Noted there", "Waits"]
+
+
 SHELVES = pytest.mark.parametrize("view", ["findings", "library"])
 
 

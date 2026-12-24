@@ -170,7 +170,7 @@ def test_a_note_saved_during_a_slow_save_is_not_put_back_in_its_box(tmp_path, mo
         c = _stored(directory, 1)
         assert c["decision"]["text"] == S1 + " Done." and [r["text"] for r in c["replies"]].count(S2) == 1
         assert "say:" + ID not in _drafts(page)
-        assert page.evaluate("() => window.AnnotateDocs.items('review').map(i => i.answer)") == [S1 + " Done."]
+        assert page.evaluate("() => window.AnnotateDocs.items('review').map(i => i.answer)") == [S1 + " Done.\n\n" + S2]  # the note goes out with it
 
 
 @pytest.mark.skipif(not (WEB_DIR / "typed.js").exists(), reason="needs the list of typed texts (typed.js) to offer it")
