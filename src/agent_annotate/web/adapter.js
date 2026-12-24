@@ -1115,6 +1115,7 @@ function ensureStripStyle() {
     .annotate-answer-note { display: flex !important; align-items: flex-start !important; gap: 8px !important; padding: 8px 10px !important; border-radius: .375rem !important; background: var(--color-base-200) !important; }
     .annotate-typed-lost { flex-direction: column !important; margin-top: 8px !important; }
     .annotate-typed-say { font-size: calc(11px * var(--aa-text, 1)) !important; font-weight: 600 !important; }
+    .annotate-typed-say[data-answered-elsewhere] { margin: 8px 0 6px !important; }
     .annotate-answer-note.is-editing { flex-direction: column !important; align-items: stretch !important; }
     .annotate-answer-note-txt { flex: 1 1 auto !important; min-width: 0 !important; white-space: pre-wrap !important; overflow-wrap: anywhere !important; font-size: calc(12px * var(--aa-text, 1)) !important; line-height: 1.45 !important; }
     .annotate-note-actions { display: flex !important; align-items: center !important; justify-content: flex-end !important; gap: 4px !important; flex: 0 0 auto !important; }
