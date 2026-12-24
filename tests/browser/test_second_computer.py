@@ -6,7 +6,7 @@ import urllib.request
 
 import pytest
 from single_page import CHROME
-from test_send_small_fix import N, _publish, _reviewer, _store
+from test_send_small_fix import N, _agent, _publish, _reviewer, _store
 from test_send_window_rows import _add, _box, _computers, _count, _polls, _send
 
 playwright = pytest.importorskip("playwright.sync_api")
@@ -324,3 +324,34 @@ def test_an_answer_discarded_elsewhere_never_waits_for_the_agent(tmp_path, monke
                      b.frame_locator("#content-frame").locator('[data-strip-item="question-1"]')):
             playwright.expect(card.locator('[data-decision-action="accept"]')).to_be_attached()  # open again
             playwright.expect(card).not_to_contain_text("Waiting for the agent")
+
+
+@WIDTHS
+def test_a_withdrawn_question_is_not_open_here_any_more(tmp_path, monkeypatch, width):
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, base, sends):
+        b = computer()
+        box = _box(b, "question-2")
+        box.click()
+        b.keyboard.type("My own words", delay=10)
+        for n in (1, 2):
+            _agent(base, f"api/comments/question-{n}", {"decision_request": None, "withdraw_reason": "Settled"}, method="PUT")
+        _polls(b, 3)
+        assert b.evaluate("() => window.AnnotateDocs.counts('review').needs") == N - 2
+        assert b.locator('#comment-list [data-comment-id="question-1"]').count() == 0
+        frame = b.frame_locator("#content-frame")
+        assert frame.locator('[data-strip-item="question-1"]').count() == 0
+        look = "() => [...document.querySelectorAll('.card')].filter(c => /alpha/.test(c.textContent)).map(c => [c.className, getComputedStyle(c).display, c.innerText])"
+        here = b.frames[-1].evaluate(look)
+        assert here and "Needs my review" not in here[0][2]
+        # Words typed on one stay, in their box, and go as a note.
+        b.keyboard.type(", and more", delay=10)
+        assert box.input_value() == "My own words, and more" and _count(b) == "1"
+        b.evaluate("() => document.activeElement.blur()")
+        _polls(b, 1)
+        card = b.locator('#comment-list [data-comment-id="question-2"]')
+        playwright.expect(card).to_contain_text("goes as a reply when you send")
+        assert card.locator("textarea").first.input_value() == "My own words, and more"
+        assert card.locator('[data-decision-action="custom"]').count() == 0
+        b.evaluate("() => window.AnnotateDocs.reload()")
+        b.wait_for_timeout(1000)
+        assert b.frames[-1].evaluate(look) == here  # a Refresh shows the same
