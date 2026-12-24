@@ -4281,9 +4281,12 @@ function myWords(c) {
   const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !noteUnsent(c, r) }));
   return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
 }
+// A short mark of the question a text was typed on, 0 without one.
+const questionMark = c => [...String((c && questionKey(c)) || '')].reduce((h, x) => (h * 31 + x.codePointAt(0)) | 0, 0);
 const TYPED = {
   doc: () => VIEW_DOC === 'plans' ? 'plan:' + PLAN_ID : VIEW_DOC,
   number: id => NUM_MAP[id],
+  question: id => questionMark(findCommentById(id)),
   popAt: () => pendingAnchor && Object.assign({}, pendingAnchor),
   store: () => LIVE,
   ids: typedIds,
@@ -4313,25 +4316,35 @@ const TYPED = {
   },
   hasRow() { const lost = lostDrafts(); return r => !!r.card && lost.some(([, id, text]) => typedIds(r).includes(id) && text.includes(r.text.trim())); },
   ahead: () => serverAhead,
-  canPutBack: r => !pageReadOnly() && (r.card ? typedIds(r).some(id => typedCards().ids.has(id)) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
+  canPutBack: r => !pageReadOnly() && (r.card ? !!TYPED.putAt(r) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
+  // The card and box a text may return to. Its question or the note it edits has changed: only the box for a
+  // new note, never an answer. null: there is no such box now, so the text stays where it is shown.
+  putAt(r) {
+    let c = findCommentById(typedIds(r).find(i => typedCards().ids.has(i)));
+    if (!c) return null;
+    if (c.withdrawn) c = Object.assign({}, c, { decision_request: c.withdrawn.decision_request });
+    const changed = (r.q || 0) !== questionMark(c);
+    const note = r.kind === 'note' && !changed && cardNotes(c).find(n => n.key === r.part);
+    const kind = r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim()) ? 'say' : r.kind;
+    if (changed && kind === 'say' && (!hasAddNoteBox(c) || decisionChanging[c.id] || DOC_CARD.changing[c.id])) return null;
+    return { id: c.id, kind };
+  },
   // The text returns to its box, above anything that is in it now: nothing is overwritten.
   putBack(r, inFrame) {
-    const id = r.card && typedIds(r).find(i => typedCards().ids.has(i));
-    if (r.card && !id) return;
-    // An edit of a note that has changed or gone since never replaces what is there now: it goes in the box for a new note.
-    const note = r.kind === 'note' && cardNotes(findCommentById(id)).find(n => n.key === r.part);
-    if (r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim())) {
-      r = Object.assign({}, r, { kind: 'say' });
-    }
+    const at = r.card && TYPED.putAt(r), id = at && at.id;
+    if (r.card && !at) return;
+    if (at) r = Object.assign({}, r, { kind: at.kind });
     const key = typedKey(r, id), was = typedDrafts(key)[key];
     const sel = r.kind === 'gf' ? '#gf-ta, #sum-gf-ta' : r.kind === 'pop' ? '#pop-ta'
       : `[data-${{ say: 'decision-say-ta', reply: 'reply-for', edit: 'edit-for', note: 'note-edit' }[r.kind]}="${cssEsc(id)}"]` + (r.kind === 'note' ? `[data-key="${cssEsc(r.part)}"]` : '');
     const boxes = [document, frameDoc()].flatMap(d => d ? [...d.querySelectorAll(sel)] : []);
     const shown = boxes.filter(b => r.kind !== 'pop' || b.closest('.vis'));
-    const now = [...shown.map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
-    const next = now.includes(r.text) ? now : now ? r.text + '\n\n' + now : r.text;
+    const inDoc = b => r.kind === 'note' && b.ownerDocument !== document; // the document's note editor has words of its own
+    const add = now => now.includes(r.text) ? now : now.trim() ? r.text + '\n\n' + now : r.text;
+    const now = [...shown.filter(b => !inDoc(b)).map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
+    const next = add(now);
     typeDraft(key, r.kind === 'pop' ? Object.assign({}, r.where, was && was.anchorId ? was : {}, { text: next }) : next);
-    boxes.forEach(b => { b.value = next; });
+    boxes.forEach(b => { b.value = inDoc(b) ? DOC_CARD.editing[id + '|' + r.part] = add(b.value) : next; });
     if (r.kind === 'gf') setGeneralFeedbackOpen(true);
     else if (r.kind === 'pop') { if (!shown.length) reopenPopDraft(); }
     else {

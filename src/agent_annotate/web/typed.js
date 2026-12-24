@@ -113,7 +113,7 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
   const make = (text, more) => {
     const r = Object.assign({ id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB }, box, more);
     r.framed = ta.ownerDocument !== document;
-    if (box.card && s) r.n = s.number(box.card);
+    if (box.card && s) Object.assign(r, { n: s.number(box.card), q: s.question(box.card) });
     if (box.kind === 'pop' && s) r.where = s.popAt();
     return r;
   };
@@ -268,7 +268,9 @@ function button(doc, cls, text, run) {
   return b;
 }
 function putBack(r, inFrame) {
-  if (shell()) shell().putBack(r, inFrame);
+  settle(); // a late save may have come in since the button was drawn
+  r = records.get(r.id) || r;
+  if (shell() && !r.saved && !onItsWay(r)) shell().putBack(r, inFrame);
   draw();
 }
 // "You typed this at 05:46. Not saved." on the card, wherever the card is drawn.
@@ -280,12 +282,14 @@ function drawOnCards(doc, cls) {
     const card = ids(r).map(id => cardsIn(doc).get(id)).find(Boolean);
     if (!card) continue;
     let box = was.get(r.id);
-    if (!box || box.parentNode !== card || box.dataset.text !== r.text) {
+    const can = shell().canPutBack(r);
+    if (!box || box.parentNode !== card || box.dataset.text !== r.text || box.dataset.can !== String(can)) {
       box = el(doc, 'div', cls.box);
       box.dataset.typedLost = r.id;
       box.dataset.text = r.text;
-      box.append(el(doc, 'div', cls.say, `You typed this at ${clock(r.at)}. Not saved.`), el(doc, 'div', cls.words, r.text),
-        button(doc, cls.btn, 'Put it back', () => putBack(r, doc !== document)));
+      box.dataset.can = can;
+      box.append(el(doc, 'div', cls.say, `You typed this at ${clock(r.at)}. Not saved.`), el(doc, 'div', cls.words, r.text));
+      if (can) box.append(button(doc, cls.btn, 'Put it back', () => putBack(r, doc !== document)));
       card.append(box);
     }
     now.set(r.id, box);
@@ -381,7 +385,7 @@ window.AnnotateTyped = {
     if (!words(text)) return true;
     const s = shell(), now = Date.now(), n = s && s.number(card);
     const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);
-    const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n,
+    const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n, q: s && s.question(card),
       label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
     for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
     write(Object.assign(r, { cut: undefined }));
