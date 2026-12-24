@@ -1005,6 +1005,35 @@ def test_a_note_on_the_open_copy_never_drops_the_choice_carried_from_it(round_se
     assert sorted(_went(directory)) == sorted([(new, "Yes"), ("prior", "One more thing")])
 
 
+def test_a_typed_note_that_reads_like_an_automatic_message_stays(round_server, tmp_path):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: _pick(httpd, "prior", "yes"))
+    _reviewer_post(httpd, f"/api/comments/{new}/reply", {"text": "✓ Accepted by QA"})
+    _pick(httpd, "prior", "no")
+    assert _unsent(directory) == [("prior", "No")]
+    assert [r["text"] for r in _stored(directory)[1]["replies"]] == ["✓ Accepted by QA"]
+
+
+def test_a_copy_that_was_changed_before_it_gives_up_sends_nothing(round_server, tmp_path):
+    directory, httpd = round_server
+    new = _answered_then_published(round_server, tmp_path, lambda httpd: _pick(httpd, "prior", "yes"))
+    _pick(httpd, new, "no")
+    _reviewer_post(httpd, "/api/comments/prior/decision", {"verdict": "comment", "text": "Not before QA"})
+    assert _reviewer_post(httpd, "/api/rounds/submit")[1]["comment_ids"] == ["prior"]
+    assert _went(directory) == [("prior", "Not before QA")]
+
+
+@pytest.mark.parametrize("odd", [{"replies": 42}, {"replies": {"k": "note"}}, {"decision_history": 42}, {"decision_history": "old"}],
+                         ids=["replies-number", "replies-map", "history-number", "history-text"])
+def test_an_unsent_answer_on_an_oddly_stored_copy_is_left_alone(round_server, odd):
+    directory, httpd = round_server
+    old = _copy("old", "2026-11-10T01:00:00Z", "select", "Yes", "yes", **odd)
+    new = {**_copy("new", "2026-11-10T01:00:00Z", "select", "Yes", "yes", version="v2", origin_id="old"), "decision": None}
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [old, new]}, "archived": {}}))
+    _pick(httpd, "new", "no")
+    assert _stored(directory)[0] == old and _stored(directory)[1]["decision"]["text"] == "No"
+
+
 def test_another_reviewers_unsent_answer_stays_on_its_copy():
     theirs, mine = (_copy(cid, "2026-11-10T01:00:00Z", "select", "Yes", "yes", **extra) for cid, extra in (("old", {}), ("new", {"origin_id": "old"})))
     store = {"anchors": {"d:q1": [theirs, mine]}, "archived": {}}
