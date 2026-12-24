@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.43.2
+
+- A slow read of the whole feedback list no longer holds up saves, Sends and short reads: the server takes a snapshot under the page's lock and builds the list outside it. Readers of the same list share one build (agent-annotate-ju28).
+
 ## 2.43.1
 
 - Saved answers stay on their cards when the read after a save is slow or fails, and an unsent choice moves with its question when a new version is published (agent-annotate-em5q).
