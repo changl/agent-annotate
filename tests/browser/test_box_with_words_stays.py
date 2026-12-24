@@ -81,15 +81,15 @@ def _seen(box, text):
 
 # Looks at the box in every frame from now on. A move counts, unless the list or the document had to: down only at its
 # very end, up only at its very top, where nothing can be scrolled any more. The function given back says what counted.
-WATCH = """el => { const d = el.ownerDocument, root = el.closest('#comment-list, #sum-list') || d.body;
-    const s = el.closest('#drawer-body, #sum-list') || d.scrollingElement;
-    const key = ['data-note-edit', 'data-strip-say', 'data-decision-say-ta'].find(k => el.hasAttribute(k));
-    const box = () => root.querySelector('textarea[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]');
+WATCH = """el => { const d = el.ownerDocument, root = el.closest('#comment-list, #sum-list, .drawer-body') || d.body;
+    const s = el.closest('.drawer-body') || (!el.closest('#round-confirm') && d.scrollingElement); // the Send window moves itself: no excuse there
+    const key = ['data-note-edit', 'data-strip-say', 'data-decision-say-ta', 'data-reply-for', 'data-edit-for'].find(k => el.hasAttribute(k));
+    const box = () => root.querySelector(key ? 'textarea[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]' : '#' + el.id);
     const topOf = b => Math.round(b.getBoundingClientRect().top), moves = [];
     let last = topOf(el), on = true;
     const look = () => { const b = box(), y = b && b.getClientRects().length ? topOf(b) : null;
       if (y === null) { if (last !== null) moves.push('gone'); }
-      else if (last !== null && Math.abs(y - last) > 3 && !(y > last ? s.scrollTop > s.scrollHeight - s.clientHeight - 2 : s.scrollTop < 1)) moves.push('from ' + last + ' to ' + y);
+      else if (last !== null && Math.abs(y - last) > 3 && !(s && (y > last ? s.scrollTop > s.scrollHeight - s.clientHeight - 2 : s.scrollTop < 1))) moves.push('from ' + last + ' to ' + y);
       last = y;
       if (on) window.top.requestAnimationFrame(look); };
     look();
@@ -102,11 +102,16 @@ def _moves(page, stop=False):
     return page.evaluate("stop => window.__moves(stop)", stop)
 
 
+# Every place on the page where these words stand and can be seen, if need be after scrolling there: Refresh does not keep
+# the place in the list.
 SHOWN = """words => {
-    const seen = e => e.checkVisibility();
-    return [document, document.getElementById('content-frame').contentDocument].some(d =>
-      [...d.querySelectorAll('textarea')].some(t => seen(t) && t.value.endsWith(words))
-      || [...d.querySelectorAll('[data-typed-lost]')].some(t => seen(t) && t.dataset.text.endsWith(words))); }"""
+    const places = { 'textarea': 'in a box', '[data-typed-lost]': 'on its card', '.gf-preview': 'in the folded row', '.kept-draft p': 'above the list' };
+    return [document, document.getElementById('content-frame').contentDocument].flatMap(d => Object.entries(places).flatMap(([css, name]) =>
+      [...d.querySelectorAll(css)].filter(e => e.checkVisibility() && (e.dataset.text || e.value || e.textContent).includes(words)).map(e => {
+        e.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const r = e.getBoundingClientRect(), at = d.elementFromPoint(r.left + r.width / 2, r.top + Math.min(r.height / 2, 20));
+        return name + (e.contains(at) ? '' : ', not to be seen'); }))); }"""
+IN_PLACE = ("in a box", "on its card")
 
 
 def _question_cells(base, place):
@@ -121,8 +126,9 @@ def _question_cells(base, place):
         yield event, f"question-{N - n}", prepare, happens  # late ones: a long list stands above them
 
 
-def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440):
-    """`cells(base)`: see _question_cells; `prepare` may return the id of a card it made. `open_box(page, card)`: the box."""
+def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440, also=None):
+    """`cells(base)`: see _question_cells; `prepare` may return the id of a card it made. `open_box(page, card)`: the box.
+    `also`: event → the one other place where its words may stand after Refresh."""
     with _computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
         table, pages = {}, []
         for event, card, prepare, happens in cells(base):
@@ -164,11 +170,12 @@ def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440):
             page.wait_for_function("() => document.getElementById('content-frame').dataset.version === 'v2'")
             feedback(page)
             # His own Refresh: the words are in a box again, or offered on their card (the document's note editor is not kept).
+            right = [*IN_PLACE, (also or {}).get(event)]
             try:
-                page.wait_for_function(SHOWN, arg="My own words", timeout=8000)
+                page.wait_for_function(f"([words, right]) => ({SHOWN})(words).some(p => right.includes(p))", arg=["My own words", right], timeout=8000)
                 table[event, "Refresh"] = "ok"
             except playwright.TimeoutError:
-                table[event, "Refresh"] = "nowhere to be seen"
+                table[event, "Refresh"] = "; ".join(page.evaluate(SHOWN, "My own words")) or "nowhere to be seen"
         wrong = [f"{event} / {after}: {seen}" for (event, after), seen in table.items() if seen != "ok"]
         assert not wrong, "\n".join(wrong)
 

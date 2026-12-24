@@ -160,6 +160,8 @@
     return out;
   }
 
+  // What `fn` reads of the documents is worked out once (countOnce, shell.js).
+  const once = fn => DOCS() ? DOCS().countOnce(fn) : fn();
   // One change notification for the whole page; renders once per frame.
   const listeners = [];
   let scheduled = false;
@@ -168,8 +170,10 @@
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      const k = counts();
-      listeners.forEach(fn => { try { fn(k); } catch (e) { console.error(e); } });
+      once(() => {
+        const k = counts();
+        listeners.forEach(fn => { try { fn(k); } catch (e) { console.error(e); } });
+      });
     });
   }
   function onChange(fn) { listeners.push(fn); }
@@ -294,7 +298,7 @@
   }
 
   window.AA = {
-    ALL_TABS, get TABS() { return tabs(); }, tab, isDoc, provider, providers, counts, changed, onChange,
+    ALL_TABS, get TABS() { return tabs(); }, tab, isDoc, provider, providers, counts, once, changed, onChange,
     go, route, params, noteVersion, versionFor, docTitle, setTitle, shortcut,
     get view() { return view; },
     esc: UI.esc,
@@ -640,7 +644,8 @@
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
-  function refresh(counts) {
+  function refresh(counts) { AA.once(() => refreshNow(counts)); }
+  function refreshNow(counts) {
     const k = counts || AA.counts(), p = plan(k);
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
@@ -687,7 +692,7 @@
     const sub = $('#round-bar-sub');
     sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
-    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(); }
+    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(p); }
   }
   function setNote(text, cls, ms) {
     note = { text, cls: cls || '', until: Date.now() + (ms || 6000) };
@@ -707,7 +712,7 @@
     if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
     return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending]], p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
-    docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : []]);
+    docs ? docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]) : []]); // the window says how many are not answered
   }
   // A redraw keeps the cursor, and waits while an input method is composing a character.
   function place() {
@@ -722,9 +727,32 @@
       if (caret) back.setSelectionRange(...caret);
     };
   }
-  function render() {
-    if (!open) return;
-    const back = place();
+  // #40118: the window is centred, so rows that come or go would move all of it. With the cursor or words in one of its
+  // boxes its top stays, and the list in it scrolls. Centred again when opened anew.
+  function holdTop() {
+    const win = $('#round-confirm'), top = win.getBoundingClientRect().top;
+    if (!win.offsetHeight || ![...win.querySelectorAll('textarea')].some(t => t === document.activeElement || t.value.trim())) return () => {};
+    return () => pin(win, top);
+  }
+  // Never off the screen, and never lower than 360 px or what it needs: then the top gives way and goes up.
+  function pin(win, top, bottom = Infinity) {
+    win.style.cssText = '';
+    const high = win.parentNode.clientHeight, edge = (high - parseFloat(getComputedStyle(win).maxHeight)) / 2, least = Math.min(win.offsetHeight, 360);
+    const y = Math.max(edge, Math.min(top, high - edge - least));
+    win.style.cssText = `align-self:flex-start;margin-top:${y}px;max-height:${Math.max(least, Math.min(bottom, high - edge) - y)}px`;
+  }
+  // A read moved the box in the list by `by`, and the list is at its top or end and cannot scroll it back (typed.js).
+  // Too high: the window's top comes down. Too low: its bottom goes up, so the list can scroll on.
+  // Not with the cursor in the general feedback: that box stays.
+  function takeUp(by) {
+    const win = $('#round-confirm'), list = $('#sum-list'), at = win.getBoundingClientRect(), scroll = list.scrollTop;
+    if (document.activeElement.id === 'sum-gf-ta') return;
+    if (by < 0) pin(win, at.top - by); else pin(win, at.top, at.bottom - by);
+    list.scrollTop = scroll + Math.max(0, by);
+  }
+  function render() { if (open) AA.once(renderNow); }
+  function renderNow() {
+    const back = place(), still = window.AnnotateTyped?.holdAll(), held = holdTop(); // here, for any news can draw it: a delivery's too
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
@@ -773,17 +801,18 @@
     $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
+    held(); // before the scroll: it sets the height of the list
     list.scrollTop = scroll;
     back();
+    still?.();
     drawnOwn = null;
     drawnFor = contents(p);
-    syncCounts();
+    syncCounts(p);
   }
-  function syncCounts() {
-    const p = plan();
+  function syncCounts(p) {
     $('#round-submit-btn').disabled = p.total === 0 || sending;
     $('#sum-send-n').textContent = p.loading ? '…' : String(p.total);
-    p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
+    p.tabs.forEach(t => { const b = $(`#sum-list [data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
   }
@@ -803,6 +832,7 @@
     open = false;
     shownFor = null;
     $('#round-confirm-backdrop').classList.remove('vis');
+    $('#round-confirm').style.cssText = ''; // holdTop
     document.body.classList.remove('has-summary');
     const p = AA.params();
     if (p.get('send') || p.get('sumedit')) { p.delete('send'); p.delete('sumedit'); history.replaceState(null, '', '#' + p.toString()); }
@@ -874,7 +904,9 @@
     const failedSay = [
       r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
-      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone or been discarded.' : '',
+      // How many went first; "Nothing new" only when that is the whole result.
+      already.length ? (sent.length ? sent.length + ' sent. ' : failed || unsure.length ? '' : 'Nothing new to send: ')
+        + already.join(', ') + ' had already been sent, discarded or deleted.' : '',
       keptSay(docs, r && r.late),
     ].filter(Boolean).join(' ');
     if (!sent.length) {
@@ -952,13 +984,15 @@
   $('#round-discard-btn').addEventListener('click', discard);
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
   // Out of the row being changed, by a click or a key: it takes its place now, after what the click itself does.
-  for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, () => { if ($('#sum-list .sum-edit')) setTimeout(refresh); });
+  // Tab is the key that leaves it; a letter is counted by its own `input`.
+  for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, e => { if ($('#sum-list .sum-edit') && (ev === 'click' || e.key === 'Tab')) setTimeout(refresh); });
+  window.addEventListener('resize', () => { $('#round-confirm').style.cssText = ''; }); // holdTop measured the old screen
   $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
   $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 
   AA.onChange(refresh);
   AA.send = {
-    open: openSummary, close, isOpen: () => open, submit, render, syncCounts, note: setNote, receipts, refresh, plan, delivery,
+    open: openSummary, close, isOpen: () => open, submit, render, takeUp, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
     locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };

@@ -112,7 +112,10 @@ def test_putting_a_text_back_keeps_the_other_words_in_that_editor(tmp_path, monk
         base = page.url.split("#")[0]
         _say(base, S1)
         _load(page, base, width, {f"note:{ID}|decision": LEFT})
-        page.evaluate("([id, text]) => window.AnnotateTyped.keep({ kind: 'note', card: id, part: 'decision', text })", [ID, "Something else entirely, long enough."])
+        page.evaluate("""([card, text]) => localStorage.setItem('annotate:typed:/:other', JSON.stringify(
+            { id: 'other', kind: 'note', card, part: 'decision', doc: 'review', label: 'Note', text, start: Date.now(), at: Date.now(), tab: 'before' }))""",
+                      [ID, "Something else entirely, long enough."])
+        _again(page)
         card = _open_card(page)
         card.locator("[data-typed-lost]").get_by_text("Put it back").click()
         page.wait_for_timeout(600)

@@ -1,5 +1,16 @@
 # agent-annotate — changelog
 
+## 2.43.6
+
+- With 26,000 cards loaded, a letter typed in the open Send window shows after 0.05 to 0.08 s instead of 0.4 to 1.1 s. The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
+- An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
+- After a Send the window says how many went before it names what had already been sent, discarded or deleted.
+- The open Send window's number of unanswered questions follows what happens on another computer.
+- Findings and the Library follow an answer sent on another computer. Before, a finding stayed at "Needs you" until something else changed.
+- A box with typed words, or with the cursor in it, also stays where it is when a slow document loads, when the row "Typed on this device" appears, when Findings is drawn again, and when rows come, go or change in the open Send window. That window's top stays and its list scrolls.
+- A proof picture that failed to load is asked for again with the next read, and pictures that are loaded are kept.
+- An answer that came as a reply no longer keeps the Send number at 1 after a Send.
+
 ## 2.43.5
 
 - A discarded answer no longer goes out with the next Send. It stays on its card as "Discarded, not sent", leaves the count, and a separate note on the card stays. Discard also takes an answer that was discarded before this version, when pressed again (agent-annotate-x2s0).

@@ -341,13 +341,6 @@ def test_the_note_editor_never_takes_words_with_it(typed, where, how):
         assert next(c for c in _store(page.directory) if c["id"] == "question-1")["decision"]["text"] == SECOND
 
 
-def test_the_page_can_hand_over_a_text_it_takes_out_of_a_box(typed):
-    page = typed
-    page.evaluate("text => window.AnnotateTyped.keep({ kind: 'note', card: 'question-1', part: 'decision', text })", FIRST)
-    playwright.expect(_lost(page)).to_contain_text(FIRST)
-    _put_back(page, _box(page, 1), FIRST)
-
-
 def test_ordinary_work_never_says_not_saved(typed):
     """A choice with a note, two answers joined, a box that mirrors another, a rewrite, a new version, a Send."""
     page = typed
@@ -646,14 +639,6 @@ def test_an_earlier_note_with_the_same_words_does_not_prove_a_new_one(typed):
     _card(page, 1).locator('[data-note-action="add"]').click()
     page.wait_for_timeout(2500)
     assert all("Saved" in s for s in _states(page)[:2]), _states(page)
-
-
-def test_keep_says_yes_only_when_the_device_has_the_text(typed):
-    page = typed
-    keep = "text => window.AnnotateTyped.keep({ kind: 'note', card: 'question-1', part: 'decision', text })"
-    assert page.evaluate(keep, FIRST) is True and page.evaluate(keep, " ") is True
-    page.evaluate(FILL, 0)
-    assert page.evaluate(keep, LONG) is False
 
 
 def test_old_records_go_and_the_newest_two_hundred_stay(typed):

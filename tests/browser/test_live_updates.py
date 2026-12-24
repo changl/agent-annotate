@@ -148,15 +148,20 @@ def test_a_backgrounded_ipad_tab_comes_back_to_the_same_page_and_the_refresh_but
             Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => hidden ? 'hidden' : 'visible'});
             document.dispatchEvent(new Event('visibilitychange'));
         }"""
-        _box(page, "rail").fill(TYPED)
+        box = _box(page, "rail")
+        box.fill(TYPED)
+        top = box.bounding_box()["y"]
+        page.locator("#typed-here").wait_for(state="visible")  # this row comes above the box: the list scrolls by its height
         before = _screen(page)
+        assert abs(box.bounding_box()["y"] - top) <= 1
         page.evaluate(hide, True)
         _agent_moves_on(tmp_path, directory, base)
         page.wait_for_timeout(9000)  # a hidden page makes no requests
         page.evaluate(hide, False)
         page.wait_for_function("() => document.querySelector('#aa-fresh .aa-fresh-v').textContent === 'v2'")
         assert _screen(page) == before
-        assert _box(page, "rail").input_value() == TYPED
+        assert abs(box.bounding_box()["y"] - top) <= 1
+        assert box.input_value() == TYPED
 
 
 WATCH = """kind => {

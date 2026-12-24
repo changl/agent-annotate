@@ -313,6 +313,7 @@ def test_a_reviewer_reply_answers_an_unanswered_card(server):
     assert code == 200
     assert replied["decision"]["verdict"] == "comment"
     assert replied["decision"]["via"] == "reply"
+    assert replied["decision"]["id"] == _stored(slug_dir, "s:old")["decision"]["id"]  # the page marks a sent answer by its id
     assert replied["decision"]["text"] == "These are what we are working on."
     assert replied["status"] == "open"
     answered = [e for e in _bus_events(bus)

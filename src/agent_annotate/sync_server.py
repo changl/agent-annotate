@@ -683,7 +683,7 @@ def _sent_decision(card: dict) -> dict:
 
 
 def _decision_key(decision: dict):
-    # Reply-made answers carry no id.
+    # Older reply-made answers carry no id.
     return (decision.get("id"), decision.get("by"), decision.get("ts"), decision.get("verdict")) if decision else None
 
 
@@ -4217,7 +4217,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                             prior = c.get("decision")
                             if prior is not None:
                                 c.setdefault("decision_history", []).append(prior)
-                            c["decision"] = {"verdict": "comment", "text": text,
+                            c["decision"] = {"id": uuid.uuid4().hex, "verdict": "comment", "text": text,
                                              "ts": reply["ts"], "by": author, "via": "reply", "round_pending": True}
                             latency_s = _decision_latency_s(c, reply["ts"])
                             if latency_s is not None:

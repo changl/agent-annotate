@@ -165,10 +165,12 @@ def test_a_card_that_arrives_during_the_send_is_sent_or_named(tmp_path, monkeypa
         page.wait_for_timeout(2300)  # the summary's own read no longer counts
         if in_time:
             mode[0] = "go"
+            gone = []  # no read succeeds after the Send: the page itself knows what went
+            page.on("request", lambda r: gone.append(1) if "/api/rounds/submit" in r.url else None)
+            page.route("**/comments.json*", lambda route: route.abort() if gone else route.fallback())
             assert _press_send_open(page) is None
             assert _went(directory) == ["An answer that is there", TEXTS[0]]  # each once
-            # The old card's answer came as a reply and has no id: it counts until the read after the Send lands (markSent).
-            page.wait_for_function("() => document.getElementById('send-count').textContent === '0'", timeout=5000)
+            assert _count(page) == "0"
             return
         mode[0] = "hold"
         page.route("**/api/rounds/submit*", lambda route: rounds.append(route))
@@ -239,6 +241,55 @@ def test_feedback_sent_for_the_review_never_empties_a_plans_box(tmp_path, monkey
         other.wait_for_timeout(1000)
         assert other.evaluate("() => (JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')).gf") is None
         assert other.locator("#gf-ta").input_value() == GENERAL
+
+
+@WIDTHS
+@pytest.mark.parametrize("sent_on", ["v1", "v3"])
+def test_a_plans_box_keeps_its_words_when_the_same_words_go_from_another_version(tmp_path, monkeypatch, sent_on, width):
+    """The same feedback typed on v1 and on v2. One tab sends it: on v1, where an earlier release kept the words, or on v3,
+    where they went along. The server has nothing for v2, so that box keeps them and they can still go."""
+    directory = _old_page(tmp_path)
+    for n in (1, 2, 3):
+        publish_plan_revision(directory, "alpha", f"<h1>Alpha {n}</h1><p>Plan.</p>", title="Alpha")
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=directory) as (page, directory, _, sends):
+        page.set_viewport_size({"width": width, "height": 960})
+
+        def show(tab, version):
+            tab.evaluate("v => window.AA.go({ view: 'plans', plan: 'alpha', v })", version)
+            tab.wait_for_function("v => window.AnnotateDocs.viewDoc() === 'plans' && window.AnnotateDocs.version('plans') === v", arg=version)
+            ready(tab)
+            feedback(tab)
+            if not tab.locator("#gf-ta").is_visible():
+                tab.locator("#general-feedback-toggle").click()
+
+        def sent():
+            return sorted(c["version"] for c in _store(directory) if c["text"] == GENERAL)
+
+        other = _two(page, width)
+        show(page, "v1")
+        show(other, "v2")
+        for tab in (page, other):
+            assert tab.locator("#gf-ta").input_value() == ""
+            tab.locator("#gf-ta").fill(GENERAL)
+        if sent_on == "v1":  # a record as 2.43.5 leaves it says no version; the tab then loads this release
+            page.evaluate("""text => { const PAGE = 'annotate:typed:/:'; let n = 0;
+                for (const k of Object.keys(localStorage)) if (k.startsWith(PAGE) && !k.endsWith('~')) {
+                  const r = JSON.parse(localStorage.getItem(k)); if (r.text !== text) continue;
+                  n++; delete r.v; localStorage.setItem(k, JSON.stringify(r)); }
+                if (n !== 2) throw new Error('records: ' + n); }""", GENERAL)
+            page.reload(wait_until="networkidle")
+        show(page, sent_on)
+        assert page.locator("#gf-ta").input_value() == GENERAL
+        assert _press_send(page, width) is None
+        wait_sends(sends, 1)
+        for _ in range(2):
+            other.wait_for_timeout(1000)
+            _poll(other)
+        assert sent() == [sent_on]
+        assert other.locator("#gf-ta").input_value() == GENERAL and _count(other) == "1"
+        assert _press_send(other, width) is None
+        wait_sends(sends, 2)
+        assert sent() == sorted([sent_on, "v2"])
 
 
 def test_the_other_tab_keeps_a_text_until_the_server_has_it(tmp_path, monkeypatch):
