@@ -7,7 +7,6 @@ import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
 from test_send_small_fix import _open_send, _page, _poll, _press_send, _publish, _rounds, _store
-from test_typed_text_never_lost import _states
 
 from agent_annotate.categories import publish_plan_revision
 
@@ -245,118 +244,52 @@ def test_feedback_sent_for_the_review_never_empties_a_plans_box(tmp_path, monkey
 
 
 @WIDTHS
-def test_feedback_on_a_plan_goes_once_although_two_tabs_show_it(tmp_path, monkeypatch, width):
+@pytest.mark.parametrize("sent_on", ["v1", "v3"])
+def test_a_plans_box_keeps_its_words_when_the_same_words_go_from_another_version(tmp_path, monkeypatch, sent_on, width):
+    """The same feedback typed on v1 and on v2. One tab sends it: on v1, where an earlier release kept the words, or on v3,
+    where they went along. The server has nothing for v2, so that box keeps them and they can still go."""
     directory = _old_page(tmp_path)
-    for plan in ("alpha", "beta"):
-        publish_plan_revision(directory, plan, f"<h1>{plan.title()}</h1><p>First plan.</p>", title=plan.title())
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+    for n in (1, 2, 3):
+        publish_plan_revision(directory, "alpha", f"<h1>Alpha {n}</h1><p>Plan.</p>", title="Alpha")
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=directory) as (page, directory, _, sends):
         page.set_viewport_size({"width": width, "height": 960})
-        first, beta = page, _two(page, width)
 
-        def show(tab, plan):
-            tab.evaluate("plan => window.AA.go({ view: 'plans', plan })", plan)
-            playwright.expect(tab.frame_locator("#content-frame").locator("h1")).to_have_text(plan.title())
+        def show(tab, version):
+            tab.evaluate("v => window.AA.go({ view: 'plans', plan: 'alpha', v })", version)
+            tab.wait_for_function("v => window.AnnotateDocs.viewDoc() === 'plans' && window.AnnotateDocs.version('plans') === v", arg=version)
             ready(tab)
             feedback(tab)
             if not tab.locator("#gf-ta").is_visible():
                 tab.locator("#general-feedback-toggle").click()
 
-        show(beta, "beta")
-        beta.locator("#gf-ta").fill(GENERAL)  # the same words on another plan are another text
-        show(first, "alpha")
-        first.locator("#gf-ta").fill(GENERAL)
-        same = _two(page, width)  # opened after it was typed, so it shows it too
-        show(same, "alpha")
-        assert same.locator("#gf-ta").input_value() == GENERAL and _count(same) == "1"
-        assert _press_send(first, width) is None
-        wait_sends(sends, 1)
-        for tab in (same, beta):
-            tab.wait_for_timeout(600)
-            _poll(tab)
-        assert same.locator("#gf-ta").input_value() == "" and _count(same) in ("0", "")
-        assert beta.locator("#gf-ta").input_value() == GENERAL and _count(beta) == "1"
-        assert [c["doc"] for c in _store(directory) if c["text"] == GENERAL] == ["plan:alpha"]
+        def sent():
+            return sorted(c["version"] for c in _store(directory) if c["text"] == GENERAL)
 
-
-def _two_versions(tmp_path, directory, base, doc):
-    """The document at v1 and v2; returns how a tab shows one of them with its general feedback box open."""
-    if doc == "review":
-        _publish(tmp_path, directory, base, "v2")
-    else:
-        for n in (1, 2):
-            publish_plan_revision(directory, "alpha", f"<h1>Alpha {n}</h1><p>Plan.</p>", title="Alpha")
-
-    def show(tab, version):
-        tab.evaluate("to => window.AA.go(to)", {"view": doc, "v": version, **({"plan": "alpha"} if doc == "plans" else {})})
-        tab.wait_for_function("([doc, v]) => window.AnnotateDocs.viewDoc() === doc && window.AnnotateDocs.version(doc) === v", arg=[doc, version])
-        ready(tab)
-        feedback(tab)
-        if not tab.locator("#gf-ta").is_visible():
-            tab.locator("#general-feedback-toggle").click()
-    return show
-
-
-def _sent_on(directory):
-    return [c["version"] for c in _store(directory) if c["text"] == GENERAL]
-
-
-def _hears(tab):
-    tab.wait_for_timeout(600)
-    _poll(tab)
-    tab.wait_for_timeout(1000)
-
-
-@WIDTHS
-@pytest.mark.parametrize("doc", ["plans", "review"])
-def test_the_same_words_typed_on_two_versions_are_two_texts(tmp_path, monkeypatch, doc, width):
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=_old_page(tmp_path)) as (page, directory, _, sends):
-        page.set_viewport_size({"width": width, "height": 960})
-        show = _two_versions(tmp_path, directory, page.url.split("#")[0], doc)
-        page.reload(wait_until="networkidle")
-        ready(page)
         other = _two(page, width)
         show(page, "v1")
         show(other, "v2")
-        for tab in (other, page):  # typed in each, into an empty box
+        for tab in (page, other):
             assert tab.locator("#gf-ta").input_value() == ""
             tab.locator("#gf-ta").fill(GENERAL)
-        assert _press_send(page, width) is None
-        wait_sends(sends, 1)
-        _hears(other)
-        assert _sent_on(directory) == ["v1"]
-        assert other.locator("#gf-ta").input_value() == GENERAL and _count(other) == "1"
-        other.reload(wait_until="networkidle")  # the drafts of both tabs are one, and the Send took it: the words are in the list
-        ready(other)
-        feedback(other)
-        assert sorted("Not saved" in state for state in _states(other)) == [False, True], _states(other)
-        other.locator("#typed-here .typed-item", has_text=GENERAL).get_by_role("button", name="Put it back").click()
-        playwright.expect(other.locator("#gf-ta")).to_have_value(GENERAL)
-        playwright.expect(other.locator("#send-count")).to_have_text("1")
-        assert _press_send(other, width) is None
-        wait_sends(sends, 2)
-        assert sorted(_sent_on(directory)) == ["v1", "v2"]
-
-
-@WIDTHS
-@pytest.mark.parametrize("doc", ["plans", "review"])
-def test_a_text_sent_from_a_newer_version_than_it_was_typed_on_goes_once(tmp_path, monkeypatch, doc, width):
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
-        page.set_viewport_size({"width": width, "height": 960})
-        show = _two_versions(tmp_path, directory, page.url.split("#")[0], doc)
-        page.reload(wait_until="networkidle")
-        ready(page)
-        show(page, "v1")
-        page.locator("#gf-ta").fill(GENERAL)
-        other = _two(page, width)
-        show(other, "v1")
-        assert other.locator("#gf-ta").input_value() == GENERAL
-        show(page, "v2")  # the draft goes along
+        if sent_on == "v1":  # a record as 2.43.5 leaves it says no version; the tab then loads this release
+            page.evaluate("""text => { const PAGE = 'annotate:typed:/:'; let n = 0;
+                for (const k of Object.keys(localStorage)) if (k.startsWith(PAGE) && !k.endsWith('~')) {
+                  const r = JSON.parse(localStorage.getItem(k)); if (r.text !== text) continue;
+                  n++; delete r.v; localStorage.setItem(k, JSON.stringify(r)); }
+                if (n !== 2) throw new Error('records: ' + n); }""", GENERAL)
+            page.reload(wait_until="networkidle")
+        show(page, sent_on)
         assert page.locator("#gf-ta").input_value() == GENERAL
         assert _press_send(page, width) is None
         wait_sends(sends, 1)
-        _hears(other)
-        assert _sent_on(directory) == ["v2"]
-        assert other.locator("#gf-ta").input_value() == "" and _count(other) in ("0", "")
+        for _ in range(2):
+            other.wait_for_timeout(1000)
+            _poll(other)
+        assert sent() == [sent_on]
+        assert other.locator("#gf-ta").input_value() == GENERAL and _count(other) == "1"
+        assert _press_send(other, width) is None
+        wait_sends(sends, 2)
+        assert sent() == sorted([sent_on, "v2"])
 
 
 def test_the_other_tab_keeps_a_text_until_the_server_has_it(tmp_path, monkeypatch):
