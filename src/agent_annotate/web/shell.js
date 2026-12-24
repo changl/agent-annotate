@@ -447,8 +447,8 @@ let storeAsked = 0, storeTaken = 0, staleAfter = 0;
 // Send, History, an older version or text typed on an old card read the
 // whole store (`view=poll`) once, and the page keeps it from then on.
 let STORE_VIEW = 'page';
-// #40118: cards the short list left out that hold typed text here. Each read names them (`also`), so they
-// come with it; ALSO_READ: those a read has answered, there or not.
+// #40118: cards the short list left out that hold typed text here, or were settled elsewhere while open here (sentElsewhere).
+// Each read names them (`also`), so they come with it; ALSO_READ: those a read that named them has answered, there or not.
 const ALSO = new Set(), ALSO_READ = new Set();
 let alsoFailed = false; // a read for them failed since the last one that answered
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
@@ -476,16 +476,17 @@ async function pollStore(asked = ++storeAsked, whole = false) {
       pollChanged = true;
     }
     if (staleAfter && asked > staleAfter) { staleAfter = 0; applyLive(); showStore(); } // see readBack()
-    const fresh = also.some(id => !ALSO_READ.has(id));
+    const lost = new Set(DOCS.flatMap(doc => withDoc(doc, lostDrafts)).map(([, id]) => id));
+    const fresh = also.filter(id => lost.has(id) && !ALSO_READ.has(id)); // cards typed text was waiting for
     alsoFailed = false;
     also.forEach(id => ALSO_READ.add(id));
-    if (fresh) adoptCards(also);
+    if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
     const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
-    if (fresh || more.length || cleared.includes('')) showStore(); // '': general feedback
+    if (fresh.length || more.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...cleared.filter(Boolean)]);
     return true;
   } catch { return readFailed(also); }
@@ -541,7 +542,7 @@ function sentElsewhere() {
     }
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
-    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ALSO_READ.add(c.id); ask = true; }
+    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ask = true; }
   }
   if (ask) pollStore();
   adoptCards(take);
@@ -635,7 +636,13 @@ function clearSentDrafts() {
   });
   return hit;
 }
-const alsoNow = () => [...ALSO].sort().slice(0, 200); // the server's limit
+// The server's limit is 200: cards with typed text come first, then those no read has named yet.
+function alsoNow() {
+  if (ALSO.size <= 200) return [...ALSO].sort();
+  const typed = new Set(DOCS.flatMap(doc => withDoc(doc, draftCardIds)));
+  const rank = id => typed.has(id) ? 0 : ALSO_READ.has(id) ? 2 : 1;
+  return [...ALSO].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
+}
 const overLimit = id => !!STORE.partial && ALSO.size > 200 && !ALSO_READ.has(id) && !alsoNow().includes(id);
 const stillLoading = id => !!STORE.partial && !ALSO_READ.has(id) && !overLimit(id);
 const keptWhy = id => overLimit(id) ? 'More than 200 older cards have text; this one is not loaded. Kept on this device, not sent.' : stillLoading(id) ? (alsoFailed ? 'Its card is not loaded yet.' : 'Loading its card…') : 'Its card is no longer on this page.';
