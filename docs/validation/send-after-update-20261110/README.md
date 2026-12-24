@@ -11,8 +11,12 @@ persisted locally but was absent from the Send plan.
 The shared document Send path now includes reply drafts and targets the
 latest card with the same number, falling back to the original record when
 that card is absent. Publication carries saved notes and pending text answers
-to a reissued number, using the existing draft privacy snapshots. Approval
-choices stay on the version whose evidence they answered. Unsent notes remain
+to a reissued number, using the existing draft privacy snapshots. An unsent
+choice moves to the reissued number only when the question is the same
+(`_same_question`: prompt, option ids, labels and consequences), keeping its
+own evidence record (the version and view it was made on); a changed question
+leaves the choice on the version whose evidence it answered (em5q,
+2026-12-23). Unsent notes remain
 sendable after resolution. The summary displays the words being sent.
 
 ## Rebex reproduction

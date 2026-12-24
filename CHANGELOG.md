@@ -1,5 +1,16 @@
 # agent-annotate — changelog
 
+## 2.43.1
+
+- Saved answers stay on their cards when the read after a save is slow or fails, and an unsent choice moves with its question when a new version is published (agent-annotate-em5q).
+- Send no longer stops because a newer version exists or because the read before it is slow: it waits at most 4 s, then sends. During a Send the page takes no input and every wait has a limit. A card whose save was not confirmed is held back and named, and the result says what the server confirmed (agent-annotate-em5q).
+- One question holds one unsent answer per reviewer: an answer changed on an open older version replaces the one a new version already took over, so Send delivers only the newest.
+- An answer or note saved on a question that a newer version withdrew stays under Ready to send until it is sent.
+- The same unsent words posted again are stored once. A second identical note added before Send is therefore kept once.
+- Google sign-in values load again at server start: the request now names the program, because the default Python name is refused.
+- Rehearsal writes stay isolated, scratch page copies are capped, and `revive` warns about an incomplete recovery (PR 272, PR 273).
+- After going back to an older version, reload open pages before pressing Send.
+
 ## 2.43.0
 
 - Earlier feedback: a menu closed while a block was still drawing is no longer found by the browser's find, and times follow a time zone change without a reload (agent-annotate-7csf, PR 251).

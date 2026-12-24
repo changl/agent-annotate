@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from http.cookies import CookieError, SimpleCookie
 
+from . import __version__
 from .paths import CONFIG_DIR, PROJECTS_TOML
 from .review_access import _valid_name
 
@@ -88,9 +89,11 @@ def load_from_infisical() -> None:
          "-a", settings["keychain_account"], "-w"], capture_output=True, text=True, check=True, timeout=20).stdout)
 
     def call(path: str, body: dict | None = None, token: str = "") -> dict:
+        # Infisical's Cloudflare refuses the default Python-urllib name (403, error code 1010, since 2026-12-23)
         request = urllib.request.Request(
             "https://app.infisical.com/api/" + path, data=None if body is None else json.dumps(body).encode(),
-            headers={"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})})
+            headers={"Content-Type": "application/json", "User-Agent": f"agent-annotate/{__version__}",
+                     **({"Authorization": "Bearer " + token} if token else {})})
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.loads(response.read(1024 * 1024))
 

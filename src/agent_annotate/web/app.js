@@ -304,6 +304,7 @@
     // From the index a pick always opens the plan, even the one last shown.
     document.getElementById('view-hd-plan').addEventListener('change', (e) => go({ view: 'plans', plan: e.target.value }));
     window.addEventListener('hashchange', () => {
+      if (AA.send.holdNav()) return;
       if (new URLSearchParams(location.hash.slice(1)).has('review')) return; // the shell reloads for a review link
       route();
     });
@@ -736,7 +737,7 @@
       if (!sub.textContent) sub.hidden = true;
     });
     list.querySelectorAll('[data-sum-open]').forEach(a => a.addEventListener('click', () => close()));
-    $('#round-confirm-sub').textContent = phrases.length
+    $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
@@ -762,6 +763,7 @@
   }
   function close() {
     open = false;
+    shownFor = null;
     $('#round-confirm-backdrop').classList.remove('vis');
     document.body.classList.remove('has-summary');
     const p = AA.params();
@@ -769,43 +771,79 @@
   }
 
   // ── Sending ────────────────────────────────────────────────────────────
+  // em5q: from the press until the result shows, the page takes no input (the
+  // summary, the rail, the tabs, the document, keys); a screen reader hears
+  // that it is sending. Polls still run; nothing they bring changes the Send.
+  let shownFor = null, shownSay = ""; // the Send whose result the open summary shows, and its line (render keeps it)
+  let locked = false; // keys are held exactly while the page is locked
+  let heldNav = false; // a hash or history move made while locked
+  function lock(on) {
+    locked = on;
+    for (const el of document.body.children) if (el.id !== 'send-live') el.inert = on;
+    const live = $('#send-live') || {}; // em5q L1: the unlock never depends on the status line
+    live.textContent = on ? 'Sending to the agent…' : '';
+    if (on) return;
+    if (heldNav) { heldNav = false; window.dispatchEvent(new HashChangeEvent('hashchange')); } // em5q L2: follow the last navigation made during the Send
+    setTimeout(() => { // after the result: focus where the reviewer goes on, and say how it went
+      const to = open ? $('#round-submit-btn') : $('#frame-area');
+      if (to) to.focus();
+      const said = open ? $('#round-confirm-sub') : $('#send-note');
+      live.textContent = said ? said.textContent : '';
+    });
+  }
+  window.addEventListener('keydown', (e) => { if (locked) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   async function submit() {
     const p = plan();
     if (p.total === 0 || sending) return;
     sending = true;
+    shownFor = null;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
     const submitBtn = btns[0];
     const submitHtml = submitBtn.innerHTML;
     submitBtn.textContent = 'Sending…';
-    // The lines this Send carries, tagged with their tabs, for the receipt.
     const docs = window.AnnotateDocs;
     const items = [];
-    p.tabs.forEach(t => {
-      if (!t.n) return;
-      const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
-      // `kind` and `id` (UI-2) tell the shell which call carries a line.
-      lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
-    });
-    const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
     let r = null;
-    try { r = await docs.submitPage(libraryPending, items); } catch (e) { console.error('[annotate] send', e); }
-    submitBtn.innerHTML = submitHtml;
-    sending = false;
-    if (r?.refreshRequired) {
+    try { // em5q L1: everything from the lock on is inside the try, so the page always unlocks
+      lock(true);
+      // The lines this Send carries, tagged with their tabs, for the receipt.
+      p.tabs.forEach(t => {
+        if (!t.n) return;
+        const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
+        // `kind` and `id` (UI-2) tell the shell which call carries a line.
+        lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
+      });
+      const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
+      r = await docs.submitPage(libraryPending, items);
+    } catch (e) { console.error('[annotate] send', e); } finally {
+      submitBtn.innerHTML = submitHtml;
+      sending = false;
       btns.forEach(b => { b.disabled = false; });
-      const action = AA.view === 'review' ? 'Close this summary and use Refresh'
-        : 'Use Open Review in this summary, then Refresh';
-      $('#round-confirm-sub').textContent = 'Review has a newer version. ' + action + ' before sending.';
-      return;
+      lock(false);
     }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
     const failed = r ? (r.failed || []).length : items.length;
+    // A change that did not save on a card with no line in the summary is named.
+    // What did not go is named: a line by its number, a change with no line (an edit of a sent note) in full.
+    const nameOf = it => items.some(i => i.id === it.id) ? String(it.label).split(' · ')[0] : it.label;
+    const names = r ? r.failed.map(nameOf) : [];
+    const failedText = (r && sent.length ? 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') : 'Failed to submit')
+      + ' — try again' + (names.length ? '. Not sent: ' + names.join(', ') : '') + '.';
+    // em5q T1, V1: a call with no answer, a reply with nothing new, and an older server each say what happened.
+    const unsure = r ? r.unconfirmed.map(nameOf) : [], already = r ? r.already.map(nameOf) : [];
+    const failedSay = [
+      r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
+      unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
+      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
+    ].filter(Boolean).join(' ');
     if (!sent.length) {
-      btns.forEach(b => { b.disabled = false; });
-      if (r) { await docs.reload(r.readBack); AA.changed(); }
-      $('#round-confirm-sub').textContent = 'Failed to submit — try again.';
+      // em5q: the result never waits for a read; while the summary shows this Send, every redraw keeps its line.
+      shownFor = r;
+      shownSay = failedSay || failedText;
+      $('#round-confirm-sub').textContent = shownSay;
+      if (r) afterSend(r);
       return;
     }
     const n = sent.length;
@@ -814,24 +852,28 @@
     // The Review version on screen, as the round records it, so History
     // places this Send right before the server's record arrives.
     lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
-    if (failed) {
+    if (failedSay) {
       // A partial Send: the summary stays open on what is still pending.
       setNote(result, r.delivered ? 'is-success' : 'is-queued');
-      await docs.reload(r.readBack);
-      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
-      btns.forEach(b => { b.disabled = false; });
+      shownFor = r;
+      shownSay = failedSay;
       render();
-      $('#round-confirm-sub').textContent = 'Failed to send ' + failed + (failed === 1 ? ' item' : ' items') + ' — try again.';
-      if (AA.rail.tab === 'history') AA.rail.renderHistory();
-      AA.changed();
+      afterSend(r);
       return;
     }
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
-    await docs.reload(r.readBack);  // submitPage read the page back already
-    AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
-    if (AA.rail.tab === 'history') AA.rail.renderHistory();
-    AA.changed();
+    afterSend(r);
+  }
+  // em5q: the read-back lands when it lands; the result above does not wait for
+  // it, and a read-back that fails leaves that result as it is.
+  async function afterSend(r) {
+    try {
+      await window.AnnotateDocs.reload(r.readBack);
+      AA.TABS.forEach(t => { const pr = AA.providers[t.id]; if (pr && pr.afterSend) pr.afterSend(); });
+      if (AA.rail.tab === 'history') AA.rail.renderHistory();
+      AA.changed();
+    } catch (e) { console.error('[annotate] read after send', e); }
   }
   // 2.20's Discard pending: the pending verdicts of the page.
   async function discard() {
@@ -840,10 +882,12 @@
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });
-    const r = await docs.discardPage();
-    sending = false;
-    if (r == null) {
+    let r = null;
+    try { r = await docs.discardPage(); } catch (e) { console.error('[annotate] discard', e); } finally {
+      sending = false; // em5q: its request has the 15 s limit; whatever happens, the summary works again
       btns.forEach(b => { b.disabled = false; });
+    }
+    if (r == null) {
       $('#round-confirm-sub').textContent = 'Failed to discard — try again.';
       return;
     }
@@ -864,6 +908,7 @@
   AA.send = {
     open: openSummary, close, isOpen: () => open, submit, render, syncCounts, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
+    locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };
 })();
 

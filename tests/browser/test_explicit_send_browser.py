@@ -3,9 +3,10 @@
 import http.server
 import io
 import json
+import socket
 import threading
 import time
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,11 @@ def sandbox_page(tmp_path, monkeypatch, stages, directory=None, reviewer="review
                                        local_author=reviewer, skill_dir=sync_server.WEB_DIR)
     # The fake owner dispatch runs inline, after the response as the real one does; no real terminal is touched.
     monkeypatch.setattr(handler, "_wake_feedback_owner", lambda self: delivery.dispatch_record(record, "sandbox", "review"))
+    # em5q: a kept-alive connection outlives shutdown, and the shared Playwright driver (route.fetch) reuses it,
+    # so a later test on the same port reached this page. Each connection closes with the test.
+    connections = set()
+    accept = handler.setup
+    monkeypatch.setattr(handler, "setup", lambda self: (accept(self), connections.add(self.connection))[0])
     for port in range(18700, 18800):
         try:
             httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
@@ -80,7 +86,8 @@ def sandbox_page(tmp_path, monkeypatch, stages, directory=None, reviewer="review
     base = f"http://127.0.0.1:{port}/"
     try:
         with playwright.sync_playwright() as runner:
-            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True)
+            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True,
+                                             args=["--use-mock-keychain", "--password-store=basic"])
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
                 page.set_default_timeout(5000)
@@ -92,6 +99,9 @@ def sandbox_page(tmp_path, monkeypatch, stages, directory=None, reviewer="review
                 browser.close()
     finally:
         httpd.shutdown()
+        for connection in list(connections):
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
         httpd.server_close()
         thread.join(timeout=3)
 
