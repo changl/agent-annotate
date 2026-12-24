@@ -215,12 +215,37 @@ def test_history_lists_what_the_round_held_not_what_the_tab_believed(server, kin
     assert _lines(slug_dir) == ["My note", "Words", "Edited"]
 
 
-def test_history_shows_each_kind_of_answer_in_the_pages_words(server, kind):
+CHOICE = {"accept": "Accepted", "reject": "Rejected", "changes": "Changes requested"}  # not in the answer's own words
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["first answer", "changed answer"])
+@pytest.mark.parametrize("notes", [(), ("before",), ("after",), ("before", "after")], ids=lambda n: "+".join(n) or "no note")
+@pytest.mark.parametrize("answer", [*KINDS, "reject", "reject-with-words"])
+def test_history_has_the_choice_and_every_note_the_round_held(server, answer, notes, changed):
+    """Review 17: whatever the tab says, the line is the round's own choice and notes, in their exact words."""
     httpd, slug_dir, _ = server
+    body = {**KINDS, "reject": {"verdict": "reject"}, "reject-with-words": {"verdict": "reject", "text": OLD}}[answer]
     cid = _asked(httpd)
-    _answer(httpd, cid, kind)
-    _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1 · Rename?", "answer": "stale", "id": cid}]}, author=ME)
-    assert _lines(slug_dir) == [(kind or {"text": OLD}).get("text", "Accepted")]
+    if changed:
+        _answer(httpd, cid, {"verdict": "select", "text": "Sent one", "option_id": "s"})
+        _send(httpd)
+        if body is None:
+            body = KINDS["words"]  # a reply on an answered card is a note
+    _answer(httpd, cid, body)
+    for when in notes:
+        _note(httpd, cid, f"Comment: a note {when}")
+    path = slug_dir / "comments.json"
+    store = json.loads(path.read_text())
+    [card] = [c for cards in store["anchors"].values() for c in cards]
+    if "before" in notes:  # its place in the list: before the answer's own message
+        card["replies"].sort(key=lambda r: r["text"] != "Comment: a note before")
+        path.write_text(json.dumps(store))
+    sent = _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [
+        {"cat": "review", "label": "#1 · Rename?", "answer": "What the tab believed", "id": cid}]}, author=ME)[1]
+    [held] = json.loads((slug_dir / "rounds.ndjson").read_text().splitlines()[-1])["answers"]
+    choice = ": ".join(x for x in (CHOICE.get(held["verdict"]), (body or {"text": OLD}).get("text")) if x)
+    assert held["verdict"] == (body or {"verdict": "comment"})["verdict"] and held.get("notes", []) == [f"Comment: a note {when}" for when in notes]
+    assert sent["gone_ids"] == [] and _lines(slug_dir) == ["\n\n".join([choice, *held.get("notes", [])])]
 
 
 @pytest.mark.parametrize("change", [k for k in KINDS if KINDS[k]])  # a reply on an answered card is a note, no change

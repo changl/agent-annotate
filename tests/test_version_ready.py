@@ -621,6 +621,54 @@ def test_a_held_copy_with_a_long_id_keeps_its_words_out(round_server, send):
     assert [line["answer"] for line in _saved_lines(directory)] == ["A note" if send == "/api/push-session" else "Other words"]
 
 
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+@pytest.mark.parametrize("case", ["the older note was deleted elsewhere", "both are sent", "words of the older one went to its new copy"])
+def test_two_versions_of_a_question_never_share_one_sent_note(round_server, case, send):
+    """Review 17: the line of an old copy may only take what no line of the very card has taken."""
+    directory, httpd = round_server
+    old = _copy("old", "2026-11-10T01:00:00Z", "comment", "")
+    new = _copy("new", "2026-11-10T01:00:00Z", "comment", "", origin_id="old")
+    _with_notes(old, new)
+    old["replies"][0]["text"], new["replies"][0]["text"] = "Older note", "Newer note"
+    if case != "both are sent":
+        old["replies"] = []
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [old, new]}, "archived": {}}))
+    lines = [_line("old", "Older note"), _line("new", "Newer note")]
+    if case.startswith("words"):
+        lines = [_line("old", "Newer note")]
+    status, sent = _reviewer_post(httpd, send, {"send_id": "send-0001", "receipt": lines})
+    went, listed, gone = {"the older note was deleted elsewhere": (["new"], ["Newer note"], ["old"]),
+                          "both are sent": (["old", "new"], ["Older note", "Newer note"], []),
+                          "words of the older one went to its new copy": (["new"], ["Newer note"], [])}[case]
+    assert status == 200 and (sent["comment_ids"], sent["gone_ids"]) == (went, gone), sent
+    assert [line["answer"] for line in _saved_lines(directory)] == listed
+
+
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_a_comment_deleted_elsewhere_does_not_stand_in_history(round_server, send):
+    directory, httpd = round_server
+    kept = {"id": "kept", "anchor_id": "d:q1", "version": "v1", "number": 2, "text": "Kept", "author": "anonymous",
+            "created_at": "2026-11-10T01:00:00Z", "status": "open", "replies": []}
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [kept]}, "archived": {}}))
+    status, sent = _reviewer_post(httpd, send, {"send_id": "send-0001", "receipt": [
+        _line("deleted", "Deleted"), _line("kept", "Kept"), _line("gf:review", "General"), _line("pending-1x", "Still being saved at the press")]})
+    assert status == 200 and (sent["comment_ids"], sent["gone_ids"]) == (["kept"], ["deleted"]), sent
+    assert [line["answer"] for line in _saved_lines(directory)] == ["Kept", "General", "Still being saved at the press"]
+
+
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_words_that_begin_like_a_label_stand_in_history_as_they_are(round_server, send):
+    directory, httpd = round_server
+    words = "Comment: my own word"
+    card = _copy("own", "2026-11-10T01:00:00Z", "comment", words)
+    if send == "/api/push-session":
+        _with_notes(card)
+        card["replies"][0]["text"] = words
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    assert _reviewer_post(httpd, send, {"send_id": "send-0001", "receipt": [_line("own", words)]})[0] == 200
+    assert [line["answer"] for line in _saved_lines(directory)] == [words]
+
+
 def test_ids_that_share_their_first_200_characters_are_different_cards(round_server):
     directory, httpd = round_server
     held, kept = "x" * 200, "x" * 200 + "b"
@@ -640,7 +688,8 @@ def test_an_odd_line_id_never_stops_the_send_and_no_id_is_stored(round_server, c
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q2": [other]}, "archived": {}}))
     status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"send_id": "send-0001", "receipt": [_line(cid, "Other words")]})
     assert status == 200 and sent["comment_ids"] == ["other"], sent
-    assert _saved_lines(directory) == [{"cat": "review", "label": "#1 · Ship?", "answer": "Other words"}]
+    # A line that names a card this page does not have (any more) is not listed as sent (review 17).
+    assert _saved_lines(directory) == ([] if cid == "other\u0001" else [{"cat": "review", "label": "#1 · Ship?", "answer": "Other words"}])
 
 
 def test_the_server_says_its_lines_may_name_their_card(round_server):

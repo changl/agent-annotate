@@ -548,21 +548,25 @@ def _same_unsent_note(c: dict, author: str, text: str) -> dict | None:
                  and r.get("text") == text and "sent_at" in r and _note_unsent(c, r)), None)
 
 
-_ANSWER_LABELS = {"accept": "Accepted", "reject": "Rejected", "changes": "Changes requested", "comment": "Answered in words", "select": "Selected"}
+_ANSWER_LABELS = {"accept": "Accepted", "reject": "Rejected", "changes": "Changes requested", "comment": "Answered in words", "select": "Selected",
+                  "reopen": "Reopened"}
 
 
 def _round_words(answers: list[dict], cards: list[dict], authors: set[str]) -> dict:
-    """(card id, is it a reopen) -> the words this round holds, as the page shows them. None: nothing on the card is
-    marked unsent (an older card), so the summary's own words stand. Call before anything is marked sent."""
-    unsent = {c["id"] for c in cards if answer_of(c).get("round_pending") or _unsent_notes(c, authors)}
-    words = {}
+    """(card id, is it a reopen) -> what this round holds of the card: the choice, then each note, in their exact words.
+    Call before anything is marked sent."""
+    cards_by_id, words = {c["id"]: c for c in cards}, {}
     for a in answers:
-        text, reopen = str(a.get("text") or ""), a.get("verdict") == "reopen"
-        if reopen:
-            text = "Reopened" + (": " + text if text else "")
-        elif a.get("verdict") == "select":
+        card, verdict = cards_by_id[a["comment_id"]], a.get("verdict")
+        decision = answer_of(card)
+        chosen = decision.get("round_pending") and verdict != "reopen"
+        # A round's text of an answer has the notes in it, and falls silent about an Accept without words.
+        text = str((decision if chosen or verdict not in ("comment", "reopen") else a).get("text") or "")
+        if verdict == "select":
             text = re.sub(r"^Selected:\s*", "", text)
-        words[a["comment_id"], reopen] = (text or _ANSWER_LABELS.get(a.get("verdict"))) if reopen or a["comment_id"] in unsent else None
+        label = _ANSWER_LABELS.get(verdict, "")
+        choice = label + ": " + text if text and verdict in ("accept", "reject", "changes", "reopen") else text or label
+        words[a["comment_id"], verdict == "reopen"] = "\n\n".join([choice, *(_unsent_notes(card, authors) if chosen else [])])
     return words
 
 
@@ -573,24 +577,33 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
     if "receipt" not in send:
         return send, []
     numbers = {cid: place[2] for cid, place in _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words}).items()}
-    copies = {(numbers[cid], reopen): said for (cid, reopen), said in words.items() if numbers.get(cid) is not None}
-    lines, gone = [], []
-    for line in send["receipt"]:
-        line = dict(line)
+    lines = [dict(line) for line in send["receipt"] if line.get("id") not in held]
+    # Each part of the round stands in one line: first that of the very card, then, of what is left, that of another copy.
+    left, took = dict(words), {}
+    for copy in (False, True):
+        for swapped in (False, True):  # an answer where the tab had a reopen, or the other way round
+            for i, line in enumerate(lines):
+                cid = line.get("id")
+                if i in took or cid not in numbers:
+                    continue
+                kind = (line["cat"] == "findings" and str(line.get("answer") or "").startswith("Reopened")) != swapped
+                key = (cid, kind) if not copy else next(
+                    (k for k in left if k[1] == kind and numbers[cid] is not None and numbers.get(k[0]) == numbers[cid]), None)
+                if key in left:
+                    took[i] = left.pop(key)
+    named = {lines[i]["id"] for i in took}
+    kept, gone = [], []
+    for i, line in enumerate(lines):
         cid = line.pop("id", None)
-        if cid in held:
-            continue
-        if cid in numbers:  # general feedback and Library edits name no card
-            was = str(line.get("answer") or "")
-            reopen = line["cat"] == "findings" and was.startswith("Reopened")
-            hit = next((said[key, kind] for kind in (reopen, not reopen) for said, key in ((words, cid), (copies, numbers[cid])) if (key, kind) in said), "")
-            if hit == "":
+        # General feedback, a comment still being saved at the press and a Library edit name no card yet: their lines stay.
+        if cid and i not in took and not cid.startswith(("gf:", "pending-")):
+            if cid not in named:
                 gone.append(cid)
-                continue
-            if hit:
-                line["answer"] = (("Comment: " if was.startswith("Comment: ") else "") + hit)[:600]
-        lines.append(line)
-    return {**send, "receipt": lines}, gone
+            continue
+        if took.get(i):
+            line["answer"] = took[i][:600]
+        kept.append(line)
+    return {**send, "receipt": kept}, gone
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
