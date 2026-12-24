@@ -2589,7 +2589,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             _pin_item_numbers(store)
             store = {**store, **fields}
         body = _store_json(store)
-        packed = gzip.compress(body, compresslevel=1 if len(body) > 1_000_000 else 6, mtime=0) if compressed else body
+        packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
         return (packed, compressed) if len(packed) < len(body) else (body, False)
 
     @contextmanager
