@@ -127,7 +127,7 @@ from .hooks.decision_state import is_live_card as _is_live_card
 from .hooks.decision_state import is_set_aside as _is_set_aside
 from .page_names import page_name
 from .paths import BUS_ROOT, MONITOR_OFFSET_ROOT, MONITOR_ROOT, PROJECTS_TOML, STATE_DIR, WEB_DIR
-from .submitted import comment_view, commit, copy_view, human, remember, store_view
+from .submitted import answer_of, comment_view, commit, copy_view, human, remember, store_view
 from .updates import runtime_manifest
 
 RUNTIME_MANIFEST = runtime_manifest()
@@ -437,6 +437,8 @@ def _reviewer_notes(comment: dict) -> list[dict]:
 def _note_unsent(comment: dict, reply: dict) -> bool:
     # New notes carry sent_at (None until a Send delivers them); older ones
     # fall back to the card's last send time.
+    if reply.get("discarded_at"):
+        return False
     if "sent_at" in reply:
         return not reply["sent_at"]
     flagged = _iso_timestamp(comment.get("flagged_at")) if comment.get("flagged_at") else 0.0
@@ -456,10 +458,55 @@ def _unsent_notes(comment: dict, authors: set[str] | None = None) -> list[str]:
             for r in notes if r is not answer and _note_unsent(comment, r) and (authors is None or r.get("author") in authors)]
 
 
+def _answer_message(comment: dict, decision: dict) -> dict | None:
+    """The unsent reply that only repeats this answer: the decision route wrote it, or it is the reply that gave the answer."""
+    def repeats(r):
+        text, said = str(r.get("text", "")), str(decision.get("text") or "")
+        if decision.get("via") == "reply":
+            return not _GENERATED_REPLY.match(text) and (text == said or bool(r.get("edited_at")))
+        return bool(_GENERATED_REPLY.match(text)) and said in text
+    return next((r for r in comment.get("replies") or [] if isinstance(r, dict) and "sent_at" in r and _note_unsent(comment, r)
+                 and (r.get("author"), r.get("ts")) == (decision.get("by"), decision.get("ts")) and repeats(r)), None)
+
+
+def _discarded_before(comment: dict, authors: set[str]) -> bool:
+    """He discarded this answer before `discarded_at` was written, and it still goes out: pressing Discard again takes it."""
+    d = comment.get("decision")
+    return bool(isinstance(d, dict) and d.get("discarded") and not d.get("discarded_at") and d.get("by") in authors
+                and comment.get("status") != "archived" and _answer_message(comment, d))
+
+
+def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
+    """The unsent answer of `authors` on this card, and those it replaced before any Send, do not go out. They stay
+    on the card, marked; an answer that was sent before is the card's answer again. No note of theirs changes."""
+    decision, history = comment["decision"], comment.get("decision_history") or []
+    dropped = [d for d in [*history, decision] if isinstance(d, dict) and d.get("by") in authors
+               and (d.get("round_pending") or d is decision)]
+    messages = []
+    for d in dropped:
+        # A reply that gave an answer replaced since then goes as a note: it stays one.
+        message = None if d is not decision and d.get("via") == "reply" else _answer_message(comment, d)
+        d.pop("round_pending", None)
+        d.update(discarded=True, discarded_at=now)
+        if message:
+            message["discarded_at"] = now
+            messages.append(message)
+    sent = next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
+                 and not h.get("round_pending") and not h.get("discarded")), None)
+    if sent is None:
+        return
+    # UI-14: the card shows what the agent has. The messages of the change only repeat what the history keeps.
+    history.remove(sent)
+    history.append(decision)
+    comment["decision"] = sent
+    comment["replies"] = [r for r in comment.get("replies") or [] if not any(r is m for m in messages)]
+
+
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
     for r in comment.get("replies") or []:
-        if isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and (authors is None or r.get("author") in authors):
+        if (isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and not r.get("discarded_at")
+                and (authors is None or r.get("author") in authors)):
             r["sent_at"] = now
 
 
@@ -670,10 +717,10 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
     from .categories import comment_category
     answers = []
     for comment in comments:
-        decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
+        decision = answer_of(comment)
         replies = comment.get("replies") if isinstance(comment.get("replies"), list) else []
         human_replies = [reply for reply in replies
-                         if isinstance(reply, dict) and not str(reply.get("author", "")).startswith("agent:")
+                         if isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author", "")).startswith("agent:")
                          and (authors is None or reply.get("author") in authors)]
         reply = max(human_replies, key=lambda r: _iso_timestamp(r.get("ts")), default={})
         notes = _unsent_notes(comment, authors)
@@ -701,7 +748,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     than their last push. Keep the write route on the same contract so an
     active session is not repeatedly notified about every older open comment.
     """
-    decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
+    decision = answer_of(comment)
     if comment.get("round_pending") or decision.get("round_pending"):
         return False
     if comment.get("status") == "archived":
@@ -717,7 +764,8 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     if not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
         latest = max(latest, _iso_timestamp(comment.get("edited_at")))
     for reply in comment.get("replies") if isinstance(comment.get("replies"), list) else []:
-        if isinstance(reply, dict) and not str(reply.get("author") or "").startswith("agent:") and (authors is None or reply.get("author") in authors):
+        if (isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author") or "").startswith("agent:")
+                and (authors is None or reply.get("author") in authors)):
             latest = max(latest, _iso_timestamp(reply.get("ts")))
     if decision and not str(decision.get("by") or "").startswith("agent:") and (authors is None or decision.get("by") in authors):
         latest = max(latest, _iso_timestamp(decision.get("ts")))
@@ -2248,6 +2296,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["text"] = text
                 reply["edited_at"] = _now_iso()
                 reply["sent_at"] = None  # the edit goes with the next Send
+                reply.pop("discarded_at", None)  # also words he takes up again
             else:
                 if not _note_unsent(c, reply):
                     return self._respond(409, b'{"error":"a sent note is edited, not deleted"}')
@@ -4526,7 +4575,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             incoming_revision = evidence.get("view_revision") or (
                 payload.get("evidence", {}).get("revision") if isinstance(payload.get("evidence"), dict) else None)
             if (verdict in {"accept", "select"} and prior_decision
-                    and not prior_decision.get("round_pending") and prior_decision.get("by") == author
+                    and not prior_decision.get("round_pending") and not prior_decision.get("discarded")
+                    and prior_decision.get("by") == author
                     and prior_decision.get("verdict") == verdict and prior_decision.get("text") == text
                     and prior_decision.get("option_id") == payload.get("option_id")
                     and prior_evidence.get("view_revision") == incoming_revision
@@ -4534,8 +4584,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     and prior_evidence.get("version") == evidence.get("version")):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None,
                     "monitor_count": 0, "monitor_owner": None}).encode())
-            is_revision = prior_decision is not None
-            if is_revision:
+            # One he discarded never went out: the new answer is no correction of it, and does not name it.
+            is_revision = prior_decision is not None and not prior_decision.get("discarded")
+            if prior_decision is not None:
                 c.setdefault("decision_history", []).append(prior_decision)
 
             latency_s = _decision_latency_s(c, now)
@@ -4739,7 +4790,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         continue
                     # A resolved card is no longer asked, but the reviewer's
                     # unsent pick on it still goes out.
-                    if (c.get("decision_request") and not self._is_answered(decision)
+                    if (c.get("decision_request") and not self._is_answered(answer_of(c))
                             and c.get("status") not in ("addressed_by_agent", "resolved_in_version")
                             and not _is_set_aside(c)):
                         undecided_ids.append(c.get("id"))
@@ -4853,8 +4904,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _v2_post_rounds_discard(self, parsed):
         """POST /api/rounds/discard — drop the round_pending flags WITHOUT
-        pushing. The verdicts themselves stay recorded (reversible via
-        "Change verdict"); they simply never go out as a round. Emits
+        pushing. The verdicts themselves stay recorded on their cards, marked
+        `discarded_at`: no Send takes them, only a new answer goes out. Emits
         `round_discarded`, never a session_push."""
         from .copy_state import discard_revisions, load_copy
         author = self._author(parsed)
@@ -4873,32 +4924,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     return self._respond(500, json.dumps({"error": f"Library edits could not be discarded: {exc}"}).encode())
             store = self._v2_load()
             comment_ids = []
+            now = _now_iso()
             for anchor_id, items in store.get("anchors", {}).items():
                 for c in items:
                     d = c.get("decision")
-                    if isinstance(d, dict) and d.get("round_pending") and d.get("by") in reviewer_authors:
-                        d.pop("round_pending", None)
+                    if (isinstance(d, dict) and d.get("round_pending") and d.get("by") in reviewer_authors
+                            or _discarded_before(c, reviewer_authors)):
+                        _discard_answer(c, reviewer_authors, now)
                         comment_ids.append(c.get("id"))
-                        # UI-14: a discarded change of a sent answer puts the
-                        # sent answer back, so the card shows what the agent
-                        # has. The discarded answer stays in the history, and
-                        # its unsent "↺ Changed to …" reply goes with it.
-                        # A first answer that was never sent stays recorded.
-                        history = c.get("decision_history") or []
-                        sent = next((h for h in reversed(history) if isinstance(h, dict)
-                                     and h.get("verdict") and not h.get("round_pending")
-                                     and not h.get("discarded")), None)
-                        if sent is not None:
-                            history.remove(sent)
-                            history.append(dict(d, discarded=True))
-                            c["decision"] = sent
-                            c["replies"] = [r for r in c.get("replies") or []
-                                            if not (r.get("ts") == d.get("ts") and r.get("author") == d.get("by")
-                                                    and ("(revised verdict; was " in str(r.get("text"))
-                                                         or str(r.get("text")).startswith("↺ Changed to ")))]
-                            c["status"] = self._DECISION_STATUS_MAP.get(sent.get("verdict"), c.get("status"))
-                        else:  # stays recorded for the reviewer; a later note's Send must not deliver or carry it
-                            d["discarded"] = True
+                        if c["decision"] is not d:
+                            c["status"] = self._DECISION_STATUS_MAP.get(c["decision"].get("verdict"), c.get("status"))
                     # A pending reopen stays recorded on the finding, unsent.
                     if c.get("round_pending") and (c.get("reopened") or [{}])[-1].get("by") in reviewer_authors:
                         c.pop("round_pending", None)

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .copy_state import _link, _text, load_copy
 from .hooks.decision_state import is_set_aside
+from .submitted import answer_of
 
 CATEGORIES = ("review", "library", "findings", "plans")
 MAX_PROOF_BYTES = 10 * 1024 * 1024
@@ -433,7 +434,7 @@ def _replies(comment: dict) -> list[dict]:
 def comment_needs_reviewer(comment: dict) -> bool:
     """The needs-you predicate, also used by the read-only session hook."""
     status = comment.get("status", "open")
-    decision = _mapping(comment.get("decision"))
+    decision = answer_of(comment)
     if status == "archived" or comment.get("withdrawn") or comment.get("round_pending") or (
             decision.get("round_pending") and status != "resolved_in_version") or is_set_aside(comment):
         return False
@@ -451,7 +452,7 @@ def comment_section(comment: dict) -> str | None:
     status = comment.get("status", "open")
     if status == "archived" or comment.get("withdrawn"):
         return None
-    decision = _mapping(comment.get("decision"))
+    decision = answer_of(comment)
     if comment.get("round_pending") or decision.get("round_pending"):
         return "ready"
     if comment_needs_reviewer(comment):
@@ -538,7 +539,7 @@ def comment_can_be_unread(comment: dict) -> bool:
 def _follows_viewer(comment: dict) -> bool:
     """shell.js followsViewer: an unanswered or round-pending card is shown on
     every version of its document."""
-    decision = _mapping(comment.get("decision"))
+    decision = answer_of(comment)
     if decision.get("round_pending"):
         return True
     return bool(comment.get("decision_request") and not decision.get("verdict")

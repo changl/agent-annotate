@@ -15,7 +15,8 @@ def is_live_card(comment: dict) -> bool:
 def is_set_aside(comment: dict) -> bool:
     """Answer later: the page remembers it; agents never count it as undecided."""
     decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
-    return bool(comment.get("answer_later") and comment.get("decision_request") and not decision.get("verdict"))
+    return bool(comment.get("answer_later") and comment.get("decision_request")
+                and (not decision.get("verdict") or decision.get("discarded_at")))
 
 
 def is_undecided(card: dict) -> bool:

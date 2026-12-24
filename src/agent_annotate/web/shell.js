@@ -495,12 +495,14 @@ function readFailed(also) {
   return false;
 }
 // The reviewer's own answer or note on this card has not been sent.
-const unsentMine = c => isRoundPending(c) || (c.replies || []).some(r => r.sent_at === null && isMine(r.author));
+const unsentMine = c => isRoundPending(c) || (c.replies || []).some(r => goesNext(r) && isMine(r.author));
+// x2s0: `discarded_at`: he discarded that answer. It and its message stay on the card and never go out.
+const goesNext = r => r.sent_at === null && !r.discarded_at;
 // What the reviewer has not sent on card `c`, each by the server's own identity: an answer (its _decision_key), a note,
 // a reopened finding. Without any of them, the comment itself.
 const answerKey = d => ['answer', d.id || '', d.by, d.ts, d.verdict].join('|');
 function unsentParts(c) {
-  const out = (c.replies || []).filter(r => r.sent_at === null && isMine(r.author)).map(noteKey);
+  const out = (c.replies || []).filter(r => goesNext(r) && isMine(r.author)).map(noteKey);
   if (isRoundPending(c)) out.push(answerKey(c.decision));
   if (isReopenPending(c)) out.push(['reopen', c.id, c.reopened.slice(-1)[0].ts].join('|'));
   return out;
@@ -2029,7 +2031,7 @@ function isAnswerVerdict(v) {
 }
 function decisionAnswer(c) {
   const d = c && c.decision;
-  return (d && isAnswerVerdict(d.verdict)) ? d : null;
+  return (d && isAnswerVerdict(d.verdict) && !d.discarded_at) ? d : null; // x2s0: one he discarded answers nothing
 }
 // F9: an UNRESOLVED decision card must never disappear behind the version
 // filter. After a republish the reviewer lands on vN while the agent's open
@@ -2963,8 +2965,14 @@ function answerLabel(c) {
   }
   // U-06-r2: show the saved answer itself, without a verdict prefix or quotes.
   // The same text feeds the rail cards, Send summary and document strips.
-  if (d.text) return { text: d.verdict === 'select' ? d.text.replace(/^Selected:\s*/, '') : d.text };
-  return { text: DECISION_VERDICT_LABEL[d.verdict] || d.verdict };
+  return { text: answerWords(d) };
+}
+const answerWords = d => d.text ? (d.verdict === 'select' ? d.text.replace(/^Selected:\s*/, '') : d.text) : DECISION_VERDICT_LABEL[d.verdict] || d.verdict;
+// The newest answer he discarded, until he answers again.
+function discardedHtml(c) {
+  const d = [...(c.decision_history || []), c.decision].filter(x => x && x.discarded_at && isMine(x.by)).pop();
+  if (!d || (decisionAnswer(c) && tsOf(c.decision.ts) >= tsOf(d.ts))) return '';
+  return `<div class="${k('decision-prior', 'annotate-decision-prior')}" data-discarded>Discarded, not sent: <b>${esc(answerWords(d).trim().replace(/\s*\n+\s*/g, ' — '))}</b></div>`;
 }
 function canChangeAnswer(c) {
   return !!(decisionAnswer(c) && c.decision_request && c.status !== 'archived' && c.status !== 'resolved_in_version');
@@ -3047,7 +3055,7 @@ function renderDecisionBlock(c) {
     ${S.doc ? '' : changingNote}
     ${promptHtml(c)}
     ${textHtml}
-    ${changing ? '' : priorAnswerHtml(c)}
+    ${changing ? '' : priorAnswerHtml(c) + discardedHtml(c)}
     ${renderDecisionMeta(dr)}
     ${S.doc ? changingNote : ''}
     ${renderDecisionContext(dr)}
@@ -3284,6 +3292,7 @@ function decisionNote(c) {
 const tsOf = s => new Date(s || 0).getTime();
 // The server's _note_unsent: new notes carry sent_at; older ones go by the card's last send.
 function noteUnsent(c, r) {
+  if (r.discarded_at) return false;
   if ('sent_at' in r) return !r.sent_at;
   return !c.flagged_at || tsOf(c.flagged_at) < tsOf(r.edited_at || r.ts);
 }
@@ -3293,7 +3302,7 @@ function cardNotes(c) {
   const dn = decisionNote(c);
   if (dn && isMine(d.by)) notes.push({ key: 'decision', text: dn, delivery_id: d.delivery_id, pending: !!(d.round_pending || d.pending) });
   (c.replies || []).forEach((r, i) => {
-    if (!isMine(r.author) || r.pending || GENERATED_REPLY.test(r.text || '')) return;
+    if (!isMine(r.author) || r.pending || r.discarded_at || GENERATED_REPLY.test(r.text || '')) return;
     const pending = noteUnsent(c, r);
     notes.push({ key: 'r' + i, idx: i, ts: r.ts, text: r.text, delivery_id: r.delivery_id, pending, deletable: pending });
   });
@@ -3347,6 +3356,7 @@ function answerBlockHtml(c) {
   return `<div class="${k('decision-block decision-answered', 'annotate-decision-item annotate-decision-resolved annotate-answered')}"${docItemAttr(c)}>
       ${promptHtml(c)}
       <div class="${k('answer-row', 'annotate-answer-row')}"><span class="${lbl}">Your choice</span>${choiceHtml}${choice ? stateTag(!!(d.round_pending || d.pending), d) : ''}${canChangeAnswer(c) ? `<button type="button" class="${k('btn btn-ghost btn-xs', 'annotate-decision-btn annotate-answer-change')}" data-decision-action="change" data-id="${escAttr(c.id)}">${choice ? 'Change' : 'Choose'}</button>` : ''}</div>
+      ${discardedHtml(c)}
       ${notes.length ? `<div class="${k('answer-notes', 'annotate-answer-notes')}"><span class="${lbl}">Your notes</span>${notes.map(n => noteHtml(c, n)).join('')}</div>` : ''}${looseEditorHtml(c)}
       ${addNoteHtml(c)}
       ${feedbackHtml(c)}
@@ -3559,7 +3569,7 @@ function renderCItem(c) {
     : d.verdict === 'select' ? '☑ Selected: ' : '') +
     (['comment', 'changes', 'select'].includes(d.verdict) ? (d.text || '')
       : (DECISION_VERDICT_TEXT[d.verdict] || d.verdict) + (d.text ? '\n\n' + d.text : '')));
-  const replies = (c.replies || []).filter(r => !(c.decision_request && isMine(r.author) && !GENERATED_REPLY.test(r.text || ''))).filter(r => !(d && r.ts === d.ts && r.author === d.by &&
+  const replies = (c.replies || []).filter(r => !r.discarded_at && !(c.decision_request && isMine(r.author) && !GENERATED_REPLY.test(r.text || ''))).filter(r => !(d && r.ts === d.ts && r.author === d.by &&
     (r.text === generatedAnswer || r.text.startsWith(generatedAnswer + '\n\n(revised verdict'))));
   const renderReply = r => `
     <div class="thread-reply${r.pending ? ' is-pending' : ''}">
@@ -4401,7 +4411,7 @@ const typedIds = r => {
 function myWords(c) {
   const said = [c.decision, ...(c.decision_history || [])].filter(d => d && isMine(d.by))
     .map(d => ({ text: d.text, ts: d.ts, pending: !!d.pending, sent: !d.pending && !d.round_pending && !d.discarded }));
-  const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !noteUnsent(c, r) }));
+  const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !r.discarded_at && !noteUnsent(c, r) }));
   return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
 }
 // A short mark of the question a text was typed on, 0 without one.
@@ -5001,10 +5011,10 @@ function needsPush(c) {
   let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
   if (c.edited_at && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
   for (const r of (c.replies || [])) {
-    if (!isAgentAuthor(r.author)) latest = Math.max(latest, new Date(r.ts).getTime());
+    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
   }
-  if (c.decision && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
-  if ((c.replies || []).some(r => r.sent_at === null && !isAgentAuthor(r.author))) return true;
+  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
+  if ((c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;
   return latest > flaggedAt;
@@ -5328,6 +5338,11 @@ function isReopenPending(c) {
 function pageRoundPending() {
   return flattenStore(false).filter(c => isRoundPending(c) || isReopenPending(c)).length;
 }
+// What Discard pending would take: also an answer discarded before `discarded_at`, whose message still waits (_discarded_before).
+function discardable() {
+  return pageRoundPending() + flattenStore(false).filter(c => { const d = c.decision;
+    return d && d.discarded && !d.discarded_at && isMine(d.by) && c.status !== 'archived' && (c.replies || []).some(r => goesNext(r) && r.ts === d.ts && r.author === d.by); }).length;
+}
 // The page's one Send: every document's drafts, then ONE round (verdicts,
 // reopens, Library revisions across every tab and the open comments with new
 // activity), or, with nothing round-pending, ONE push of those comments.
@@ -5476,7 +5491,7 @@ async function submitPage(alsoPending, receipt) {
 function leaving() {
   return new Map(flattenStore(true).map(c => [c.id, { at: stamp(c), reopen: !!c.round_pending,
     decision: c.decision && c.decision.round_pending && c.decision.id ? c.decision.id + '|' + c.decision.ts : null, // em5q C1: one with no id waits for the read
-    notes: new Set((c.replies || []).filter(r => r.sent_at === null).map(noteKey)) }]));
+    notes: new Set((c.replies || []).filter(goesNext).map(noteKey)) }]));
 }
 const noteKey = r => [r.author, r.ts, r.edited_at || '', r.text].join('|');
 function markSent(ids, deliveryId, left) {
@@ -6414,6 +6429,7 @@ window.AnnotateDocs = {
   cardsStuck: () => alsoFailed && DOCS.some(doc => withDoc(doc, lostDrafts).some(([, id]) => stillLoading(id))),
   discardPage,
   pageRoundPending,
+  discardable,
   reload: reloadPage,
   sumEdit: (id) => { sumEditing = id; },
   setDrawerCollapsed: (c) => setDrawerCollapsed(c, false),
