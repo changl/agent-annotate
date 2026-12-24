@@ -4,7 +4,7 @@
 
 - A discarded answer no longer goes out with the next Send. It stays on its card as "Discarded, not sent", leaves the count, and a separate note on the card stays. Discard also takes an answer that was discarded before this version, when pressed again (agent-annotate-x2s0).
 - Discard takes no reply out of a card any more, so an open note editor always saves its own note.
-- History lists what a Send really held.
+- History lists what a Send really held: the choice and each note, in their exact words. A comment deleted elsewhere before the Send is not listed as sent.
 - With "Earlier feedback" open, a tab reads only what changed since its last read instead of the whole list.
 - Ten answers sent from another computer no longer block a page with 26,000 older cards for seconds: about 0.3 s instead of 3.6 s.
 - A question the agent withdrew is not open on another computer any more, and an answer discarded elsewhere never says "Waiting for the agent".
