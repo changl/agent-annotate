@@ -12,6 +12,7 @@ const PAGE = 'annotate:typed:' + location.pathname + ':';
 const DAY = 864e5, CUT = 20, SAVING = 20000;
 const TAB = Math.random().toString(36).slice(2, 8);
 const records = new Map(); // id → record, as stored; a refused one is only here
+const proofs = new Map();  // id → what became of that text (tell)
 const refused = new Set(); // ids the device's storage did not take
 const live = new Map();    // box → { id, text, peak, gone, cut }: the record this tab is typing in
 const saving = new Map();  // id → since when its save is on its way
@@ -30,14 +31,28 @@ try {
 } catch { blocked = true; }
 prune();
 function take(id, json) {
-  try { const r = JSON.parse(json); if (r && typeof r.text === 'string') records.set(id, r); } catch { /* not a record */ }
+  const of = id.replace(/~$/, '');
+  try {
+    const x = JSON.parse(json);
+    if (id !== of) proofs.set(of, x); else if (x && typeof x.text === 'string') records.set(id, x);
+  } catch { /* not a record */ }
+  const r = records.get(of), p = proofs.get(of);
+  if (r && p && p.at === r.at) Object.assign(r, { had: p.had, saved: p.saved, sent: p.sent, cut: p.cut });
+}
+// What became of a text, under a key of its own and only for that last key press (`at`): a tab that saves
+// or sends never writes over words another tab has typed since. Refused by a full device: shown as not saved.
+function tell(r, news) {
+  Object.assign(r, news);
+  const p = { at: r.at, had: r.had, saved: r.saved, sent: r.sent, cut: r.cut };
+  proofs.set(r.id, p);
+  try { localStorage.setItem(PAGE + r.id + '~', JSON.stringify(p)); } catch { /* full */ }
 }
 function store(r) {
   try { localStorage.setItem(PAGE + r.id, JSON.stringify(r)); refused.delete(r.id); return true; } catch { refused.add(r.id); return false; }
 }
 // Off the device, still known in this tab. False: it was not there, so it made no room.
 function free(r) {
-  try { if (localStorage.getItem(PAGE + r.id) === null) return false; localStorage.removeItem(PAGE + r.id); return true; } catch { return false; }
+  try { if (localStorage.getItem(PAGE + r.id) === null) return false; localStorage.removeItem(PAGE + r.id); localStorage.removeItem(PAGE + r.id + '~'); return true; } catch { return false; }
 }
 const retry = () => { for (const id of [...refused]) if (!store(records.get(id))) return; };
 // What the server has makes room first: the sent ones, then the saved ones, the oldest first.
@@ -46,14 +61,14 @@ function write(r) {
   records.set(r.id, r);
   if (store(r) || spare(r).some(x => free(x) && store(r))) { blocked = false; retry(); }
 }
-// The device refused the draft `key` of this text (`again` writes it): records of words the server has make room.
+// The device refused the draft `key` of this text in `doc` (`again` writes it): records of words the server has make room.
 // Of the unsaved ones only this tab's own record of this very text, which begins the new one and is written again.
-function room(again, key, text) {
+function room(again, doc, key, text) {
   const done = () => { try { again(); return true; } catch { return false; } };
   if (spare().some(x => free(x) && done())) return;
   for (const { id } of live.values()) {
     const r = records.get(id);
-    if (!r || ({ say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind) !== key) continue;
+    if (!r || 'annotate:drafts:' + location.pathname + ':' + r.doc !== doc || ({ say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind) !== key) continue;
     try {
       const was = localStorage.getItem(PAGE + id);
       if (!was || !text.startsWith(JSON.parse(was).text)) continue;
@@ -67,11 +82,13 @@ function room(again, key, text) {
 function remove(id) {
   records.delete(id);
   refused.delete(id);
-  try { localStorage.removeItem(PAGE + id); } catch { /* refused */ }
+  proofs.delete(id);
+  try { localStorage.removeItem(PAGE + id); localStorage.removeItem(PAGE + id + '~'); } catch { /* refused */ }
 }
 // Sent ones stay a day; of the others the newest 200, and all of the last 7 days.
 function prune() {
   const now = Date.now();
+  for (const id of [...proofs.keys()]) if (!records.has(id)) remove(id);
   const all = [...records.values()].sort((a, b) => b.at - a.at);
   all.filter(r => r.sent && now - r.sent > DAY).forEach(r => remove(r.id));
   all.filter(r => !r.sent).slice(200).filter(r => now - r.at > 7 * DAY).forEach(r => remove(r.id));
@@ -79,7 +96,7 @@ function prune() {
 window.addEventListener('storage', e => {
   if (!e.key || !e.key.startsWith(PAGE)) return;
   const id = e.key.slice(PAGE.length);
-  if (e.newValue) take(id, e.newValue); else { records.delete(id); refused.delete(id); }
+  if (e.newValue) take(id, e.newValue); else if (!id.endsWith('~')) { records.delete(id); refused.delete(id); }
   soon();
 });
 
@@ -140,7 +157,7 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
     if (!c.cut && (c.gone > CUT || !v.trim())) { keepCut(c.peak); c.cut = true; }
   }
   c.text = v;
-  if (v.trim()) write(Object.assign(r, { text: v, at: now, had: undefined }));
+  if (v.trim()) write(Object.assign(r, { text: v, at: Math.max(now, r.at + 1), had: undefined })); // `at` names these very words
   else { remove(r.id); live.delete(key); }
   if (made % 20 === 0) prune();
   soon();
@@ -155,7 +172,7 @@ function onClick(e) {
     boxes = new Map();
     drawn = new Map();
     for (const r of [...records.values()]) {
-      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && inBox(r, t.ownerDocument)) write(Object.assign(r, { cut: true }));
+      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && inBox(r, t.ownerDocument)) tell(r, { cut: true });
     }
     for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
   }
@@ -201,7 +218,7 @@ function settle() {
       if (!r.card) r.n = r.n || w.n;
     }
     if (pending && !saved) { if (!saving.has(r.id)) saving.set(r.id, Date.now()); } else saving.delete(r.id);
-    if (saved && (!r.saved || sent)) write(Object.assign(r, { saved: r.saved || Date.now(), sent: sent ? Date.now() : undefined }));
+    if (saved && (!r.saved || sent)) tell(r, { saved: r.saved || Date.now(), sent: sent ? Date.now() : undefined });
   }
 }
 
@@ -304,27 +321,37 @@ function drawList() {
   full.hidden = !bad;
   const hasRow = shell() ? shell().hasRow() : () => false;
   const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !hasRow(r)))).sort((a, b) => b.at - a.at);
+  // Drafts from before this list, in no box any more. Hidden when the server has these words on the card, or a row has them.
+  const old = !shell() ? [] : shell().hidden().filter(d => !shell().words(d).some(w => holds(words(w.text), words(d.text)))
+    && !rows.some(r => (r.card === d.card || (d.n && r.n === d.n)) && holds(words(r.text), words(d.text))));
   const lost = rows.filter(r => isLost(r, document)).length;
-  const now = JSON.stringify([bad, isOpen, lost, rows.length, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
+  const now = JSON.stringify([bad, isOpen, lost, rows.length, old, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
   if (host.dataset.drawn === now) return;
   host.dataset.drawn = now;
-  host.hidden = !rows.length && !bad;
+  host.hidden = !rows.length && !old.length && !bad;
   const row = button(document, 'gf-row' + (lost ? ' has-text' : ''), 'Typed on this device', () => { isOpen = !isOpen; draw(); });
   row.setAttribute('aria-expanded', String(isOpen));
-  row.append(el(document, 'span', 'typed-n', lost ? lost + ' not saved' : String(rows.length)));
+  row.append(el(document, 'span', 'typed-n', lost ? lost + ' not saved' : String(rows.length + old.length)));
   const list = el(document, 'div', 'typed-list');
   if (isOpen) for (const r of rows) {
     const it = el(document, 'div', 'typed-item');
     const foot = el(document, 'div', 'gf-ft');
     if (canPutBack(r)) foot.append(button(document, 'btn btn-ghost btn-xs', 'Put it back', () => putBack(r, false)));
-    foot.append(button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(r.text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; })));
+    foot.append(copyButton(r.text));
     it.append(el(document, 'div', 'typed-say', [r.n ? '#' + r.n : '', r.label, clock(r.at), stateOf(r)].filter(Boolean).join(' · ')),
       el(document, 'div', 'typed-words', r.text), foot);
+    list.append(it);
+  }
+  if (isOpen) for (const d of old) {
+    const it = el(document, 'div', 'typed-item'), foot = el(document, 'div', 'gf-ft');
+    foot.append(copyButton(d.text));
+    it.append(el(document, 'div', 'typed-say', '#' + d.n + ' · typed earlier, not known whether it was sent'), el(document, 'div', 'typed-words', d.text), foot);
     list.append(it);
   }
   host.replaceChildren(...(bad ? [Object.assign(el(document, 'div', 'decision-feedback is-error', full.textContent.trim()), { role: 'alert' })] : []), row, ...(isOpen ? [list] : []));
 }
 const canPutBack = r => !r.saved && !onItsWay(r) && !inBox(r, document) && !!shell() && shell().canPutBack(r);
+const copyButton = text => button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; }));
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { /* asks for https or a permission */ }
   const ta = document.body.appendChild(Object.assign(el(document, 'textarea'), { value: text }));
@@ -362,13 +389,11 @@ window.AnnotateTyped = {
   going({ kind, card, doc, text }) {
     if (!shell() || !words(text)) return () => {};
     const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
-    // Another tab's newer words may be on the device before its storage event is here: never write over them.
-    const same = (id, was) => { try { const d = localStorage.getItem(PAGE + id); return !d || JSON.parse(d).text === was; } catch { return true; } };
-    for (const r of mine) if (same(r.id, r.text)) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
-    const as = mine.map(r => r.text);
+    for (const r of mine) tell(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) });
+    const as = mine.map(r => r.at);
     return () => {
       // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
-      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.text === as[i] && same(r.id, as[i])) write(Object.assign(r, { saved: Date.now() })); });
+      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.at === as[i]) tell(r, { saved: Date.now() }); });
       look = true;
       soon();
     };
@@ -390,7 +415,8 @@ window.AnnotateTyped = {
     const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n, q: s && s.question(card),
       label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
     for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
-    write(Object.assign(r, { cut: undefined }));
+    if (has) tell(r, { cut: undefined });
+    if (!has || refused.has(r.id)) write(r);
     look = true;
     soon();
     try { return words(JSON.parse(localStorage.getItem(PAGE + r.id)).text) === words(text); } catch { return false; }
@@ -406,4 +432,5 @@ setInterval(() => {
   if (look || open.length || (shell() && shell().store() !== seen)) soon();
 }, 1000);
 document.addEventListener('DOMContentLoaded', soon);
+document.addEventListener('annotate:store', soon); // also with no record at all: old drafts
 })();

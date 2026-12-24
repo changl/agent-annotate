@@ -208,7 +208,7 @@ function setDraft(key, value, drafts = DRAFTS) {
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
-    try { put(); } catch { if (value) window.AnnotateTyped?.room(put, key, value.text || value); }
+    try { put(); } catch { if (value) window.AnnotateTyped?.room(put, k, key, value.text || value); }
   } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
@@ -481,8 +481,12 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     also.forEach(id => ALSO_READ.add(id));
     if (fresh) adoptCards(also);
     const gone = sentElsewhere();
-    if (gone.length) adoptCards(gone);
-    if (clearSentDrafts() || fresh || gone.length) showStore();
+    // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
+    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
+    if (more.length) adoptCards(more);
+    const cleared = clearSentDrafts();
+    if (fresh || more.length || cleared.includes('')) showStore(); // '': general feedback
+    drawCards([...gone, ...cleared.filter(Boolean)]);
     return true;
   } catch { return readFailed(also); }
 }
@@ -492,13 +496,95 @@ function readFailed(also) {
 }
 // The reviewer's own answer or note on this card has not been sent.
 const unsentMine = c => isRoundPending(c) || (c.replies || []).some(r => r.sent_at === null && isMine(r.author));
-// Cards shown as unsent here that another tab has sent: they never count again.
+// What the reviewer has not sent on card `c`, each by the server's own identity: an answer (its _decision_key), a note,
+// a reopened finding. Without any of them, the comment itself.
+const answerKey = d => ['answer', d.id || '', d.by, d.ts, d.verdict].join('|');
+function unsentParts(c) {
+  const out = (c.replies || []).filter(r => r.sent_at === null && isMine(r.author)).map(noteKey);
+  if (isRoundPending(c)) out.push(answerKey(c.decision));
+  if (isReopenPending(c)) out.push(['reopen', c.id, c.reopened.slice(-1)[0].ts].join('|'));
+  return out;
+}
+const commentPart = c => needsPush(c) ? ['comment|' + c.id] : [];
+// #40118: what went out from another tab or computer: a card whose last Send on the server is newer than the one shown here
+// (a question answered there is still open here), or what is shown as unsent here and is not waiting on the server any more.
+// Such a card is shown as the server has it, with anything newer on it. Returns the ids of the cards to draw.
+let sentSeen = null; // the read last looked through for them
+const NEWS = new Set(); // cards that keep the question on screen while the server has another one there
 function sentElsewhere() {
-  if (!LIVE || LIVE === SHOWN || pendingEdits.size) return [];
-  const here = new Set(flattenStore(false).filter(c => unsentMine(c) && !cardSaves.has(c.id)).map(c => c.id));
-  if (!here.size) return [];
-  const live = Object.values(LIVE.anchors || {}).flat(), moved = new Set(live.filter(unsentMine).map(liveNumber).filter(Boolean));
-  return live.filter(c => here.has(c.id) && !unsentMine(c) && !moved.has(liveNumber(c))).map(c => c.id);
+  if (!LIVE || LIVE === SHOWN || LIVE === sentSeen || pendingEdits.size) return [];
+  if (!cardSaves.size) sentSeen = LIVE;
+  const mine = c => { const parts = unsentParts(c); return parts.length ? parts : commentPart(c); };
+  const live = new Map([LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).map(c => [c.id, c]));
+  // The short list has every open question of its version, so one that is gone from it was settled.
+  const settled = LIVE.current_version === STORE.current_version;
+  const sent = c => { const now = live.get(c.id); return now ? now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0 : settled && isUnresolvedDecision(c); };
+  const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
+  if (!here.length) return [];
+  const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
+  const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [];
+  let ask = false;
+  for (const c of here) {
+    const gone = mine(c).filter(part => !waits.has(part));
+    if (!gone.length && !sent(c)) continue;
+    const now = live.get(c.id);
+    // Replaced there by another unsent one: nothing went out.
+    if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
+    if (now && isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.add(c.id);
+    if (now && now.version === c.version && questionKey(now) === questionKey(c)) { adoptCards([c.id]); out.push(c.id); }
+    else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
+    // The short list leaves out an older card with nothing unsent on it: the next read names it.
+    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ALSO_READ.add(c.id); ask = true; }
+  }
+  if (ask) pollStore();
+  return out;
+}
+// The answers and notes on this card that the server has as sent.
+const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
+  ...[c.decision, ...(c.decision_history || [])].filter(d => d && !d.round_pending && !d.discarded).map(answerKey)]);
+// Only what went out turns to sent; the rest of the card stays.
+function markGone(c, now, gone) {
+  const d = c.decision, sent = sentParts(now), went = part => gone.has(part) && sent.has(part);
+  if (d && went(answerKey(d))) c.decision = Object.assign({}, d, { round_pending: undefined });
+  c.replies = (c.replies || []).map(r => went(noteKey(r)) ? Object.assign({}, r, { sent_at: now.flagged_at }) : r);
+  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
+}
+// Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
+const ANSWERED = new Set();
+function sayAnswered(root) {
+  root?.querySelectorAll('[data-decision-say-ta]').forEach(ta => {
+    const at = ta.closest('.add-note, .annotate-add-note') || ta;
+    if (!ANSWERED.has(ta.dataset.decisionSayTa) || !ta.value.trim() || at.previousElementSibling?.matches('[data-answered-elsewhere]')) return;
+    const line = ta.ownerDocument.createElement('div');
+    line.dataset.answeredElsewhere = '';
+    line.className = ta.ownerDocument === document ? 'decision-feedback' : 'annotate-typed-say';
+    line.setAttribute('role', 'status');
+    line.textContent = 'This question was answered in another tab or on another computer. Your words here are kept and go as a note.';
+    at.before(line);
+  });
+}
+// These cards are drawn again, no other one. One he is typing in, or with an open editor, waits for a later read; its number is right at once.
+const LATER = new Set();
+function drawCards(ids) {
+  ids.forEach(id => LATER.add(id));
+  const now = [...LATER].filter(id => !typingOn(id));
+  now.forEach(id => LATER.delete(id));
+  if (LATER.size) for (const root of [document, frameDoc()]) sayAnswered(root);
+  if (!VIEW_DOC || !(ids.length || now.length)) return;
+  withDoc(VIEW_DOC, () => withIdIndex(() => now.forEach(id => {
+    const c = findCommentById(id);
+    if (!c) return renderDrawer(); // no card here: its text had a line above the list
+    if (docOf(c) !== DOC) return;
+    renderDrawer(id);
+    sendCommentCountsToFrame(c.anchor_id, id);
+  })));
+  document.dispatchEvent(new CustomEvent('annotate:store'));
+  updateSendState();
+}
+function typingOn(id) {
+  if (editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id) || editingComment[id]) return true;
+  const at = document.activeElement, box = at && at.id === 'content-frame' ? frameDoc()?.activeElement : at;
+  return !!box && box.matches('textarea') && !!box.closest(`[data-comment-id="${cssEsc(id)}"], [data-strip-item="${cssEsc(id)}"]`);
 }
 // A publication moves an unsent answer to the question's new copy, which has the same number: that is not a Send.
 const liveNumber = c => c.number || (LIVE.numbers || {})[c.id];
@@ -512,15 +598,16 @@ function lostDrafts() {
 const CLEARED = new Map();
 // Such a text goes here too once the server's list shows it, and only while this tab holds exactly that text.
 function clearSentDrafts() {
-  let hit = false;
+  const hit = []; // their cards, '' for general feedback
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
     if (!window.AnnotateTyped?.posted({ key, card: id, doc, text })) return;
     CLEARED.delete(at);
     delete DRAFTS[key];
-    hit = true;
+    hit.push(id);
     const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(id) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
+    if (key === 'gf' && doc !== VIEW_DOC) return; // the box on screen is another document's
     for (const root of [document, frameDoc()]) root?.querySelectorAll(box).forEach(ta => { if (ta.value === text) ta.value = ''; });
   });
   return hit;
@@ -551,6 +638,7 @@ const ownCard = c => Object.assign({}, c, c.replies && { replies: c.replies.map(
 function applyLive() {
   if (!LIVE || LIVE === SHOWN) return;
   waiting = null;
+  NEWS.clear();
   STORE = mapCards(LIVE, ownCard);
   SHOWN = LIVE;
   // Posts still on their way stay on screen (v9o).
@@ -1214,8 +1302,9 @@ function flattenStore(includeArchived) {
   return all;
 }
 // The comments of the document whose state is loaded (DOC).
+const isListed = c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c));
 function flattenAll(includeArchived) {
-  return flattenStore(includeArchived).filter(c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c))).map(withQuestion);
+  return flattenStore(includeArchived).filter(isListed).map(withQuestion);
 }
 
 function withdrawnQuestions() {
@@ -1521,7 +1610,7 @@ async function loadDelivery() {
     const got = (data.deliveries || []).filter(r => r.delivered).map(r => r.id).join(',');
     const recolour = got !== deliveredIds;
     deliveredIds = got;
-    if (recolour && VIEW_DOC) sendCommentCountsToFrame();
+    if (recolour && VIEW_DOC) sendCommentCountsToFrame(undefined, undefined, true); // the cards' chips change in place, below
     for (const root of [document, document.getElementById('content-frame')?.contentDocument]) {
       if (recolour && root) recolourChips(root);
       root?.querySelectorAll('[data-delivery-ids]').forEach(label => {
@@ -2385,7 +2474,7 @@ function renderDrawerNow(id, previousId) {
   }; });
   if (focusedTa) {
     const ta = listEl.querySelector(focusedTa);
-    if (ta) {
+    if (ta && ta !== document.activeElement) {
       ta.focus({ preventScroll: true }); // the rail stays where the reviewer left it
       if (unifiedCaret) ta.setSelectionRange(...unifiedCaret); else ta.selectionStart = ta.selectionEnd = ta.value.length;
     }
@@ -2507,9 +2596,11 @@ function wireRailCards(root, scope = root) {
       goToCommentLocation(btn.dataset.anchor, btn.dataset.version, btn.dataset.id);
     });
   });
+  root.querySelectorAll('[data-news-refresh]').forEach(btn => btn.addEventListener('click', (e) => { e.stopPropagation(); freshTap(); }));
   wireCardActions(root, scope);
   wireDecisionActions(root, scope);
   wireNoteActions(root, scope);
+  sayAnswered(root);
   if (root.isConnected) syncExcerptClamps(root);
 }
 
@@ -3132,6 +3223,7 @@ function stripCard(doc, id, x) {
   el.querySelectorAll('[data-note-edit]').forEach(ta => { ta.value = DOC_CARD.editing[id + '|' + ta.dataset.key] || ''; });
   wireDecisionActions(el, doc);
   wireNoteActions(el, doc);
+  sayAnswered(el);
   return el;
 }
 // A read-only page has no questions to answer, only their answers.
@@ -3384,9 +3476,10 @@ function isLineCard(c) {
 // U-10: an open card from a newer version than the one on screen says so,
 // with the way to its version; one-line cards too, as in final/ (UI-19).
 function newerLocationHtml(c) {
-  return isNewerThanViewed(c) && followsViewer(c)
+  const news = NEWS.has(c.id) ? '<div class="citem-loc" role="status">Something new on this card — <button type="button" class="btn btn-link btn-xs" data-news-refresh>Refresh</button></div>' : '';
+  return news + (isNewerThanViewed(c) && followsViewer(c)
     ? `<div class="citem-loc unified-newer-location">Not in ${esc(CURRENT_VERSION)} — <button type="button" class="btn btn-link btn-xs" data-action="goto" data-id="${escAttr(c.id)}" data-anchor="${escAttr(c.anchor_id)}" data-version="${escAttr(c.version)}">open ${esc(c.version)}</button></div>`
-    : '';
+    : '');
 }
 // UI-23: a long comment is clamped to a few lines in its card; final/'s
 // "Show more" / "Show less" (as on quoted excerpts) appears only when the
@@ -3874,7 +3967,7 @@ function keepSaved(answer) {
     const own = storedComment(card.id);
     if (own && own.delivery_id) card.delivery_id = own.delivery_id;
   }
-  keepConfirmed(card.anchor_id, card);
+  return keepConfirmed(card.anchor_id, card);
 }
 
 // Evidence "Go to" (2.20, unchanged).
@@ -4294,16 +4387,17 @@ const TYPED = {
   words(r, recent) {
     if (typedLive.of !== LIVE) {
       typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [] };
-      for (const area of ['anchors', 'archived']) for (const c of Object.values((LIVE && LIVE[area]) || {}).flat()) {
+      for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
         typedLive.ids.set(c.id, c);
         if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
-        if (isMine(c.author)) typedLive.own.push(c);
+        if (isMine(c.author)) typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
       }
     }
     const kept = r.card ? [typedLive.ids.get(r.card), ...(typedLive.numbers.get(r.n) || [])] : typedLive.own;
     const now = !recent ? [] : r.card ? typedIds(r).map(storedComment) : flattenStore(false).filter(c => c.pending);
-    // General feedback and a new comment are proved only by words in their own document.
-    const here = c => r.card || r.kind.startsWith('f-') || (commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc;
+    // General feedback and a new comment are proved only by words in their own document and place.
+    const here = c => r.card || r.kind.startsWith('f-') || ((commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc
+      && (r.kind === 'gf' ? c.anchor_id.startsWith('general:') : !!r.where && c.anchor_id === r.where.anchorId));
     return [...new Set([...kept, ...now])].filter(c => c && here(c)).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number })));
   },
   drafts(r, id) {
@@ -4311,9 +4405,21 @@ const TYPED = {
     try { stored = JSON.parse(localStorage.getItem(draftsKey(DOC)) || '{}') || {}; } catch {}
     // A note edit counts only while the card still has that note: without it no editor opens.
     const c = r.card && storedComment(id), notes = c ? cardNotes(c).map(n => 'note:' + id + '|' + n.key) : [];
-    const keys = !r.card ? [r.kind] : ['say:' + id, id, 'edit:' + id, ...notes];
+    const keys = !r.card ? [r.kind] : c && c.status === 'archived' ? ['edit:' + id] : ['say:' + id, id, 'edit:' + id, ...notes];
     return keys.flatMap(k => [DRAFTS[k], stored[k]]).map(d => (d && d.text) || d || '').filter(d => typeof d === 'string');
   },
+  // Drafts of the document on screen whose card is here but draws no box for them (archived, or their note is gone),
+  // and that no Send takes. Asked of the card's own markup, so it follows every rule there is for a box.
+  hidden: () => !VIEW_DOC || pageReadOnly() ? [] : withDoc(VIEW_DOC, () => {
+    const goes = c => (hasSayDraft(c) || strandedSay(c) || replyDraft(c)) && (STORE.anchors[c.anchor_id] || []).some(x => x.id === c.id); // sendPlan's rule
+    return Object.keys(DRAFTS).filter(key => draftCard(key) && String(DRAFTS[key] || '').trim()).map(key => {
+      const id = draftCard(key), c = findCommentById(id), part = key.split('|')[1];
+      const box = key.startsWith('note:') ? `data-note-edit="${escAttr(id)}" data-key="${escAttr(part)}"`
+        : `data-${key.startsWith('say:') ? 'decision-say-ta' : key.startsWith('edit:') ? 'edit-for' : 'reply-for'}="${escAttr(id)}"`;
+      if (!c || (!/^(note|edit):/.test(key) && goes(c)) || (isListed(c) && renderCItem(c).includes(box))) return null;
+      return { card: id, n: NUM_MAP[id], text: String(DRAFTS[key]).trim() };
+    }).filter(Boolean);
+  }),
   hasRow() { const lost = lostDrafts(); return r => !!r.card && lost.some(([, id, text]) => typedIds(r).includes(id) && text.includes(r.text.trim())); },
   ahead: () => serverAhead,
   canPutBack: r => !pageReadOnly() && (r.card ? !!TYPED.putAt(r) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
@@ -4321,11 +4427,12 @@ const TYPED = {
   // new note, never an answer. null: there is no such box now, so the text stays where it is shown.
   putAt(r) {
     let c = findCommentById(typedIds(r).find(i => typedCards().ids.has(i)));
-    if (!c) return null;
+    if (!c || (c.status === 'archived' && r.kind !== 'edit')) return null;
     if (c.withdrawn) c = Object.assign({}, c, { decision_request: c.withdrawn.decision_request });
     const changed = (r.q || 0) !== questionMark(c);
     const note = r.kind === 'note' && !changed && cardNotes(c).find(n => n.key === r.part);
-    const kind = r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim()) ? 'say' : r.kind;
+    // A reply on an open question is its answer (the server's reply route), so a changed one takes none either.
+    const kind = (changed && r.kind === 'reply') || (r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim())) ? 'say' : r.kind;
     if (changed && kind === 'say' && (!hasAddNoteBox(c) || decisionChanging[c.id] || DOC_CARD.changing[c.id])) return null;
     return { id: c.id, kind };
   },
@@ -4363,7 +4470,9 @@ const TYPED = {
 // only a new comment (`isNew`) is added, so a card archived, deleted or moved
 // meanwhile is never brought back, moved or shown twice. A store read asked
 // before this confirmation is skipped whenever it lands (see pollStore).
+// True when the list as last read now holds the card as saved.
 function keepConfirmed(anchorId, comment, isNew = false) {
+  let kept = false;
   const c = Object.assign({}, comment);
   delete c.carry_history;
   waiting = null;
@@ -4378,8 +4487,10 @@ function keepConfirmed(anchorId, comment, isNew = false) {
       if (x.id !== c.id) return x;
       found = true;
       const was = base || x;
-      return (was.status === 'archived' && c.status !== 'archived') || newer(was, c) ? copy(was) : copy(Object.assign({}, c, { anchor_id: x.anchor_id }));
+      kept = was.status !== 'archived' || c.status === 'archived';
+      return !kept || newer(was, c) ? copy(was) : copy(Object.assign({}, c, { anchor_id: x.anchor_id }));
     });
+    if (out && !found) kept = isNew;
     if (out && !found && isNew) out.anchors[anchorId] = (out.anchors[anchorId] || []).concat([copy(c)]);
     return out;
   };
@@ -4399,6 +4510,7 @@ function keepConfirmed(anchorId, comment, isNew = false) {
       sendCommentCountsToFrame(pending.anchor_id, pending.id);
     }
   } else computeNumbers();
+  return kept;
 }
 // em5q: a copy of a store with some cards replaced; the store itself is never
 // changed (a read keeps it for its 304).
@@ -5125,7 +5237,7 @@ function takeDrafts() {
 // was not confirmed, left out of the round; a held card's drafts stay in their boxes.
 // `by`: the Send's one limit for all its drafts ({ at, over }).
 async function prepareDocCore(taken, held, by) {
-  let ok = true, wrote = 0; // `wrote`: saves tried (a failed one may still have landed)
+  let ok = true, wrote = 0; // `ok`: every save was answered and is in the list as read; `wrote`: saves tried (a failed one may still have landed)
   const failed = [];
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
@@ -5145,7 +5257,7 @@ async function prepareDocCore(taken, held, by) {
     wrote++;
     const r = await save(ms => isUnresolvedDecision(target)
       ? apiDecision(target.id, 'comment', text.trim(), undefined, window, ms) : apiReply(target.id, text.trim(), ms));
-    if (r) { keepSaved(r); clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
+    if (r) { ok = keepSaved(r) && ok; clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
     else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
   for (const { c: shown, text } of taken.replies) {
@@ -5158,7 +5270,7 @@ async function prepareDocCore(taken, held, by) {
       setDraft(shown.id, '', taken.drafts);
       document.querySelectorAll('[data-reply-for="' + cssEsc(shown.id) + '"]').forEach(ta => { if (ta.value === text) ta.value = ''; });
     }
-    if (r) keepSaved(r); else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
+    if (r) ok = keepSaved(r) && ok; else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
   const gf = taken.gf.trim();
   if (gf && here('gf', taken.gf)) {
@@ -5166,7 +5278,7 @@ async function prepareDocCore(taken, held, by) {
     const at = 'general:' + taken.version;
     const created = IDENTITY ? await save(ms => apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place, ms)) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
-    else { keepConfirmed(at, created, true); if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
+    else { ok = keepConfirmed(at, created, true) && ok; if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
@@ -5233,7 +5345,7 @@ async function submitPage(alsoPending, receipt) {
     const come = new Set([...says, ...replies].map(x => x.c.id));
     if (come.size) lines.push(...sendItems().filter(it => come.has(it.id) && !lines.some(l => l.cat === doc && l.id === it.id)).map(it => ({ cat: doc, ...it })));
   });
-  let wrote = 0;
+  let unsure = 0; // saves tried in a document where one was refused, had no answer or is on a card the list does not have
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // every draft of this Send: 15 s in all, waiting for its turn included
   try {
     for (const doc of Object.keys(taken)) {
@@ -5241,7 +5353,7 @@ async function submitPage(alsoPending, receipt) {
       let started = false;
       const job = withDocAsync(doc, () => { if (by.over) return null; started = true; return prepareDocCore(taken[doc], held, by); });
       const r = await Promise.race([job, new Promise(go => setTimeout(() => { if (!started) by.over = true; go(); }, Math.max(0, by.at - Date.now()))).then(() => started ? job : null)]);
-      if (r) { r.failed.forEach(id => failedIds.add(doc + '|' + id)); wrote += r.wrote; continue; }
+      if (r) { r.failed.forEach(id => failedIds.add(doc + '|' + id)); if (!r.ok) unsure += r.wrote; continue; }
       const { says, replies, gf } = taken[doc];
       says.concat(replies).forEach(({ c }) => { held.add(c.id).add(withDoc(doc, () => feedbackTarget(c).id)); failedIds.add(doc + '|' + c.id); });
       if (gf.trim()) failedIds.add(doc + '|gf:' + doc);
@@ -5256,8 +5368,9 @@ async function submitPage(alsoPending, receipt) {
   const kindOf = (it) => it.kind || (/^Comment: /.test(it.answer || '') ? 'push' : 'round');
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
-  // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await inTime(pollStore());
+  // uzd.10: the store read above is current, and the server's answer to each save is in it (keepSaved).
+  // Read again only for a save that failed or whose card is not in it. The whole list takes 1.5 s to read (FLD).
+  if (unsure) await inTime(pollStore());
   applyLive();
   // A round line asks the server even when the store read after the saves failed.
   let doRound = pageRoundPending() > 0 || alsoPending || roundLines.length > 0;
@@ -5577,7 +5690,7 @@ function wireBridge() {
   });
 }
 
-function sendCommentCountsToFrame(onlyAnchor, commentId) {
+function sendCommentCountsToFrame(onlyAnchor, commentId, pinsOnly) {
   const frame = document.getElementById('content-frame');
   if (!frame || !frame.contentWindow || DOC !== VIEW_DOC) return;
   const counts = {};
@@ -5644,7 +5757,7 @@ function sendCommentCountsToFrame(onlyAnchor, commentId) {
       noteCard(Object.assign({}, c, { anchor_id: aid, status: 'archived' }), true));
   }
   const board = boardLink();
-  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, counts, pins, cardStates,
+  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, pinsOnly, counts, pins, cardStates,
     board: board ? { url: board.url, prefix: PROJECT.board.prefix } : null });
 }
 
@@ -5839,13 +5952,16 @@ async function loadDocState(doc) {
 // shown store stale as of the action's finish (called right after its POST
 // succeeded); the first store read asked after that which succeeds, a poll's
 // too, shows it, even one that landed before the failure. An earlier read cannot.
+let backRead = null; // that read of the whole list while it is on its way: a poll meanwhile asks for no second one
 function readBack() {
   const done = storeAsked;
   const store = loadStore().then(ok => {
     // A skipped read (a save overtook it) is not this action's page either: the next read shows it.
     if (ok === 'skipped' || (!ok && storeTaken <= done)) staleAfter = done; else if (!ok) applyLive(); // reloadPage shows it
+    if (backRead === store) backRead = null;
     return ok === true;
   });
+  if (STORE_VIEW === 'poll') backRead = store;
   return { store, read: loadReadState(), cats: loadCategories() };
 }
 async function reloadPage(back) {
@@ -6208,7 +6324,7 @@ async function init() {
       // Where the last Send got to comes with the page's meta: read it with
       // the rest, not after it.
       const delivery = onDoc ? gated(gate, loadMeta).then(() => gated(gate, loadDelivery)) : gated(gate, loadDelivery);
-      await gated(gate, () => Promise.all([pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
+      await gated(gate, () => Promise.all([backRead || pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
       if (historyDirty) loadHistory();
       gated(gate, loadBoard);
       pollReads = [...new Set(gate.reads)];

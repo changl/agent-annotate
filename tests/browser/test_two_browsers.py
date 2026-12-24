@@ -106,6 +106,73 @@ def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monk
         assert page.locator("#send-count").text_content() == "0"
 
 
+def test_a_send_reads_the_whole_list_once_before_and_once_after_the_round(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        _publish(tmp_path, directory, base, "v2")
+        page = _open(page, base, 1440)
+        page.locator('[data-section-toggle="earlier"]').click()
+        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+        _type(page, page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]'), "Go now")
+        seen, held = [], []
+        page.on("request", lambda r: seen.append(r.url.split("/")[-1].split("?")[0]) if "comments.json" in r.url or "rounds/submit" in r.url else None)
+        _open_send(page, 1440)
+        page.wait_for_timeout(500)
+        # The read after the round is slow; the page's own poll comes meanwhile and must not start another.
+        page.route("**/api/rounds/submit*", lambda route: (page.route("**/comments.json*", lambda r: held.append(r)), route.continue_()))
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        _poll(page)
+        page.wait_for_timeout(800)
+        assert seen == ["comments.json", "submit", "comments.json"], seen
+        page.unroute("**/comments.json*")
+        held[0].continue_()
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
+        assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == ["Go now"]
+
+
+SHOWN = """() => { const n = id => document.getElementById(id).textContent.trim();
+    return { button: n('send-count'), bar: n('round-pending-n'), tab: window.AA.counts().review.pending, window: window.AA.send.plan().total }; }"""
+
+
+def test_every_number_agrees_and_one_key_counts_the_cards_once(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(15000)
+        feedback(page)
+
+        def agree(n):
+            page.wait_for_function("n => document.getElementById('send-count').textContent === n", arg=str(n))
+            assert page.evaluate(SHOWN) == {"button": str(n), "bar": str(n), "tab": n, "window": n}
+            page.wait_for_function("n => document.querySelectorAll('#comment-list [data-section=ready] .citem').length === n", arg=ready_cards[n])
+
+        ready_cards = {0: 0, 1: 0, 2: 1, 3: 2}
+        box = page.locator('#comment-list [data-decision-say-ta="question-1"]')
+        agree(0)
+        _type(page, box, "Go now")
+        agree(1)
+        # One key: every card is looked at once per document for the numbers, and once for "x of n decided".
+        page.evaluate("""() => { window.__n = 0; const real = window.AnnotateDocs.sendables;
+            window.AnnotateDocs.sendables = d => { __n++; return real(d); }; }""")
+        page.keyboard.type("!")
+        page.wait_for_timeout(500)
+        assert page.evaluate("() => __n") == page.evaluate("() => window.AnnotateDocs.docs.length")
+        page.locator('#comment-list [data-comment-id="question-2"] .decision-btn').first.click()
+        agree(2)
+        # Another computer answers a question: the number counts it after the page's next read.
+        assert page.evaluate("""() => fetch('./api/comments/question-3/decision', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ verdict: 'comment', text: 'From the other one', defer_push: true }) }).then(r => r.status)""") == 200
+        _poll(page)
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '3'")
+        assert page.evaluate(SHOWN) == {"button": "3", "bar": "3", "tab": 3, "window": 3}
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        agree(0)
+
+
 def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
     """Two tabs share the device: the second still holds the old text when the first types a new one."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
@@ -138,3 +205,22 @@ def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
         _poll(third)
         third.wait_for_timeout(1500)
         assert "Go now" in third.evaluate("() => [...document.querySelectorAll('#comment-list textarea')].map(t => t.value)")
+
+
+def test_a_reply_on_a_card_the_new_version_left_out_goes_with_one_press(tmp_path, monkeypatch):
+    """The read before the Send brings v2, whose short list has no such card: its saved reply is in no list."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        page.set_default_timeout(15000)
+        feedback(page)
+        page.evaluate("() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click())")
+        card = page.locator('#comment-list [data-comment-id="old-9"]')
+        if not card.locator("textarea").count():
+            card.locator(".citem-line-q").click()
+        _type(page, card.locator("textarea").first, LEFT)
+        _publish(tmp_path, directory, page.url.split("#")[0], "v2")
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == [LEFT]
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")

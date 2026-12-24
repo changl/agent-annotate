@@ -2364,6 +2364,7 @@ function wireBridge() {
       latestCounts = data.counts || {};
       latestPins = data.pins || {};
       latestCardStates = data.cardStates || {};
+      if (data.pinsOnly) { renderBadges(); viewerPins(); return; } // #40118: the box he types in stays
       linkBoardIds(data.board);
       // Strips first: they can insert real sibling rows/elements that shift
       // layout, so pins must be positioned AFTER that shift, not before it.

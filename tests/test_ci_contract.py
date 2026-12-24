@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import zipfile
@@ -140,3 +141,10 @@ def test_build_cannot_overwrite_an_existing_shipping_artifact(shipping_wheel):
         release.build_wheel(root, wheel.parent, "2.23.0", TAG, COMMIT)
     assert wheel.read_bytes() == before
     assert not (root / "src/agent_annotate/_build.json").exists()
+
+
+def test_no_shipped_style_searches_the_whole_page_from_its_root():
+    """#40118: such a rule makes every small change cost a walk over all cards (FLD: 150 ms per key)."""
+    web = Path(__file__).parents[1] / "src/agent_annotate/web"
+    for path in web.glob("*.css"):
+        assert not re.search(r"(:root|html|body)[^\s>+~{},]*:has\(", path.read_text()), path.name

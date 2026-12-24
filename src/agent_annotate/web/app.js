@@ -130,20 +130,22 @@
 
   // The one count model: the server's counts per tab (needs you, waiting,
   // unread); what each tab would send is counted here, drafts included.
+  // `loading`: what the tab would send is not known yet (sendables). Each count goes through every
+  // card, so one change counts once and hands the numbers on.
   const ZERO = { needs: 0, unread: 0, pending: 0, waiting: 0 };
   function sendCount(id) {
     const d = DOCS();
     try {
-      if (isDoc(id)) return d && d.docs.includes(id) ? d.sendables(id).total : 0;
+      if (isDoc(id)) { const s = d && d.docs.includes(id) ? d.sendables(id) : null; return { pending: s ? s.total : 0, loading: !!(s && s.loading) }; }
       const p = providers[id];
-      return p && p.pending ? p.pending().length : 0;
-    } catch (e) { console.warn('[annotate] send count', id, e); return 0; }
+      return { pending: p && p.pending ? p.pending().length : 0, loading: false };
+    } catch (e) { console.warn('[annotate] send count', id, e); return { pending: 0, loading: false }; }
   }
   function counts() {
     const cats = DOCS() && DOCS().categories();
     const out = {};
     ALL_TABS.forEach(t => {
-      const c = cats && cats.categories.find(x => x.id === t.id);
+      const c = cats && cats.categories.find(x => x.id === t.id), sent = sendCount(t.id);
       let k = c ? c.counts : null;
       // UI-26 (final/): a document shown at an older version or revision
       // counts that version's cards, as its rail does.
@@ -153,7 +155,7 @@
         k = Object.assign({}, k, { needs_you: own.needs, unread: own.unread, waiting: own.waiting });
       }
       out[t.id] = Object.assign({}, ZERO, k ? { needs: k.needs_you, unread: k.unread, waiting: k.waiting } : {},
-        { pending: k ? sendCount(t.id) : 0, known: !!k });
+        sent, k ? {} : { pending: 0 }, { known: !!k });
     });
     return out;
   }
@@ -626,22 +628,20 @@
     refresh();
   }
   // What each tab would send now.
-  function plan() {
+  function plan(k = AA.counts()) {
     const out = [];
     let total = 0;
-    const k = AA.counts();
     AA.TABS.forEach(t => {
       const n = k[t.id].pending;
       out.push({ id: t.id, label: t.label, n });
       total += n;
     });
-    const docs = window.AnnotateDocs;
-    return { tabs: out, total, loading: !!docs && docs.docs.some(d => docs.sendables(d).loading) };
+    return { tabs: out, total, loading: Object.values(k).some(t => t.loading) };
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
   function refresh(counts) {
-    const p = plan();
+    const k = counts || AA.counts(), p = plan(k);
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
     $('#send-count').textContent = p.loading ? '…' : String(p.total);
@@ -683,12 +683,11 @@
     const fb = $('#round-finish-btn');
     fb.disabled = btn.disabled;
     fb.title = btn.title;
-    const k = counts || AA.counts();
     const elsewhere = AA.TABS.filter(t => t.id !== AA.view && k[t.id].needs).map(t => t.label + ' ' + k[t.id].needs);
     const sub = $('#round-bar-sub');
     sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
-    if (open && !sending) syncCounts();
+    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(); }
   }
   function setNote(text, cls, ms) {
     note = { text, cls: cls || '', until: Date.now() + (ms || 6000) };
@@ -698,8 +697,31 @@
   }
 
   // ── The summary ────────────────────────────────────────────────────────
+  // #40118: what the rows were drawn for. A read that changes it draws them again, so they never differ from the number.
+  // Left out: the words typed in this window (its general feedback, the answer being changed), which are in their boxes.
+  let drawnFor = '', composing = false;
+  function contents(p) {
+    const docs = window.AnnotateDocs, box = $('#sum-list .sum-edit'), own = box && box.closest('[data-sum-id]').dataset.sumId;
+    return JSON.stringify([p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
+      : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
+    docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : []]);
+  }
+  // A redraw keeps the cursor, and waits while an input method is composing a character.
+  function place() {
+    const at = document.activeElement, d = at && at.closest('#round-confirm-backdrop') ? at.dataset : null;
+    const sel = d && (at.id === 'sum-gf-ta' ? '#sum-gf-ta' : ['decisionSayTa', 'sumEdit', 'sumRest'].filter(k => d[k])
+      .map(k => '#sum-list [data-' + k.replace(/[A-Z]/g, x => '-' + x.toLowerCase()) + '="' + CSS.escape(d[k]) + '"]')[0]);
+    const caret = sel && at.selectionStart != null ? [at.selectionStart, at.selectionEnd, at.selectionDirection] : null;
+    return () => {
+      const back = sel && !at.isConnected && document.activeElement === document.body && $(sel);
+      if (!back) return;
+      back.focus({ preventScroll: true });
+      if (caret) back.setSelectionRange(...caret);
+    };
+  }
   function render() {
     if (!open) return;
+    const back = place();
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
@@ -749,6 +771,8 @@
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
+    back();
+    drawnFor = contents(p);
     syncCounts();
   }
   function syncCounts() {
@@ -923,6 +947,8 @@
   $('#round-submit-btn').addEventListener('click', submit);
   $('#round-discard-btn').addEventListener('click', discard);
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
+  $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
+  $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 
   AA.onChange(refresh);
   AA.send = {

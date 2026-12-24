@@ -1,5 +1,14 @@
 # agent-annotate — changelog
 
+## 2.43.4
+
+- What was sent from another tab or computer shows as sent here without Refresh, card by card. A card being typed in is not redrawn (agent-annotate-ju28).
+- The open Send window lists what its number counts, also when something changes while it is open.
+- A key takes about 60 ms instead of 250 ms with 26,000 cards drawn: two unused style rules are gone, and the cards are counted once per change.
+- A Send in a tab with the whole list reads that list once less before the round.
+- Old drafts that no box shows any more are listed under "Typed on this device", to copy (agent-annotate-qf1j).
+- "Put it back" never turns an old reply into the answer of a changed question.
+
 ## 2.43.3
 
 - Text typed on an older card no longer makes the browser read the whole feedback list: the short list also brings the cards it is asked for by id. The rail always shows what it has, and the Send number stays steady while cards load (agent-annotate-ju28).
