@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.43.6
 
 - With 26,000 cards loaded, a letter typed in the open Send window shows after 0.05 to 0.08 s instead of 0.4 to 1.1 s. The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
 - An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
