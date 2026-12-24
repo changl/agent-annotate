@@ -687,7 +687,7 @@
     const sub = $('#round-bar-sub');
     sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
-    if (open && !sending) syncCounts();
+    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(); }
   }
   function setNote(text, cls, ms) {
     note = { text, cls: cls || '', until: Date.now() + (ms || 6000) };
@@ -697,8 +697,31 @@
   }
 
   // ── The summary ────────────────────────────────────────────────────────
+  // #40118: what the rows were drawn for. A read that changes it draws them again, so they never differ from the number.
+  // Left out: the words typed in this window (its general feedback, the answer being changed), which are in their boxes.
+  let drawnFor = '', composing = false;
+  function contents(p) {
+    const docs = window.AnnotateDocs, box = $('#sum-list .sum-edit'), own = box && box.closest('[data-sum-id]').dataset.sumId;
+    return JSON.stringify([p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
+      : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
+    docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : []]);
+  }
+  // A redraw keeps the cursor, and waits while an input method is composing a character.
+  function place() {
+    const at = document.activeElement, d = at && at.closest('#round-confirm-backdrop') ? at.dataset : null;
+    const sel = d && (at.id === 'sum-gf-ta' ? '#sum-gf-ta' : ['decisionSayTa', 'sumEdit', 'sumRest'].filter(k => d[k])
+      .map(k => '#sum-list [data-' + k.replace(/[A-Z]/g, x => '-' + x.toLowerCase()) + '="' + CSS.escape(d[k]) + '"]')[0]);
+    const caret = sel && at.selectionStart != null ? [at.selectionStart, at.selectionEnd, at.selectionDirection] : null;
+    return () => {
+      const back = sel && !at.isConnected && document.activeElement === document.body && $(sel);
+      if (!back) return;
+      back.focus({ preventScroll: true });
+      if (caret) back.setSelectionRange(...caret);
+    };
+  }
   function render() {
     if (!open) return;
+    const back = place();
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
@@ -748,6 +771,8 @@
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
+    back();
+    drawnFor = contents(p);
     syncCounts();
   }
   function syncCounts() {
@@ -922,6 +947,8 @@
   $('#round-submit-btn').addEventListener('click', submit);
   $('#round-discard-btn').addEventListener('click', discard);
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
+  $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
+  $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 
   AA.onChange(refresh);
   AA.send = {
