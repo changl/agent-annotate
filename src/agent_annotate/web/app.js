@@ -712,7 +712,7 @@
     if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
     return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending]], p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
-    docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : []]);
+    docs ? docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]) : []]); // the window says how many are not answered
   }
   // A redraw keeps the cursor, and waits while an input method is composing a character.
   function place() {

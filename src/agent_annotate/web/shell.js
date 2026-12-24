@@ -5151,10 +5151,11 @@ function summarySentence() {
   if (q.gf) parts.push('general feedback');
   return parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : (parts[0] || '');
 }
+const isOpenQuestion = c => hasDecisionRequest(c) && !c.withdrawn && !decisionAnswer(c) && !isSetAside(c);
 function summaryWarning() {
   const plan = sendPlan();
   const roundN = plan.round.length + plan.answers.length;
-  const undecided = flattenAll(false).filter(c => hasDecisionRequest(c) && !c.withdrawn && !decisionAnswer(c) && !hasSayDraft(c) && !isSetAside(c)).length + omitted().rest_missing;
+  const undecided = flattenAll(false).filter(c => isOpenQuestion(c) && !hasSayDraft(c)).length + omitted().rest_missing;
   if (undecided > 0 && roundN > 0) {
     return undecided + (undecided === 1 ? ' question is' : ' questions are') + ' still unanswered; the agent will see ' + (undecided === 1 ? 'it' : 'them') + ' as open.';
   }
@@ -6493,6 +6494,7 @@ window.AnnotateDocs = {
   sendables: (doc) => withDoc(doc, sendables),
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),
+  openQuestions: (doc) => withDoc(doc, () => flattenAll(false).filter(isOpenQuestion).length),
   items: (doc) => withDoc(doc, sendItems),
   renderSummaryInto: (doc, el) => withDoc(doc, () => renderSummaryInto(el, doc === VIEW_DOC)),
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
