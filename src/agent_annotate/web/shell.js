@@ -3475,7 +3475,7 @@ function sendStateHtml(c) {
   if (!isMine(c.author) && !(c.decision && isMine(c.decision.by))) return '';
   // A numbered card says Pending with its yellow number chip.
   if (needsPush(c) || isRoundPending(c) || strandedSay(c)) return NUM_MAP[c.id] ? '' : '<span class="send-state is-pending" title="Saved here. Goes to the agent when you press Send.">Pending</span>';
-  if (c.flagged_for_session || (c.decision && !c.decision.round_pending)) return stateTag(false, c);
+  if (c.flagged_for_session || (c.decision && !c.decision.round_pending && !c.decision.discarded)) return stateTag(false, c); // a discarded one went nowhere
   return '';
 }
 function cardMenuHtml(c, cls) {
