@@ -212,8 +212,10 @@ def test_a_send_from_a_card_whose_answer_was_discarded_elsewhere(tmp_path, monke
         last = _rounds(directory)[-1]
         assert [x["text"] for x in last["answers"]] == ["My own words"] == [line["answer"] for line in last["receipt"]]
         assert page.evaluate("() => window.AnnotateDocs.sentRounds()[0].items.map(i => i.answer)") == ["My own words"]
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
         assert "(1)" in page.locator("#send-note").text_content() and page.locator("#send-count").text_content() == "0"
         _polls(page, 1)
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
         assert page.locator("#send-count").text_content() == "0" and len(_rounds(directory)) == 1
 
 
@@ -321,6 +323,7 @@ def test_a_long_general_feedback_above_the_row_moves_nothing(tmp_path, monkeypat
         assert _moves(page) == "ok"
         _reviewer(base, "api/comments/question-2/decision", ANSWERED)
         _polls(page, 2)
+        playwright.expect(page.locator("#sum-send-n")).to_have_text("3", timeout=5000)
         assert page.locator("#sum-send-n").text_content() == "3" and page.locator("#sum-gf-ta").evaluate("t => t.offsetHeight") > 70
         assert _moves(page) == "ok"
         page.keyboard.type("typed on", delay=5)

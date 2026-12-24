@@ -305,6 +305,7 @@ def test_an_answer_in_words_stops_nagging_the_reviewer(tmp_path):
             assert stored["replies"][-1]["text"] == "💬 Answer in words: what does legal say?"
             assert page.locator(".decision-btn").count() == 0
             assert page.evaluate("() => AA.counts().review.needs") == 0
+            playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
             assert page.locator("#send-count").inner_text() == "0"
             browser.close()
     finally:

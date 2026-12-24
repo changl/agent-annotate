@@ -7,7 +7,7 @@ import urllib.request
 import pytest
 from single_page import CHROME
 from test_send_small_fix import N, _agent, _publish, _reviewer, _store
-from test_send_window_rows import _add, _box, _computers, _count, _polls, _send
+from test_send_window_rows import _add, _box, _computers, _count, _polls, _send, _shows
 
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
@@ -31,6 +31,7 @@ def test_everything_sent_on_one_computer_shows_as_sent_on_the_other(tmp_path, mo
         _send(a, width, sends, 1)
         _polls(b)
         for page in (a, b):
+            _shows(page, "0")
             assert _count(page) == "0"
             assert page.locator('#comment-list [data-section="ready"] .citem').count() == 0
 
@@ -76,6 +77,7 @@ def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, m
         playwright.expect(card).to_contain_text(SAID)
         playwright.expect(card).not_to_contain_text("it counts as your answer")
         assert "is-pending" in card.locator('[data-num-for="question-2"]').first.get_attribute("class")
+        _shows(b, "1")
         assert _count(b) == "1"
         # Once he has left it, the card shows the answer that went out, and his words below it as a new note.
         b.evaluate("() => { for (const d of [document, document.getElementById('content-frame').contentDocument]) d.activeElement && d.activeElement.blur(); }")
@@ -102,6 +104,7 @@ def test_the_same_words_on_both_computers_are_said_to_be_sent(tmp_path, monkeypa
         line = b.locator('#comment-list [data-comment-id="question-2"] [data-answered-elsewhere]')
         playwright.expect(line).to_have_text("The same words were already sent from another tab or computer.")
         hint = b.locator('#comment-list [data-say-hint="question-2"]')
+        _shows(b, "0")
         assert box.input_value() == "No, too late" and _count(b) == "0" and hint.text_content() == ""
         b.keyboard.type(" for me", delay=10)  # now they are new
         playwright.expect(line).to_have_text(f"{SAID} Your words here are kept and go as a note.")
@@ -180,6 +183,7 @@ def test_a_note_saved_after_the_send_stays_unsent_beside_the_sent_answer(tmp_pat
         _polls(b)
         card = b.evaluate("() => { const c = window.AnnotateDocs.findComment('question-1'); return [!!c.decision.round_pending, c.replies.filter(r => r.sent_at === null).map(r => r.text)]; }")
         assert card == [False, ["And the lamp too"]]
+        _shows(b, "1")
         assert _count(b) == "1"
 
 
@@ -193,6 +197,7 @@ def test_an_older_question_turns_to_sent_although_the_short_list_drops_it(tmp_pa
         assert _count(b) == "1"
         _send(a, width, sends, 1)
         _polls(b, 3)
+        _shows(b, "0")
         assert _count(b) == "0"
         assert not b.evaluate("() => window.AnnotateDocs.findComment('question-1').decision.round_pending")
 
@@ -218,6 +223,7 @@ def test_the_box_being_typed_in_is_never_replaced(tmp_path, monkeypatch, place, 
         _send(a, width, sends, 1)
         _polls(b, 1)
         assert not b.evaluate("() => window.AnnotateDocs.findComment('question-1').decision.round_pending")
+        _shows(b, "0")
         assert _count(b) == "0"
         b.keyboard.type("abc first, ", delay=20)  # as shortcuts, these keys would move to other cards
         _polls(b, 1)
@@ -254,6 +260,7 @@ def test_a_card_that_asks_something_else_now_says_so_and_stays(tmp_path, monkeyp
         asked["decision_request"]["prompt"] = "Delete the alpha part for good?"
         path.write_text(json.dumps(store))
         _polls(b)
+        _shows(b, "0")
         assert _count(b) == "0"
         assert b.evaluate("() => window.AnnotateDocs.findComment('question-1').decision_request.prompt") == "Ship the alpha part?"
         line = b.locator('#comment-list [data-comment-id="question-1"] [role="status"]')
@@ -347,6 +354,7 @@ def test_a_withdrawn_question_is_not_open_here_any_more(tmp_path, monkeypatch, w
         assert here and "Needs my review" not in here[0][2]
         # Words typed on one stay, in their box, and the question stays around them until he presses Refresh.
         b.keyboard.type(", and more", delay=10)
+        _shows(b, "1")
         assert box.input_value() == "My own words, and more" and _count(b) == "1"
         b.evaluate("() => document.activeElement.blur()")
         _polls(b, 1)
