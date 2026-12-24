@@ -192,7 +192,9 @@ function hold(root, scroller) {
   return () => {
     const now = box.isConnected ? box : all().find(t => same(boxOf(t), was));
     const by = now && now.getClientRects().length ? topOf(now) - top : 0;
-    if (Math.abs(by) >= 1) scroller.scrollBy({ top: by, behavior: 'instant' }); // never for nothing: it can stop a swipe that runs on
+    if (Math.abs(by) < 1) return 0;
+    scroller.scrollBy({ top: by, behavior: 'instant' }); // never for nothing: it can stop a swipe that runs on
+    return topOf(now) - top; // what is left, at the end of what can be scrolled
   };
 }
 // In the list, the Send window and the document. Around what comes by itself, never around what he pressed.
@@ -200,7 +202,10 @@ function holdAll() {
   const at = id => document.getElementById(id), view = frame();
   const held = [[at('comment-list'), at('drawer-body')], [at('sum-list'), at('sum-list')], [view?.body, view?.scrollingElement]]
     .map(([root, scroller]) => root && scroller && hold(root, scroller));
-  return () => held.forEach(release => release?.());
+  return () => {
+    const [, left] = held.map(release => release?.());
+    if (Math.abs(left) >= 1) window.AA.send.takeUp(left);
+  };
 }
 const heard = new WeakSet();
 function listen(win) {

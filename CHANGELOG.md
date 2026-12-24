@@ -2,15 +2,21 @@
 
 ## Unreleased
 
+- A reply that answers a question is one text with that answer: edited, the new words go out; deleted, nothing of it goes out (agent-annotate-5wxh).
+- The Send window follows an answer or a note that was edited, added or deleted on another computer, and shows an answer together with the notes that go with it (agent-annotate-ffbu).
+- An answer or a comment saved on another computer in Findings or the Library, and a comment made there on a document, counts in the Send number and stands in the Send window (agent-annotate-f53p).
+- History has a line for every card that went out, also when the sending page had not read it yet (agent-annotate-f53p).
+
+## 2.43.6
+
 - With 26,000 cards loaded, a letter typed in the open Send window shows after 0.05 to 0.08 s instead of 0.4 to 1.1 s. The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
 - An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
 - After a Send the window says how many went before it names what had already been sent, discarded or deleted.
 - The open Send window's number of unanswered questions follows what happens on another computer.
 - Findings and the Library follow an answer sent on another computer. Before, a finding stayed at "Needs you" until something else changed.
-- A reply that answers a question is one text with that answer: edited, the new words go out; deleted, nothing of it goes out (agent-annotate-5wxh).
-- The Send window follows an answer or a note that was edited, added or deleted on another computer, and shows an answer together with the notes that go with it (agent-annotate-ffbu).
-- An answer or a comment saved on another computer in Findings or the Library, and a comment made there on a document, counts in the Send number and stands in the Send window (agent-annotate-f53p).
-- History has a line for every card that went out, also when the sending page had not read it yet (agent-annotate-f53p).
+- A box with typed words, or with the cursor in it, also stays where it is when a slow document loads, when the row "Typed on this device" appears, when Findings is drawn again, and when rows come, go or change in the open Send window. That window's top stays and its list scrolls.
+- A proof picture that failed to load is asked for again with the next read, and pictures that are loaded are kept.
+- An answer that came as a reply no longer keeps the Send number at 1 after a Send.
 
 ## 2.43.5
 

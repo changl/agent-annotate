@@ -728,20 +728,31 @@
     };
   }
   // #40118: the window is centred, so rows that come or go would move all of it. With the cursor or words in one of its
-  // boxes its top stays, unless it would no longer fit: then it goes up by what is missing. Centred again when opened anew.
+  // boxes its top stays, and the list in it scrolls. Centred again when opened anew.
   function holdTop() {
     const win = $('#round-confirm'), top = win.getBoundingClientRect().top;
     if (!win.offsetHeight || ![...win.querySelectorAll('textarea')].some(t => t === document.activeElement || t.value.trim())) return () => {};
-    return () => {
-      win.style.cssText = '';
-      const high = win.parentNode.clientHeight, edge = (high - parseFloat(getComputedStyle(win).maxHeight)) / 2;
-      const y = Math.max(edge, Math.min(top, high - win.offsetHeight - edge));
-      win.style.cssText = `align-self:flex-start;margin-top:${y}px;max-height:${high - y - edge}px`;
-    };
+    return () => pin(win, top);
+  }
+  // Never off the screen, and never lower than 360 px or what it needs: then the top gives way and goes up.
+  function pin(win, top, bottom = Infinity) {
+    win.style.cssText = '';
+    const high = win.parentNode.clientHeight, edge = (high - parseFloat(getComputedStyle(win).maxHeight)) / 2, least = Math.min(win.offsetHeight, 360);
+    const y = Math.max(edge, Math.min(top, high - edge - least));
+    win.style.cssText = `align-self:flex-start;margin-top:${y}px;max-height:${Math.max(least, Math.min(bottom, high - edge) - y)}px`;
+  }
+  // A read moved the box in the list by `by`, and the list is at its top or end and cannot scroll it back (typed.js).
+  // Too high: the window's top comes down. Too low: its bottom goes up, so the list can scroll on.
+  // Not with the cursor in the general feedback: that box stays.
+  function takeUp(by) {
+    const win = $('#round-confirm'), list = $('#sum-list'), at = win.getBoundingClientRect(), scroll = list.scrollTop;
+    if (document.activeElement.id === 'sum-gf-ta') return;
+    if (by < 0) pin(win, at.top - by); else pin(win, at.top, at.bottom - by);
+    list.scrollTop = scroll + Math.max(0, by);
   }
   function render() { if (open) AA.once(renderNow); }
   function renderNow() {
-    const back = place(), held = holdTop();
+    const back = place(), still = window.AnnotateTyped?.holdAll(), held = holdTop(); // here, for any news can draw it: a delivery's too
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
@@ -793,6 +804,7 @@
     held(); // before the scroll: it sets the height of the list
     list.scrollTop = scroll;
     back();
+    still?.();
     drawnOwn = null;
     drawnFor = contents(p);
     syncCounts(p);
@@ -980,7 +992,7 @@
 
   AA.onChange(refresh);
   AA.send = {
-    open: openSummary, close, isOpen: () => open, submit, render, note: setNote, receipts, refresh, plan, delivery,
+    open: openSummary, close, isOpen: () => open, submit, render, takeUp, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
     locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };
