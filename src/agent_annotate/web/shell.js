@@ -530,8 +530,10 @@ function sentElsewhere() {
     const now = live.get(c.id);
     // Replaced there by another unsent one: nothing went out.
     if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
-    if (now && isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.add(c.id);
-    if (now && now.version === c.version && questionKey(now) === questionKey(c)) take.push(c.id);
+    if (now && now.version === c.version && questionKey(now) === questionKey(c)) {
+      if (isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.set(c.id, questionKey(c));
+      take.push(c.id);
+    }
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
     else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ALSO_READ.add(c.id); ask = true; }
@@ -551,13 +553,17 @@ function markGone(c, now, gone) {
   Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
 }
 // Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
-const ANSWERED = new Set();
+const ANSWERED = new Map(); // card id → that question
+function answeredCard(id) {
+  const c = ANSWERED.has(id) && findCommentById(id);
+  return c && decisionAnswer(c) && questionKey(c) === ANSWERED.get(id) ? c : null;
+}
 const sayAnswered = root => root?.querySelectorAll('[data-decision-say-ta]').forEach(syncSayHint);
 // The line follows the words: the very words that went out do not go again.
-function syncAnswered(ta) {
+function syncAnswered(ta, c) {
   const at = ta.closest('.add-note, .annotate-add-note') || ta;
   let line = at.previousElementSibling?.matches('[data-answered-elsewhere]') ? at.previousElementSibling : null;
-  if (!ta.value.trim()) return line?.remove();
+  if (!c || !ta.value.trim()) return line?.remove();
   if (!line) {
     line = ta.ownerDocument.createElement('div');
     line.dataset.answeredElsewhere = '';
@@ -565,8 +571,7 @@ function syncAnswered(ta) {
     line.setAttribute('role', 'status');
     at.before(line);
   }
-  const c = findCommentById(ta.dataset.decisionSayTa);
-  const text = c && !sayIsNew(c) ? 'The same words were already sent from another tab or computer.'
+  const text = !sayIsNew(c) ? 'The same words were already sent from another tab or computer.'
     : 'This question was answered in another tab or on another computer. Your words here are kept and go as a note.';
   if (line.textContent !== text) line.textContent = text;
 }
@@ -3129,8 +3134,8 @@ function normText(s) {
 }
 // The hint under the comment box says what typed text will do.
 function syncSayHint(ta) {
-  const answered = ANSWERED.has(ta.dataset.decisionSayTa);
-  if (answered) syncAnswered(ta);
+  const answered = answeredCard(ta.dataset.decisionSayTa);
+  syncAnswered(ta, answered);
   const hint = ta.closest('.decision-block, .annotate-decision-item')?.querySelector('[data-say-hint]');
   if (!hint) return;
   hint.textContent = !answered && (ta.value || '').trim()
