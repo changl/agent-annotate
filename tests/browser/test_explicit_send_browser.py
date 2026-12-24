@@ -86,7 +86,8 @@ def sandbox_page(tmp_path, monkeypatch, stages, directory=None, reviewer="review
     base = f"http://127.0.0.1:{port}/"
     try:
         with playwright.sync_playwright() as runner:
-            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True)
+            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True,
+                                             args=["--use-mock-keychain", "--password-store=basic"])
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
                 page.set_default_timeout(5000)

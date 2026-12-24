@@ -4364,7 +4364,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             old_status = c.get("status")
 
             remember(c, author)
-            if c.get("withdrawn") and verdict == "comment" and human(author):  # em5q: words on a withdrawn question are a note
+            # em5q: words on a withdrawn question are a note; #40100: unless they replace its unsent answer
+            if (c.get("withdrawn") and verdict == "comment" and human(author)
+                    and not (c.get("decision") or {}).get("round_pending")):
                 if not _same_unsent_note(c, author, text):
                     c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
                                                         "author_name": identity["name"], "ts": now, "sent_at": None})
