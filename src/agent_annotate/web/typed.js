@@ -178,17 +178,18 @@ function onClick(e) {
   }
 }
 // ── The box stays where it is on the screen ──
-let own = 0, ours = null; // when he last scrolled or pressed a button; the element a redraw has scrolled
-function onOwn(e) {
-  if (e.type === 'click') { if (e.target.closest?.('button, a, summary')) own = Date.now(); return; }
+let own = 0; // when he last scrolled
+const left = new WeakMap(); // scrolling element → where the last redraw or scroll left it: an event there is not his
+function onScroll(e) {
   const at = e.target.scrollingElement || e.target;
-  if (at === ours) ours = null; else if (!at.matches('textarea')) own = Date.now();
+  if (at.matches('textarea') || (left.get(at) || 0) === at.scrollTop) return;
+  left.set(at, at.scrollTop);
+  own = Date.now();
 }
 // Called before a read draws again in `root`; the function returned scrolls `scroller` by what the box moved meanwhile.
-// The box: the one with the cursor, else the one typed in last, and only one in view. Nothing scrolls while he scrolls,
-// or right after a press of his.
+// The box: the one with the cursor, else the one typed in last, and only one in view. Nothing scrolls while he scrolls.
 function hold(root, scroller) {
-  const none = () => { ours = scroller; };
+  const from = scroller.scrollTop, none = () => { if (scroller.scrollTop !== from) left.set(scroller, scroller.scrollTop); };
   if (Date.now() - own < 200) return none;
   const doc = root.ownerDocument, all = () => [...root.querySelectorAll('textarea')].filter(boxOf), topOf = t => t.getBoundingClientRect().top;
   const view = scroller === doc.scrollingElement ? { top: 0, bottom: doc.defaultView.innerHeight } : scroller.getBoundingClientRect();
@@ -211,8 +212,7 @@ function listen(win) {
     win.addEventListener('beforeinput', onBefore, true);
     win.addEventListener('input', onInput);
     win.addEventListener('click', onClick, true);
-    win.addEventListener('click', onOwn, true);
-    win.addEventListener('scroll', onOwn, true);
+    win.addEventListener('scroll', onScroll, true);
     watch(win.document.documentElement);
   } catch { /* another origin */ }
 }

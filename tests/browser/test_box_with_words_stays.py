@@ -77,23 +77,29 @@ def _seen(box, text):
     return "gone" if not box.count() else "hidden" if not box.first.is_visible() else "ok" if box.first.input_value().endswith(text) else box.first.input_value()
 
 
-# Where the box stands: its distance from the top of the window, and whether it is on the screen there with nothing over it.
-PLACE = """el => { const r = el.getBoundingClientRect(), d = el.ownerDocument;
-    const f = d.defaultView.frameElement ? d.defaultView.frameElement.getBoundingClientRect().top : 0;
+# Looks at the box in every frame from now on. A move counts, unless the list or the document had to: down only at its
+# very end, up only at its very top, where nothing can be scrolled any more. The function given back says what counted.
+WATCH = """el => { const d = el.ownerDocument, root = el.closest('#comment-list, #sum-list') || d.body;
     const s = el.closest('#drawer-body, #sum-list') || d.scrollingElement;
-    const end = s.scrollTop < 1 || s.scrollTop > s.scrollHeight - s.clientHeight - 2;
-    return [Math.round(r.top + f), d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el, end]; }"""
+    const key = ['data-note-edit', 'data-strip-say', 'data-decision-say-ta'].find(k => el.hasAttribute(k));
+    const box = () => root.querySelector('textarea[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]');
+    const topOf = b => Math.round(b.getBoundingClientRect().top), moves = [];
+    let last = topOf(el), on = true;
+    const look = () => { const b = box(), y = b && b.getClientRects().length ? topOf(b) : null;
+      if (y === null) { if (last !== null) moves.push('gone'); }
+      else if (last !== null && Math.abs(y - last) > 3 && !(y > last ? s.scrollTop > s.scrollHeight - s.clientHeight - 2 : s.scrollTop < 1)) moves.push('from ' + last + ' to ' + y);
+      last = y;
+      if (on) window.top.requestAnimationFrame(look); };
+    look();
+    window.top.__moves = stop => { on = !stop; const b = box(), r = b && b.getBoundingClientRect();
+      const seen = !!r && d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b;
+      return moves.concat(seen ? [] : ['out of view']).join(', ') || 'ok'; }; }"""
 
 
-def _moved(box, was):
-    """ok while the box is on the screen, about where it was, or as near as the list can scroll."""
-    if not box.count():
-        return "gone"
-    top, on_screen, at_the_end = box.first.evaluate(PLACE)
-    return "ok" if on_screen and (abs(top - was) <= NEAR or at_the_end) else f"from {was} to {top}{'' if on_screen else ', out of view'}"
+def _moves(page, stop=False):
+    return page.evaluate("stop => window.__moves(stop)", stop)
 
 
-NEAR = 3  # px
 SHOWN = """words => {
     const seen = e => e.checkVisibility();
     return [document, document.getElementById('content-frame').contentDocument].some(d =>
@@ -128,15 +134,15 @@ def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440):
             page.wait_for_timeout(600)  # his last press or scroll is over
             if state == "left with words":
                 _leave(page)
-            was, on_screen, _ = box.first.evaluate(PLACE)
-            assert on_screen, event
+            box.first.evaluate(WATCH)
+            assert _moves(page) == "ok", event  # it is on the screen to begin with
             happens(card)
             _polls(page, 2)
-            table[event, "place"] = _moved(box, was)
-            pages.append((event, page, box, box.first.evaluate(PLACE)[0] if box.count() else was))  # the end of the list may have moved it once
-        for event, page, box, was in pages:
+            table[event, "place"] = _moves(page)
+            pages.append((event, page, box))
+        for event, page, box in pages:
             _polls(page, 2)
-            table[event, "place after the others"] = _moved(box, was)
+            table[event, "place after the others"] = _moves(page, stop=True)
             if state == "in use and empty":
                 page.keyboard.type(" My own words", delay=5)
                 page.wait_for_timeout(400)
@@ -147,7 +153,7 @@ def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440):
         withdrawn = 7
         assert _events(base)[withdrawn - 1][0] == "withdrawn"
         _publish(tmp_path, directory, base, "v2", numbers=set(range(1, N + 1)) - {withdrawn})  # the server never asks that one again
-        for event, page, box, was in pages:
+        for event, page, box in pages:
             _polls(page, 1)
             table[event, "new version"] = _seen(box, "My own words")
             if page.evaluate("() => window.AA.send.isOpen()"):
@@ -234,6 +240,81 @@ def test_the_list_does_not_scroll_when(tmp_path, monkeypatch, why):
         assert page.locator('#comment-list [data-section="needs"] [data-comment-id="question-1"]').count() == 0
         page.evaluate("() => clearInterval(window.__scrolls)")
         assert abs(page.evaluate(SCROLLED) - before) <= 2
+
+
+def test_a_scroll_right_after_an_unchanged_poll_is_his(tmp_path, monkeypatch):
+    """Review 21: every unchanged poll made the helper take his next scroll for its own."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, _sends):
+        page = computer()
+        box = _place(page, "list", "question-7")
+        box.click()
+        page.keyboard.type("My own words", delay=5)
+        page.wait_for_timeout(600)
+        _polls(page, 2)
+        assert page.evaluate("""async scrolls => {
+            const list = document.getElementById('comment-list'), body = document.getElementById('drawer-body');
+            const frame = () => new Promise(go => requestAnimationFrame(go)), moved = [];
+            body.style.overflowAnchor = 'none';  // the helper alone, without what Chrome does by itself
+            for (const by of scrolls) {
+              await new Promise(go => setTimeout(go, 400));
+              body.scrollTop += by;
+              await frame(); await frame();
+              const from = body.scrollTop, held = window.AnnotateTyped.hold(list, body), line = document.createElement('div');
+              line.style.height = '100px';
+              list.prepend(line);
+              held();
+              moved.push(Math.round(body.scrollTop - from));
+              line.remove();
+              body.scrollTop = from;
+            }
+            return moved; }""", [30, 0, 30]) == [0, 100, 0]
+
+
+@pytest.mark.parametrize("place", ["list", "document", "window"])
+def test_a_read_right_after_a_press_holds_the_box(tmp_path, monkeypatch, place):
+    """Review 21: More actions on the card, then a read that moves the card (list), or cards above it, changes."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
+        for card in ("question-12", f"question-{N}"):
+            _reviewer(base, f"api/comments/{card}/decision", ANSWERED)
+        page = computer()
+        box = _place(page, place, "question-12")
+        box.click()
+        page.keyboard.type(" My own words", delay=5)
+        page.wait_for_timeout(600)
+        _leave(page)
+        box.evaluate(WATCH)
+        _reviewer(base, "api/rounds/discard", {})
+        press = {"list": """() => document.querySelector('#comment-list [data-comment-id="question-12"] [data-action="menu"]').click()""",
+                 "document": """() => { const card = document.getElementById('content-frame').contentDocument.querySelector('[data-strip-item="question-12"]');
+                     card.addEventListener('click', e => e.stopPropagation(), { capture: true, once: true });  // pressed, but nothing is saved
+                     card.querySelector('[data-note-action="add"]').click(); }""",
+                 "window": """() => document.querySelector('#sum-list [data-sum-rest]').click()"""}[place]
+        page.evaluate("() => { (" + press + ")(); document.dispatchEvent(new Event('visibilitychange')); }")
+        page.wait_for_function("() => window.AnnotateDocs.findComment('question-12').decision.discarded")
+        page.wait_for_timeout(700)
+        assert _moves(page) == "ok"
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+def test_a_long_general_feedback_above_the_row_moves_nothing(tmp_path, monkeypatch, width):
+    """Review 21: that box got its height a frame after the draw, and the row slid down."""
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, base, _sends):
+        _reviewer(base, f"api/comments/question-{N}/decision", ANSWERED)
+        page = computer()
+        box = _place(page, "window", "question-5", width)
+        page.locator("#sum-gf-ta").fill("\n".join(f"General line {n}" for n in range(8)))
+        box.click()
+        page.wait_for_timeout(600)
+        page.evaluate("() => { const s = document.getElementById('sum-list'); s.scrollTop -= 60; }")  # room to scroll both ways
+        page.wait_for_timeout(600)
+        box.evaluate(WATCH)
+        assert _moves(page) == "ok"
+        _reviewer(base, "api/comments/question-2/decision", ANSWERED)
+        _polls(page, 2)
+        assert page.locator("#sum-send-n").text_content() == "3" and page.locator("#sum-gf-ta").evaluate("t => t.offsetHeight") > 70
+        assert _moves(page) == "ok"
+        page.keyboard.type("typed on", delay=5)
+        assert box.input_value() == "typed on"
 
 
 def test_a_withdrawn_question_goes_once_its_empty_box_is_left(tmp_path, monkeypatch):

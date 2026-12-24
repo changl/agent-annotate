@@ -728,7 +728,7 @@
     const p = plan();
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
-    const scroll = list.scrollTop, held = window.AnnotateTyped?.hold(list, list);
+    const scroll = list.scrollTop;
     $('#sum-gf-host').innerHTML = '';
     list.innerHTML = p.tabs.map(t => `<section class="sum-tab${t.n ? '' : ' is-empty'}" data-sum-tab="${t.id}">
       <div class="sp-sum-cat">${esc(t.label)} <span class="badge badge-sm badge-ghost">${t.n}</span>${t.id !== AA.view ? `<a href="#view=${t.id}" data-sum-open="${t.id}">Open ${esc(t.label)}</a>` : ''}</div>
@@ -775,7 +775,6 @@
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
     back();
-    held?.();
     drawnOwn = null;
     drawnFor = contents(p);
     syncCounts();

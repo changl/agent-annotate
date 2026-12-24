@@ -2373,7 +2373,7 @@ function wireBridge() {
         if (data.cardStates && data.cardStates[aid]) latestCardStates[aid] = data.cardStates[aid];
         const old = document.querySelector('[data-strip-item="' + cssEsc(data.commentId) + '"]');
         const api = cardApi();
-        const held = window.parent.AnnotateTyped?.hold(document.body, document.scrollingElement);
+        const held = data.read && window.parent.AnnotateTyped?.hold(document.body, document.scrollingElement); // not what he does himself
         const fresh = old && api && api.stripCard(document, data.commentId, lastExcerpts);
         if (fresh) { const typeOn = typingPlace(); old.replaceWith(fresh); syncAllExcerptClamps(fresh); typeOn(); }
         else if (old && !latestPins[aid].some(p => p.id === data.commentId && (p.decisionRequest || p.decisionVerdict))) {
@@ -2382,7 +2382,7 @@ function wireBridge() {
         }
         renderBadges(aid);
         viewerPins(aid);
-        held?.();
+        if (held) held();
         return;
       }
       latestCounts = data.counts || {};

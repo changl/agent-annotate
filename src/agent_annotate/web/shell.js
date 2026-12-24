@@ -488,7 +488,8 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const fresh = also.filter(id => lost.has(id) && !ALSO_READ.has(id)); // cards typed text was waiting for
     alsoFailed = false;
     also.forEach(id => ALSO_READ.add(id));
-    const held = window.AnnotateTyped?.hold(document.getElementById('comment-list'), document.getElementById('drawer-body'));
+    const hold = window.AnnotateTyped?.hold, sums = document.getElementById('sum-list');
+    const held = hold?.(document.getElementById('comment-list'), document.getElementById('drawer-body')), heldSums = hold?.(sums, sums);
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
@@ -498,6 +499,8 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length || more.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...cleared.filter(Boolean)]);
     held?.();
+    if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
+    heldSums?.();
     return true;
   } catch { return readFailed(also); }
 }
@@ -629,7 +632,7 @@ function drawCards(ids) {
     const cards = now.map(findCommentById), here = cards.filter(c => c && docOf(c) === DOC);
     if (cards.includes(null)) renderDrawer(); // no card here: its text had a line above the list
     else if (here.length) renderDrawer(here.map(c => c.id));
-    here.forEach(c => sendCommentCountsToFrame(c.anchor_id, c.id));
+    here.forEach(c => sendCommentCountsToFrame(c.anchor_id, c.id, false, true));
   }));
   document.dispatchEvent(new CustomEvent('annotate:store'));
   updateSendState();
@@ -5265,8 +5268,9 @@ function renderSummaryInto(list, editable) {
       syncSummaryCounts();
       grow();
     });
+    // At once, for hold() measures after this draw; a frame later when the window is only now opening and has no size yet.
+    if (gta.scrollHeight) grow(); else requestAnimationFrame(grow);
     // Not focused on open: that would raise the iPad keyboard.
-    requestAnimationFrame(grow);
     if (sumEditing === 'gf') { gta.focus(); if (document.activeElement === gta) sumEditing = null; } // Edit from another tab, once
   }
   list.querySelectorAll('[data-decision-say-ta]').forEach(ta => {
@@ -5787,7 +5791,7 @@ function wireBridge() {
   });
 }
 
-function sendCommentCountsToFrame(onlyAnchor, commentId, pinsOnly) {
+function sendCommentCountsToFrame(onlyAnchor, commentId, pinsOnly, read) {
   const frame = document.getElementById('content-frame');
   if (!frame || !frame.contentWindow || DOC !== VIEW_DOC) return;
   const counts = {};
@@ -5854,7 +5858,7 @@ function sendCommentCountsToFrame(onlyAnchor, commentId, pinsOnly) {
       noteCard(Object.assign({}, c, { anchor_id: aid, status: 'archived' }), true));
   }
   const board = boardLink();
-  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, pinsOnly, counts, pins, cardStates,
+  postToFrame({ type: 'annotate:comment-counts', onlyAnchor, commentId, pinsOnly, read, counts, pins, cardStates,
     board: board ? { url: board.url, prefix: PROJECT.board.prefix } : null });
 }
 
