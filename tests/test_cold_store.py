@@ -1520,6 +1520,30 @@ def test_what_changed_makes_the_whole_list_card_for_card(tmp_path, sandbox, back
     assert late.wholes == 0 and len(late.sent) == 1
 
 
+@pytest.mark.parametrize("split", [True, False])
+def test_what_changed_leaves_out_a_version_that_is_not_published_any_more(tmp_path, sandbox, split):
+    root = _page(tmp_path / "p")
+    httpd, _ = sandbox(root, "proj", split=split)
+    request(httpd, "/comments.json?view=page")
+    tab = _Tab(httpd)
+    meta = json.loads((root / "current.meta.json").read_text())
+    gone = [h for h in meta["history"] if h["version"] != "v1"]
+    assert "settled" in _ids(tab.list) and len(gone) < len(meta["history"])
+    (root / "current.meta.json").write_text(json.dumps({**meta, "history": gone}))  # an older copy of it was put back
+    _exactly(tab, httpd)
+    assert "settled" not in _ids(tab.list) and tab.wholes == 0
+
+
+def test_the_oldest_mark_the_server_knows_still_gets_what_changed(tmp_path, sandbox):
+    httpd, handler = sandbox(_page(tmp_path / "p"), "proj")
+    tab = _Tab(httpd)
+    handler._list_marks.update({f"later-{n}": 0 for n in range(4095)})  # the next mark pushes this tab's out
+    request(httpd, "/api/comments/now/reply", "POST", {"text": "More"})
+    tab.read()
+    _exactly(tab, httpd)
+    assert tab.wholes == 0 and len(handler._list_marks) == 4096
+
+
 def test_a_tab_whose_mark_the_server_does_not_know_gets_the_whole_list(tmp_path, sandbox, monkeypatch):
     root = _page(tmp_path / "p")
     first, _ = sandbox(root, "one")
