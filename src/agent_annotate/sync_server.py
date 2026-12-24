@@ -629,6 +629,12 @@ def _unanswered_copies(store: dict, card: dict, order: dict) -> list[dict]:
     return [c for c in _later_copies(store, card, order) if takes(c) and _same_question(c, card)]
 
 
+def _unsent_answer(comment: dict, authors: set[str]) -> dict:
+    """The unsent answer of one of `authors` on this card, else {}; odd stored shapes hold none (BE-11)."""
+    d = comment.get("decision")
+    return d if isinstance(d, dict) and d.get("round_pending") and d.get("by") in authors else {}
+
+
 def _gather_unsent(store: dict, card: dict, authors: set[str], order: dict, note_ts: str | None = None) -> bool:
     """#40100: one question holds one unsent answer per reviewer, on the copy they are writing on.
 
@@ -639,32 +645,36 @@ def _gather_unsent(store: dict, card: dict, authors: set[str], order: dict, note
     Another reviewer's answers and notes are never touched. True if anything moved."""
     from .cold import anchor_items
     def mine(c):
-        d = c.get("decision") if isinstance(c.get("decision"), dict) else {}
-        return bool(d.get("round_pending") and d.get("by") in authors)
+        return _unsent_answer(c, authors)
+    def replies(c):
+        return c["replies"] if isinstance(c.get("replies"), list) else []
     def unsent(c):
-        return [r for r in c.get("replies") or [] if r.get("author") in authors and _note_unsent(c, r)]
+        return [r for r in replies(c) if isinstance(r, dict) and r.get("author") in authors and _note_unsent(c, r)]
     def given_here(c):
-        return bool(card.get("version")) and (c["decision"].get("evidence") or {}).get("version") == card["version"]
+        evidence = mine(c).get("evidence")
+        return bool(card.get("version")) and isinstance(evidence, dict) and evidence.get("version") == card["version"]
     def gathers(c):
         return ((mine(c) and (_same_question(c, card) or given_here(c)))
                 or (note_ts and any(r.get("ts") == note_ts for r in unsent(c))))
-    if type(card.get("number")) is not int or ((card.get("decision") or {}).get("round_pending") and not mine(card)):
+    own = card.get("decision") if isinstance(card.get("decision"), dict) else {}
+    if type(card.get("number")) is not int or (own.get("round_pending") and not mine(card)):
         return False
     root = card.get("origin_id") or card["id"]
     copies = anchor_items(store, card.get("anchor_id"), lambda c: (
         c is not card and (c.get("origin_id") or c["id"]) == root and c.get("doc") == card.get("doc")
         and c.get("number") == card["number"] and c.get("status") != "archived" and bool(gathers(c))))
-    for other in sorted(copies, key=lambda c: _iso_timestamp((c.get("decision") or {}).get("ts"))):
-        author = other["decision"]["by"] if mine(other) else unsent(other)[0]["author"]
+    for other in sorted(copies, key=lambda c: _iso_timestamp(mine(c).get("ts"))):
+        author = mine(other).get("by") or unsent(other)[0]["author"]
         remember(card, author)
         remember(other, author)
-        times = (note_ts, other["decision"].get("ts") if mine(other) else None)  # a changed question keeps its other notes
+        times = (note_ts, mine(other).get("ts"))  # a changed question keeps its other notes
         notes = [r for r in unsent(other) if _same_question(other, card) or r.get("ts") in times]
-        other["replies"] = [r for r in other.get("replies") or [] if r not in notes]
-        card.setdefault("replies", []).extend({**r, "sent_at": None} for r in notes)
+        other["replies"] = [r for r in replies(other) if r not in notes]
+        card["replies"] = replies(card) + [{**r, "sent_at": None} for r in notes]
         if not mine(other):
             continue
-        answer, own, submitted = other["decision"], card.get("decision") or {}, comment_view(other) or {}
+        answer, submitted = other["decision"], comment_view(other) or {}
+        own = card.get("decision") if isinstance(card.get("decision"), dict) else {}
         newer = not mine(card) or _iso_timestamp(own.get("ts")) <= _iso_timestamp(answer.get("ts"))
         if own.get("verdict") or not newer:
             card.setdefault("decision_history", []).append(own if newer else answer)
@@ -4639,10 +4649,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 store = self._v2_load()
             # #40100: two unsent answers to one question (stored before _gather_unsent, or by two devices): the newest goes.
             order = self._version_order()
-            unsent = [c for items in store.get("anchors", {}).values() for c in items if (c.get("decision") or {}).get("round_pending")
-                      and c["decision"].get("by") in reviewer_authors and c.get("status") != "archived"]
+            unsent = [c for items in store.get("anchors", {}).values() for c in items
+                      if _unsent_answer(c, reviewer_authors) and c.get("status") != "archived"]
             for c in sorted(unsent, key=lambda c: _iso_timestamp(c["decision"].get("ts")), reverse=True):
-                if (c.get("decision") or {}).get("round_pending"):
+                if _unsent_answer(c, reviewer_authors):
                     _gather_unsent(store, c, reviewer_authors, order)
             pending = []
             reopens = []

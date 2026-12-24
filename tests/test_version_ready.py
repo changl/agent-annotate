@@ -991,6 +991,20 @@ def test_words_carried_to_a_changed_question_are_replaced_where_they_were_given(
     assert _stored(directory)[0]["decision_history"][0]["text"] == "First words"
 
 
+@pytest.mark.parametrize("odd", [{"decision": "accept"}, {"decision": None, "replies": None}, {"replies": ["hi"]}, {"replies": "hi"}])
+def test_odd_stored_shapes_never_stop_an_answer_or_a_send(round_server, odd):
+    # One legacy card, on the answered question or beside it, must not block the page (BE-11).
+    directory, httpd = round_server
+    card = dict(_card(), id="new", version="v2", origin_id="old", author="agent:test", status="open")
+    old = {**card, "id": "old", "version": "v1", **odd}
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {
+        "d:q1": [old, card], "d:q2": [{**dict(_card(2), id="beside", author="agent:test", status="open"), **odd}]}, "archived": {}}))
+    _pick(httpd, "new", "yes")
+    assert _reviewer_post(httpd, "/api/comments/new/reply", {"text": "A note"})[0] == 200
+    assert _reviewer_post(httpd, "/api/rounds/submit")[1]["comment_ids"] == ["new"]
+    assert _stored(directory)[0].get("decision") == odd.get("decision")
+
+
 def test_another_reviewers_note_stays_when_the_answer_beside_it_moves():
     theirs = {"author": "other@example.com", "ts": "2026-11-10T01:00:00Z", "text": "Their note", "sent_at": None}
     mine = {"author": "anonymous", "ts": "2026-11-10T01:00:00Z", "text": "My note", "sent_at": None}
