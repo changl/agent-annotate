@@ -59,14 +59,14 @@
   }
   function answerOf(f) {
     const d = f.decision;
-    if (d && d.verdict) {
+    if (d && d.verdict && !d.discarded_at) {
       const label = D().answerLabel(f).text;
       const o = optionOf(f, d.option_id || d.option || label);
       return { label, ts: d.ts, fix: !(o && (o.id === 'keep' || o.id === 'no')) && d.verdict !== 'reject', pending: !!d.round_pending };
     }
     // A reopen moves the verdict to decision_history (it must not answer the
     // reopened question for the agent); the reviewer still sees their answer.
-    const prev = (f.reopened || []).length ? (f.decision_history || []).filter(x => x && x.verdict).slice(-1)[0] : null;
+    const prev = (f.reopened || []).length ? (f.decision_history || []).filter(x => x && x.verdict && !x.discarded_at).slice(-1)[0] : null;
     if (prev) {
       const label = D().answerLabel(Object.assign({}, f, { decision: prev })).text;
       const o = optionOf(f, prev.option_id || prev.option || label);
@@ -90,7 +90,7 @@
   // The server's own section rule (categories.comment_section), so the
   // register, the rail and the header count always agree.
   function statusOf(f) {
-    const d = f.decision || {};
+    const d = f.decision && !f.decision.discarded_at ? f.decision : {};
     if (f.round_pending || d.round_pending) return 'ready';
     if (f.fixed) return 'done';
     if (!d.verdict) return f.reopened && f.reopened.length || f.response_text ? 'waiting' : 'needs';
