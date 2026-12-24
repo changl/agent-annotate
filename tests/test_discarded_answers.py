@@ -193,3 +193,31 @@ def test_pressing_discard_again_takes_a_card_discarded_before(server, kind):
     assert card["decision"]["discarded_at"] and not _comment_needs_push(card) and comment_section(card) == "needs_you"
     assert _send(httpd)["delivery"] == "noop" and not _events(bus, "round_submitted")
     assert _discard(httpd) == []
+
+
+def _lines(slug_dir):
+    return [line.get("answer") for line in json.loads((slug_dir / "rounds.ndjson").read_text().splitlines()[-1])["receipt"]]
+
+
+@pytest.mark.parametrize("path", ["/api/rounds/submit", "/api/push-session"])
+def test_history_lists_what_the_round_held_not_what_the_tab_believed(server, kind, path):
+    httpd, slug_dir, _ = server
+    noted, only = _asked(httpd), _call(httpd, "POST", "/api/comments", _card("s:b"))[1]["id"]
+    for cid in (noted, only):
+        _answer(httpd, cid, kind)
+    _note(httpd, noted, "My note")
+    _discard(httpd)
+    line = {"cat": "review", "answer": OLD}
+    sent = _call(httpd, "POST", path, {"send_id": "send-0001", "receipt": [
+        {**line, "label": "#1 · Rename?", "id": noted}, {**line, "label": "#2 · Rename?", "id": only},
+        {"cat": "review", "label": "General feedback", "answer": "Words", "id": "gf:review"}, {"cat": "library", "label": "Footer", "answer": "Edited"}]}, author=ME)[1]
+    assert sent["comment_ids"] == [noted] and sent["gone_ids"] == [only]
+    assert _lines(slug_dir) == ["My note", "Words", "Edited"]
+
+
+def test_history_shows_each_kind_of_answer_in_the_pages_words(server, kind):
+    httpd, slug_dir, _ = server
+    cid = _asked(httpd)
+    _answer(httpd, cid, kind)
+    _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1 · Rename?", "answer": "stale", "id": cid}]}, author=ME)
+    assert _lines(slug_dir) == [(kind or {"text": OLD}).get("text", "Accepted")]

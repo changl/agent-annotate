@@ -501,10 +501,11 @@ const goesNext = r => r.sent_at === null && !r.discarded_at;
 // What the reviewer has not sent on card `c`, each by the server's own identity: an answer (its _decision_key), a note,
 // a reopened finding. Without any of them, the comment itself.
 const answerKey = d => ['answer', d.id || '', d.by, d.ts, d.verdict].join('|');
+const reopenKey = (c, r) => ['reopen', c.id, r.ts].join('|');
 function unsentParts(c) {
   const out = (c.replies || []).filter(r => goesNext(r) && isMine(r.author)).map(noteKey);
   if (isRoundPending(c)) out.push(answerKey(c.decision));
-  if (isReopenPending(c)) out.push(['reopen', c.id, c.reopened.slice(-1)[0].ts].join('|'));
+  if (isReopenPending(c)) out.push(reopenKey(c, c.reopened.slice(-1)[0]));
   return out;
 }
 const commentPart = c => needsPush(c) ? ['comment|' + c.id] : [];
@@ -532,8 +533,8 @@ function sentElsewhere() {
     const gone = mine(c).filter(part => !waits.has(part));
     if (!gone.length && !sent(c)) continue;
     const now = live.get(c.id);
-    // Replaced there by another unsent one: nothing went out.
-    if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part))) continue;
+    // Replaced there by another unsent one: nothing went out, and nothing was discarded.
+    if (now && !sent(c) && mine(now).length && !gone.some(part => sentParts(now).has(part) || droppedParts(now).has(part))) continue;
     if (now && now.version === c.version && (pulled(now, c) || questionKey(now) === questionKey(c))) {
       if (isUnresolvedDecision(c) && decisionAnswer(now)) ANSWERED.set(c.id, questionKey(c));
       take.push(c.id);
@@ -549,6 +550,10 @@ function sentElsewhere() {
 // The answers and notes on this card that the server has as sent.
 const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
   ...[c.decision, ...(c.decision_history || [])].filter(d => d && !d.round_pending && !d.discarded).map(answerKey)]);
+// Those he discarded, in any tab (a discarded reopen has no mark of its own: it only waits no more).
+const droppedParts = c => new Set([...(c.replies || []).filter(r => r.discarded_at).map(noteKey),
+  ...[c.decision, ...(c.decision_history || [])].filter(d => d && d.discarded_at).map(answerKey),
+  ...(c.round_pending ? [] : c.reopened || []).map(r => reopenKey(c, r))]);
 // Only what went out turns to sent; the rest of the card stays.
 function markGone(c, now, gone) {
   const d = c.decision, sent = sentParts(now), went = part => gone.has(part) && sent.has(part);
@@ -5440,8 +5445,8 @@ async function submitPage(alsoPending, receipt) {
     if (j === null) { unconfirmed.push(...its); return; }
     if (j === false) { failed.push(...its); return; }
     last = j; delivered = delivered || j.delivery === 'active_monitor';
-    const kept = new Set(j.held_ids || []);
-    its.forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' ? already : sent).push(it));
+    const kept = new Set(j.held_ids || []), gone = new Set(j.gone_ids || []); // gone: sent or discarded in another tab
+    its.forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
   };
   if (doRound) {
     // The version is passed in: the round needs nothing from the document on screen, so no document job waits for it.
