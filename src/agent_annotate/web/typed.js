@@ -443,20 +443,6 @@ window.AnnotateTyped = {
   },
   // Whether a text typed on this card is kept here and not saved.
   unsaved: card => [...records.values()].some(r => r.card && !r.saved && !r.cut && !!words(r.text) && ids(r).includes(card) && !wentOn(r)),
-  // True once the text can be read back from the device; until then the page must not let go of it.
-  keep({ kind = 'say', card, part, text }) {
-    if (!words(text)) return true;
-    const s = shell(), now = Date.now(), n = s && s.number(card);
-    const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);
-    const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n, q: s && s.question(card),
-      label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
-    for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
-    if (has) tell(r, { cut: undefined });
-    if (!has || refused.has(r.id)) write(r);
-    look = true;
-    soon();
-    try { return words(JSON.parse(localStorage.getItem(PAGE + r.id)).text) === words(text); } catch { return false; }
-  },
 };
 setInterval(() => {
   const f = document.getElementById('content-frame');
