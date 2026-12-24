@@ -4213,6 +4213,76 @@ function mergeDraft(now, sent) {
   if (typeof sent === 'object') return now && (now.text || '').trim() ? Object.assign({}, sent, { text: sent.text + '\n\n' + now.text }) : sent;
   return now && now.trim() ? sent + '\n\n' + now : sent;
 }
+// #40118: what typed.js, which keeps every typed text on this device, asks of the page.
+const typedKey = (r, id) => ({ say: 'say:' + id, reply: id, edit: 'edit:' + id, note: 'note:' + id + '|' + r.part })[r.kind] || r.kind;
+// The question's copy in the version on screen first; every copy has the same number.
+// One index of the document's cards for all of them (FLD: 26,000), made again when the store or version shown changes.
+let typedIndex = { made: 0 };
+function typedCards() {
+  if (typedIndex.store !== STORE || typedIndex.version !== CURRENT_VERSION || typedIndex.doc !== DOC || Date.now() - typedIndex.made > 1000) {
+    const ids = new Set(), shown = new Map(), copies = new Map();
+    for (const c of flattenStore(false)) {
+      if (docOf(c) !== DOC) continue;
+      const n = NUM_MAP[c.id];
+      ids.add(c.id);
+      if (c.version === CURRENT_VERSION) shown.set(n, c.id);
+      if (copies.has(n)) copies.get(n).push(c.id); else copies.set(n, [c.id]);
+    }
+    typedIndex = { store: STORE, version: CURRENT_VERSION, doc: DOC, ids, shown, copies, made: Date.now() };
+  }
+  return typedIndex;
+}
+const typedIds = r => {
+  const at = r.n ? typedCards() : null;
+  return at ? [...new Set([at.shown.get(r.n), r.card, ...(at.copies.get(r.n) || [])])].filter(Boolean) : [r.card];
+};
+// The reviewer's own words the server has on a card, and those on their way (`pending`).
+function myWords(c) {
+  const said = [c.decision, ...(c.decision_history || [])].filter(d => d && isMine(d.by))
+    .map(d => ({ text: d.text, ts: d.ts, pending: !!d.pending, sent: !d.pending && !d.round_pending && !d.discarded }));
+  const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !noteUnsent(c, r) }));
+  return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
+}
+const TYPED = {
+  doc: () => VIEW_DOC === 'plans' ? 'plan:' + PLAN_ID : VIEW_DOC,
+  number: id => NUM_MAP[id],
+  popAt: () => pendingAnchor && Object.assign({}, pendingAnchor),
+  store: () => LIVE,
+  ids: typedIds,
+  cards: (ids, numbers, since) => [LIVE, STORE].flatMap(s => ['anchors', 'archived'].flatMap(area => Object.values((s && s[area]) || {}).flat()))
+    .filter(c => ids.has(c.id) || numbers.has(c.number) || (isMine(c.author) && Date.parse(c.created_at) >= since - 120000))
+    .map(c => ({ id: c.id, n: c.number, own: isMine(c.author), words: myWords(c) })),
+  drafts(r, id) {
+    let stored = {};
+    try { stored = JSON.parse(localStorage.getItem(draftsKey(DOC)) || '{}') || {}; } catch {}
+    const k = typedKey(r, id);
+    return [DRAFTS[k], stored[k], r.kind === 'note' && DOC_CARD.editing[id + '|' + r.part]].map(d => (d && d.text) || d || '').filter(d => typeof d === 'string');
+  },
+  canPutBack: r => !pageReadOnly() && (r.card ? typedIds(r).some(id => typedCards().ids.has(id)) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
+  // The text returns to its box, above anything that is in it now: nothing is overwritten.
+  putBack(r, inFrame) {
+    const id = r.card && typedIds(r).find(i => typedCards().ids.has(i));
+    if (r.card && !id) return;
+    const key = typedKey(r, id), was = typedDrafts(key)[key];
+    const sel = r.kind === 'gf' ? '#gf-ta, #sum-gf-ta' : r.kind === 'pop' ? '#pop-ta'
+      : `[data-${{ say: 'decision-say-ta', reply: 'reply-for', edit: 'edit-for', note: 'note-edit' }[r.kind]}="${cssEsc(id)}"]` + (r.kind === 'note' ? `[data-key="${cssEsc(r.part)}"]` : '');
+    const boxes = [document, frameDoc()].flatMap(d => d ? [...d.querySelectorAll(sel)] : []);
+    const shown = boxes.filter(b => r.kind !== 'pop' || b.closest('.vis'));
+    const now = [...shown.map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
+    const next = now.includes(r.text) ? now : now ? r.text + '\n\n' + now : r.text;
+    typeDraft(key, r.kind === 'pop' ? Object.assign({}, r.where, was && was.anchorId ? was : {}, { text: next }) : next);
+    boxes.forEach(b => { b.value = next; });
+    if (r.kind === 'gf') setGeneralFeedbackOpen(true);
+    else if (r.kind === 'pop') { if (!shown.length) reopenPopDraft(); }
+    else {
+      cardExpanded[id] = true;
+      if (r.kind === 'edit') editingComment[id] = true;
+      if (r.kind === 'note') editingNote[id + '|' + r.part] = true;
+      if (inFrame && boxes.some(b => b.ownerDocument !== document)) renderDrawer(); else focusSidebarCard(id);
+    }
+    updateSendState();
+  },
+};
 // kbv: the server answers a post with the comment as stored. It goes into
 // the store as the poll would bring it, instead of rereading the whole store
 // (megabytes on FLD) and rendering three times; the next poll brings the rest.
@@ -6184,6 +6254,7 @@ window.AnnotateDocs = {
   decide: apiDecision,
   refreshStore: reloadPage,
   ico,
+  typed: TYPED,
   // adapter.js draws the document's question cards with the rail's builder.
   stripCard,
   stripVerdictChip,

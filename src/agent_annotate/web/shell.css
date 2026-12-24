@@ -123,6 +123,13 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .gf-box[hidden]{display:none}
 .gf-ta{width:100%;min-height:72px;font-size:calc(11px * var(--aa-text, 1));line-height:1.5}
 .gf-ft{display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.typed-n{margin-left:auto;font-weight:400}
+.typed-item{padding:8px 10px;border-bottom:1px solid var(--line)}
+.typed-say{font-size:calc(11px * var(--aa-text, 1));font-weight:600;color:var(--muted)}
+.typed-words{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
+.typed-lost{margin-top:8px;padding:8px 10px;border-radius:var(--radius-field);background:var(--color-base-200)}
+#typed-full{top:auto;bottom:10px;width:max-content;pointer-events:none}
+.repin-banner[hidden]{display:none}
 .gf-hint{margin-right:auto;font-size:calc(10.5px * var(--aa-text, 1));color:var(--muted)}
 
 /* ── Sections (B2) ──────────────────────────────────── */

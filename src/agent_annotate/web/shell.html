@@ -74,6 +74,7 @@
     </div>
     <!-- Only a page that cannot load says why here (an expired link) -->
     <div class="delivery-status" id="delivery-status" role="status" aria-live="polite" hidden></div>
+    <div class="repin-banner" id="typed-full" role="alert" hidden>This device cannot keep a copy of what you type: its storage is full or blocked. Copy long texts before you close this tab.</div>
     <div class="repin-banner" id="repin-banner" style="display:none">
       <span class="repin-banner-txt">Re-pinning &mdash; click the comment's correct location in the document</span>
       <button class="btn btn-xs repin-banner-cancel" id="repin-cancel">Cancel (Esc)</button>
@@ -133,6 +134,8 @@
           </div>
         </div>
       </div>
+      <!-- #40118: every text typed on this device (typed.js) -->
+      <div class="gf" id="typed-here" hidden></div>
       <div class="drawer-empty" id="drawer-empty">
         <div class="drawer-empty-ico">&#x1F4AC;</div>
         <div class="drawer-empty-title">No comments yet</div>
@@ -255,6 +258,7 @@
   </div>
 </div>
 
+<script src="typed.js"></script>
 <script src="shell.js"></script>
 <script src="app.js"></script>
 <script src="quill.js"></script>
