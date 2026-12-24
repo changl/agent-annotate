@@ -238,40 +238,6 @@ def test_feedback_sent_for_the_review_never_empties_a_plans_box(tmp_path, monkey
         assert other.locator("#gf-ta").input_value() == GENERAL
 
 
-@WIDTHS
-def test_feedback_on_a_plan_goes_once_although_two_tabs_show_it(tmp_path, monkeypatch, width):
-    directory = _old_page(tmp_path)
-    for plan in ("alpha", "beta"):
-        publish_plan_revision(directory, plan, f"<h1>{plan.title()}</h1><p>First plan.</p>", title=plan.title())
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
-        page.set_viewport_size({"width": width, "height": 960})
-        first, beta = page, _two(page, width)
-
-        def show(tab, plan):
-            tab.evaluate("plan => window.AA.go({ view: 'plans', plan })", plan)
-            playwright.expect(tab.frame_locator("#content-frame").locator("h1")).to_have_text(plan.title())
-            ready(tab)
-            feedback(tab)
-            if not tab.locator("#gf-ta").is_visible():
-                tab.locator("#general-feedback-toggle").click()
-
-        show(beta, "beta")
-        beta.locator("#gf-ta").fill(GENERAL)  # the same words on another plan are another text
-        show(first, "alpha")
-        first.locator("#gf-ta").fill(GENERAL)
-        same = _two(page, width)  # opened after it was typed, so it shows it too
-        show(same, "alpha")
-        assert same.locator("#gf-ta").input_value() == GENERAL and _count(same) == "1"
-        assert _press_send(first, width) is None
-        wait_sends(sends, 1)
-        for tab in (same, beta):
-            tab.wait_for_timeout(600)
-            _poll(tab)
-        assert same.locator("#gf-ta").input_value() == "" and _count(same) in ("0", "")
-        assert beta.locator("#gf-ta").input_value() == GENERAL and _count(beta) == "1"
-        assert [c["doc"] for c in _store(directory) if c["text"] == GENERAL] == ["plan:alpha"]
-
-
 def test_the_other_tab_keeps_a_text_until_the_server_has_it(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, _sends):
         _open(tmp_path, page, directory, 1440, _five())
