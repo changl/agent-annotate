@@ -432,6 +432,7 @@ def test_page_servers_fill_missing_values_from_infisical(monkeypatch, tmp_path):
 
     def urlopen(request, timeout):
         calls.append(request.full_url)
+        assert request.get_header("User-agent").startswith("agent-annotate/")
         if request.full_url.endswith("universal-auth/login"):
             assert json.loads(request.data) == {"clientId": "id", "clientSecret": "cs"}
             return Response({"accessToken": "tok"})
