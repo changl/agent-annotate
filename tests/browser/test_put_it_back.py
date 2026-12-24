@@ -6,14 +6,15 @@ import json
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page
-from test_send_small_fix import _box, _card, _drafts, _page, _publish, _reviewer, _store
+from test_send_small_fix import _agent, _box, _card, _drafts, _page, _publish, _reviewer, _store
 
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 WIDTHS = pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
 ID = "question-1"
 WORDS = "Yes, ship it as it is, both builds are fine."
-OTHER = "Other words, still being edited here."
+IN_LIST = "Wait for the review first."
+IN_DOCUMENT = "Other words, still being edited in the document, and longer than those in the list."
 LOST = "[data-typed-lost]"
 
 
@@ -27,9 +28,9 @@ def typed(tmp_path, monkeypatch, width):
         yield page
 
 
-def _lose(page):
-    """WORDS typed in the answer box of question 1; a fault then empties the box and its draft."""
-    _box(page, 1).click()
+def _lose(page, box=None):
+    """WORDS typed in the answer box of question 1 (or `box`); a fault then empties the box and its draft."""
+    (box or _box(page, 1)).click()
     page.keyboard.type(WORDS, delay=2)
     page.evaluate("""() => { for (const d of [document, document.getElementById('content-frame').contentDocument])
         d.querySelectorAll('textarea').forEach(t => { t.value = ''; }); }""")
@@ -80,8 +81,29 @@ def test_words_typed_on_another_question_never_become_an_answer(typed, width, ho
     assert next(c for c in _store(page.directory) if c["id"] == new)["decision"]["text"] == "Not yet."
 
 
+@WIDTHS
+def test_a_reply_never_answers_another_question(typed, width):
+    page = typed
+    _agent(page.base, f"api/comments/{ID}", {"status": "addressed_by_agent", "response_text": "Both builds are up."}, method="PUT")
+    _again(page)
+    page.evaluate("() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click())")
+    reply = page.locator(f'#comment-list [data-reply-for="{ID}"]')
+    if not reply.count():
+        _card(page, 1).locator(".citem-line-q").click()
+        page.wait_for_timeout(500)
+        feedback(page)  # on a phone the tap goes to the document
+    _lose(page, reply)
+    _publish(page.tmp, page.directory, page.base, "v2", changed={1: _harder})
+    new = next(c["id"] for c in _store(page.directory) if c["version"] == "v2" and c["number"] == 1)
+    _again(page)
+    lost = page.locator(f'#comment-list [data-comment-id="{new}"]').locator(LOST)
+    playwright.expect(lost).to_contain_text(WORDS)
+    assert lost.get_by_role("button", name="Put it back").count() == 0
+    assert page.evaluate("() => window.AnnotateDocs.sendables('review').total") == 0
+
+
 @pytest.mark.parametrize("width", [1440], ids=["desk"])
-def test_an_edit_open_in_the_document_keeps_its_words(typed, width):
+def test_edits_open_in_the_list_and_the_document_both_keep_their_words(typed, width):
     page = typed
     _reviewer(page.base, f"api/comments/{ID}/decision", {"verdict": "comment", "text": "Ship it.", "defer_push": True})
     _again(page)
@@ -93,19 +115,21 @@ def test_an_edit_open_in_the_document_keeps_its_words(typed, width):
     page.keyboard.press("ControlOrMeta+a")
     page.keyboard.type(WORDS, delay=2)
     page.evaluate("() => document.querySelectorAll('[data-note-edit]').forEach(t => { t.value = ''; })")
+    card.locator("[data-note-edit]").click()
+    page.keyboard.type(IN_LIST, delay=2)
     item = page.frame_locator("#content-frame").locator(f'[data-strip-item="{ID}"]')
     if item.locator('[data-decision-action="unfold"]').count():
         item.locator('[data-decision-action="unfold"]').first.click()
     item.locator('[data-note-action="edit"][data-key="decision"]').click()
     item.locator("[data-note-edit]").click()
     page.keyboard.press("ControlOrMeta+a")
-    page.keyboard.type(OTHER, delay=2)
+    page.keyboard.type(IN_DOCUMENT, delay=2)
     card.locator(LOST).filter(has_text=WORDS).get_by_role("button", name="Put it back").click()
     page.wait_for_timeout(1000)
     page.evaluate("() => window.AnnotateDocs.reload()")
     page.wait_for_timeout(1000)
-    assert WORDS in card.locator("[data-note-edit]").input_value()
-    assert OTHER in item.locator("[data-note-edit]").input_value()
+    assert card.locator("[data-note-edit]").input_value() == WORDS + "\n\n" + IN_LIST
+    assert IN_DOCUMENT in item.locator("[data-note-edit]").input_value()
 
 
 @WIDTHS

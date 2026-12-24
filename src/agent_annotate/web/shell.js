@@ -4327,7 +4327,8 @@ const TYPED = {
     if (c.withdrawn) c = Object.assign({}, c, { decision_request: c.withdrawn.decision_request });
     const changed = (r.q || 0) !== questionMark(c);
     const note = r.kind === 'note' && !changed && cardNotes(c).find(n => n.key === r.part);
-    const kind = r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim()) ? 'say' : r.kind;
+    // A reply on an open question is its answer (the server's reply route), so a changed one takes none either.
+    const kind = (changed && r.kind === 'reply') || (r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim())) ? 'say' : r.kind;
     if (changed && kind === 'say' && (!hasAddNoteBox(c) || decisionChanging[c.id] || DOC_CARD.changing[c.id])) return null;
     return { id: c.id, kind };
   },
