@@ -98,6 +98,7 @@ def test_typed_text_on_old_cards_shows_counts_and_goes_without_the_whole_list(tm
         wait_sends(sends, 1)
         assert _went(directory) == sorted([*TEXTS, GENERAL])
         page.wait_for_timeout(500)
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
         assert _count(page) == "0" and not whole
 
 
@@ -165,7 +166,9 @@ def test_a_card_that_arrives_during_the_send_is_sent_or_named(tmp_path, monkeypa
         if in_time:
             mode[0] = "go"
             assert _press_send_open(page) is None
-            assert any(TEXTS[0] in t for t in _went(directory)) and _count(page) in ("0", "")
+            assert _went(directory) == ["An answer that is there", TEXTS[0]]  # each once
+            # The old card's answer came as a reply and has no id: it counts until the read after the Send lands (markSent).
+            page.wait_for_function("() => document.getElementById('send-count').textContent === '0'", timeout=5000)
             return
         mode[0] = "hold"
         page.route("**/api/rounds/submit*", lambda route: rounds.append(route))
@@ -276,6 +279,7 @@ def test_a_text_changed_in_the_other_tab_after_the_send_started_stays(tmp_path, 
         _poll(other)
         assert _went(directory) == TEXTS[:2]
         assert _box(other, "old-1").input_value() == TEXTS[0] + ", and more"
+        playwright.expect(other.locator("#send-count")).to_have_text("1", timeout=5000)
         assert TEXTS[1] not in _values(other) and _count(other) == "1"
 
 
@@ -299,6 +303,7 @@ def test_two_tabs_with_answers_saved_in_both_then_send_from_each(tmp_path, monke
         answer(page, 6)
         answer(other, 7)
         _poll(page)
+        playwright.expect(page.locator("#send-count")).to_have_text("8", timeout=5000)
         assert _count(page) == "8"  # five typed, general feedback, and both tabs' saved answers
         _open_send(page, width)
         page.wait_for_timeout(500)
@@ -314,6 +319,7 @@ def test_two_tabs_with_answers_saved_in_both_then_send_from_each(tmp_path, monke
         _poll(other)
         other.wait_for_timeout(500)
         answer(other, 8)
+        playwright.expect(other.locator("#send-count")).to_have_text("1", timeout=5000)
         assert _count(other) == "1"  # nothing the first tab sent is offered again
         assert _press_send(other, width) is None
         wait_sends(sends, 2)

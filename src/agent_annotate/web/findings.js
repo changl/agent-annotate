@@ -59,14 +59,14 @@
   }
   function answerOf(f) {
     const d = f.decision;
-    if (d && d.verdict) {
+    if (d && d.verdict && !d.discarded_at) {
       const label = D().answerLabel(f).text;
       const o = optionOf(f, d.option_id || d.option || label);
       return { label, ts: d.ts, fix: !(o && (o.id === 'keep' || o.id === 'no')) && d.verdict !== 'reject', pending: !!d.round_pending };
     }
     // A reopen moves the verdict to decision_history (it must not answer the
     // reopened question for the agent); the reviewer still sees their answer.
-    const prev = (f.reopened || []).length ? (f.decision_history || []).filter(x => x && x.verdict).slice(-1)[0] : null;
+    const prev = (f.reopened || []).length ? (f.decision_history || []).filter(x => x && x.verdict && !x.discarded_at).slice(-1)[0] : null;
     if (prev) {
       const label = D().answerLabel(Object.assign({}, f, { decision: prev })).text;
       const o = optionOf(f, prev.option_id || prev.option || label);
@@ -90,7 +90,7 @@
   // The server's own section rule (categories.comment_section), so the
   // register, the rail and the header count always agree.
   function statusOf(f) {
-    const d = f.decision || {};
+    const d = f.decision && !f.decision.discarded_at ? f.decision : {};
     if (f.round_pending || d.round_pending) return 'ready';
     if (f.fixed) return 'done';
     if (!d.verdict) return f.reopened && f.reopened.length || f.response_text ? 'waiting' : 'needs';
@@ -104,18 +104,18 @@
     const d = D(), out = [];
     F.forEach(f => {
       const label = tag(f) + ' · ' + titleOf(f);
-      if (d.isRoundPending(f)) out.push({ item: f.id, label, answer: D().answerLabel(f).text, kind: 'round' });
+      if (d.isRoundPending(f)) out.push({ item: f.id, id: f.id, label, answer: D().answerLabel(f).text, kind: 'round' });
       if (d.isReopenPending(f)) {
         const r = (f.reopened || []).slice(-1)[0];
-        out.push({ item: f.id, label, answer: 'Reopened' + (r && r.text ? ': ' + r.text.split('\n')[0].slice(0, 60) : ''), kind: 'round' });
+        out.push({ item: f.id, id: f.id, label, answer: 'Reopened' + (r && r.text ? ': ' + r.text.split('\n')[0].slice(0, 60) : ''), kind: 'round' });
       }
       // UI-5: a finding with an answer or reply the agent has not had yet
       // (answered outside a Send) goes with the push, so it is listed too.
       if (d.needsPush(f)) {
-        const reply = (f.replies || []).filter(r => !String(r.author || '').startsWith('agent:')).slice(-1)[0];
-        out.push({ item: f.id, label, answer: d.decisionAnswer(f) ? d.answerLabel(f).text : 'Comment: ' + String(reply ? reply.text : f.text || '').split('\n')[0].slice(0, 60), kind: 'push' });
+        const reply = (f.replies || []).filter(r => !r.discarded_at && !String(r.author || '').startsWith('agent:')).slice(-1)[0];
+        out.push({ item: f.id, id: f.id, label, answer: d.decisionAnswer(f) ? d.answerLabel(f).text : 'Comment: ' + String(reply ? reply.text : f.text || '').split('\n')[0].slice(0, 60), kind: 'push' });
       }
-      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, label, answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60), kind: 'push' }));
+      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60), kind: 'push' }));
     });
     return out;
   }

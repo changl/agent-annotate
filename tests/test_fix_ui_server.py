@@ -27,11 +27,12 @@ def test_ui14_discarding_a_changed_answer_shows_the_sent_answer_again(server):
     stored = _store(slug_dir)["anchors"]["s:a"][0]
     assert stored["decision"]["text"] == "Park the store check"
     assert "round_pending" not in stored["decision"]
-    # The discarded answer stays in the history, marked, and its unsent reply is gone.
+    # The discarded answer stays in the history, marked, and so does its unsent reply, in its place
+    # (review 15: an open note editor saves by place).
     assert stored["decision_history"][-1]["text"] == "One more attempt"
     assert stored["decision_history"][-1]["discarded"] is True
-    assert len(stored["replies"]) == replies - 1
-    assert not any("One more attempt" in r["text"] for r in stored["replies"])
+    assert len(stored["replies"]) == replies
+    assert ["One more attempt" in r["text"] for r in stored["replies"]] == [bool(r.get("discarded_at")) for r in stored["replies"]] == [False, True]
     # Nothing goes out with the next Send, and History lists only the sent answer.
     assert _call(httpd, "POST", "/api/rounds/submit", {}, author=REVIEWER)[1]["delivery"] == "noop"
     answers = [a["text"] for v in review_history(slug_dir)["versions"] for a in v["answers"]]

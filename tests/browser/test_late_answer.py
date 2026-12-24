@@ -80,6 +80,7 @@ def test_an_answer_to_a_withdrawn_question_stays_in_view_and_goes_by_itself(tmp_
             card = _seen(page)
             assert card and card["section"] == "ready" and card["open"], card
             assert PROMPT in card["text"] and all(line in card["text"] for line in ANSWERS[how].split("\n\n")), card
+            playwright.expect(page.locator("#send-count")).to_have_text("1", timeout=5000)
             assert _count(page) == "1"
         _open_send(page, width)
         says = page.locator("#round-confirm-sub").text_content()
@@ -89,6 +90,7 @@ def test_an_answer_to_a_withdrawn_question_stays_in_view_and_goes_by_itself(tmp_
         wait_sends(sends, 1)
         rounds = _rounds(directory)
         assert [[(a["comment_id"], a["text"]) for a in r["answers"]] for r in rounds] == [[("question-1", ANSWERS[how])]]
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
         assert _seen(page) is None and _count(page) == "0"
 
 
@@ -104,6 +106,7 @@ def test_an_answer_to_a_withdrawn_question_can_be_changed(tmp_path, monkeypatch)
         card.locator('[data-decision-action="change"]').click()
         card.locator('[data-decision-action="custom"][data-option-id="later"]').click()
         page.wait_for_timeout(1000)
+        playwright.expect(page.locator("#send-count")).to_have_text("1", timeout=5000)
         assert _count(page) == "1" and "Ship later" in _seen(page)["text"]
         assert _press_send(page, 1440) is None
         assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == ["Ship later"]
@@ -121,10 +124,12 @@ def test_a_note_on_a_withdrawn_question_can_be_edited_and_deleted(tmp_path, monk
         card.locator("[data-note-edit]").fill("Changed words")
         card.locator('[data-note-action="save"]').click()
         page.wait_for_timeout(1000)
+        playwright.expect(page.locator("#send-count")).to_have_text("1", timeout=5000)
         assert "Changed words" in _seen(page)["text"] and _count(page) == "1"
         page.once("dialog", lambda d: d.accept())
         card.locator('[data-note-action="delete"]').click()
         page.wait_for_timeout(1000)
+        playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)
         assert _seen(page) is None and _count(page) == "0"
         _reload(page)
         assert _seen(page) is None and _count(page) == "0"

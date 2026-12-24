@@ -1328,7 +1328,7 @@ def test_r2_t1_a_round_recorded_with_its_answer_lost_then_a_second_press(tmp_pat
         wait_sends(sends, 1)
         page.locator("#round-submit-btn").click()  # the reviewer presses again, on the page as it was
         page.wait_for_function("() => /Nothing new/.test(document.getElementById('round-confirm-sub').textContent)", timeout=40000)
-        assert page.locator("#round-confirm-sub").text_content() == "Nothing new to send: #1 had already gone."
+        assert page.locator("#round-confirm-sub").text_content() == "Nothing new to send: #1 had already gone or been discarded."
         page.wait_for_timeout(1000)
         assert len(sends) == 1 and _round_answers(directory) == [(1, _words(1))]
         assert not re.search(r"Sent to session|Waiting for the agent", page.locator("#send-note").text_content() or "")
@@ -1659,6 +1659,7 @@ def test_an_answer_changed_on_the_open_page_after_it_was_carried_goes_once(tmp_p
             card.locator('[data-decision-action="custom"][data-option-id="later"]').click()
         page.wait_for_timeout(1000)
         want = "Changed words" if how == "words" else "Ship later"
+        playwright.expect(page.locator("#send-count")).to_have_text("1", timeout=5000)
         assert want in card.inner_text() and page.locator("#send-count").text_content() == "1"
         _open_send(page, width)
         assert "1 answer." in page.locator("#round-confirm-sub").text_content()

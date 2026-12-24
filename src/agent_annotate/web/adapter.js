@@ -1115,6 +1115,7 @@ function ensureStripStyle() {
     .annotate-answer-note { display: flex !important; align-items: flex-start !important; gap: 8px !important; padding: 8px 10px !important; border-radius: .375rem !important; background: var(--color-base-200) !important; }
     .annotate-typed-lost { flex-direction: column !important; margin-top: 8px !important; }
     .annotate-typed-say { font-size: calc(11px * var(--aa-text, 1)) !important; font-weight: 600 !important; }
+    .annotate-typed-say[data-answered-elsewhere] { margin: 8px 0 6px !important; }
     .annotate-answer-note.is-editing { flex-direction: column !important; align-items: stretch !important; }
     .annotate-answer-note-txt { flex: 1 1 auto !important; min-width: 0 !important; white-space: pre-wrap !important; overflow-wrap: anywhere !important; font-size: calc(12px * var(--aa-text, 1)) !important; line-height: 1.45 !important; }
     .annotate-note-actions { display: flex !important; align-items: center !important; justify-content: flex-end !important; gap: 4px !important; flex: 0 0 auto !important; }
@@ -1269,6 +1270,23 @@ function buildStripEl(anchorId, items, x) {
   }
   cards.forEach(card => wrap.appendChild(card));
   return wrap;
+}
+
+// A question no longer asked (withdrawn) leaves the document as a redraw would show it; the other cards stay.
+function dropStripCard(card, anchorId) {
+  const keep = keepPlaceOf(), strip = card.closest('[data-annotate-strip]');
+  card.remove();
+  if (strip && !strip.querySelector('[data-strip-item]')) {
+    strip.remove();
+    staticCardsFor(anchorId).forEach(printed => {
+      printed.classList.remove('annotate-card-replaced');
+      delete printed.dataset.annotateReplaced;
+      const moved = printed.closest('[data-annotate-moved]');
+      if (moved) { moved.classList.remove('annotate-questions-moved'); delete moved.dataset.annotateMoved; }
+    });
+  }
+  renderCardStates();
+  restorePlace(keep);
 }
 
 // Rebuilds the feedback queue from latestPins. Called only from the
@@ -2355,10 +2373,16 @@ function wireBridge() {
         if (data.cardStates && data.cardStates[aid]) latestCardStates[aid] = data.cardStates[aid];
         const old = document.querySelector('[data-strip-item="' + cssEsc(data.commentId) + '"]');
         const api = cardApi();
+        const held = data.read && window.parent.AnnotateTyped?.hold(document.body, document.scrollingElement); // not what he does himself
         const fresh = old && api && api.stripCard(document, data.commentId, lastExcerpts);
         if (fresh) { const typeOn = typingPlace(); old.replaceWith(fresh); syncAllExcerptClamps(fresh); typeOn(); }
+        else if (old && !latestPins[aid].some(p => p.id === data.commentId && (p.decisionRequest || p.decisionVerdict))) {
+          if (!(data.cardStates || {})[aid]) delete latestCardStates[aid];
+          dropStripCard(old, aid);
+        }
         renderBadges(aid);
         viewerPins(aid);
+        if (held) held();
         return;
       }
       latestCounts = data.counts || {};

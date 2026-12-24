@@ -699,10 +699,13 @@
   // ── The summary ────────────────────────────────────────────────────────
   // #40118: what the rows were drawn for. A read that changes it draws them again, so they never differ from the number.
   // Left out: the words typed in this window (its general feedback, the answer being changed), which are in their boxes.
-  let drawnFor = '', composing = false;
+  // The row being changed follows its card at once; what is typed in it moves it when the cursor has left it.
+  let drawnFor = '', drawnOwn = null, composing = false;
   function contents(p) {
     const docs = window.AnnotateDocs, box = $('#sum-list .sum-edit'), own = box && box.closest('[data-sum-id]').dataset.sumId;
-    return JSON.stringify([p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
+    const c = own && docs.findComment(own), d = c && c.decision;
+    if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
+    return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending]], p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
     docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : []]);
   }
@@ -713,7 +716,7 @@
       .map(k => '#sum-list [data-' + k.replace(/[A-Z]/g, x => '-' + x.toLowerCase()) + '="' + CSS.escape(d[k]) + '"]')[0]);
     const caret = sel && at.selectionStart != null ? [at.selectionStart, at.selectionEnd, at.selectionDirection] : null;
     return () => {
-      const back = sel && !at.isConnected && document.activeElement === document.body && $(sel);
+      const back = sel && !at.isConnected && $(sel); // also when the redraw has focused a new box itself
       if (!back) return;
       back.focus({ preventScroll: true });
       if (caret) back.setSelectionRange(...caret);
@@ -772,6 +775,7 @@
       : 'Nothing to send yet.';
     list.scrollTop = scroll;
     back();
+    drawnOwn = null;
     drawnFor = contents(p);
     syncCounts();
   }
@@ -780,7 +784,7 @@
     $('#round-submit-btn').disabled = p.total === 0 || sending;
     $('#sum-send-n').textContent = p.loading ? '…' : String(p.total);
     p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
-    const pending = window.AnnotateDocs ? window.AnnotateDocs.pageRoundPending() : 0;
+    const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
   }
   function openSummary() {
@@ -870,7 +874,7 @@
     const failedSay = [
       r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
-      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
+      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone or been discarded.' : '',
       keptSay(docs, r && r.late),
     ].filter(Boolean).join(' ');
     if (!sent.length) {
@@ -947,6 +951,8 @@
   $('#round-submit-btn').addEventListener('click', submit);
   $('#round-discard-btn').addEventListener('click', discard);
   $('#round-confirm-backdrop').addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
+  // Out of the row being changed, by a click or a key: it takes its place now, after what the click itself does.
+  for (const ev of ['click', 'keyup']) $('#round-confirm-backdrop').addEventListener(ev, () => { if ($('#sum-list .sum-edit')) setTimeout(refresh); });
   $('#round-confirm-backdrop').addEventListener('compositionstart', () => { composing = true; });
   $('#round-confirm-backdrop').addEventListener('compositionend', () => { composing = false; setTimeout(refresh); });
 

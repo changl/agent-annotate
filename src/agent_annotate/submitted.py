@@ -7,6 +7,12 @@ def human(author) -> bool:
     return bool(author) and not str(author).startswith("agent:")
 
 
+def answer_of(comment: dict) -> dict:
+    """The card's decision. One he discarded (`discarded_at`) answers nothing and never goes out; it stays to be read."""
+    decision = comment.get("decision")
+    return decision if isinstance(decision, dict) and not decision.get("discarded_at") else {}
+
+
 def draft_event(event: dict) -> bool:
     name = str(event.get("event") or "")
     return bool(event.get("deferred") or (human(event.get("author") or event.get("by"))
@@ -53,7 +59,8 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
     replies = [r for r in c.get("replies") or []
                     if isinstance(r, dict) and (not human(r.get("author")) or (
                         (bool(r.get("sent_at")) if "sent_at" in r else r.get("ts", "") <= c.get("flagged_at", ""))
-                        and not (pending and r.get("ts") == decision.get("ts"))))]
+                        # Its message carries its own mark since `discarded_at`; a note saved in the same second is no part of it.
+                        and not (pending and not decision.get("discarded_at") and r.get("ts") == decision.get("ts"))))]
     if "replies" in c:
         c["replies"] = replies
     if c.get("round_pending"):
@@ -81,7 +88,7 @@ def commit(comment: dict, delivery_id: str) -> None:
     if decision.get("round_pending"):
         decision["delivery_id"] = delivery_id
     for reply in comment.get("replies") or []:
-        if isinstance(reply, dict) and human(reply.get("author")) and "sent_at" in reply and not reply["sent_at"]:
+        if isinstance(reply, dict) and human(reply.get("author")) and "sent_at" in reply and not reply["sent_at"] and not reply.get("discarded_at"):
             reply["delivery_id"] = delivery_id
     if comment.get("round_pending") and comment.get("reopened"):
         comment["reopened"][-1]["delivery_id"] = delivery_id

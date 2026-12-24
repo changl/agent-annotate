@@ -177,6 +177,24 @@ function onClick(e) {
     for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
   }
 }
+// ── The box stays where it is on the screen ──
+// Called before a read draws again in `root`; the function returned scrolls `scroller` by what the box moved meanwhile.
+// The box: the one with the cursor, else the one typed in last, and only one in view. What he scrolls himself is not in
+// the difference: before and after are measured in the same step.
+function hold(root, scroller) {
+  const doc = root.ownerDocument, all = () => [...root.querySelectorAll('textarea')].filter(boxOf), topOf = t => t.getBoundingClientRect().top;
+  const view = scroller === doc.scrollingElement ? { top: 0, bottom: doc.defaultView.innerHeight } : scroller.getBoundingClientRect();
+  const typedAt = t => Math.max(0, ...[...records.values()].filter(r => same(r, boxOf(t))).map(r => r.at));
+  const seen = all().filter(t => (t === doc.activeElement || t.value.trim()) && t.getClientRects().length && topOf(t) < view.bottom && t.getBoundingClientRect().bottom > view.top);
+  const box = seen.find(t => t === doc.activeElement) || seen.sort((a, b) => typedAt(b) - typedAt(a))[0];
+  if (!box) return () => {};
+  const top = topOf(box), was = boxOf(box);
+  return () => {
+    const now = box.isConnected ? box : all().find(t => same(boxOf(t), was));
+    const by = now && now.getClientRects().length ? topOf(now) - top : 0;
+    if (Math.abs(by) >= 1) scroller.scrollBy({ top: by, behavior: 'instant' }); // never for nothing: it can stop a swipe that runs on
+  };
+}
 const heard = new WeakSet();
 function listen(win) {
   try {
@@ -385,6 +403,7 @@ listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
   room,
+  hold,
   // A save with this text leaves now; the function returned is called when the server has it.
   going({ kind, card, doc, text }) {
     if (!shell() || !words(text)) return () => {};
@@ -407,6 +426,8 @@ window.AnnotateTyped = {
     const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
     return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
   },
+  // Whether a text typed on this card is kept here and not saved.
+  unsaved: card => [...records.values()].some(r => r.card && !r.saved && !r.cut && !!words(r.text) && ids(r).includes(card) && !wentOn(r)),
   // True once the text can be read back from the device; until then the page must not let go of it.
   keep({ kind = 'say', card, part, text }) {
     if (!words(text)) return true;

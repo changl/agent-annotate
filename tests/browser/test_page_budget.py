@@ -11,7 +11,7 @@ import urllib.request
 
 import pytest
 from test_fix_ui_shell import MANUAL_REVIEW_POLL, _reissued_card, _stage_review
-from test_keep_drafts import _agent, _directory, _session
+from test_keep_drafts import _agent, _directory, _loaded, _session
 
 from agent_annotate import store as page_storage
 from agent_annotate.categories import publish_plan_revision
@@ -433,14 +433,35 @@ def test_approval_managed_plan_keeps_new_questions_behind_refresh(tmp_path):
 
 
 def test_late_full_response_keeps_the_newer_etag(tmp_path):
+    """An answer that comes late never puts an older list, or its mark, in place of a newer one."""
     directory = _directory(tmp_path)
     _long_history(directory, 2)
     full_url = "comments.json?view=poll"
-    with _session(tmp_path, directory) as (page, base, _):
-        def poll(url=full_url):
+    with _session(tmp_path, directory) as (first, base, _):
+        # Only this test polls, and each poll ends before the next step: the page drops one asked for while another is on
+        # its way, and the next comes 8 s later. A poll that ends sets the timer for the next one: __polls counts them.
+        page = first.context.new_page()
+        page.add_init_script(MANUAL_REVIEW_POLL)
+        page.add_init_script("""(() => { const timeout = window.setTimeout; window.__polls = 0;
+            window.setTimeout = (fn, ...args) => { if (fn.name === 'refresh') window.__polls++; return timeout(fn, ...args); }; })()""")
+        page.goto(base + "#view=review", wait_until="networkidle")
+        _loaded(page)
+
+        def ask():
+            return page.evaluate("() => { const n = window.__polls; document.dispatchEvent(new Event('visibilitychange')); return n; }")
+
+        def ended(n):
+            page.wait_for_function("n => window.__polls > n", arg=n)
+
+        def poll(url):
             with page.expect_response(lambda r: r.url.endswith(url)) as response:
-                page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                n = ask()
+            ended(n)
             return response.value
+
+        def refresh():
+            page.locator("#aa-fresh").click()
+            playwright.expect(page.locator("#aa-fresh.is-checking")).to_have_count(0)
 
         held = []
         page.route("**/" + full_url, lambda route: held.append((route, route.fetch())), times=1)
@@ -459,18 +480,46 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         poll("comments.json?view=page")  # #40118: the short list goes on meanwhile, and sees the new note
         with page.expect_response(lambda r: r.url.endswith(full_url) and r.headers["etag"] != initial.headers["etag"]) as again:
             route.fulfill(response=initial)  # older than what the page has seen: read again
-        newer = again.value
+        assert again.value.ok
         playwright.expect(page.locator('#comment-list [data-comment-id="old-0"]')).to_be_visible()
         badge = page.locator("#aa-fresh .aa-fresh-n")
         playwright.expect(badge).to_have_text("1")
 
         assert page.request.delete(comment_url + "/temporary").ok
-        assert page.request.get(base + full_url).headers["etag"] == initial.headers["etag"]
-        after_delete = poll()
-        assert after_delete.request.headers["if-none-match"] == newer.headers["etag"]
-        assert after_delete.status == 200
+        after_delete = poll("comments.json?view=changed")  # from here on only what changed since the newer one
+        assert after_delete.status == 200 and "temporary" not in after_delete.text()
         playwright.expect(badge).to_be_hidden()
-        page.locator("#aa-fresh").click()
+        refresh()
+        assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
+
+        # The same for an answer that holds only what changed: it brings the note, and comes after the note is gone again.
+        changed_url, late = "comments.json?view=changed", []
+        note = {"id": "temporary", "anchor_id": "s:checks", "text": "Temporary note", "version": "v1"}
+        assert page.request.post(comment_url, data=note).status == 201
+        page.route("**/" + changed_url, lambda route: late.append((route, route.fetch())), times=1)
+        n = ask()
+        for _ in range(100):
+            if late:
+                break
+            page.wait_for_timeout(100)
+        route, older = late.pop()
+        assert "Temporary note" in older.text()
+        assert page.request.delete(comment_url + "/temporary").ok
+        with page.expect_response(lambda r: r.url.endswith(changed_url)) as newer:
+            page.evaluate("() => window.AnnotateDocs.reload()")  # the read after a Send, beside the poll
+        newer_mark = newer.value.json()["store_mark"]
+        assert newer_mark != older.json()["store_mark"]
+        route.fulfill(response=older)
+        ended(n)
+        assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
+        playwright.expect(badge).to_be_hidden()
+        assert page.request.post(comment_url, data={**note, "id": "later", "text": "Later note"}).status == 201
+        after_late = poll(changed_url)
+        assert after_late.request.headers["x-annotate-store-mark"] == newer_mark
+        assert "Later note" in after_late.text() and "Temporary note" not in after_late.text()
+        playwright.expect(badge).to_have_text("1")
+        refresh()
+        page.wait_for_function("() => !!window.AnnotateDocs.findComment('later')")
         assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
 
 
@@ -535,7 +584,7 @@ def test_earlier_feedback_keeps_history_when_a_restart_expires_its_mark(tmp_path
             playwright.expect(rail.locator('[data-comment-id="old-0"]')).to_be_visible()
             playwright.expect(note).to_be_visible()
 
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")):
+        with page.expect_response(lambda r: r.url.endswith("comments.json?view=changed")):
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         playwright.expect(archived).to_be_visible()
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_be_hidden()

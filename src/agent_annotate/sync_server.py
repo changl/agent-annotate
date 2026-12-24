@@ -127,7 +127,7 @@ from .hooks.decision_state import is_live_card as _is_live_card
 from .hooks.decision_state import is_set_aside as _is_set_aside
 from .page_names import page_name
 from .paths import BUS_ROOT, MONITOR_OFFSET_ROOT, MONITOR_ROOT, PROJECTS_TOML, STATE_DIR, WEB_DIR
-from .submitted import comment_view, commit, copy_view, human, remember, store_view
+from .submitted import answer_of, comment_view, commit, copy_view, human, remember, store_view
 from .updates import runtime_manifest
 
 RUNTIME_MANIFEST = runtime_manifest()
@@ -437,6 +437,8 @@ def _reviewer_notes(comment: dict) -> list[dict]:
 def _note_unsent(comment: dict, reply: dict) -> bool:
     # New notes carry sent_at (None until a Send delivers them); older ones
     # fall back to the card's last send time.
+    if reply.get("discarded_at"):
+        return False
     if "sent_at" in reply:
         return not reply["sent_at"]
     flagged = _iso_timestamp(comment.get("flagged_at")) if comment.get("flagged_at") else 0.0
@@ -456,10 +458,57 @@ def _unsent_notes(comment: dict, authors: set[str] | None = None) -> list[str]:
             for r in notes if r is not answer and _note_unsent(comment, r) and (authors is None or r.get("author") in authors)]
 
 
+def _answer_message(comment: dict, decision: dict) -> dict | None:
+    """The unsent reply that only repeats this answer: the decision route wrote it, or it is the reply that gave the answer."""
+    def repeats(r):
+        text, said = str(r.get("text", "")), str(decision.get("text") or "")
+        if decision.get("via") == "reply":
+            return not _GENERATED_REPLY.match(text) and (text == said or bool(r.get("edited_at")))
+        verdict, plain = decision.get("verdict"), {"accept": "✓ Accepted", "reject": "✗ Rejected"}
+        written = (plain[verdict] + ("\n\n" + said if said else "") if verdict in plain
+                   else {"changes": "↻ Changes requested: ", "select": "☑ Selected: "}.get(verdict, "💬 Answer in words: ") + said)
+        changed = (written + "\n\n(revised verdict; was ", "↺ Changed to " + written + " (was ")
+        return text == written or text.startswith(changed) and text.endswith(")")
+    return next((r for r in comment.get("replies") or [] if isinstance(r, dict) and "sent_at" in r and _note_unsent(comment, r)
+                 and (r.get("author"), r.get("ts")) == (decision.get("by"), decision.get("ts")) and repeats(r)), None)
+
+
+def _discarded_before(comment: dict, authors: set[str]) -> bool:
+    """He discarded this answer before `discarded_at` was written, and it still goes out: pressing Discard again takes it."""
+    d = comment.get("decision")
+    return bool(isinstance(d, dict) and d.get("discarded") and not d.get("discarded_at") and d.get("by") in authors
+                and comment.get("status") != "archived" and _answer_message(comment, d))
+
+
+def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
+    """The unsent answer of `authors` on this card, and those it replaced before any Send, do not go out. They stay
+    on the card, marked; an answer that was sent before is the card's answer again. No note of theirs changes,
+    and no reply leaves the list: an open note editor saves by its place in it."""
+    decision, history = comment["decision"], comment.get("decision_history") or []
+    dropped = [d for d in [*history, decision] if isinstance(d, dict) and d.get("by") in authors
+               and (d.get("round_pending") or d is decision)]
+    for d in dropped:
+        # A reply that gave an answer replaced since then goes as a note: it stays one.
+        message = None if d is not decision and d.get("via") == "reply" else _answer_message(comment, d)
+        d.pop("round_pending", None)
+        d.update(discarded=True, discarded_at=now)
+        if message:
+            message["discarded_at"] = now
+    sent = next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
+                 and not h.get("round_pending") and not h.get("discarded")), None)
+    if sent is None:
+        return
+    # UI-14: the card shows what the agent has.
+    history.remove(sent)
+    history.append(decision)
+    comment["decision"] = sent
+
+
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
     for r in comment.get("replies") or []:
-        if isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and (authors is None or r.get("author") in authors):
+        if (isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and not r.get("discarded_at")
+                and (authors is None or r.get("author") in authors)):
             r["sent_at"] = now
 
 
@@ -471,16 +520,22 @@ def _held_ids(payload: dict) -> set | None:
     return set(held)
 
 
-def _hold_copies(store: dict, held: set) -> set:
-    """em5q: a held card is held in every copy (same number, anchor and document), under the store lock;
-    the held card itself may since have been archived."""
+def _places(store: dict, ids: set) -> dict:
+    """Card id -> (anchor, document, number), for those of `ids` this page has, archived ones too."""
     found = {c.get("id"): (aid, c.get("doc"), c.get("number")) for area in ("anchors", "archived")
-             for aid, items in store.get(area, {}).items() for c in items if c.get("id") in held}
+             for aid, items in store.get(area, {}).items() for c in items if c.get("id") in ids}
     from . import cold
-    for cid in held - set(found):  # H3: gone to cold storage; read from its index, never promoted
+    for cid in ids - set(found):  # H3: gone to cold storage; read from its index, never promoted
         if where := cold.live_id(store, cid):
             c = store.index.lists[where[0]][where[1]][where[2]]
             found[cid] = (where[1], c.get("doc"), c.get("number"))
+    return found
+
+
+def _hold_copies(store: dict, held: set) -> set:
+    """em5q: a held card is held in every copy (same number, anchor and document), under the store lock;
+    the held card itself may since have been archived."""
+    found = _places(store, held)
     keys = {key for key in found.values() if key[2] is not None}
     return held | {c.get("id") for aid, items in store.get("anchors", {}).items() for c in items
                    if (aid, c.get("doc"), c.get("number")) in keys}
@@ -493,11 +548,68 @@ def _same_unsent_note(c: dict, author: str, text: str) -> dict | None:
                  and r.get("text") == text and "sent_at" in r and _note_unsent(c, r)), None)
 
 
-def _sent_lines(send: dict, held: set) -> dict:
-    """em5q H4: the summary's lines without those of cards held back; their ids are never stored."""
+_ANSWER_LABELS = {"accept": "Accepted", "reject": "Rejected", "changes": "Changes requested", "comment": "Answered in words", "select": "Selected",
+                  "reopen": "Reopened"}
+
+
+def _round_words(answers: list[dict], cards: list[dict], authors: set[str]) -> dict:
+    """(card id, is it a reopen) -> what this round holds of the card: the choice, then each note, in their exact words.
+    Call before anything is marked sent."""
+    cards_by_id, words = {c["id"]: c for c in cards}, {}
+    for a in answers:
+        card, verdict = cards_by_id[a["comment_id"]], a.get("verdict")
+        decision = answer_of(card)
+        chosen = decision.get("round_pending") and verdict != "reopen"
+        # A round's text of an answer has the notes in it, and falls silent about an Accept without words.
+        text = str((decision if chosen or verdict not in ("comment", "reopen") else a).get("text") or "")
+        if verdict == "select":
+            text = re.sub(r"^Selected:\s*", "", text)
+        label = _ANSWER_LABELS.get(verdict, "")
+        choice = label + ": " + text if text and verdict in ("accept", "reject", "changes", "reopen") else text or label
+        words[a["comment_id"], verdict == "reopen"] = "\n\n".join([choice, *(_unsent_notes(card, authors) if chosen else [])])
+    return words
+
+
+def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, dict]:
+    """(what History keeps of the summary, the cards whose line is left out: `gone_ids`, this round has nothing of the
+    question; `unlisted_ids`, it has another copy of it, without these words).
+    A tab may be behind: a line that names its card says what the round holds, not what the tab believed.
+    em5q H4: lines of cards held back are left out too; ids are never stored."""
     if "receipt" not in send:
-        return send
-    return {**send, "receipt": [{k: v for k, v in line.items() if k != "id"} for line in send["receipt"] if line.get("id") not in held]}
+        return send, {"gone_ids": [], "unlisted_ids": []}
+    numbers = {cid: place[2] for cid, place in _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words}).items()}
+    lines = [dict(line) for line in send["receipt"] if line.get("id") not in held]
+    # Each part of the round stands in one line: first that of the very card, then, of what is left, that of another copy.
+    left, took = dict(words), {}
+    for copy in (False, True):
+        for swapped in (False, True):  # an answer where the tab had a reopen, or the other way round
+            for i, line in enumerate(lines):
+                cid = line.get("id")
+                if i in took or cid not in numbers:
+                    continue
+                kind = (line["cat"] == "findings" and str(line.get("answer") or "").startswith("Reopened")) != swapped
+                key = (cid, kind) if not copy else next(
+                    (k for k in left if k[1] == kind and numbers[cid] is not None and numbers.get(k[0]) == numbers[cid]), None)
+                if key in left:
+                    took[i] = left.pop(key)
+    named = {lines[i]["id"] for i in took}
+    kept, gone, unlisted = [], [], []
+    for i, line in enumerate(lines):
+        cid = line.pop("id", None)
+        # General feedback, a comment still being saved at the press and a Library edit name no card yet: their lines stay.
+        if cid and i not in took and not cid.startswith(("gf:", "pending-")):
+            if cid not in named:
+                # A draft on an older copy goes with the newest one (feedbackTarget) and stands in that line.
+                same = [said for (k, _), said in words.items() if numbers.get(cid) is not None and numbers.get(k) == numbers[cid]]
+                if not same:
+                    gone.append(cid)
+                elif not any(str(line.get("answer") or "") in said for said in same):
+                    unlisted.append(cid)
+            continue
+        if took.get(i):
+            line["answer"] = took[i][:600]
+        kept.append(line)
+    return {**send, "receipt": kept}, {"gone_ids": gone, "unlisted_ids": unlisted}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
@@ -670,10 +782,10 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
     from .categories import comment_category
     answers = []
     for comment in comments:
-        decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
+        decision = answer_of(comment)
         replies = comment.get("replies") if isinstance(comment.get("replies"), list) else []
         human_replies = [reply for reply in replies
-                         if isinstance(reply, dict) and not str(reply.get("author", "")).startswith("agent:")
+                         if isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author", "")).startswith("agent:")
                          and (authors is None or reply.get("author") in authors)]
         reply = max(human_replies, key=lambda r: _iso_timestamp(r.get("ts")), default={})
         notes = _unsent_notes(comment, authors)
@@ -701,7 +813,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     than their last push. Keep the write route on the same contract so an
     active session is not repeatedly notified about every older open comment.
     """
-    decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
+    decision = answer_of(comment)
     if comment.get("round_pending") or decision.get("round_pending"):
         return False
     if comment.get("status") == "archived":
@@ -717,7 +829,8 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     if not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
         latest = max(latest, _iso_timestamp(comment.get("edited_at")))
     for reply in comment.get("replies") if isinstance(comment.get("replies"), list) else []:
-        if isinstance(reply, dict) and not str(reply.get("author") or "").startswith("agent:") and (authors is None or reply.get("author") in authors):
+        if (isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author") or "").startswith("agent:")
+                and (authors is None or reply.get("author") in authors)):
             latest = max(latest, _iso_timestamp(reply.get("ts")))
     if decision and not str(decision.get("by") or "").startswith("agent:") and (authors is None or decision.get("by") in authors):
         latest = max(latest, _iso_timestamp(decision.get("ts")))
@@ -1493,6 +1606,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
     _page_marks = {}
+    _list_revision = None  # (signature, mark, revision, lists, orders) as of the last _whole_lists
+    _list_marks = {}  # mark -> the revision a tab with that whole list has
+    _cold_hidden = (None, frozenset())  # (generation and publications, its cards {(area, anchor, i)} of an unpublished version)
+    _changed_max = 5000  # cards one view=changed answer may hold: it is written under the store lock (FLD: 850 cards, 55 ms)
     _count_rows = (None, None, {})
     _plans_listed = (None, None)
     _categories_answers = {}
@@ -2248,6 +2365,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["text"] = text
                 reply["edited_at"] = _now_iso()
                 reply["sent_at"] = None  # the edit goes with the next Send
+                reply.pop("discarded_at", None)  # also words he takes up again
             else:
                 if not _note_unsent(c, reply):
                     return self._respond(409, b'{"error":"a sent note is edited, not deleted"}')
@@ -2561,21 +2679,89 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         store = _page_store(store, numbers, docs, rows)
         return store, marks
 
-    def _whole_snapshot(self, meta, signature, since) -> tuple:
+    def _whole_snapshot(self, meta, signature, since, view, agent) -> tuple:
         """Under the store lock, what a whole read is built from later without it: the file's bytes, the cold index
         (never changed) and what changed since the tab's mark. The cached store's own objects belong to the next writer."""
-        from .cold import KEY, ordered
-        from .review_versions import visible_store
-        hot = self._v2_load(read_only=True)
         fields = {}
-        if since:
-            split = KEY in hot and hot.index is not None
-            store = visible_store(self.artifact_dir, ordered(hot) if split else hot, meta)
-            store = {area: {aid: [{k: v for k, v in c.items() if k != "carry_history"} for c in items] for aid, items in store.get(area, {}).items()}
-                     for area in ("anchors", "archived")}
-            fields = self._since_fields(since, self._store_cards(signature, store, hot if split else None))
+        if view == "poll" and not agent:
+            _, _, marks = self._whole_lists(meta, signature)
+            fields = {**self._since_fields(since, marks), "store_mark": marks[0]}
+        index = self._v2_load(read_only=True).index  # first: it refuses an unreadable file
         path = self._store_path()
-        return path.read_bytes() if path.exists() else None, hot.index, fields
+        return path.read_bytes() if path.exists() else None, index, fields
+
+    def _whole_lists(self, meta, signature) -> tuple:
+        """The whole list as its readers get it, with the archive's cards left as their index: (the store,
+        {(area, anchor): its cards in order}, the marks of _store_cards). Notes which lists changed in this revision."""
+        from .cold import AREAS, KEY, _keys, _merge_list, ordered, phantoms
+        from .review_versions import visible_store
+        cls = type(self)
+        hot = self._v2_load(read_only=True)
+        split = KEY in hot and hot.index is not None
+        store, copies = visible_store(self.artifact_dir, ordered(hot) if split else hot, meta), {}
+        store = {**store, "current_version": meta.get("current"), **{area: {aid: [
+            copies.setdefault(id(c), {k: v for k, v in c.items() if k != "carry_history"}) for c in items]
+            for aid, items in store.get(area, {}).items()} for area in AREAS}}
+        marks = self._store_cards(signature, store, hot if split else None)
+        # Label migration must not look like a content change to the shell.
+        _pin_item_numbers(store, phantoms(hot) if split else None)
+        lists, at = {}, split and (hot.index.gen, hot.index.digest, signature[1:])
+        if split and cls._cold_hidden[0] != at:
+            cold = hot.index.lists
+            shown = {id(c) for area in visible_store(self.artifact_dir, cold, meta).values() for items in area.values() for c in items}
+            cls._cold_hidden = at, frozenset((area, aid, i) for area in AREAS for aid, items in cold[area].items()
+                                             for i, c in enumerate(items) if id(c) not in shown)
+        hidden = cls._cold_hidden[1] if split else ()
+        for area in AREAS:
+            for aid in _keys(hot, area) if split else store[area]:
+                items = (hot.get(area) or {}).get(aid) or []
+                tokens = hot[KEY]["lists"][area].get(aid) if split else None
+                lists[area, aid] = [c if isinstance(c, int) else copies[id(c)] for c in (
+                    _merge_list(tokens, None, items, take=int) if tokens else items)
+                    if ((area, aid, c) not in hidden if isinstance(c, int) else id(c) in copies)]
+        last = cls._list_revision
+        if last is None or last[0] != signature:
+            revision, previous, orders = last[2] + 1 if last else 0, last[3] if last else {}, last[4] if last else {}
+
+            def shows(area, aid, c):  # not the card's stamp alone: that leaves out the number and the agent's saved view
+                if isinstance(c, int):
+                    return hot.index.stamp(area, aid, c), hot.index.brief(area, aid, c).get("number")
+                return hashlib.blake2b(json.dumps(c).encode(), digest_size=12).digest()
+            now = {}
+            for (area, aid), items in lists.items():
+                key, old = tuple(shows(area, aid, c) for c in items), previous.get((area, aid))
+                now[area, aid] = old if old and old[0] == key else (key, revision)
+            order = {area: tuple(aid for at, aid in lists if at == area) for area in AREAS}
+            orders = {area: orders[area] if area in orders and orders[area][0] == order[area] else (order[area], revision) for area in AREAS}
+            cls._list_revision = (signature, marks[0], revision, now, orders)
+        cls._list_marks[marks[0]] = cls._list_revision[2]
+        if len(cls._list_marks) > 4096:
+            del cls._list_marks[next(iter(cls._list_marks))]
+        return store, lists, marks
+
+    def _changed_since(self, meta, signature, since) -> bytes | None:
+        """view=changed: every anchor list that differs from the whole list a tab got with the mark `since`, whole and in
+        order, and the order of the anchors when that differs. None: the tab needs the whole list."""
+        cls = type(self)
+        base = cls._list_marks.get(since)  # now: this revision's own mark may push the oldest one out
+        if base is None:
+            return None
+        last = cls._list_revision
+        if last[0] == signature and last[1] == since:
+            return json.dumps({"changed_from": since, "store_mark": since}).encode()
+        store, lists, _ = self._whole_lists(meta, signature)
+        _, mark, _, now, orders = cls._list_revision
+        places = [place for place in lists if now[place][1] > base]
+        if sum(len(lists[place]) for place in places) > cls._changed_max:
+            return None
+        index = self._v2_load(read_only=True).index
+        out = {k: v for k, v in store.items() if k != "approved_plans"}  # the server's own: the browser never reads it (FLD: 75 KB)
+        out.update(anchors={}, archived={}, changed_from=since, store_mark=mark,
+                   order={area: aids for area, (aids, changed) in orders.items() if changed > base})
+        for area, aid in places:
+            out[area][aid] = [{k: v for k, v in index.lists[area][aid][c].items() if k != "carry_history"} if isinstance(c, int) else c
+                              for c in lists[area, aid]]
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()
 
     def _build_whole(self, snapshot, view, agent, meta, compressed) -> tuple:
         """The whole store for one reader, from a _whole_snapshot. Holds no lock: saves and Sends go on meanwhile."""
@@ -2644,14 +2830,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _v2_get_store(self, parsed=None):
         view = (urllib.parse.parse_qs(parsed.query).get("view") or [None])[0] if parsed else None
-        poll = view in ("poll", "page")
+        poll = view in ("poll", "page", "changed")
         agent = self._agent_reader()
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         named = (urllib.parse.parse_qs(parsed.query).get("also") or [""])[0] if view == "page" and not agent else ""
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         job = None
-        if also:  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
+        if also or view in ("poll", "changed"):  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
             with _locked_store(self.artifact_dir, write=False):
                 index = self._v2_load(read_only=True).index
             if index is not None:
@@ -2677,6 +2863,19 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 if cache.get("signature") != signature:
                     cache.clear()
                     cache["signature"] = signature
+                if view == "changed":
+                    asked, cached = (since, compressed), cache.get(view)
+                    if cached is not None and cached[0] == asked:
+                        representation = cached[1]
+                        break
+                    body = self._changed_since(meta, signature, since) if since else None
+                    if body is not None:
+                        packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
+                        representation = (packed, compressed) if len(packed) < len(body) else (body, False)
+                        if since != type(self)._list_revision[1]:  # one answer is kept: a poll asks for its ETag, then reads it
+                            cache[view] = asked, representation
+                        break
+                    view, since = "poll", ""  # a mark from before a restart, or too much to compare: the whole list
                 # Keep one marked variant per view and encoding, even when tabs sent different marks.
                 key = (view if poll else None, compressed, agent)
                 if since:
@@ -2693,7 +2892,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     build = type(self)._store_builds.get(job)
                     mine = build is None
                     if mine:
-                        snapshot = self._whole_snapshot(meta, signature, since)
+                        snapshot = self._whole_snapshot(meta, signature, since, view, agent)
                         build = type(self)._store_builds[job] = Future()
                     break
                 # A tab's new mark alone reuses the projected page store (uzd.9).
@@ -4291,10 +4490,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         flagged_count += 1
                         flagged_ids.append(c.get("id"))
             delivery = self._compute_delivery()
+            left_out = {"gone_ids": [], "unlisted_ids": []}
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=_sent_lines(send, held))
+                mine = self._reviewer_authors(author)
+                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store)
+                self._queue_feedback_delivery(delivery, feedback, author, send=lines)
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -4310,6 +4512,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
             "held_ids": sorted(held),
+            **left_out,
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -4526,7 +4729,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             incoming_revision = evidence.get("view_revision") or (
                 payload.get("evidence", {}).get("revision") if isinstance(payload.get("evidence"), dict) else None)
             if (verdict in {"accept", "select"} and prior_decision
-                    and not prior_decision.get("round_pending") and prior_decision.get("by") == author
+                    and not prior_decision.get("round_pending") and not prior_decision.get("discarded")
+                    and prior_decision.get("by") == author
                     and prior_decision.get("verdict") == verdict and prior_decision.get("text") == text
                     and prior_decision.get("option_id") == payload.get("option_id")
                     and prior_evidence.get("view_revision") == incoming_revision
@@ -4534,8 +4738,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     and prior_evidence.get("version") == evidence.get("version")):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None,
                     "monitor_count": 0, "monitor_owner": None}).encode())
-            is_revision = prior_decision is not None
-            if is_revision:
+            # One he discarded never went out: the new answer is no correction of it, and does not name it.
+            is_revision = prior_decision is not None and not prior_decision.get("discarded")
+            if prior_decision is not None:
                 c.setdefault("decision_history", []).append(prior_decision)
 
             latency_s = _decision_latency_s(c, now)
@@ -4739,7 +4944,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         continue
                     # A resolved card is no longer asked, but the reviewer's
                     # unsent pick on it still goes out.
-                    if (c.get("decision_request") and not self._is_answered(decision)
+                    if (c.get("decision_request") and not self._is_answered(answer_of(c))
                             and c.get("status") not in ("addressed_by_agent", "resolved_in_version")
                             and not _is_set_aside(c)):
                         undecided_ids.append(c.get("id"))
@@ -4812,6 +5017,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                          "verdict": "reopen", "text": unsent_reopen_text(c),
                          "by": c["reopened"][-1]["by"], "ts": c["reopened"][-1]["ts"]} for c in reopens]
             answers += _push_answers(pushed, reviewer_authors)
+            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store)
             _bus_append(self.bus_dir, self.slug, {"event": "round_submitted", "by": author,
                                                 "round_id": delivery["delivery_id"], "version": version, "answers": answers, **event})
             from .delivery import outbox_lock
@@ -4825,7 +5031,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             from .review_history import save_round
             save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": now, "by": author,
                                           "version": version, "note": note, "answers": answers, "edits": edits, "snapshot": True,
-                                          "delivery": delivery["delivery"], **_sent_lines(send, held)})
+                                          "delivery": delivery["delivery"], **lines})
             for c in pending + reopens + pushed:
                 commit(c, delivery["delivery_id"])
             for c in pending:
@@ -4847,14 +5053,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         self._respond(200, json.dumps({"ok": True, **delivery,
                                       "comment_count": len(comment_ids), **event,
-                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **skipped},
+                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **left_out, **skipped},
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
     def _v2_post_rounds_discard(self, parsed):
         """POST /api/rounds/discard — drop the round_pending flags WITHOUT
-        pushing. The verdicts themselves stay recorded (reversible via
-        "Change verdict"); they simply never go out as a round. Emits
+        pushing. The verdicts themselves stay recorded on their cards, marked
+        `discarded_at`: no Send takes them, only a new answer goes out. Emits
         `round_discarded`, never a session_push."""
         from .copy_state import discard_revisions, load_copy
         author = self._author(parsed)
@@ -4873,32 +5079,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     return self._respond(500, json.dumps({"error": f"Library edits could not be discarded: {exc}"}).encode())
             store = self._v2_load()
             comment_ids = []
+            now = _now_iso()
             for anchor_id, items in store.get("anchors", {}).items():
                 for c in items:
                     d = c.get("decision")
-                    if isinstance(d, dict) and d.get("round_pending") and d.get("by") in reviewer_authors:
-                        d.pop("round_pending", None)
+                    if (isinstance(d, dict) and d.get("round_pending") and d.get("by") in reviewer_authors
+                            or _discarded_before(c, reviewer_authors)):
+                        _discard_answer(c, reviewer_authors, now)
                         comment_ids.append(c.get("id"))
-                        # UI-14: a discarded change of a sent answer puts the
-                        # sent answer back, so the card shows what the agent
-                        # has. The discarded answer stays in the history, and
-                        # its unsent "↺ Changed to …" reply goes with it.
-                        # A first answer that was never sent stays recorded.
-                        history = c.get("decision_history") or []
-                        sent = next((h for h in reversed(history) if isinstance(h, dict)
-                                     and h.get("verdict") and not h.get("round_pending")
-                                     and not h.get("discarded")), None)
-                        if sent is not None:
-                            history.remove(sent)
-                            history.append(dict(d, discarded=True))
-                            c["decision"] = sent
-                            c["replies"] = [r for r in c.get("replies") or []
-                                            if not (r.get("ts") == d.get("ts") and r.get("author") == d.get("by")
-                                                    and ("(revised verdict; was " in str(r.get("text"))
-                                                         or str(r.get("text")).startswith("↺ Changed to ")))]
-                            c["status"] = self._DECISION_STATUS_MAP.get(sent.get("verdict"), c.get("status"))
-                        else:  # stays recorded for the reviewer; a later note's Send must not deliver or carry it
-                            d["discarded"] = True
+                        if c["decision"] is not d:
+                            c["status"] = self._DECISION_STATUS_MAP.get(c["decision"].get("verdict"), c.get("status"))
                     # A pending reopen stays recorded on the finding, unsent.
                     if c.get("round_pending") and (c.get("reopened") or [{}])[-1].get("by") in reviewer_authors:
                         c.pop("round_pending", None)
@@ -5609,6 +5799,9 @@ def make_handler(
     BoundHandler._store_revision = None
     BoundHandler._item_stamps = {}
     BoundHandler._page_marks = {}
+    BoundHandler._list_revision = None
+    BoundHandler._list_marks = {}
+    BoundHandler._cold_hidden = (None, frozenset())
     BoundHandler._count_rows = (None, None, {})
     BoundHandler._plans_listed = (None, None)
     BoundHandler._categories_answers = {}
