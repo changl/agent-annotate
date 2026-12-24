@@ -1152,3 +1152,40 @@ def _get(httpd, path):
     body = response.read()
     conn.close()
     return response.status, json.loads(gzip.decompress(body) if response.getheader("Content-Encoding") == "gzip" else body)
+
+
+def _read(httpd, path):
+    conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=5)
+    conn.request('GET', path, headers={"Sec-Fetch-Site": "same-origin"})  # the reviewer's browser
+    response = conn.getresponse()
+    body = json.loads(response.read())
+    conn.close()
+    return response.status, response.getheader('ETag'), body
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-file", "split"])
+def test_the_short_list_also_brings_the_cards_it_is_asked_for(round_server, monkeypatch, split):
+    # #40118: the reviewer's typed text sits on cards view=page leaves out; it must not take the whole list to show it.
+    from agent_annotate import cold
+    if split:
+        monkeypatch.setattr(cold, "MIN_ITEMS", 1)
+    directory, httpd = round_server
+    old = [dict(_card(n), id=cid, anchor_id="d:q1", version=version, author="agent:test", status="addressed_by_agent")
+           for n, cid, version in ((2, "old-2", "v1"), (3, "old-3", "v1"), (4, "old-4", "v1"), (5, "draft", "v9"))]
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
+        "anchors": {"d:q1": [dict(_card(), id="now", version="v1", author="agent:test", status="open"), *old]}}))
+    meta = json.loads((directory / "current.meta.json").read_text())
+    meta["history"].append(dict(meta["history"][-1], version="v2"))
+    meta["current"] = "v2"
+    (directory / "current.meta.json").write_text(json.dumps(meta))
+    def ids(body):
+        return sorted(c["id"] for items in body["anchors"].values() for c in items)
+    _, plain_tag, plain = _read(httpd, "/comments.json?view=page")
+    assert ids(plain) == ["now"] and plain["omitted"]["review"]["earlier"] == 3
+    status, tag, more = _read(httpd, "/comments.json?view=page&also=old-3,old-2,now,nobody,draft")
+    assert status == 200 and tag != plain_tag
+    assert ids(more) == ["now", "old-2", "old-3"]  # an unpublished version's card never comes along
+    assert (more["numbers"]["old-2"], more["numbers"]["old-3"]) == (2, 3) and more["partial"]
+    assert more["omitted"]["review"]["earlier"] == 1
+    _, again, back = _read(httpd, "/comments.json?view=page")
+    assert again == plain_tag and ids(back) == ["now"] and back["omitted"] == plain["omitted"]

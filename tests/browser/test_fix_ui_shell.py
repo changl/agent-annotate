@@ -498,7 +498,7 @@ def test_full_store_startup_publish_keeps_new_questions_behind_refresh(tmp_path,
 
     draft = """localStorage.setItem('annotate:drafts:' + location.pathname + ':review',
                                     JSON.stringify({'say:old-draft': 'A saved older draft'}));"""
-    routes = [("**/comments.json?view=poll", full_store)]
+    routes = [("**/comments.json?view=page&also=*", full_store)]  # #40118: the draft's card is read by id
     with opened(tmp_path, versions, routes=routes, init=[draft, MANUAL_REVIEW_POLL]) as (page, _, _):
         assert published and frame_version(page) == "v2"
         page.evaluate("() => window.AA.rail.reveal()")

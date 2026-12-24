@@ -546,6 +546,9 @@ body.has-summary #send-btn{visibility:hidden}
 .send-state{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;border:1px solid var(--line);font-size:calc(10px * var(--aa-text, 1));font-weight:600;line-height:1.6;vertical-align:middle;color:var(--muted)}
 .send-state.is-pending{background:var(--orange);border-color:var(--orange);color:var(--color-error-content)}
 .citem-line .send-state{flex-shrink:0}
+.kept-draft{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 8px;overflow-wrap:anywhere}
+.kept-draft p{margin:4px 0 0;white-space:pre-wrap}
+.kept-draft-say{font-size:calc(11px * var(--aa-text, 1));color:var(--muted)}
 .decision-stranded{display:flex;flex-direction:column;gap:6px;margin-top:8px}
 .decision-stranded .decision-say-ta{width:100%}
 /* Answered question card: your choice, your notes, add a note (2026-10-30). */
