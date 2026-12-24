@@ -464,7 +464,11 @@ def _answer_message(comment: dict, decision: dict) -> dict | None:
         text, said = str(r.get("text", "")), str(decision.get("text") or "")
         if decision.get("via") == "reply":
             return not _GENERATED_REPLY.match(text) and (text == said or bool(r.get("edited_at")))
-        return bool(_GENERATED_REPLY.match(text)) and said in text
+        verdict, plain = decision.get("verdict"), {"accept": "✓ Accepted", "reject": "✗ Rejected"}
+        written = (plain[verdict] + ("\n\n" + said if said else "") if verdict in plain
+                   else {"changes": "↻ Changes requested: ", "select": "☑ Selected: "}.get(verdict, "💬 Answer in words: ") + said)
+        changed = (written + "\n\n(revised verdict; was ", "↺ Changed to " + written + " (was ")
+        return text == written or text.startswith(changed) and text.endswith(")")
     return next((r for r in comment.get("replies") or [] if isinstance(r, dict) and "sent_at" in r and _note_unsent(comment, r)
                  and (r.get("author"), r.get("ts")) == (decision.get("by"), decision.get("ts")) and repeats(r)), None)
 
