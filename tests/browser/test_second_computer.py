@@ -338,19 +338,23 @@ def test_a_withdrawn_question_is_not_open_here_any_more(tmp_path, monkeypatch, w
         for n in (1, 2):
             _agent(base, f"api/comments/question-{n}", {"decision_request": None, "withdraw_reason": "Settled"}, method="PUT")
         _polls(b, 3)
-        assert b.evaluate("() => window.AnnotateDocs.counts('review').needs") == N - 2
+        assert b.evaluate("() => window.AnnotateDocs.counts('review').needs") == N - 1  # the one with his words waits for Refresh
         assert b.locator('#comment-list [data-comment-id="question-1"]').count() == 0
         frame = b.frame_locator("#content-frame")
         assert frame.locator('[data-strip-item="question-1"]').count() == 0
         look = "() => [...document.querySelectorAll('.card')].filter(c => /alpha/.test(c.textContent)).map(c => [c.className, getComputedStyle(c).display, c.innerText])"
         here = b.frames[-1].evaluate(look)
         assert here and "Needs my review" not in here[0][2]
-        # Words typed on one stay, in their box, and go as a note.
+        # Words typed on one stay, in their box, and the question stays around them until he presses Refresh.
         b.keyboard.type(", and more", delay=10)
         assert box.input_value() == "My own words, and more" and _count(b) == "1"
         b.evaluate("() => document.activeElement.blur()")
         _polls(b, 1)
         card = b.locator('#comment-list [data-comment-id="question-2"]')
+        assert box.input_value() == "My own words, and more" and card.locator('[data-decision-action="custom"]').count() == 2
+        assert frame.locator('textarea[data-strip-say="question-2"]').input_value() == "My own words, and more"
+        b.evaluate("() => window.AnnotateDocs.reload()")
+        b.wait_for_timeout(1000)
         playwright.expect(card).to_contain_text("goes as a reply when you send")
         assert card.locator("textarea").first.input_value() == "My own words, and more"
         assert card.locator('[data-decision-action="custom"]').count() == 0
@@ -387,3 +391,63 @@ def test_more_than_200_older_answers_come_in_turn_and_typed_text_keeps_its_place
         assert b.evaluate("() => window.AnnotateDocs.comments().filter(c => /^old-/.test(c.id) && c.decision?.text === 'Yes').length") == 205
         assert max(map(len, named)) == 200 and all("typed-on" in ids for ids in named)
         assert b.evaluate("() => document.getElementById('comment-list').innerText.includes('no longer on this page')") is False
+
+
+WHERE = pytest.mark.parametrize("where", ["list", "document"])
+
+
+def _place(page, where):
+    box = (page.locator('#comment-list [data-decision-say-ta="question-1"]') if where == "list"
+           else page.frame_locator("#content-frame").locator('textarea[data-strip-say="question-1"]'))
+    if where == "list":
+        return _box(page, "question-1")
+    folded = page.frame_locator("#content-frame").locator('[data-strip-item="question-1"] [data-decision-action="unfold"]')
+    if folded.count():
+        folded.click()
+    return box
+
+
+def _leave(page):
+    page.evaluate("() => { document.activeElement?.blur(); document.getElementById('content-frame').contentDocument.activeElement?.blur(); }")
+
+
+@WHERE
+@pytest.mark.parametrize("change", ["withdrawn", "answered", "discarded"])
+def test_words_in_a_box_he_has_left_stay_in_that_very_box(tmp_path, monkeypatch, change, where):
+    """Whatever arrives from elsewhere: the text stays where it was typed."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
+        if change == "discarded":
+            _reviewer(base, "api/comments/question-1/decision", {"verdict": "accept", "defer_push": True})
+        b = computer()
+        box = _place(b, where)
+        box.click()
+        b.keyboard.type("My own words", delay=10)
+        b.wait_for_timeout(400)
+        _leave(b)
+        if change == "withdrawn":
+            _agent(base, "api/comments/question-1", {"decision_request": None, "withdraw_reason": "Settled"}, method="PUT")
+        elif change == "answered":
+            _reviewer(base, "api/comments/question-1/decision", {"verdict": "accept", "defer_push": True})
+            _reviewer(base, "api/rounds/submit", {})
+        else:
+            _reviewer(base, "api/rounds/discard", {})
+        _polls(b, 3)
+        playwright.expect(box).to_be_visible()
+        playwright.expect(box).to_have_value("My own words")
+        assert b.locator('#comment-list .decision-stranded').count() == 0
+
+
+@WHERE
+def test_a_withdrawn_question_waits_while_its_empty_box_is_in_use(tmp_path, monkeypatch, where):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
+        b = computer()
+        box = _place(b, where)
+        box.click()
+        _agent(base, "api/comments/question-1", {"decision_request": None, "withdraw_reason": "Settled"}, method="PUT")
+        _polls(b, 3)
+        b.keyboard.type("Begun after it", delay=10)
+        b.wait_for_timeout(400)
+        assert box.input_value() == "Begun after it"
+        _leave(b)
+        _polls(b)
+        playwright.expect(box).to_have_value("Begun after it")

@@ -407,6 +407,8 @@ window.AnnotateTyped = {
     const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
     return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
   },
+  // Whether a text typed on this card is kept here and not saved.
+  unsaved: card => [...records.values()].some(r => r.card && !r.saved && !r.cut && !!words(r.text) && ids(r).includes(card) && !wentOn(r)),
   // True once the text can be read back from the device; until then the page must not let go of it.
   keep({ kind = 'say', card, part, text }) {
     if (!words(text)) return true;

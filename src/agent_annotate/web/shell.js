@@ -545,8 +545,8 @@ function sentElsewhere() {
   const live = new Map([LIVE.anchors, LIVE.archived].flatMap(area => Object.values(area || {}).flat()).map(c => [c.id, c]));
   // The short list has every open question of its version, so one that is gone from it was settled.
   const settled = LIVE.current_version === STORE.current_version;
-  // Withdrawn by the agent on the version he reads. With a new version, it waits for his Refresh like the rest.
-  const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn;
+  // Withdrawn by the agent on the version he reads. With a new version, or with anything of his on it, it waits for his Refresh.
+  const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && !inHisHands(c);
   const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   if (!here.length) return [];
@@ -571,6 +571,9 @@ function sentElsewhere() {
   adoptCards(take);
   return [...take, ...out];
 }
+// Words of his on this card, typed anywhere on this page or saved and not sent, or a box of it in use, empty or not.
+const inHisHands = c => typingOn(c.id) || unsentMine(c) || !!window.AnnotateTyped?.unsaved(c.id)
+  || DOCS.some(doc => withDoc(doc, () => draftCardIds().includes(c.id)));
 // The answers and notes on this card that the server has as sent.
 const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
   ...[c.decision, ...(c.decision_history || [])].filter(d => d && !d.round_pending && !d.discarded).map(answerKey)]);
