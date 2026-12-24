@@ -259,3 +259,33 @@ def test_a_card_that_asks_something_else_now_says_so_and_stays(tmp_path, monkeyp
         line.locator("[data-news-refresh]").click()
         b.wait_for_function("() => window.AnnotateDocs.findComment('question-1').decision_request.prompt.includes('for good')")
         assert b.locator("[data-news-refresh]").count() == 0
+
+
+def test_more_than_200_older_answers_come_in_turn_and_typed_text_keeps_its_place(tmp_path, monkeypatch):
+    """One read names 200 older cards at most: first those with typed text, then those not read yet."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, _sends):
+        _publish(tmp_path, directory, base, "v2")
+        path = directory / "comments.json"
+        store = json.loads(path.read_text())
+        left = next(c for cards in store["anchors"].values() for c in cards if c["id"] == "question-9")
+        old = {**{k: left[k] for k in ("author", "created_at", "text", "decision_request")}, "version": "v1", "status": "open"}
+        for n in range(205):
+            store["anchors"][f"d:old{n}"] = [{**old, "id": f"old-{n:03}", "anchor_id": f"d:old{n}", "number": 100 + n,
+                                             "decision_request": {**old["decision_request"], "prompt": f"Older question {n}?"}}]
+        store["anchors"]["d:typed"] = [{**old, "id": "typed-on", "anchor_id": "d:typed", "number": 400, "status": "addressed_by_agent", "response_text": "Done."}]
+        path.write_text(json.dumps(store))
+        b = computer()
+        b.evaluate("() => localStorage.setItem('annotate:drafts:/:review', JSON.stringify({ 'say:typed-on': 'My words' }))")
+        named = []
+        b.on("request", lambda r: named.append(r.url.split("also=")[1].split(",")) if "/comments.json" in r.url and "also=" in r.url else None)
+        b.reload(wait_until="networkidle")
+        b.wait_for_function("() => !!window.AnnotateDocs.findComment('typed-on')")
+        now = "2026-12-01T10:00:00Z"
+        for n in range(205):  # answered and sent from another computer: the short list leaves them out
+            store["anchors"][f"d:old{n}"][0].update(decision={"verdict": "comment", "text": "Yes", "by": "reviewer@example.com", "ts": now},
+                                                     flagged_for_session=True, flagged_at=now)
+        path.write_text(json.dumps(store))
+        _polls(b, 4)
+        assert b.evaluate("() => window.AnnotateDocs.comments().filter(c => /^old-/.test(c.id) && c.decision?.text === 'Yes').length") == 205
+        assert max(map(len, named)) == 200 and all("typed-on" in ids for ids in named)
+        assert b.evaluate("() => document.getElementById('comment-list').innerText.includes('no longer on this page')") is False
