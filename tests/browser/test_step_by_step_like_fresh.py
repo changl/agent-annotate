@@ -30,6 +30,15 @@ WINDOW = """() => [document.getElementById('sum-send-n').textContent, document.g
   [...document.querySelectorAll('#sum-list [data-sum-id], #sum-list .sum-group, #sum-list .sum-warn')].map(r => [r.dataset.sumId || '', r.innerText.replace(/\\s+/g, ' ').trim()])]"""
 
 
+# Findings or the Library on the screen: its list, its rail by section, the numbers.
+TAB = """view => { const words = """ + WORDS + """;
+  return {
+    rail: [...document.querySelectorAll('#rail-' + view + ' [data-section]')].map(s => [s.dataset.section, words(s)]),
+    list: words(document.getElementById(view === 'findings' ? 'find-register' : 'sp-list-body')),
+    numbers: ['tab-feedback-n', 'send-count', 'round-pending-n', 'round-bar-main', 'round-bar-sub'].map(id => document.getElementById(id).textContent),
+  }; }"""
+
+
 def _card(page, card):
     return page.evaluate("id => { const c = document.querySelector('#comment-list [data-comment-id=\"' + id + '\"]'); return [(" + WORDS + ")(c), [...c.querySelectorAll('textarea')].map(t => t.value)]; }", card)
 
@@ -102,6 +111,69 @@ def test_a_page_drawn_step_by_step_is_like_one_opened_fresh(tmp_path, monkeypatc
                     wrong.append(f"{name}: {card}\n  step by step {a[1:]}\n  fresh        {b[1:]}")
             if page.evaluate("() => AA.send.isOpen()"):
                 fresh.evaluate("() => AA.send.open()")  # its button is off when there is nothing to send
+                fresh.wait_for_timeout(1000)
+                a, b = page.evaluate(WINDOW), fresh.evaluate(WINDOW)
+                if a != b:
+                    wrong.append(f"{name}: the Send window\n  step by step {a}\n  fresh        {b}")
+            fresh.context.close()
+        assert not wrong, f"{len(wrong)}\n" + "\n".join(wrong[:12])
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("view", ["findings", "library"])
+def test_findings_and_the_library_step_by_step_are_like_opened_fresh(tmp_path, monkeypatch, view, width):
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        rows._shelves(directory)
+
+        def opened(card):
+            page = computer()
+            rows._shelf(page, view, card)
+            page.wait_for_timeout(500)
+            return page
+
+        def answer(card, text="Do it"):
+            _reviewer(base, f"api/comments/{card}/decision", {"verdict": "select", "text": text, "defer_push": True})
+
+        def note(card):
+            _reviewer(base, f"api/comments/{card}/reply", {"text": "Noted elsewhere"})
+
+        def submit():
+            _reviewer(base, "api/rounds/submit", {})
+
+        # A finding or the Library's question saved elsewhere and not sent is not followed yet, so those go at once.
+        chosen, other = ("findings-1", "findings-2") if view == "findings" else ("library-1", "library-1")
+        page = opened(6)
+
+        def here():
+            page.locator(f"#rail-{view} [data-{'opt' if view == 'findings' else 'q-opt'}=yes]").first.evaluate("b => b.click()")
+            page.wait_for_function("id => { const d = AnnotateDocs.findComment(id).decision; return d && !d.pending; }", arg="findings-6" if view == "findings" else chosen)
+
+        steps = [
+            ("answered here", 6, here),
+            ("another one chosen", 1, lambda: rows._shelf(page, view, 1)),
+            ("one sent elsewhere, with the one from here", 1, lambda: (answer(other), submit())),
+            ("the one chosen, sent elsewhere", 1, lambda: (answer(chosen), submit())),
+            ("the window opens", 1, lambda: page.evaluate("() => AA.send.open()")),
+            ("a question of the review answered elsewhere", 1, lambda: answer("question-1", "Ship now")),
+            ("the one chosen answered anew and sent", 1, lambda: (answer(chosen, "Leave it"), submit())),
+            ("another question of the review answered", 1, lambda: answer("question-2", "Ship now")),
+            ("a note on it and on a sent one", 1, lambda: (note("question-2"), note("question-1"))),
+            ("all of it discarded", 1, lambda: _reviewer(base, "api/rounds/discard", {})),
+            ("two more answered elsewhere", 1, lambda: (answer("question-3", "Ship later"), answer("question-4", "Ship now"))),
+            ("withdrawn by the agent", 1, lambda: [_agent(base, f"api/comments/{card}", {"decision_request": None, "withdraw_reason": "Settled"}, method="PUT")
+                                                   for card in ("findings-5", "question-7")]),
+            ("all sent", 1, submit),
+            ("the one chosen changed once more and sent", 1, lambda: (answer(chosen), submit())),
+        ]
+        wrong = []
+        for name, card, step in steps:
+            step()
+            rows._polls(page, 2)
+            fresh = opened(card)
+            mine, new = page.evaluate(TAB, view), fresh.evaluate(TAB, view)
+            wrong += [f"{name}: {part}\n  step by step {mine[part]}\n  fresh        {new[part]}" for part in mine if mine[part] != new[part]]
+            if page.evaluate("() => AA.send.isOpen()"):
+                fresh.evaluate("() => AA.send.open()")
                 fresh.wait_for_timeout(1000)
                 a, b = page.evaluate(WINDOW), fresh.evaluate(WINDOW)
                 if a != b:

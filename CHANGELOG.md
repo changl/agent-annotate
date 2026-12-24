@@ -6,6 +6,7 @@
 - An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
 - After a Send the window says how many went before it names what had already been sent, discarded or deleted.
 - The open Send window's number of unanswered questions follows what happens on another computer.
+- Findings and the Library follow an answer sent on another computer. Before, a finding stayed at "Needs you" until something else changed.
 
 ## 2.43.5
 

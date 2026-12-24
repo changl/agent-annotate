@@ -628,7 +628,8 @@ function drawCards(ids) {
     sayAnswered(root);
     recolourChips(root, [...LATER].map(id => '[data-num-for="' + cssEsc(id) + '"]').join());
   }
-  if (!VIEW_DOC || !(ids.length || now.length)) return;
+  if (!ids.length && !now.length) return;
+  if (!VIEW_DOC) return showStore(); // Findings and the Library draw themselves on its signal
   withDoc(VIEW_DOC, () => withIdIndex(() => {
     const cards = now.map(findCommentById), here = cards.filter(c => c && docOf(c) === DOC);
     if (cards.includes(null)) renderDrawer(); // no card here: its text had a line above the list

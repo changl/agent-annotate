@@ -10,6 +10,9 @@ from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
 from test_send_small_fix import _open_send, _page, _poll, _press_send, _publish, _reviewer, _store
 
+from agent_annotate.categories import save_findings_sets
+from agent_annotate.copy_state import save_copy
+
 playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 WIDTHS = pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
@@ -34,6 +37,31 @@ def _computers(tmp_path, monkeypatch, width):
         yield computer, directory, base, sends
         for context in opened:
             context.close()
+
+
+def _shelves(directory):
+    """Six open findings, `findings-1` to `findings-6`, and six Library items with their one open question, `library-1`."""
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    ask = dict(store["anchors"]["d:q1"][0])
+    ask["decision_request"] = {"prompt": "Do it?", "options": [{"id": "yes", "label": "Do it"}, {"id": "no", "label": "Leave it"}],
+                               "requested_at": ask["created_at"]}
+    for n in range(1, 7):
+        store["anchors"][f"finding:{n}"] = [dict(ask, id=f"findings-{n}", number=200 + n, category="findings", anchor_id=f"finding:{n}",
+                                                 finding={"set": "design", "title": f"Finding {n}"})]
+    store["anchors"]["copy:item1"] = [dict(ask, id="library-1", number=301, category="library", anchor_id="copy:item1")]
+    path.write_text(json.dumps(store))
+    save_findings_sets(directory, [{"id": "design", "label": "Design audit"}])
+    save_copy(directory, {"groups": [{"id": "copy", "label": "Copy"}], "blocks": [
+        {"id": f"item{n}", "title": f"Item {n}", "where": f"Item {n}", "group": "copy", "question_comment_id": "library-1", "current": "r1",
+         "revisions": [{"id": "r1", "created_at": "2026-10-01T10:00:00Z", "author": {"id": "agent:copy"}, "status": "draft",
+                        "delta": {"ops": [{"insert": "Copy.\n"}]}}]} for n in range(1, 7)]})
+
+
+def _shelf(page, view, n=1):
+    """The Findings or the Library tab with finding or item `n` chosen."""
+    page.evaluate("to => window.AA.go(to)", {"view": view, "f": f"findings-{n}"} if view == "findings" else {"view": view, "item": f"item{n}"})
+    page.locator(f'#rail-findings [data-card="findings-{n}"]' if view == "findings" else '#rail-library [data-q="library-1"]').first.wait_for(state="attached")
 
 
 def _box(page, card_id):
@@ -279,3 +307,26 @@ def test_words_on_an_older_copy_are_never_called_gone_when_the_question_was_sent
         assert ("(2)" if older.startswith("a draft") else "(1)") in a.locator("#send-note").text_content()
         _shows(a, "0")
         assert _count(a) == "0"
+
+
+@WIDTHS
+@pytest.mark.parametrize("window", [True, False], ids=["window-open", "window-closed"])
+@pytest.mark.parametrize("view", ["findings", "library"])
+def test_a_tab_without_a_document_follows_what_is_sent_elsewhere(tmp_path, monkeypatch, width, view, window):
+    with _computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _shelves(directory)
+        page = computer()
+        if window:
+            _add(page, "question-1", "Said here")  # its button is off when there is nothing to send
+        _shelf(page, view)
+        place = "() => document.querySelector('#rail-" + view + " :is([data-card=\"findings-1\"], [data-q=\"library-1\"])').closest('[data-section]').dataset.section"
+        assert page.evaluate(place) == "needs"
+        if window:
+            _open(page, width)
+        _reviewer(base, f"api/comments/{view}-1/decision", {"verdict": "select", "text": "Do it", "defer_push": True})
+        _reviewer(base, "api/rounds/submit", {})
+        _polls(page)
+        assert page.evaluate(place) != "needs"
+        _reviewer(base, "api/comments/question-2/decision", {"verdict": "comment", "text": "Said elsewhere", "defer_push": True})
+        _polls(page)
+        assert page.evaluate(place) != "needs"
