@@ -436,9 +436,10 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
 // `view=poll` (servers from v9o on) leaves out each comment's carry_history, which
 // nothing in the browser shows (megabytes on long-lived pages); an older
 // server ignores the query and sends the whole store, which works the same.
-// STORE is what the page shows; LIVE is the store as the server last sent it.
+// STORE is what the page shows; LIVE is the store as the server last sent it, with this tab's own confirmed saves
+// and Sends since. SERVED is LIVE without those: the very list its mark stands for, which `view=changed` goes on from.
 // Polls read LIVE only (Chang, 2026-11-01: nothing changes under the reviewer).
-let LIVE = null;
+let LIVE = null, SERVED = null;
 let liveBaseMark = null;
 // Store reads are numbered when asked; only the newest asked reaches LIVE. staleAfter: see readBack().
 let storeAsked = 0, storeTaken = 0, staleAfter = 0;
@@ -457,7 +458,7 @@ let alsoFailed = false; // a read for them failed since the last one that answer
 let storeNew = 0;
 async function pollStore(asked = ++storeAsked, whole = false) {
   // A tab that shows the whole list asks for what changed since the one it read last; without its mark, for all of it.
-  const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && LIVE && !LIVE.partial && LIVE.store_mark ? LIVE : null;
+  const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && SERVED && !SERVED.partial && SERVED.store_mark ? SERVED : null;
   const view = whole ? 'poll' : from ? 'changed' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
   const also = alsoNow();
@@ -471,14 +472,14 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (!whole && got.data?.partial && LIVE && !LIVE.partial) return 'skipped'; // the whole list landed since: never back to the short one
     let data = got.data;
     if (data?.changed_from) {
-      data = takeChanged(LIVE, data);
-      if (!data) return LIVE === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
+      data = takeChanged(SERVED, data);
+      if (!data) return SERVED === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
     }
     storeTaken = Math.max(storeTaken, asked);
     if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
     if (data !== LIVE) {
-      LIVE = data && data.schema_version === 2 ? data : { schema_version: 2, anchors: {}, archived: {} };
+      LIVE = SERVED = data && data.schema_version === 2 ? data : { schema_version: 2, anchors: {}, archived: {} };
       storeNew = storeTaken;
       pollChanged = true;
     }
