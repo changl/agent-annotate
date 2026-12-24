@@ -649,7 +649,7 @@ function clearSentDrafts() {
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
-    if (!window.AnnotateTyped?.posted({ key, card: id, doc: doc === 'plans' ? 'plan:' + PLAN_ID : doc, text })) return; // as typed.js files it
+    if (!window.AnnotateTyped?.posted({ key, card: id, doc: doc === 'plans' ? 'plan:' + PLAN_ID : doc, version: CURRENT_VERSION, text })) return; // as typed.js files it
     CLEARED.delete(at);
     delete DRAFTS[key];
     hit.push(id);
@@ -1108,7 +1108,7 @@ const SAVE_LIMIT = 15000;
 const going = post => window.AnnotateTyped ? window.AnnotateTyped.going(post) : () => {};
 // A save returns null with no answer, false when refused; `ms`: what is left of a Send's one limit (em5q D2).
 async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, ms = SAVE_LIMIT) {
-  const has = going({ kind: anchorId.startsWith('general:') ? 'gf' : 'pop', doc: (extra && extra.doc) || 'review', text });
+  const has = going({ kind: anchorId.startsWith('general:') ? 'gf' : 'pop', doc: (extra && extra.doc) || 'review', version, text });
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
@@ -4453,6 +4453,7 @@ function myWords(c) {
 const questionMark = c => [...String((c && questionKey(c)) || '')].reduce((h, x) => (h * 31 + x.codePointAt(0)) | 0, 0);
 const TYPED = {
   doc: () => VIEW_DOC === 'plans' ? 'plan:' + PLAN_ID : VIEW_DOC,
+  version: () => VIEW_DOC && withDoc(VIEW_DOC, () => CURRENT_VERSION),
   number: id => NUM_MAP[id],
   question: id => questionMark(findCommentById(id)),
   popAt: () => pendingAnchor && Object.assign({}, pendingAnchor),
@@ -4473,7 +4474,7 @@ const TYPED = {
     // General feedback and a new comment are proved only by words in their own document and place.
     const here = c => r.card || r.kind.startsWith('f-') || ((commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc
       && (r.kind === 'gf' ? c.anchor_id.startsWith('general:') : !!r.where && c.anchor_id === r.where.anchorId));
-    return [...new Set([...kept, ...now])].filter(c => c && here(c)).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number })));
+    return [...new Set([...kept, ...now])].filter(c => c && here(c)).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number, v: c.version })));
   },
   drafts(r, id) {
     let stored = {};

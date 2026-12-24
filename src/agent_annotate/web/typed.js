@@ -126,6 +126,7 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
   before = null;
   const s = shell(), now = Date.now(), v = ta.value;
   box.doc = (s && s.doc()) || 'review';
+  if (box.kind === 'gf' && s) box.v = s.version();
   const key = keyOf(box);
   const make = (text, more) => {
     const r = Object.assign({ id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB }, box, more);
@@ -157,7 +158,7 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
     if (!c.cut && (c.gone > CUT || !v.trim())) { keepCut(c.peak); c.cut = true; }
   }
   c.text = v;
-  if (v.trim()) write(Object.assign(r, { text: v, at: Math.max(now, r.at + 1), had: undefined })); // `at` names these very words
+  if (v.trim()) write(Object.assign(r, { text: v, at: Math.max(now, r.at + 1), had: undefined, v: box.v })); // `at` names these very words
   else { remove(r.id); live.delete(key); }
   if (made % 20 === 0) prune();
   soon();
@@ -197,6 +198,10 @@ document.addEventListener('load', e => { if (e.target && e.target.tagName === 'I
 const holds = (whole, text) => ('\n\n' + whole + '\n\n').includes('\n\n' + text + '\n\n');
 // Its words are all in a box or a later text; a short one ("no") only as its own part, never inside "not now".
 const within = (whole, text) => holds(words(whole), text) || (text.length > CUT && words(whole).includes(text));
+// General feedback goes along from version to version, but the same words typed on two versions are two texts: what the
+// server has on version `v` is the other one's, when that one was typed there and was not saved before this one began.
+const anothers = (r, v) => r.kind === 'gf' && !!r.v && !!v && r.v !== v && [...records.values()].some(o => o !== r && o.kind === 'gf' && o.doc === r.doc
+  && o.v === v && !o.cut && !(o.saved < r.start) && words(o.text) === words(r.text));
 // A text still being typed in its box is looked at once the keys rest: on its way it can equal an earlier one.
 const typing = r => r.tab === TAB && Date.now() - r.at < 2000 && [...live.values()].some(c => c.id === r.id)
   && [document, frame()].some(d => d && inBox(r, d));
@@ -210,7 +215,7 @@ function settle() {
     for (const w of s.words(r, r.tab === TAB && Date.now() - r.at < 60000)) {
       // Saved after its last key: an older "OK" never stands for a new one. A cut text may have been saved before the cut.
       const after = Date.parse(w.ts) - s.ahead() - (r.cut ? r.start : r.at); // the clocks agree within 3 s
-      if (!(after >= -3000) || !holds(words(w.text), text)) continue;
+      if (!(after >= -3000) || !holds(words(w.text), text) || anothers(r, w.v)) continue;
       if (w.pending) { pending = true; continue; }
       // Within those 3 s only words that came after its own save left (`had`: what the server had by then).
       if (!r.saved && after < 3000 && !(r.had && !r.had.includes(w.ts))) continue;
@@ -255,8 +260,9 @@ function inBox(r, doc) {
   // No box is drawn: in the draft the box will be filled from.
   return !!shell() && ids(r).some(id => shell().drafts(r, id).some(d => within(d, text)));
 }
-// The reviewer went on from it: a later record of the same box holds it, or started from it.
+// The reviewer went on from it: a later record of the same box holds it, or started from it. Typed anew on another version: not so.
 const wentOn = r => [...records.values()].some(o => o !== r && o.at >= r.at && o.start > r.start && same(o, r)
+  && (r.kind !== 'gf' || !r.v || !o.v || r.v === o.v || !!o.base)
   && (within(o.text, words(r.text)) ||(o.base && words(o.base) === words(r.text))));
 const onItsWay = r => saving.has(r.id) && Date.now() - saving.get(r.id) < SAVING;
 const isLost = (r, root) => !r.saved && !r.cut && !!words(r.text) && !r.kind.startsWith('f-') && !onItsWay(r) && !inBox(r, root) && !wentOn(r);
@@ -386,9 +392,9 @@ listen(window);
 window.AnnotateTyped = {
   room,
   // A save with this text leaves now; the function returned is called when the server has it.
-  going({ kind, card, doc, text }) {
+  going({ kind, card, doc, version, text }) {
     if (!shell() || !words(text)) return () => {};
-    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
+    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc && (r.tab === TAB || !anothers(r, version))) && holds(words(text), words(r.text)));
     for (const r of mine) tell(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) });
     const as = mine.map(r => r.at);
     return () => {
@@ -399,12 +405,13 @@ window.AnnotateTyped = {
     };
   },
   // Whether this very text, as last typed in this box, is on the server. Without a record of it: not known, so no.
-  posted({ key, card, doc, text }) {
+  posted({ key, card, doc, version, text }) {
     boxes = new Map();
     drawn = new Map();
     settle();
     const kind = key === 'gf' ? 'gf' : key.startsWith('say:') ? 'say' : key.startsWith('edit:') ? 'edit' : key.startsWith('note:') ? 'note' : 'reply';
-    const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
+    const all = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at);
+    const last = (kind === 'gf' && all.find(r => r.v === version)) || all[0]; // the one typed on this version, else the text came along
     return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
   },
   // True once the text can be read back from the device; until then the page must not let go of it.
