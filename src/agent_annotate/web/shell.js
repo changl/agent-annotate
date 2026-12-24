@@ -456,6 +456,13 @@ let alsoFailed = false; // a read for them failed since the last one that answer
 // `whole`: the first read of the whole list (wantFullStore). It may take a minute; polls, saves and a Send read the
 // short list meanwhile. It lands unless something changed since it was asked (storeNew).
 let storeNew = 0;
+// Around what a read changes by itself: in the list, the Send window and the document, the box with his words stays where it stands.
+function holdBoxes() {
+  const hold = window.AnnotateTyped?.hold, at = id => document.getElementById(id), view = frameDoc();
+  const held = [[at('comment-list'), at('drawer-body')], [at('sum-list'), at('sum-list')], [view?.body, view?.scrollingElement]]
+    .map(([root, scroller]) => root && scroller && hold?.(root, scroller));
+  return () => held.forEach(release => release?.());
+}
 async function pollStore(asked = ++storeAsked, whole = false) {
   // A tab that shows the whole list asks for what changed since the one it read last; without its mark, for all of it.
   const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && SERVED && !SERVED.partial && SERVED.store_mark ? SERVED : null;
@@ -488,8 +495,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const fresh = also.filter(id => lost.has(id) && !ALSO_READ.has(id)); // cards typed text was waiting for
     alsoFailed = false;
     also.forEach(id => ALSO_READ.add(id));
-    const hold = window.AnnotateTyped?.hold, sums = document.getElementById('sum-list');
-    const held = hold?.(document.getElementById('comment-list'), document.getElementById('drawer-body')), heldSums = hold?.(sums, sums);
+    const held = holdBoxes();
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
@@ -498,9 +504,8 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const cleared = clearSentDrafts();
     if (fresh.length || more.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...cleared.filter(Boolean)]);
-    held?.();
     if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
-    heldSums?.();
+    held();
     return true;
   } catch { return readFailed(also); }
 }
@@ -1674,13 +1679,14 @@ async function loadDelivery() {
     const recolour = got !== deliveredIds;
     deliveredIds = got;
     if (recolour && VIEW_DOC) sendCommentCountsToFrame(undefined, undefined, true); // the cards' chips change in place, below
-    for (const root of [document, document.getElementById('content-frame')?.contentDocument]) {
-      if (recolour && root) recolourChips(root);
-      root?.querySelectorAll('[data-delivery-ids]').forEach(label => {
-        const text = deliveryLabel(label.dataset.deliveryIds.split(',').filter(Boolean));
-        if (label.textContent !== text) label.textContent = text;
-      });
-    }
+    const roots = [document, frameDoc()].filter(Boolean);
+    if (recolour) roots.forEach(root => recolourChips(root));
+    const words = roots.flatMap(root => [...root.querySelectorAll('[data-delivery-ids]')])
+      .map(label => [label, deliveryLabel(label.dataset.deliveryIds.split(',').filter(Boolean))]).filter(([label, text]) => label.textContent !== text);
+    if (!words.length) return;
+    const held = holdBoxes(); // on a phone the shorter word takes a line off its row
+    words.forEach(([label, text]) => { label.textContent = text; });
+    held();
   } catch {}
 }
 

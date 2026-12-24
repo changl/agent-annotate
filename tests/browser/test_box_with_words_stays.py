@@ -2,6 +2,7 @@
 there and to be seen after everything a read can bring. Each place a box can stand, each thing that can happen elsewhere."""
 
 import pytest
+from agent_annotate import delivery
 from single_page import CHROME, feedback
 from test_send_small_fix import N, _agent, _publish, _reviewer, _rounds, _store
 from test_send_window_rows import _box, _computers, _open, _polls, _send
@@ -321,6 +322,59 @@ def test_a_long_general_feedback_above_the_row_moves_nothing(tmp_path, monkeypat
         assert _moves(page) == "ok"
         page.keyboard.type("typed on", delay=5)
         assert box.input_value() == "typed on"
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("place", ["list", "document"])
+def test_a_receipt_that_comes_late_moves_nothing(tmp_path, monkeypatch, place, width):
+    """On a phone "Waiting for the agent" takes a line more than "Sent". It changes by itself, after the cards were read."""
+    real, late = delivery.delivery_status, [True]
+
+    def status(*args):
+        got = real(*args)
+        for receipt in [got["latest"] or {}, *got.get("deliveries", [])] if late[0] else []:
+            receipt["delivered"] = False
+        return got
+    monkeypatch.setattr(delivery, "delivery_status", status)
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, base, _sends):
+        for card in ("question-10", "question-9"):
+            _reviewer(base, f"api/comments/{card}/decision", LATER)
+        _reviewer(base, "api/rounds/submit", {})
+        page = computer()
+        box = _place(page, place, "question-10", width)
+        box.click()
+        page.keyboard.type("My own words", delay=5)
+        page.wait_for_timeout(600)
+        _leave(page)
+        box.evaluate(WATCH)
+        assert _moves(page) == "ok"
+        word = box.locator("xpath=ancestor::*[@data-comment-id or @data-strip-item][1]").locator("[data-delivery-ids]").first
+        assert word.text_content() == "Waiting for the agent"
+        late[0] = False
+        _polls(page, 2)
+        assert word.text_content() == "Sent"
+        assert _moves(page) == "ok"
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("place", ["list", "document", "window"])
+def test_the_line_answered_elsewhere_moves_nothing_while_he_types(tmp_path, monkeypatch, place, width):
+    """His words in the box and the cursor too: the card is not drawn again, a line comes above the box."""
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, base, _sends):
+        _reviewer(base, f"api/comments/question-{N}/decision", ANSWERED)
+        page = computer()
+        box = _place(page, place, "question-10", width)
+        box.click()
+        page.keyboard.type("My own words", delay=5)
+        page.wait_for_timeout(600)
+        box.evaluate(WATCH)
+        assert _moves(page) == "ok"
+        _reviewer(base, "api/comments/question-10/decision", LATER)
+        _reviewer(base, "api/rounds/submit", {})
+        _polls(page, 2)
+        assert _moves(page) == "ok"
+        page.keyboard.type(" and on", delay=5)
+        assert box.input_value() == "My own words and on"
 
 
 def test_a_withdrawn_question_goes_once_its_empty_box_is_left(tmp_path, monkeypatch):
