@@ -2651,6 +2651,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         job = None
+        if also:  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
+            with _locked_store(self.artifact_dir, write=False):
+                index = self._v2_load(read_only=True).index
+            if index is not None:
+                index.lists  # noqa: B018
         for attempt in range(2):
             with _locked_store(self.artifact_dir, write=False):
                 meta = self._read_meta()
