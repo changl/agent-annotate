@@ -56,6 +56,7 @@ def _all_words(page):
     """Everything the reviewer can read or find: the cards, the list, and the boxes, in the page and the document."""
     row = page.locator("#typed-here > .gf-row")
     if row.count() and row.get_attribute("aria-expanded") == "false":
+        page.locator("#drawer").evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")  # the phone's panel slides in
         row.click(force=True)
         page.wait_for_timeout(100)
     return page.evaluate("""() => [document, document.getElementById('content-frame').contentDocument].map(d =>
