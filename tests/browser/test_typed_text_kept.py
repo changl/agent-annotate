@@ -164,10 +164,12 @@ def test_a_card_that_arrives_during_the_send_is_sent_or_named(tmp_path, monkeypa
         page.wait_for_timeout(2300)  # the summary's own read no longer counts
         if in_time:
             mode[0] = "go"
+            gone = []  # no read succeeds after the Send: the page itself knows what went
+            page.on("request", lambda r: gone.append(1) if "/api/rounds/submit" in r.url else None)
+            page.route("**/comments.json*", lambda route: route.abort() if gone else route.fallback())
             assert _press_send_open(page) is None
             assert _went(directory) == ["An answer that is there", TEXTS[0]]  # each once
-            # The old card's answer came as a reply and has no id: it counts until the read after the Send lands (markSent).
-            page.wait_for_function("() => document.getElementById('send-count').textContent === '0'", timeout=5000)
+            assert _count(page) == "0"
             return
         mode[0] = "hold"
         page.route("**/api/rounds/submit*", lambda route: rounds.append(route))
