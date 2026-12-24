@@ -240,3 +240,21 @@ def test_a_discard_moves_no_reply_and_the_agents_word_stays_the_last_one(server,
     assert [r["text"] for r in card["replies"]] == before and len(before) == 4
     assert [bool(r.get("discarded_at")) for r in card["replies"]] == [False, False, True, True]
     assert comment_section(card) == asked == "needs_you" and not _comment_needs_push(card)
+
+
+def test_a_note_that_begins_like_a_generated_message_is_not_taken_for_it(server):
+    httpd, slug_dir, bus = server
+    cid = _asked(httpd)
+    _answer(httpd, cid, {"verdict": "accept"})
+    _note(httpd, cid, "✓ Accepted by legal too")
+    _answer(httpd, cid, {"verdict": "reject"})
+    path = slug_dir / "comments.json"
+    store = json.loads(path.read_text())
+    [card] = [c for cards in store["anchors"].values() for c in cards]
+    for part in [card["decision"], *card["decision_history"], *card["replies"]]:
+        part["ts"] = "2026-12-24T09:00:00Z"  # all in one second
+    path.write_text(json.dumps(store))
+    _discard(httpd)
+    assert [r["text"] for r in _stored(slug_dir)["replies"] if not r.get("discarded_at")] == ["✓ Accepted by legal too"]
+    _send(httpd)
+    assert [a["text"] for e in _events(bus, "round_submitted") for a in e["answers"]] == ["✓ Accepted by legal too"]
