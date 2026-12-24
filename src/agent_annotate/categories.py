@@ -397,8 +397,8 @@ def validate_send(payload: dict) -> dict:
             raise ValueError(f"receipt must be an array of at most {MAX_RECEIPT_ITEMS} lines")
         lines = []
         for item in receipt:
-            if not isinstance(item, dict) or not {"cat", "label"} <= set(item) <= {"cat", "label", "answer", "doc"}:
-                raise ValueError("a receipt line needs cat and label (optional: answer, doc)")
+            if not isinstance(item, dict) or not {"cat", "label"} <= set(item) <= {"cat", "label", "answer", "doc", "id"}:
+                raise ValueError("a receipt line needs cat and label (optional: answer, doc, id)")
             if item["cat"] not in CATEGORIES:
                 raise ValueError("receipt cat must be a category")
             line = {"cat": item["cat"], "label": _text(item["label"], "receipt label", 300)}
@@ -410,6 +410,9 @@ def validate_send(payload: dict) -> dict:
                 if not (isinstance(doc, str) and doc.startswith("plan:") and _PLAN_ID.fullmatch(doc[5:])):
                     raise ValueError("receipt doc must be plan:<plan id>")
                 line["doc"] = doc
+            # em5q H4: the card the line is for; the server drops held cards' lines, then the ids.
+            if item.get("id") is not None:
+                line["id"] = _text(item["id"], "receipt id", 200)
             lines.append(line)
         result["receipt"] = lines
     return result

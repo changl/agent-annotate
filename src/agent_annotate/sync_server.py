@@ -473,10 +473,30 @@ def _held_ids(payload: dict) -> set | None:
 def _hold_copies(store: dict, held: set) -> set:
     """em5q: a held card is held in every copy (same number, anchor and document), under the store lock;
     the held card itself may since have been archived."""
-    keys = {(aid, c.get("doc"), c.get("number")) for area in ("anchors", "archived") for aid, items in store.get(area, {}).items()
-            for c in items if c.get("id") in held and c.get("number") is not None}
+    found = {c.get("id"): (aid, c.get("doc"), c.get("number")) for area in ("anchors", "archived")
+             for aid, items in store.get(area, {}).items() for c in items if c.get("id") in held}
+    from . import cold
+    for cid in held - set(found):  # H3: gone to cold storage; read from its index, never promoted
+        if where := cold.live_id(store, cid):
+            c = store.index.lists[where[0]][where[1]][where[2]]
+            found[cid] = (where[1], c.get("doc"), c.get("number"))
+    keys = {key for key in found.values() if key[2] is not None}
     return held | {c.get("id") for aid, items in store.get("anchors", {}).items() for c in items
                    if (aid, c.get("doc"), c.get("number")) in keys}
+
+
+def _same_unsent_note(c: dict, author: str, text: str) -> dict | None:
+    """em5q: the same words by the same author, still unsent, are that note again (a save whose
+    answer was lost, posted by the next Send): nothing new is stored. Reply and decision routes."""
+    return next((r for r in c.get("replies", []) if r.get("author") == author
+                 and r.get("text") == text and "sent_at" in r and _note_unsent(c, r)), None)
+
+
+def _sent_lines(send: dict, held: set) -> dict:
+    """em5q H4: the summary's lines without those of cards held back; their ids are never stored."""
+    if "receipt" not in send:
+        return send
+    return {**send, "receipt": [{k: v for k, v in line.items() if k != "id"} for line in send["receipt"] if line.get("id") not in held]}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
@@ -3823,10 +3843,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
-                        # em5q: the same words by the same author, still unsent, are that reply again
-                        # (a save whose answer was lost, posted by the next Send): nothing new is stored.
-                        same = next((r for r in c.get("replies", []) if r.get("author") == author
-                                     and r.get("text") == text and "sent_at" in r and _note_unsent(c, r)), None)
+                        same = _same_unsent_note(c, author, text)
                         if same:
                             found = (anchor_id, c)
                             break
@@ -4133,7 +4150,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if flagged_ids:
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
-                self._queue_feedback_delivery(delivery, feedback, author, send=send)
+                self._queue_feedback_delivery(delivery, feedback, author, send=_sent_lines(send, held))
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -4347,9 +4364,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
             remember(c, author)
             if c.get("withdrawn") and verdict == "comment" and human(author):  # em5q: words on a withdrawn question are a note
-                c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
-                                                    "author_name": identity["name"], "ts": now, "sent_at": None})
-                self._v2_save(store)
+                if not _same_unsent_note(c, author, text):
+                    c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
+                                                        "author_name": identity["name"], "ts": now, "sent_at": None})
+                    self._v2_save(store)
                 return defer(200, json.dumps({**c, "delivery": "deferred", "monitor_count": 0, "monitor_owner": None,
                                               "delivery_id": None}).encode())
             prior_decision = c.get("decision")
@@ -4660,7 +4678,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             from .review_history import save_round
             save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": now, "by": author,
                                           "version": version, "note": note, "answers": answers, "edits": edits, "snapshot": True,
-                                          "delivery": delivery["delivery"], **send})
+                                          "delivery": delivery["delivery"], **_sent_lines(send, held)})
             for c in pending + reopens + pushed:
                 commit(c, delivery["delivery_id"])
             for c in pending:

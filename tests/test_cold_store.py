@@ -1396,3 +1396,43 @@ def test_wk0i_review3_1_the_early_choice_matches_the_hot_reads(tmp_path, monkeyp
     assert not cli._names_cold_early(root, raw, [str(n) for n in range(900000, 904000)])
     (root / ".cold" / f"{raw[cold.KEY]['gen']}.claims").unlink()  # the hot read decides: the same answer
     assert not cli._names_cold_early(root, raw, ["#4"]) and cli._names_cold(light, ["#4"])
+
+
+# em5q repair 3, H3: a held card whose source went to cold storage is still held in every copy.
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_a_held_cold_source_holds_its_carried_copy(tmp_path, sandbox, monkeypatch, send):
+    data = _store()
+    pending = {"verdict": "select", "option_id": "a", "text": "A", "by": "reviewer@example.test",
+               "ts": "2026-11-20T00:00:00Z", "round_pending": True}
+    # v1's card, archived since its choice carried to v3's copy of the same number.
+    data["archived"]["d:carry"] = [_q("src", "d:carry", "v1", "Carry it?", 90, status="archived")]
+    data["anchors"]["d:carry"] = [_q("dst", "d:carry", "v3", "Carry it?", 90, origin_id="src", decision=pending)]
+    data["anchors"]["d:other"] = [_q("other", "d:other", "v3", "Other?", 91, decision=dict(pending))]
+    if send == "/api/push-session":  # what a push sends: notes on open cards
+        for c in (data["anchors"]["d:carry"][0], data["anchors"]["d:other"][0]):
+            c.pop("decision")
+            c["replies"] = [{"author": "reviewer@example.test", "ts": "2026-11-20T00:00:00Z", "text": "A note", "sent_at": None}]
+    root = _page(tmp_path / "p", data)
+    _split_with(root, None, monkeypatch)
+    assert "src" in _ids(_cold_data(root)) - _ids(_raw(root)) and {"dst", "other"} <= _ids(_raw(root))
+    handler = sync_server.make_handler(root, slug="page", bus_dir=root / "bus", local_author="reviewer@example.test")
+    for port in range(18700, 18800):  # sandbox ports only
+        try:
+            httpd = sync_server.ReviewHTTPServer(("127.0.0.1", port), handler)
+            break
+        except OSError:
+            continue
+    else:
+        pytest.fail("no sandbox port available")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, _, body = request(httpd, send, "POST", {"held": ["src"]}, {"Content-Type": "application/json"})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+    sent = json.loads(body)
+    assert status == 200 and "dst" not in sent["comment_ids"] and "other" in sent["comment_ids"], sent
+    assert sent["held_ids"] == ["dst", "src"], sent
+    assert "src" not in _ids(_raw(root))  # never promoted

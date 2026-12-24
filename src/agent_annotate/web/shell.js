@@ -5093,6 +5093,7 @@ function receiptPayload(receipt, id) {
       const line = { cat: it.cat, label: String(it.label || '—').slice(0, 300) };
       if (it.answer) line.answer = String(it.answer).slice(0, 600);
       if (it.doc) line.doc = it.doc;
+      if (it.id) line.id = String(it.id).slice(0, 200); // em5q H4: the server leaves held cards' lines out of History
       return line;
     }),
   };

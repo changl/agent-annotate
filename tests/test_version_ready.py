@@ -526,6 +526,51 @@ def test_words_on_a_withdrawn_question_are_a_note(round_server):
     assert _reviewer_post(httpd, "/api/push-session", {})[1]["comment_ids"] == ["q"]
 
 
+# em5q repair 3, D3: words on a withdrawn question posted again are that note, by either route.
+@pytest.mark.parametrize("routes", [("decision", "decision"), ("decision", "reply"), ("reply", "decision")])
+def test_the_same_words_on_a_withdrawn_question_are_one_note(round_server, routes):
+    directory, httpd = round_server
+    card = dict(_card(), id="q", version="v1", author="agent:test", status="open")
+    sync_server._withdraw_decision(card, "not asked again", "agent:test")
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [card]}, "archived": {}}))
+    post = {"decision": lambda: _reviewer_post(httpd, "/api/comments/q/decision", {"verdict": "comment", "text": "Late words"}),
+            "reply": lambda: _reviewer_post(httpd, "/api/comments/q/reply", {"text": "Late words"})}
+    first, again = post[routes[0]](), post[routes[1]]()
+    assert first[0] == again[0] == 200, (first, again)
+    (stored,) = _stored(directory)
+    assert [(r["text"], r["sent_at"]) for r in stored["replies"]] == [("Late words", None)] and not stored.get("decision")
+    assert _reviewer_post(httpd, "/api/push-session", {})[1]["comment_ids"] == ["q"]
+    post["decision"]()  # sent: the same words are a new note
+    assert [r["text"] for r in _stored(directory)[0]["replies"]] == ["Late words", "Late words"]
+
+
+# em5q repair 3, H4: a line for a card the server held back is never stored as sent; an older page's lines stay.
+@pytest.mark.parametrize("ids", [True, False, "only-held"], ids=["with-ids", "older-page", "only-held"])
+def test_held_words_never_reach_the_rounds_history(round_server, ids):
+    directory, httpd = round_server
+    old = dict(_card(), id="old", version="v1", author="agent:test", status="archived")
+    new = _copy("new", "2026-11-10T01:00:00Z", "comment", "Held words", origin_id="old")
+    other = _copy("other", "2026-11-10T01:00:00Z", "comment", "Other words", number=2)
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"d:q1": [new], "d:q2": [other]}, "archived": {"d:q1": [old]}}))
+    lines = [{"cat": "review", "label": "#1 · Ship?", "answer": "Held words", "id": "new"},
+             {"cat": "review", "label": "#2 · Ship?", "answer": "Other words", "id": "other"}]
+    if not ids:
+        lines = [{k: v for k, v in line.items() if k != "id"} for line in lines]
+    if ids == "only-held":  # every line dropped: History lists the round from what it delivered (legacyRound)
+        lines = lines[:1]
+    status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"held": ["old"], "send_id": "send-0001", "receipt": lines})
+    assert status == 200 and sent["comment_ids"] == ["other"], sent
+    status, history = _http(httpd, "GET", "/api/history")
+    (round_,) = [r for r in history["rounds"] if r.get("send_id") == "send-0001"]
+    answers = [line["answer"] for line in round_["receipt"]]
+    assert answers == {True: ["Other words"], False: ["Held words", "Other words"], "only-held": []}[ids], round_["receipt"]
+    assert [a["comment_id"] for a in round_["answers"]] == ["other"]
+    assert all("id" not in line for line in round_["receipt"])
+    (saved,) = [json.loads(x) for x in (directory / "rounds.ndjson").read_text().splitlines()]
+    assert all("id" not in line for line in saved["receipt"]) and [a["comment_id"] for a in saved["answers"]] == ["other"]
+
+
 def test_a_carried_accept_moves_the_accepted_state(round_server, tmp_path):
     prior = _copy("prior", "2026-11-10T01:00:00Z", "accept", None, status="user_confirmed")
     old, fresh = _publish_over(round_server, tmp_path, prior)
