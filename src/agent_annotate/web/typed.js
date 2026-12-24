@@ -170,7 +170,8 @@ function settle() {
     if (r.sent || !text || typing(r)) continue;
     let saved = false, sent = false, pending = false;
     for (const w of s.words(r, r.tab === TAB && Date.now() - r.at < 60000)) {
-      if (!(Date.parse(w.ts) >= r.start - 120000) || !holds(words(w.text), text)) continue;
+      // Saved after its last key: an older "OK" never stands for a new one. A cut text may have been saved before the cut.
+      if (!(Date.parse(w.ts) - s.ahead() >= (r.cut ? r.start : r.at) - 3000) || !holds(words(w.text), text)) continue;
       if (w.pending) { pending = true; continue; }
       saved = true; sent = sent || w.sent;
       if (!r.card) r.n = r.n || w.n;
@@ -273,7 +274,7 @@ function drawList() {
   if (!host || !full) return;
   const bad = blocked || refused.size > 0;
   full.hidden = !bad;
-  const rows = [...records.values()].filter(r => words(r.text) && (r.saved || !wentOn(r))).sort((a, b) => b.at - a.at);
+  const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !(shell() && shell().hasRow(r))))).sort((a, b) => b.at - a.at);
   const lost = rows.filter(r => isLost(r, document)).length;
   const now = JSON.stringify([bad, isOpen, lost, rows.length, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
   if (host.dataset.drawn === now) return;
@@ -327,6 +328,15 @@ function watch(root) {
 listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
+  // Whether this very text, as last typed in this box, is on the server. Without a record of it: not known, so no.
+  posted({ key, card, doc, text }) {
+    boxes = new Map();
+    drawn = new Map();
+    settle();
+    const kind = key === 'gf' ? 'gf' : key.startsWith('say:') ? 'say' : key.startsWith('edit:') ? 'edit' : key.startsWith('note:') ? 'note' : 'reply';
+    const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
+    return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
+  },
   keep({ kind = 'say', card, part, text }) {
     const s = shell(), now = Date.now(), n = s && s.number(card);
     const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);

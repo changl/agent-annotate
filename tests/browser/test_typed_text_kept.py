@@ -15,6 +15,10 @@ WIDTHS = pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
 OLD = [f"old-{n}" for n in range(1, 6)]
 TEXTS = [f"Typed on old card {n}" for n in range(1, 6)]
 GENERAL = "Typed general feedback"
+# What typing these texts leaves on the device: the drafts, and a record of each (typed.js).
+PLANT = """drafts => { localStorage.setItem('annotate:drafts:/:review', JSON.stringify(drafts));
+  const now = Date.now(); Object.entries(drafts).forEach(([k, text], i) => localStorage.setItem('annotate:typed:/:planted-' + i, JSON.stringify(
+    { id: 'planted-' + i, kind: k === 'gf' ? 'gf' : 'say', card: k === 'gf' ? undefined : k.slice(4), doc: 'review', label: 'Answer or note', text, start: now, at: now, tab: 'before' }))); }"""
 # Every Send number and rail text the page showed, sampled from the first script on.
 WATCH = """if (top === window) { window.__seen = []; setInterval(() => {
   const n = document.getElementById('send-count'), list = document.getElementById('comment-list');
@@ -39,7 +43,7 @@ def _open(tmp_path, page, directory, width, drafts):
     page.set_viewport_size({"width": width, "height": 960})
     page.set_default_timeout(15000)
     _publish(tmp_path, directory, page.url.split("#")[0], "v2")
-    page.evaluate("d => localStorage.setItem('annotate:drafts:/:review', d)", json.dumps(drafts))
+    page.evaluate(PLANT, drafts)
     page.context.add_init_script(WATCH)
     _reload(page)
 

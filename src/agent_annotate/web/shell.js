@@ -200,12 +200,13 @@ function readDrafts(doc) {
 // what is stored, so one tab never erases what the other typed.
 function setDraft(key, value, drafts = DRAFTS) {
   if ((drafts[key] || '') === (value || '')) return;
+  const mine = JSON.stringify(drafts[key]);
   if (value) drafts[key] = value;
   else delete drafts[key];
   try {
     const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else delete stored[key];
+    if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     localStorage.setItem(k, JSON.stringify(stored));
   } catch {}
 }
@@ -396,7 +397,8 @@ async function askPoll() {
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
   return got.data && got.data.etags || null;
 }
-async function pollJson(url, quiet, headers = {}) {
+let serverAhead = 0; // ms the server's clock is ahead of this device's (the Date header: whole seconds)
+async function pollJson(url, quiet, headers = {}, limit = 10000) {
   const gate = pollGate;
   if (gate) {
     gate.reads.push(url);
@@ -408,9 +410,10 @@ async function pollJson(url, quiet, headers = {}) {
   if (last?.etag) headers['If-None-Match'] = last.etag;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
   const r = (!last && !Object.keys(headers).length && await headRead(url))
-    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(10000) });
+    || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: AbortSignal.timeout(limit) });
   // Read the empty 304 body: an unread one ends as an aborted request.
   if (!r.ok && (r.status !== 304 || !last?.etag)) return { ok: false, status: r.status };
+  if (Date.parse(r.headers.get('Date'))) serverAhead = Date.parse(r.headers.get('Date')) - Date.now();
   const text = await r.text();
   const current = pollLast[url];
   if (current && asked < current.asked) return { ok: true, same: true, data: current.data };
@@ -448,20 +451,27 @@ let STORE_VIEW = 'page';
 const ALSO = new Set(), ALSO_READ = new Set();
 let alsoFailed = false; // a read for them failed since the last one that answered
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
-async function pollStore(asked = ++storeAsked) {
+// `whole`: the first read of the whole list (wantFullStore). It may take a minute; polls, saves and a Send read the
+// short list meanwhile. It lands unless something changed since it was asked (storeNew).
+let storeNew = 0;
+async function pollStore(asked = ++storeAsked, whole = false) {
+  const view = whole ? 'poll' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
   const also = [...ALSO].sort().slice(0, 200); // the server's limit; text on any others stays marked as loading
   try {
-    const got = await pollJson('./comments.json?view=' + STORE_VIEW + (STORE_VIEW === 'page' && also.length ? '&also=' + also.join(',') : ''), false,
-      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {});
+    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), false,
+      baseMark ? { 'X-Annotate-Store-Mark': baseMark } : {}, view === 'poll' ? 60000 : 10000); // the whole list: FLD 12 s
     if (!got.ok) return readFailed(also);
     // The 8 s poll and a read after Save can overlap; an older read that
     // answers last would put the card back as it was before the save.
-    if (asked < storeTaken) return 'skipped'; // em5q: callers that need this read's data read again
-    storeTaken = asked;
+    if (asked < (whole ? storeNew : storeTaken)) return 'skipped'; // em5q: callers that need this read's data read again
+    if (!whole && got.data?.partial && LIVE && !LIVE.partial) return 'skipped'; // the whole list landed since: never back to the short one
+    storeTaken = Math.max(storeTaken, asked);
+    if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
     if (got.data !== LIVE) {
       LIVE = got.data && got.data.schema_version === 2 ? got.data : { schema_version: 2, anchors: {}, archived: {} };
+      storeNew = storeTaken;
       pollChanged = true;
     }
     if (staleAfter && asked > staleAfter) { staleAfter = 0; applyLive(); showStore(); } // see readBack()
@@ -504,11 +514,8 @@ function clearSentDrafts() {
   let hit = false;
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
-    const id = draftCard(key), n = NUM_MAP[id], said = text.trim();
-    const has = c => (key === 'gf' ? String(c.anchor_id || '').startsWith('general:') && isMine(c.author) && c.text === said
-      : (c.id === id || (n && NUM_MAP[c.id] === n) || (n && c.number === n)) && ((c.decision && isMine(c.decision.by) && c.decision.text === said)
-        || (c.replies || []).some(r => isMine(r.author) && r.text === said)));
-    if (!Object.entries(LIVE.anchors || {}).some(([aid, items]) => items.some(c => has({ ...c, anchor_id: aid })))) return;
+    const id = draftCard(key);
+    if (!window.AnnotateTyped?.posted({ key, card: id, doc, text })) return;
     CLEARED.delete(at);
     delete DRAFTS[key];
     hit = true;
@@ -589,9 +596,8 @@ function wantFullStore(startup = false) {
   if (!STORE.partial) return Promise.resolve(true);
   if (fullStore) return fullStore;
   if (Date.now() < fullAfter) return Promise.resolve(false);
-  STORE_VIEW = 'poll';
   // A save confirmed while the read was out skips it (keepConfirmed): read again, for whatever asked, 3 tries in all.
-  const read = (tries = 3) => pollStore().then(ok => ok === 'skipped' && tries > 1 ? read(tries - 1) : ok);
+  const read = (tries = 3) => pollStore(undefined, true).then(ok => ok === 'skipped' && tries > 1 ? read(tries - 1) : ok);
   fullStore = read().then(() => {
     if (!LIVE || LIVE.partial) {
       STORE_VIEW = 'page';
@@ -4284,6 +4290,8 @@ const TYPED = {
     const keys = !r.card ? [r.kind] : ['say:' + id, id, 'edit:' + id, ...notes];
     return keys.flatMap(k => [DRAFTS[k], stored[k]]).map(d => (d && d.text) || d || '').filter(d => typeof d === 'string');
   },
+  hasRow: r => lostDrafts().some(([, id, text]) => (r.card ? typedIds(r).includes(id) : false) && text.includes(r.text.trim())),
+  ahead: () => serverAhead,
   canPutBack: r => !pageReadOnly() && (r.card ? typedIds(r).some(id => typedCards().ids.has(id)) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
   // The text returns to its box, above anything that is in it now: nothing is overwritten.
   putBack(r, inFrame) {
@@ -4328,7 +4336,7 @@ function keepConfirmed(anchorId, comment, isNew = false) {
   const c = Object.assign({}, comment);
   delete c.carry_history;
   waiting = null;
-  storeTaken = ++storeAsked;
+  storeNew = storeTaken = ++storeAsked;
   // em5q C2: compared with the card as the server last sent it (no pending edit on top).
   let base = null;
   for (const area of ['anchors', 'archived']) for (const items of Object.values((LIVE && LIVE[area]) || {})) base = base || items.find(x => x.id === c.id);
@@ -5296,7 +5304,7 @@ function markSent(ids, deliveryId, left) {
   STORE = mapCards(STORE, mark);
   LIVE = mapCards(LIVE, mark);
   if (same) SHOWN = LIVE;
-  storeTaken = ++storeAsked;
+  storeNew = storeTaken = ++storeAsked;
   computeNumbers();
   showStore();
 }

@@ -262,14 +262,14 @@ def test_expired_startup_full_read_holds_new_review_version_for_refresh(tmp_path
 
         page.route("**/comments.json?view=poll", publish_during_full_read, times=1)
         with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            page.goto(base + "#view=review", wait_until="networkidle")
+            page.goto(base + "#view=review&feedback=old-0", wait_until="networkidle")
         full = loaded.value.json()
         assert full["snapshot_expired"] and full["current_version"] == "v2"
         assert full["anchors"]["d:q31"][0]["id"] == "reissued-v2"
 
         frame = page.locator("#content-frame")
         question = page.locator('#comment-list [data-comment-id="reissued-v2"]')
-        playwright.expect(frame).to_have_attribute("data-version", "v1")
+        playwright.expect(frame).to_have_attribute("data-version", "v0")  # the version of the linked card
         assert page.evaluate("window.AnnotateDocs.store().current_version") == "v1"
         assert page.evaluate("!!window.AnnotateDocs.findComment('old-0')")
         playwright.expect(question).to_have_count(0)
@@ -277,6 +277,44 @@ def test_expired_startup_full_read_holds_new_review_version_for_refresh(tmp_path
         page.locator("#aa-fresh").click()
         playwright.expect(frame).to_have_attribute("data-version", "v2")
         playwright.expect(question).to_be_visible()
+
+
+def test_a_version_published_while_typed_texts_cards_are_read_waits_for_refresh(tmp_path):
+    # #40118: the read that brings the cards of typed text by id shows only those cards, nothing of a newer version.
+    directory = _directory(tmp_path)
+    _long_history(directory, 2)
+    _stage_review(tmp_path, directory, "v2")
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    store["anchors"]["d:q31"] = [_reissued_card("v2")]
+    path.write_text(json.dumps(store))
+
+    with _session(tmp_path, directory) as (first, base, restart):
+        page = first.context.new_page()
+        page.add_init_script(MANUAL_REVIEW_POLL)
+        page.add_init_script("""localStorage.setItem('annotate:drafts:/:review',
+            JSON.stringify({'say:old-0': 'Saved older draft'}));""")
+
+        def publish_during_read(route):
+            with page_storage.transaction(directory):
+                activate(directory, "v2")
+            restart()
+            route.continue_()
+
+        page.route("**/comments.json?view=page&also=*", publish_during_read, times=1)
+        whole = []
+        page.on("request", lambda r: whole.append(r.url) if "view=poll" in r.url else None)
+        page.goto(base + "#view=review", wait_until="networkidle")
+        frame = page.locator("#content-frame")
+        question = page.locator('#comment-list [data-comment-id="reissued-v2"]')
+        playwright.expect(page.locator('#comment-list [data-decision-say-ta="old-0"], #comment-list [data-reply-for="old-0"]').first).to_be_attached()
+        playwright.expect(frame).to_have_attribute("data-version", "v1")
+        playwright.expect(question).to_have_count(0)
+        playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v2")
+        page.locator("#aa-fresh").click()
+        playwright.expect(frame).to_have_attribute("data-version", "v2")
+        playwright.expect(question).to_be_visible()
+        assert not whole
 
 
 def test_refresh_excludes_questions_withdrawn_during_earlier_load(tmp_path):
@@ -399,8 +437,8 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
     _long_history(directory, 2)
     full_url = "comments.json?view=poll"
     with _session(tmp_path, directory) as (page, base, _):
-        def poll():
-            with page.expect_response(lambda r: r.url.endswith(full_url)) as response:
+        def poll(url=full_url):
+            with page.expect_response(lambda r: r.url.endswith(url)) as response:
                 page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
             return response.value
 
@@ -418,9 +456,10 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         assert page.request.post(comment_url, data={
             "id": "temporary", "anchor_id": "s:checks", "text": "Temporary note", "version": "v1",
         }).status == 201
-        newer = poll()
-        assert newer.headers["etag"] != initial.headers["etag"]
-        route.fulfill(response=initial)
+        poll("comments.json?view=page")  # #40118: the short list goes on meanwhile, and sees the new note
+        with page.expect_response(lambda r: r.url.endswith(full_url) and r.headers["etag"] != initial.headers["etag"]) as again:
+            route.fulfill(response=initial)  # older than what the page has seen: read again
+        newer = again.value
         playwright.expect(page.locator('#comment-list [data-comment-id="old-0"]')).to_be_visible()
         badge = page.locator("#aa-fresh .aa-fresh-n")
         playwright.expect(badge).to_have_text("1")

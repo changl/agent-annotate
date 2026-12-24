@@ -1,0 +1,140 @@
+"""#40118: two separate browsers on one page, the whole list slowed to 12 s, a text left on a card of an older version."""
+
+import json
+
+import pytest
+from single_page import CHROME, feedback, ready
+from test_explicit_send_browser import sandbox_page, wait_sends
+from test_send_small_fix import _open_send, _page, _poll, _publish, _rounds, _store
+from test_typed_text_never_lost import SLOW, _type
+
+playwright = pytest.importorskip("playwright.sync_api")
+pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
+
+LEFT = "This was left on an older card."
+ANSWERS = {1: "Yes, with the green one.", 2: "No, that is too late.", 3: "Only after the holiday."}
+
+
+def _open(browser_page, base, width):
+    page = browser_page
+    page.set_viewport_size({"width": width, "height": 960})
+    page.set_default_timeout(20000)
+    page.goto("about:blank")
+    page.goto(base + "#view=review", wait_until="load")
+    ready(page)
+    feedback(page)
+    return page
+
+
+def _old_page(tmp_path):
+    """One settled question of v1 that v2 does not ask again: the short list leaves it out."""
+    directory = _page(tmp_path)
+    store = json.loads((directory / "comments.json").read_text())
+    store["anchors"]["d:old9"] = [dict(store["anchors"]["d:q9"][0], id="old-9", anchor_id="d:old9", number=109, status="addressed_by_agent", response_text="Done.")]
+    (directory / "comments.json").write_text(json.dumps(store))
+    return directory
+
+
+def _another(tab):
+    with tab.expect_popup() as popup:
+        tab.evaluate("() => { window.open(location.href); }")
+    other = popup.value
+    other.set_viewport_size({"width": 1440, "height": 960})
+    other.set_default_timeout(20000)
+    other.wait_for_load_state("load")
+    ready(other)
+    feedback(other)
+    return other
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+def test_one_press_sends_everything_once_and_both_browsers_show_it(tmp_path, monkeypatch, width):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        _publish(tmp_path, directory, base, "v2")
+        page.evaluate("text => localStorage.setItem('annotate:drafts:/:review', JSON.stringify({ 'say:old-9': text }))", LEFT)
+        page.context.add_init_script(SLOW)
+        other_browser = page.context.browser.new_context()
+        other_browser.add_init_script(SLOW)
+        first, other = _open(page, base, width), _open(other_browser.new_page(), base, 1440)
+        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+        for n, text in ANSWERS.items():
+            _type(first, first.locator(f'#comment-list [data-decision-say-ta="{new[n]}"]'), text)
+            first.locator(f'#comment-list [data-comment-id="{new[n]}"] [data-note-action="add"]').click()
+            first.wait_for_timeout(700)
+        _poll(other)
+        other.wait_for_timeout(1000)
+        _open_send(first, width)
+        first.locator("#round-submit-btn").click()
+        first.wait_for_function("""() => document.getElementById('send-count').textContent === '0'
+            && !document.querySelector('#round-confirm-backdrop.vis')""", timeout=5000)
+        wait_sends(sends, 1)
+        went = sorted(a["text"] for r in _rounds(directory) for a in r["answers"])
+        assert len(_rounds(directory)) == 1 and went == sorted([*ANSWERS.values(), LEFT])
+        _poll(other)
+        other.wait_for_timeout(1500)
+        for tab in (first, other):
+            assert tab.locator("#send-count").text_content() == "0"
+            assert tab.locator('#comment-list [data-section="ready"]').count() == 0
+            assert LEFT not in tab.evaluate("() => [...document.querySelectorAll('textarea')].map(t => t.value).join(' ')")
+        other_browser.close()
+
+
+def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monkeypatch):
+    """12 s for the whole list, longer than the 10 s of every other read."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        _publish(tmp_path, directory, base, "v2")
+        page.context.add_init_script(SLOW)
+        page = _open(page, base, 1440)
+        asked = []
+        page.on("response", lambda r: asked.append(r.url) if "comments.json" in r.url else None)
+        page.locator('[data-section-toggle="earlier"]').click()
+        page.wait_for_timeout(500)
+        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+        box = page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]')
+        _type(page, box, ANSWERS[1])
+        page.locator(f'#comment-list [data-comment-id="{new[1]}"] [data-note-action="add"]').click()
+        page.wait_for_function("id => window.AnnotateDocs.findComment(id).decision?.round_pending && !window.AnnotateDocs.findComment(id).decision.pending", arg=new[1], timeout=2000)
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0' && !document.querySelector('#round-confirm-backdrop.vis')", timeout=5000)
+        wait_sends(sends, 1)
+        assert any("view=page" in url for url in asked)  # the short list went on
+        page.wait_for_function("() => !window.AnnotateDocs.store().partial", timeout=45000)
+        assert page.locator('#comment-list [data-section="earlier"] .citem').count()
+        assert page.locator("#send-count").text_content() == "0"
+
+
+def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
+    """Two tabs share the device: the second still holds the old text when the first types a new one."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        first = _open(page, base, 1440)
+        box = '#comment-list [data-decision-say-ta="question-1"]'
+        _type(first, first.locator(box), "Go now")
+        second = _another(first)
+        assert second.locator(box).input_value() == "Go now"
+        _open_send(first, 1440)
+        first.locator("#round-submit-btn").click()
+        first.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        card = first.locator('#comment-list [data-comment-id="question-1"]')
+        if not first.locator(box).count():
+            first.evaluate("() => { document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click()); }")
+            card.locator('[data-action="open-card"]').first.click()
+        _type(first, first.locator(box).first, "Follow up with QA")
+        _poll(second)
+        second.wait_for_timeout(1500)
+        stored = first.evaluate("() => localStorage.getItem('annotate:drafts:/:review')")
+        assert "Follow up with QA" in stored
+        assert first.locator(box).first.input_value() == "Follow up with QA"
+        # A new "OK" after an older one that was sent: it stays, in both tabs, whatever is read.
+        first.locator(box).first.fill("")
+        _type(first, first.locator(box).first, "Go now")
+        third = _another(first)
+        first.locator(box).first.fill("")
+        third.wait_for_timeout(500)
+        _poll(third)
+        third.wait_for_timeout(1500)
+        assert "Go now" in third.evaluate("() => [...document.querySelectorAll('#comment-list textarea')].map(t => t.value)")
