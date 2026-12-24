@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- With 26,000 cards loaded, a key in the open Send window takes about 0.06 s instead of 0.3 to 0.8 s (phone size 0.12 s instead of 0.35 to 0.6 s). The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
+- With 26,000 cards loaded, a letter typed in the open Send window shows after 0.05 to 0.08 s instead of 0.4 to 1.1 s. The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).
 - An answer saved on another computer redraws its own card, not the whole list, while the Send window is open.
+- General feedback on a plan goes out once, also when two tabs show it. The same words typed on two versions of a plan are two texts (agent-annotate-0gxn, agent-annotate-v7d1).
+- After a Send the window says how many went before it names what had already been sent, discarded or deleted.
+- The open Send window's number of unanswered questions follows what happens on another computer.
 
 ## 2.43.5
 
