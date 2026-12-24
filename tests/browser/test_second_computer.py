@@ -304,3 +304,23 @@ def test_the_line_above_the_words_belongs_to_the_very_question_that_was_answered
         b.wait_for_function("() => window.AnnotateDocs.findComment('question-3').decision_request.prompt.includes('twice')")
         assert _box(b, "question-3").input_value() == "Words on three" and line.count() == 0
         playwright.expect(b.locator('#comment-list [data-say-hint="question-3"]')).to_contain_text("it counts as your answer")
+
+
+def test_an_answer_discarded_elsewhere_never_waits_for_the_agent(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, _sends):
+        path = directory / "comments.json"
+        store = json.loads(path.read_text())
+        asked = next(c for cards in store["anchors"].values() for c in cards if c["id"] == "question-1")
+        asked["decision_request"]["options"] = [{"id": "accept", "label": "Yes"}, {"id": "reject", "label": "No"}]
+        path.write_text(json.dumps(store))
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "accept", "text": "", "defer_push": True})
+        b = computer()
+        assert _count(b) == "1"
+        _reviewer(base, "api/rounds/discard", {})
+        b.evaluate("() => window.AnnotateDocs.reload()")
+        b.wait_for_function("() => window.AnnotateDocs.findComment('question-1').decision.discarded")
+        _box(b, "question-1")
+        for card in (b.locator('#comment-list [data-comment-id="question-1"]'),
+                     b.frame_locator("#content-frame").locator('[data-strip-item="question-1"]')):
+            playwright.expect(card.locator('[data-decision-action="accept"]')).to_be_attached()  # open again
+            playwright.expect(card).not_to_contain_text("Waiting for the agent")
