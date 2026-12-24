@@ -73,6 +73,7 @@ def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, m
         b.keyboard.type(", and more", delay=10)
         assert box.input_value() == "My own words, and more" and box.get_attribute("data-same") == "1"
         playwright.expect(card).to_contain_text(SAID)
+        playwright.expect(card).not_to_contain_text("it counts as your answer")
         assert _count(b) == "1"
         # Once he has left it, the card shows the answer that went out, and his words below it as a new note.
         b.evaluate("() => { for (const d of [document, document.getElementById('content-frame').contentDocument]) d.activeElement && d.activeElement.blur(); }")
@@ -84,6 +85,27 @@ def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, m
         _send(b, width, sends, 2)
         c = next(c for c in _store(directory) if c["id"] == "question-2")
         assert c["decision"]["text"] == "No, too late" and [r["text"] for r in c["replies"]][-1] == "My own words, and more"
+
+
+def test_the_same_words_on_both_computers_are_said_to_be_sent(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, sends):
+        a, b = computer(), computer()
+        box = _box(b, "question-2")
+        box.click()
+        b.keyboard.type("No, too late", delay=10)
+        b.wait_for_timeout(500)
+        _add(a, "question-2", "No, too late")
+        _send(a, 1440, sends, 1)
+        _polls(b)
+        line = b.locator('#comment-list [data-comment-id="question-2"] [data-answered-elsewhere]')
+        playwright.expect(line).to_have_text("The same words were already sent from another tab or computer.")
+        hint = b.locator('#comment-list [data-say-hint="question-2"]')
+        assert box.input_value() == "No, too late" and _count(b) == "0" and hint.text_content() == ""
+        b.keyboard.type(" for me", delay=10)  # now they are new
+        playwright.expect(line).to_have_text(f"{SAID} Your words here are kept and go as a note.")
+        assert _count(b) == "1" and hint.text_content() == ""
+        box.fill("")
+        assert line.count() == 0
 
 
 def test_an_open_question_of_an_older_version_shows_its_answer_too(tmp_path, monkeypatch):
