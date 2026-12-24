@@ -176,8 +176,8 @@ def test_a_note_saved_during_a_slow_save_is_not_put_back_in_its_box(tmp_path, mo
 @pytest.mark.skipif(not (WEB_DIR / "typed.js").exists(), reason="needs the list of typed texts (typed.js) to offer it")
 @pytest.mark.parametrize("reload", [False, True], ids=["open", "reload"])
 @PLACES
-def test_a_replaced_answers_editor_never_covers_the_newer_one(tmp_path, monkeypatch, place, width, reload):
-    """#40117: S1 was being edited when S2 was given instead. S2 shows; the older words are offered, not reopened."""
+def test_a_replaced_answers_editor_stays_open_with_its_words(tmp_path, monkeypatch, place, width, reload):
+    """#40117: S1 was being edited when S2 was given instead. Only the reviewer closes that editor."""
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         card = _open(page, place, width)
         _slow(page, save=17000)
@@ -197,17 +197,13 @@ def test_a_replaced_answers_editor_never_covers_the_newer_one(tmp_path, monkeypa
             if card.locator(opener).count():
                 card.locator(opener).click()
         assert _answer_now(directory) == S2
-        assert card.locator("[data-note-edit]").count() == 0
-        offered = card.locator("[data-typed-lost]")
-        playwright.expect(offered).to_contain_text(S1 + MORE)
-        offered.get_by_text("Put it back").click()
-        page.wait_for_timeout(500)
-        # The answer is another one now, so they go in the box for a new note, never over it.
-        assert card.locator(f'[data-decision-say-ta="{ID}"]').input_value() == S1 + MORE
-        assert _answer_now(directory) == S2
+        if place == "document" and reload:  # that editor lives in memory only: its words are offered
+            playwright.expect(card.locator("[data-typed-lost]")).to_contain_text(S1 + MORE)
+        else:
+            assert card.locator("[data-note-edit]").input_value() == S1 + MORE
 
 
-def test_closing_a_replaced_editor_leaves_another_tabs_newer_text(tmp_path, monkeypatch):
+def test_a_replaced_answer_leaves_another_tabs_newer_editor_text(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         card = _open(page, "list", 1440)
         _answer(page, card, "list", S1)

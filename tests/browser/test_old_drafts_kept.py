@@ -65,30 +65,26 @@ def test_an_old_editor_text_is_kept_when_its_answer_is_replaced(tmp_path, monkey
         _say(base, S2)  # another device replaces the answer
         for step in (_refresh, _again):
             step(page)
-            card = _open_card(page)
-            assert card.locator("[data-note-edit]").count() == 0
-            playwright.expect(card).to_contain_text(S2)
-            playwright.expect(card.locator("[data-typed-lost]")).to_contain_text(LEFT)
-        card.locator("[data-typed-lost]").get_by_text("Put it back").click()
-        assert _open_card(page).locator(f'[data-decision-say-ta="{ID}"]').input_value() == LEFT
+            assert _open_card(page).locator("[data-note-edit]").input_value() == LEFT
         assert _stored(directory, 1)["decision"]["text"] == S2
 
 
 @WIDTHS
-def test_the_old_editor_stays_open_when_the_device_cannot_store_its_text(tmp_path, monkeypatch, width):
-    with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, _, _, _):
+def test_an_old_editor_text_is_kept_after_a_refused_save_and_a_new_answer(tmp_path, monkeypatch, width):
+    with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         base = page.url.split("#")[0]
         _say(base, S1)
         _load(page, base, width, {f"note:{ID}|decision": LEFT})
-        _open_card(page)
-        page.evaluate("""() => { document.activeElement && document.activeElement.blur();
-            const put = Storage.prototype.setItem;
-            Storage.prototype.setItem = function (k, v) { if (k.startsWith('annotate:typed:')) throw new DOMException('full', 'QuotaExceededError'); return put.call(this, k, v); }; }""")
+        page.route("**/decision*", lambda route: route.abort("failed"), times=1)
+        _open_card(page).locator('[data-note-action="save"]').click()
+        page.wait_for_timeout(1000)
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
         _say(base, S2)
-        for _ in range(2):
-            _refresh(page)
+        for step in (_refresh, _again):
+            step(page)
             assert _open_card(page).locator("[data-note-edit]").input_value() == LEFT
             assert json.loads(page.evaluate("k => localStorage.getItem(k)", DRAFTS))[f"note:{ID}|decision"] == LEFT
+        assert _stored(directory, 1)["decision"]["text"] == S2
 
 
 def test_two_different_editor_texts_are_both_kept(tmp_path, monkeypatch):
@@ -106,9 +102,8 @@ def test_two_different_editor_texts_are_both_kept(tmp_path, monkeypatch):
         page.locator("#tab-feedback").click()
         _say(base, S2)
         _refresh(page)
-        shown = _open_card(page).locator("[data-typed-lost]")
-        playwright.expect(shown).to_have_count(2)
-        assert LEFT in " ".join(shown.all_inner_texts()) and S1 + " Other words here." in " ".join(shown.all_inner_texts())
+        assert _open_card(page).locator("[data-note-edit]").input_value() == LEFT
+        assert item.locator("[data-note-edit]").input_value() == S1 + " Other words here."
 
 
 @WIDTHS
@@ -123,7 +118,7 @@ def test_putting_a_text_back_keeps_the_other_words_in_that_editor(tmp_path, monk
         page.wait_for_timeout(600)
         card = _open_card(page)
         assert card.locator(f'[data-decision-say-ta="{ID}"]').input_value() == "Something else entirely, long enough."
-        playwright.expect(card.locator("[data-typed-lost]")).to_contain_text(LEFT)
+        assert card.locator("[data-note-edit]").input_value() == LEFT
 
 
 @WIDTHS

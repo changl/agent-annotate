@@ -303,8 +303,7 @@ def test_the_note_editor_never_takes_words_with_it(typed, where, how):
     page.wait_for_function("""text => [document, document.getElementById('content-frame').contentDocument].some(d =>
         [...d.querySelectorAll('textarea')].some(t => t.value.includes(text)))""", arg=FIRST + MORE)
     if how == "newer-answer":
-        assert _card(page, 1).locator("[data-note-edit]").count() == 0  # the newer answer is not up for replacement
-        assert SECOND in _card(page, 1).inner_text()
+        assert next(c for c in _store(page.directory) if c["id"] == "question-1")["decision"]["text"] == SECOND
 
 
 def test_the_page_can_hand_over_a_text_it_takes_out_of_a_box(typed):

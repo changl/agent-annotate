@@ -2251,11 +2251,6 @@ function renderDrawerNow(id, previousId) {
   // drawn now are this document's (its plan's, if the one shown was withdrawn).
   ownDrafts();
   CARD_DRAFTS = DRAFTS;
-  for (const k of new Set([...Object.keys(editingNote), ...Object.keys(DOC_CARD.editing), ...Object.keys(DRAFTS).filter(k => k.startsWith('note:')).map(k => k.slice(5))])) {
-    const [id, key] = k.split('|'), c = key === 'decision' && !notesSaving.has(k) && findCommentById(id);
-    if (DRAFTS['note:' + k] && !notesSaving.has(k)) editingNote[k] = true; // its draft reopens it below: here first, to know whose it is
-    if (c) closeReplacedEditor(c);
-  }
   for (const k of Object.keys(DRAFTS)) if (k.startsWith('note:') && DRAFTS[k] && !notesSaving.has(k.slice(5))) editingNote[k.slice(5)] = true;
   // An edit left open survives a reload: its draft reopens the editor.
   for (const k of Object.keys(DRAFTS)) if (k.startsWith('edit:') && DRAFTS[k]) editingComment[k.slice(5)] = true;
@@ -3093,41 +3088,6 @@ const editorOn = (editing, id) => Object.keys(editing).some(k => k.startsWith(id
 // An answer whose save failed: its open note editor stays, and Save sends its choice with it.
 const failedAnswer = {};
 const answerOf = c => decisionAnswer(c) || failedAnswer[c.id] || { verdict: 'comment' };
-// The answer's texts an open editor belongs to: the one it was opened on and those it saved. Any
-// other answer has replaced that one. Stored apart from the drafts, so a reload knows it too.
-const editorKey = k => 'annotate:editing:' + draftsKey(DOC) + ':' + k;
-function editorTexts(k, add) {
-  let texts = [];
-  try { texts = JSON.parse(localStorage.getItem(editorKey(k)) || '[]'); } catch {}
-  if (add === undefined || texts.includes(add)) return texts;
-  try { localStorage.setItem(editorKey(k), JSON.stringify(texts.concat(add))); } catch {}
-  return texts.concat(add);
-}
-// The texts go with the last editor open on them (the list's or the document's).
-function forgetEditor(k) {
-  if (!editingNote[k] && DOC_CARD.editing[k] === undefined) try { localStorage.removeItem(editorKey(k)); } catch {}
-}
-// The page takes words out of a note editor by itself only once typed.js has them on the device: a text
-// typed before it recorded every key has no record yet. False: not stored, so they must stay.
-const handOver = (id, part, texts) => [...new Set(texts)].every(text => !(text || '').trim()
-  || !!window.AnnotateTyped && window.AnnotateTyped.keep({ kind: 'note', card: id, part, text }));
-// An editor whose answer was replaced closes instead of covering the newer answer, unless he is typing
-// in it. typed.js then offers its text on the card ("Put it back"); without a record of it, it stays open.
-function closeReplacedEditor(c) {
-  const k = c.id + '|decision', now = decisionNote(c);
-  if (!now || !(editingNote[k] || DOC_CARD.editing[k] !== undefined)) return;
-  if (!editorTexts(k).length) { editorTexts(k, now); return; }
-  if (editorTexts(k).includes(now)) return;
-  const sel = '[data-note-edit="' + cssEsc(c.id) + '"][data-key="decision"]', doc = frameDoc();
-  if ([document, document.activeElement && document.activeElement.id === 'content-frame' ? doc : null].some(d => d && d.activeElement && d.activeElement.matches(sel))) return;
-  // An unchanged text is an answer the server has already.
-  const typed = [DRAFTS['note:' + k], DOC_CARD.editing[k]].filter(t => !editorTexts(k).includes((t || '').trim()));
-  if (!handOver(c.id, 'decision', typed)) return;
-  delete editingNote[k];
-  delete DOC_CARD.editing[k];
-  setDraft('note:' + k, '');
-  forgetEditor(k);
-}
 
 // ── One question card in two places ──────────────────────────────────
 // The rail and the document draw a question card with this one builder
@@ -3164,7 +3124,6 @@ function stripCard(doc, id, x) {
   const c = findCommentById(id);
   if (!c || !c.decision_request) return null;
   DOC_CARD.x = x || {};
-  closeReplacedEditor(c);
   const t = doc.createElement('template');
   t.innerHTML = withSurface(DOC_CARD, () => renderDecisionBlock(c));
   const el = t.content.firstElementChild;
@@ -3306,7 +3265,6 @@ async function saveNote(root, id, key, text) {
     const d = answerOf(c);
     const verdict = d.verdict;
     const body = verdict === 'select' ? choiceLabel({ ...c, decision: d }) + '\n\n' + text : text;
-    editorTexts(id + '|decision', text);
     // No box text goes with it, so the add-note box keeps what it holds.
     return !!(await submitDecision(root, id, verdict, body, d.option_id));
   }
@@ -3333,13 +3291,12 @@ function wireNoteActions(root, scope = root) {
     if (surfaceOf(btn).doc) return docNoteAction(btn, scope, id, key, action);
     if (action === 'edit') {
       editingNote[k] = true;
-      if (key === 'decision') editorTexts(k, decisionNote(findCommentById(id) || {}));
       renderDrawer();
       const ta = document.querySelector('#comment-list [data-note-edit="' + cssEsc(id) + '"][data-key="' + cssEsc(key) + '"]');
       if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; }
       return;
     }
-    if (action === 'cancel') { delete editingNote[k]; typeDraft('note:' + k, ''); forgetEditor(k); return renderDrawer(); }
+    if (action === 'cancel') { delete editingNote[k]; typeDraft('note:' + k, ''); return renderDrawer(); }
     if (action === 'save') {
       const ta = scope.querySelector('[data-note-edit="' + cssEsc(id) + '"][data-key="' + cssEsc(key) + '"]');
       const text = (ta && ta.value || '').trim();
@@ -3351,7 +3308,7 @@ function wireNoteActions(root, scope = root) {
       notesSaving.add(k);
       let ok = false;
       try { ok = await saveNote(scope, id, key, text); } finally { notesSaving.delete(k); }
-      if (ok) { if (drafts['note:' + k] === typed) { setDraft('note:' + k, '', drafts); forgetEditor(k); } else renderDrawer(); }
+      if (ok) { if (drafts['note:' + k] === typed) setDraft('note:' + k, '', drafts); else renderDrawer(); }
       else {
         setDraft('note:' + k, text);
         editingNote[k] = true;
@@ -3379,10 +3336,8 @@ async function docNoteAction(btn, scope, id, key, action) {
   if (action === 'edit') {
     const n = cardNotes(findCommentById(id) || {}).find(n => n.key === key);
     DOC_CARD.editing[k] = n ? n.text : '';
-    if (key === 'decision') editorTexts(k, DOC_CARD.editing[k]);
   } else if (action === 'cancel') {
     delete DOC_CARD.editing[k];
-    forgetEditor(k);
   } else if (action === 'save') {
     const ta = btn.closest('[data-strip-item]').querySelector('[data-note-edit][data-key="' + cssEsc(key) + '"]');
     const text = (ta && ta.value || '').trim();
@@ -3394,7 +3349,7 @@ async function docNoteAction(btn, scope, id, key, action) {
       return;
     }
     // Words typed on while the save was on its way stay in the editor.
-    if ((DOC_CARD.editing[k] || '').trim() === text) { delete DOC_CARD.editing[k]; forgetEditor(k); }
+    if ((DOC_CARD.editing[k] || '').trim() === text) delete DOC_CARD.editing[k];
   }
   redrawCard(btn);
 }
@@ -4366,12 +4321,6 @@ const TYPED = {
     // An edit of a note that has changed or gone since never replaces what is there now: it goes in the box for a new note.
     const note = r.kind === 'note' && cardNotes(findCommentById(id)).find(n => n.key === r.part);
     if (r.kind === 'note' && !(note && r.base && note.text.trim() === r.base.trim())) {
-      const open = [...document.querySelectorAll(`#comment-list [data-note-edit="${cssEsc(id)}"][data-key="${cssEsc(r.part)}"]`)];
-      const other = [typedDrafts('note:')['note:' + id + '|' + r.part], ...open.map(t => t.value)].filter(t => ![r.text, note && note.text].includes(t));
-      if (!handOver(id, r.part, other)) return;
-      delete editingNote[id + '|' + r.part];
-      open.forEach(t => { t.value = ''; });
-      typeDraft('note:' + id + '|' + r.part, '');
       r = Object.assign({}, r, { kind: 'say' });
     }
     const key = typedKey(r, id), was = typedDrafts(key)[key];
