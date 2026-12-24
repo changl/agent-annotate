@@ -123,3 +123,47 @@ def test_an_answer_being_changed_in_the_window_keeps_its_box(tmp_path, monkeypat
         assert box.input_value() == "Half a sentence"
         number, _, going, _ = _window(b)
         assert (number, going) == ("2", ["question-1", "question-3"])
+
+
+@WIDTHS
+@pytest.mark.parametrize("typed", [False, True], ids=["nothing-typed", "words-typed"])
+def test_the_row_being_changed_follows_a_send_elsewhere(tmp_path, monkeypatch, width, typed):
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, _base, sends):
+        a = computer()
+        _add(a, "question-1", "Yes, the green one")
+        b = computer()
+        _open(b, width)
+        b.locator('#sum-list [data-sum-edit="question-1"]').click()
+        box = b.locator('#sum-list [data-decision-say-ta="question-1"]')
+        box.click()
+        if typed:
+            b.keyboard.type("Half a sen", delay=10)
+        _send(a, width, sends, 1)
+        _polls(b)
+        number, says, going, _ = _window(b)
+        if typed:  # they go as a note now, and he can type on
+            b.keyboard.type("tence", delay=10)
+            assert box.input_value() == "Half a sentence"
+            assert (number, going) == ("1", ["question-1"]) and "1 comment" in says
+        else:
+            assert (number, going) == ("0", []) and "Going to the agent" not in says
+        assert _count(b) == number
+
+
+def test_words_typed_in_a_row_move_it_when_the_cursor_has_left(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, _sends):
+        b = computer()
+        _add(b, "question-1", "Yes, the green one")
+        _open(b, 1440)
+        b.locator("#sum-list .sum-rest-hdr").click()
+        b.locator('#sum-list [data-sum-edit="question-3"]').click()
+        box = b.locator('#sum-list [data-decision-say-ta="question-3"]')
+        box.click()
+        box.evaluate("ta => { ta.dataset.same = '1'; }")
+        b.keyboard.type("After the holiday", delay=10)
+        _polls(b, 1)
+        assert box.get_attribute("data-same") == "1"  # never moved away under his hands
+        b.locator("#sum-gf-ta").click()
+        _polls(b, 1)
+        number, _, going, _ = _window(b)
+        assert (number, going) == ("2", ["question-1", "question-3"])
