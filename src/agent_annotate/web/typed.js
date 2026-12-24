@@ -32,15 +32,39 @@ prune();
 function take(id, json) {
   try { const r = JSON.parse(json); if (r && typeof r.text === 'string') records.set(id, r); } catch { /* not a record */ }
 }
+function store(r) {
+  try { localStorage.setItem(PAGE + r.id, JSON.stringify(r)); refused.delete(r.id); return true; } catch { refused.add(r.id); return false; }
+}
+// Off the device, still known in this tab. False: it was not there, so it made no room.
+function free(r) {
+  try { if (localStorage.getItem(PAGE + r.id) === null) return false; localStorage.removeItem(PAGE + r.id); return true; } catch { return false; }
+}
+const retry = () => { for (const id of [...refused]) if (!store(records.get(id))) return; };
+// What the server has makes room first: the sent ones, then the saved ones, the oldest first.
+const spare = not => [...records.values()].filter(x => x !== not && (x.sent || x.saved)).sort((a, b) => !a.sent - !b.sent || a.at - b.at);
+// The draft on the device, from which a reload fills the box, holds the words.
+function drafted(r) {
+  try {
+    const d = JSON.parse(localStorage.getItem('annotate:drafts:' + location.pathname + ':' + r.doc) || '{}')[
+      { say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind];
+    return !!d && String(d.text || d).includes(r.text);
+  } catch { return false; }
+}
 function write(r) {
   records.set(r.id, r);
-  const put = x => { localStorage.setItem(PAGE + x.id, JSON.stringify(x)); refused.delete(x.id); };
-  try { put(r); } catch {
-    // Full: the sent ones make room first.
-    for (const x of [...records.values()]) if (x.sent && x !== r) remove(x.id);
-    try { put(r); } catch { refused.add(r.id); }
-  }
-  if (!refused.has(r.id)) { blocked = false; try { for (const id of refused) put(records.get(id)); } catch { /* still full */ } }
+  if (store(r) || spare(r).some(x => free(x) && store(r))) { blocked = false; retry(); }
+  else if (drafted(r)) free(r); // an older part of it only takes the draft's room
+}
+// The device refused a draft (`again` writes it): the records make room for it, those of words the
+// server has, then second copies of a draft. A text that is only in its record stays.
+function room(again) {
+  const done = () => { try { again(); return true; } catch { return false; } };
+  if (spare().some(x => free(x) && done())) return true;
+  const copies = [...records.values()].filter(x => !x.saved && drafted(x)).sort((a, b) => b.at - a.at);
+  const ok = copies.some(x => free(x) && (refused.add(x.id), done()));
+  if (!ok) retry();
+  soon();
+  return ok;
 }
 function remove(id) {
   records.delete(id);
@@ -57,7 +81,7 @@ function prune() {
 window.addEventListener('storage', e => {
   if (!e.key || !e.key.startsWith(PAGE)) return;
   const id = e.key.slice(PAGE.length);
-  if (e.newValue) take(id, e.newValue); else records.delete(id);
+  if (e.newValue) take(id, e.newValue); else { records.delete(id); refused.delete(id); }
   soon();
 });
 
@@ -80,7 +104,7 @@ const same = (a, b) => a.kind === b.kind && (a.part || '') === (b.part || '')
 
 let before = null; // the box as it was just before the key
 function onBefore(e) { if (boxOf(e.target)) before = { ta: e.target, value: e.target.value }; }
-function onInput(e) {
+function onInput(e) { // after the page's own handlers: the draft comes first, the record takes what room is left
   const ta = e.target, box = boxOf(ta);
   if (!box) return;
   const was = before && before.ta === ta ? before.value : null;
@@ -93,7 +117,6 @@ function onInput(e) {
     r.framed = ta.ownerDocument !== document;
     if (box.card && s) r.n = s.number(box.card);
     if (box.kind === 'pop' && s) r.where = s.popAt();
-    write(r);
     return r;
   };
   let c = live.get(key), r = c && records.get(c.id);
@@ -110,7 +133,7 @@ function onInput(e) {
   while (i < a.length && i < v.length && a[i] === v[i]) i++;
   while (j < a.length - i && j < v.length - i && a[a.length - 1 - j] === v[v.length - 1 - j]) j++;
   const out = a.length - i - j, added = v.length - i - j;
-  const keepCut = text => { if (text.trim()) make(text, { cut: true, start: r.base ? 0 : r.start }); };
+  const keepCut = text => { if (text.trim()) write(make(text, { cut: true, start: r.base ? 0 : r.start })); };
   if (added) {
     if (out > CUT) keepCut(a);
     Object.assign(c, { peak: v, gone: 0, cut: false });
@@ -145,7 +168,7 @@ function listen(win) {
     if (!win || heard.has(win.document)) return;
     heard.add(win.document);
     win.addEventListener('beforeinput', onBefore, true);
-    win.addEventListener('input', onInput, true);
+    win.addEventListener('input', onInput);
     win.addEventListener('click', onClick, true);
     watch(win.document.documentElement);
   } catch { /* another origin */ }
@@ -328,6 +351,7 @@ function watch(root) {
 listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
+  room,
   // Whether this very text, as last typed in this box, is on the server. Without a record of it: not known, so no.
   posted({ key, card, doc, text }) {
     boxes = new Map();
@@ -337,21 +361,24 @@ window.AnnotateTyped = {
     const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
     return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
   },
+  // True only when the device has it: read back, not assumed.
   keep({ kind = 'say', card, part, text }) {
     const s = shell(), now = Date.now(), n = s && s.number(card);
     const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);
     const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n,
       label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
-    if (!words(text)) return;
+    if (!words(text)) return false;
     for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
     write(Object.assign(r, { cut: undefined }));
     look = true;
     soon();
+    try { return JSON.parse(localStorage.getItem(PAGE + r.id)).text === r.text; } catch { return false; }
   },
 };
 setInterval(() => {
   const f = document.getElementById('content-frame');
   if (f) listen(f.contentWindow);
+  if (refused.size) { retry(); if (!refused.size) soon(); } // room again
   if (document.hidden || (!records.size && !blocked)) return;
   const open = [...records.values()].filter(r => !r.saved && !r.cut);
   if (saving.size || open.some(r => r.tab === TAB && Date.now() - r.at < 5000)) look = true;

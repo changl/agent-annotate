@@ -207,7 +207,8 @@ function setDraft(key, value, drafts = DRAFTS) {
     const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
-    localStorage.setItem(k, JSON.stringify(stored));
+    const put = () => localStorage.setItem(k, JSON.stringify(stored));
+    try { put(); } catch { window.AnnotateTyped?.room(put); }
   } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.

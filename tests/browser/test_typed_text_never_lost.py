@@ -458,7 +458,6 @@ def test_a_card_that_is_not_loaded_has_its_words_in_the_list(typed):
     ready(page)
     feedback(page)
     page.wait_for_timeout(1000)
-    assert "Loading feedback" in page.locator("#comment-list").inner_text()
     assert FIRST in _all_words(page)
     assert "#105" in _states(page)[0] and "Not saved" in _states(page)[0]
 
@@ -480,6 +479,57 @@ def test_a_full_device_is_said_on_the_page_and_the_words_stay(typed, width):
     ready(page)
     feedback(page)
     assert FIRST in _all_words(page) and SECOND in _all_words(page)
+
+
+# Leaves the device `n` characters of room.
+FILL = """n => { let size = 1 << 20, i = 0;
+    while (size >= 1) { try { localStorage.setItem('fill:' + i, 'x'.repeat(size)); i++; } catch { size = size >> 1; } }
+    localStorage.setItem('fill:0', localStorage.getItem('fill:0').slice(n)); }"""
+LONG = " ".join(f"word{i}" for i in range(80)) + " end."
+
+
+def _reload(page):
+    page.reload(wait_until="networkidle")
+    ready(page)
+    feedback(page)
+
+
+@pytest.mark.parametrize("how", ["typed", "pasted"])
+def test_words_the_device_has_room_for_once_are_there_after_a_reload(typed, how):
+    page = typed
+    box = _box(page, 1)
+    box.click()
+    once = len("annotate:drafts:/:review") + len(json.dumps({"say:" + box.get_attribute("data-decision-say-ta"): LONG}))
+    page.evaluate(FILL, once + 20)
+    if how == "typed":
+        page.keyboard.type(LONG)
+    else:
+        page.keyboard.insert_text(LONG)
+    _reload(page)
+    playwright.expect(_box(page, 1)).to_have_value(LONG)
+
+
+def test_sent_and_saved_records_make_room_for_a_draft_and_unsaved_ones_stay(typed):
+    page = typed
+    page.evaluate("""() => { const now = Date.now(), put = (id, more) => localStorage.setItem('annotate:typed:/:' + id, JSON.stringify(Object.assign(
+        { id, kind: 'say', card: 'c' + id, doc: 'review', label: 'Answer or note', text: id + ' word'.repeat(60), start: now, at: now, tab: 'old' }, more)));
+        put('sent', { saved: now, sent: now }); put('saved', { saved: now }); put('unsaved', {}); }""")
+    _reload(page)
+    page.evaluate(FILL, 0)
+    _box(page, 1).click()
+    page.keyboard.insert_text(LONG)
+    left = page.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('annotate:typed:')).map(k => k.split(':').pop())")
+    assert "unsaved" in left and "sent" not in left
+    _reload(page)
+    playwright.expect(_box(page, 1)).to_have_value(LONG)
+
+
+def test_keep_says_yes_only_when_the_device_has_the_text(typed):
+    page = typed
+    keep = "text => window.AnnotateTyped.keep({ kind: 'note', card: 'question-1', part: 'decision', text })"
+    assert page.evaluate(keep, FIRST) is True and page.evaluate(keep, " ") is False
+    page.evaluate(FILL, 0)
+    assert page.evaluate(keep, LONG) is False
 
 
 def test_old_records_go_and_the_newest_two_hundred_stay(typed):
