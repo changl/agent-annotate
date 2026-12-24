@@ -482,7 +482,10 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh) adoptCards(also);
     const gone = sentElsewhere();
     if (gone.length) adoptCards(gone);
-    if (clearSentDrafts() || fresh || gone.length) showStore();
+    // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
+    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
+    if (more.length) adoptCards(more);
+    if (clearSentDrafts() || fresh || gone.length || more.length) showStore();
     return true;
   } catch { return readFailed(also); }
 }

@@ -1,0 +1,125 @@
+"""#40118: the open Send window lists what its number counts, also when another computer sends or saves meanwhile."""
+
+from contextlib import contextmanager
+
+import pytest
+from single_page import CHROME, feedback, ready
+from test_explicit_send_browser import sandbox_page, wait_sends
+from test_send_small_fix import _open_send, _page, _poll, _press_send
+
+playwright = pytest.importorskip("playwright.sync_api")
+pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
+WIDTHS = pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+
+
+@contextmanager
+def _computers(tmp_path, monkeypatch, width):
+    """(open a page on a computer of its own, the page's directory, its address, the sends)."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (first, directory, _, sends):
+        base = first.url.split("#")[0]
+        first.goto("about:blank")
+        opened = []
+
+        def computer():
+            opened.append(first.context.browser.new_context(viewport={"width": width, "height": 960}))
+            page = opened[-1].new_page()
+            page.set_default_timeout(15000)
+            page.goto(base, wait_until="networkidle")
+            ready(page)
+            feedback(page)
+            return page
+        yield computer, directory, base, sends
+        for context in opened:
+            context.close()
+
+
+def _box(page, card_id):
+    page.evaluate("() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded=\"false\"]').forEach(b => b.click())")
+    card = page.locator(f'#comment-list [data-comment-id="{card_id}"]')
+    if card.locator('[data-action="open-card"]').count():
+        card.locator('[data-action="open-card"]').click()
+    return card.locator(f'[data-decision-say-ta="{card_id}"]').first
+
+
+def _add(page, card_id, text):
+    """Words typed and saved: the first are the answer, later ones a note."""
+    _box(page, card_id).click()
+    page.keyboard.type(text, delay=2)
+    page.locator(f'#comment-list [data-comment-id="{card_id}"] [data-note-action="add"]').click()
+    page.wait_for_function("id => { const d = window.AnnotateDocs.findComment(id).decision; return d && !d.pending; }", arg=card_id)
+    page.wait_for_timeout(500)
+
+
+def _polls(page, times=2):
+    for _ in range(times):
+        _poll(page)
+        page.wait_for_timeout(700)
+
+
+def _count(page):
+    return page.locator("#send-count").text_content()
+
+
+def _send(page, width, sends, count):
+    assert _press_send(page, width) is None
+    wait_sends(sends, count)
+    page.wait_for_timeout(500)
+    feedback(page)
+
+
+def _window(page):
+    """(the number on its button, its sentence, the cards listed as going, all its words)."""
+    return page.evaluate("""() => { const rest = [...document.querySelectorAll('.sum-rest-hdr')];
+        const goes = [...document.querySelectorAll('#sum-list [data-sum-id]')].filter(r => !rest.some(h => h.compareDocumentPosition(r) & 4));
+        return [document.getElementById('sum-send-n').textContent, document.getElementById('round-confirm-sub').textContent,
+          goes.map(r => r.dataset.sumId), document.getElementById('sum-list').innerText]; }""")
+
+
+def _open(page, width):
+    _open_send(page, width)
+    page.wait_for_timeout(1000)
+
+
+@WIDTHS
+def test_the_open_window_follows_a_send_and_a_save_elsewhere(tmp_path, monkeypatch, width):
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, _base, sends):
+        a = computer()
+        _add(a, "question-1", "Yes, the green one")
+        _add(a, "question-2", "No, too late")
+        b = computer()
+        _open(b, width)
+        number, _, going, words = _window(b)
+        assert (number, going) == ("2", ["question-1", "question-2"]) and "Yes, the green one" in words
+        _send(a, width, sends, 1)
+        _polls(b)
+        number, says, going, _ = _window(b)
+        assert (number, going) == ("0", []) and "Going to the agent" not in says
+        # General feedback is being typed while the other computer saves an answer: it stays, with the cursor.
+        b.locator("#sum-gf-ta").click()
+        b.keyboard.type("While this is open", delay=10)
+        _add(a, "question-3", "After the holiday")
+        _polls(b, 1)
+        b.keyboard.type(", more", delay=10)
+        assert b.locator("#sum-gf-ta").input_value() == "While this is open, more"
+        number, says, going, words = _window(b)
+        assert (number, going) == ("2", ["question-3"]) and "After the holiday" in words and "general feedback" in says
+        assert _count(b) == "2"
+
+
+@WIDTHS
+def test_an_answer_being_changed_in_the_window_keeps_its_box(tmp_path, monkeypatch, width):
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, _base, _sends):
+        a = computer()
+        _add(a, "question-1", "Yes, the green one")
+        b = computer()
+        _open(b, width)
+        b.locator('#sum-list [data-sum-edit="question-1"]').click()
+        box = b.locator('#sum-list [data-decision-say-ta="question-1"]')
+        box.click()
+        b.keyboard.type("Half a sen", delay=10)
+        _add(a, "question-3", "After the holiday")
+        _polls(b, 1)
+        b.keyboard.type("tence", delay=10)
+        assert box.input_value() == "Half a sentence"
+        number, _, going, _ = _window(b)
+        assert (number, going) == ("2", ["question-1", "question-3"])
