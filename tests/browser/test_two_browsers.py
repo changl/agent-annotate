@@ -106,6 +106,33 @@ def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monk
         assert page.locator("#send-count").text_content() == "0"
 
 
+def test_a_send_reads_the_whole_list_once_before_and_once_after_the_round(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        base = page.url.split("#")[0]
+        _publish(tmp_path, directory, base, "v2")
+        page = _open(page, base, 1440)
+        page.locator('[data-section-toggle="earlier"]').click()
+        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+        _type(page, page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]'), "Go now")
+        seen, held = [], []
+        page.on("request", lambda r: seen.append(r.url.split("/")[-1].split("?")[0]) if "comments.json" in r.url or "rounds/submit" in r.url else None)
+        _open_send(page, 1440)
+        page.wait_for_timeout(500)
+        # The read after the round is slow; the page's own poll comes meanwhile and must not start another.
+        page.route("**/api/rounds/submit*", lambda route: (page.route("**/comments.json*", lambda r: held.append(r)), route.continue_()))
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+        wait_sends(sends, 1)
+        _poll(page)
+        page.wait_for_timeout(800)
+        assert seen == ["comments.json", "submit", "comments.json"], seen
+        page.unroute("**/comments.json*")
+        held[0].continue_()
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
+        assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == ["Go now"]
+
+
 def test_another_tab_never_takes_away_newer_words(tmp_path, monkeypatch):
     """Two tabs share the device: the second still holds the old text when the first types a new one."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
