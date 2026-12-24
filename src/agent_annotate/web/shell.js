@@ -589,10 +589,10 @@ function omitted() {
   const key = DOC === 'review' ? 'review' : DOC === 'plans' && PLAN_ID ? 'plan:' + PLAN_ID : null;
   return (STORE.partial && key && STORE.omitted && STORE.omitted[key]) || { earlier: 0, rest: 0, rest_missing: 0 };
 }
-function draftCardIds() {
+function draftCardIds(keep = () => true) {
   const cardOf = k => /^(say|edit):/.test(k) ? k.slice(k.indexOf(':') + 1) : k.startsWith('note:') ? k.slice(5).split('|')[0]
     : k === 'gf' || k === 'pop' || k.startsWith('sending:') ? '' : k;
-  return Object.keys(DRAFTS).filter(k => String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
+  return Object.keys(DRAFTS).filter(k => keep(k) && String(DRAFTS[k] || '').trim()).map(cardOf).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
 function needsFullStore() {
@@ -2131,8 +2131,9 @@ function renderDrawerNow(id, previousId) {
   for (const k of Object.keys(DRAFTS)) if (k.startsWith('edit:') && DRAFTS[k]) editingComment[k.slice(5)] = true;
 
   // v9o: a card holding unsent text stays open with its box, even after the
-  // agent answered or resolved it meanwhile (its section opens too).
-  const drafted = new Set(draftCardIds());
+  // agent answered or resolved it meanwhile (its section opens too). em5q: a
+  // note edit on its way is not unsent text (as above); the card's other drafts are.
+  const drafted = new Set(draftCardIds(k => !(k.startsWith('note:') && notesSaving.has(k.slice(5)))));
   const hasUnsentText = c => drafted.has(c.id);
   for (const c of id ? [findCommentById(id)].filter(Boolean) : flattenAll(false)) {
     if (!hasUnsentText(c)) continue;

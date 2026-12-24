@@ -1514,6 +1514,46 @@ def test_r2_n1_a_note_editor_stays_shut_while_its_save_is_on_its_way(tmp_path, m
         assert _card(page, 1).locator("[data-note-edit]").count() == 0
 
 
+def _edit_answer_note(page, n, text):
+    """Edit the note under #n's answer (Ship now + words) and save it."""
+    card = _card(page, n)
+    _box(page, n)  # opens the answered card
+    card.locator('[data-note-action="edit"][data-key="decision"]').click()
+    card.locator(f'[data-note-edit="question-{n}"][data-key="decision"]').fill(text)
+    card.locator('[data-note-action="save"][data-key="decision"]').click()
+
+
+def test_r2_fold_a_failed_answer_note_edit_leaves_the_card_open_with_its_text(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _save(page, 2)
+        _confirmed(page, 2)
+        save = Hold(page, "**/api/comments/question-2/decision*")
+        _edit_answer_note(page, 2, "Edited note")
+        save.wait()
+        _away_and_back(page)  # a redraw while the edit is on its way
+        for route, _ in save.held:
+            route.abort("failed")
+        save.held = []
+        editor = _card(page, 2).locator('[data-note-edit="question-2"][data-key="decision"]')
+        playwright.expect(editor).to_have_value("Edited note")
+        assert "is-line" not in (_card(page, 2).get_attribute("class") or "")
+
+
+def test_r2_fold_a_saved_answer_note_edit_keeps_open_a_card_with_an_unsent_comment(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        feedback(page)
+        _save(page, 2)
+        _confirmed(page, 2)
+        _box(page, 2).fill("A comment not sent yet")
+        _edit_answer_note(page, 2, "Edited note")
+        page.wait_for_function("() => /Edited note/.test(window.AnnotateDocs.comments().find(c => c.id === 'question-2').decision?.text || '')")
+        _confirmed(page, 2)
+        page.wait_for_timeout(500)
+        assert "is-line" not in (_card(page, 2).get_attribute("class") or "")
+        playwright.expect(_card(page, 2).locator('[data-decision-say-ta="question-2"]')).to_have_value("A comment not sent yet")
+
+
 def test_r2_q1_an_object_and_an_array_are_different_questions(tmp_path, monkeypatch):
     directory = _page(tmp_path, changed={4: lambda r: dict(r, consequences={"now": {"when": "Friday"}})})
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
