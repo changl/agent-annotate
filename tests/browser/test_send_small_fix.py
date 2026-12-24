@@ -612,7 +612,7 @@ def test_p1_send_never_sits_on_slow_reads_and_a_late_read_undoes_nothing(tmp_pat
             page.wait_for_timeout(25)
         before = [h for h, at in zip(reads.held, reads.at) if at < times["asked"]]
         back = [h for h, at in zip(reads.held, reads.at) if at > times["answered"]]
-        assert len(before) >= 2 and len(back) == 1, (len(before), len(back))
+        assert len(before) == 1 and len(back) == 1, (len(before), len(back))  # every save was answered: no read between them and the round
         reads.held = before
         reads.release()
         page.wait_for_timeout(1000)
