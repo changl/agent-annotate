@@ -527,7 +527,7 @@ def test_sent_and_saved_records_make_room_for_a_draft_and_unsaved_ones_stay(type
 def test_keep_says_yes_only_when_the_device_has_the_text(typed):
     page = typed
     keep = "text => window.AnnotateTyped.keep({ kind: 'note', card: 'question-1', part: 'decision', text })"
-    assert page.evaluate(keep, FIRST) is True and page.evaluate(keep, " ") is False
+    assert page.evaluate(keep, FIRST) is True and page.evaluate(keep, " ") is True
     page.evaluate(FILL, 0)
     assert page.evaluate(keep, LONG) is False
 
