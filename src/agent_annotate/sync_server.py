@@ -210,7 +210,7 @@ _NO_STORE = "no-store, max-age=0, must-revalidate"
 _WEB_ASSETS = frozenset({"shell.js", "shell.css", "content.css", "daisyui.css", "adapter.js", "diagram-plot.js",
                          "quill.js", "quill.snow.css",
                          "RobotoVariable.woff2", "RobotoVariable-Italic.woff2",
-                         "app.js", "app.css", "library.js", "findings.js"})
+                         "app.js", "app.css", "library.js", "findings.js", "typed.js"})
 _ASSET_PATH_RE = re.compile(r"^/assets/(\d+)/(" + "|".join(re.escape(name) for name in sorted(_WEB_ASSETS)) + r")$")
 _COMPRESSIBLE = frozenset({"text/javascript", "application/javascript", "text/css", "text/html",
                            "application/json", "image/svg+xml"})
@@ -1038,6 +1038,17 @@ def _docs_sig(docs: dict) -> str:
     return hashlib.blake2b(json.dumps(rows).encode(), digest_size=12).hexdigest()
 
 
+def _count_omitted(omitted: dict, rules, area: str, c: dict, n: int = 1) -> None:
+    """Count one item the page view leaves out; n=-1 when it is added after all."""
+    if rules.newer(c) or (area == "anchors" and c.get("withdrawn")):
+        return
+    left = omitted.setdefault(rules.doc_of(c), {"earlier": 0, "rest": 0, "rest_missing": 0})
+    left["earlier"] += n
+    if area == "anchors" and c.get("decision_request") and c.get("status") not in ("archived", "resolved_in_version"):
+        left["rest"] += n
+        left["rest_missing"] += 0 if (c.get("decision") or {}).get("verdict") else n
+
+
 def _page_store(store: dict, numbers: dict, docs: dict, cold_rows=()) -> dict:
     """The browser's first read (view=page): what each document's latest version shows and what a Send needs.
 
@@ -1060,12 +1071,8 @@ def _page_store(store: dict, numbers: dict, docs: dict, cold_rows=()) -> dict:
                     continue
                 if id(c) in keep:
                     out[area].setdefault(aid, []).append(c)
-                elif not rules.newer(c) and not (area == "anchors" and c.get("withdrawn")):
-                    left = omitted.setdefault(rules.doc_of(c), {"earlier": 0, "rest": 0, "rest_missing": 0})
-                    left["earlier"] += 1
-                    if area == "anchors" and c.get("decision_request") and c.get("status") not in ("archived", "resolved_in_version"):
-                        left["rest"] += 1
-                        left["rest_missing"] += not (c.get("decision") or {}).get("verdict")
+                else:
+                    _count_omitted(omitted, rules, area, c)
     for doc, rest, missing in cold_rows:
         left = omitted.setdefault(doc, {"earlier": 0, "rest": 0, "rest_missing": 0})
         left["earlier"] += 1
@@ -1677,7 +1684,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET" and preview_version(self.artifact_dir, route):
                 return True  # The short-lived capability reads only this draft, never the APIs.
             bootstrap_assets = {"shell.js", "shell.css", "content.css", "daisyui.css", "quill.js", "quill.snow.css",
-                                "RobotoVariable.woff2", "RobotoVariable-Italic.woff2", "app.js", "app.css", "library.js", "findings.js"}
+                                "RobotoVariable.woff2", "RobotoVariable-Italic.woff2", "app.js", "app.css", "library.js", "findings.js", "typed.js"}
             bootstrap = (self.command == "GET" and ((route == "/") or route.lstrip("/") in bootstrap_assets
                          or ((match := _ASSET_PATH_RE.fullmatch(route)) and match[2] in bootstrap_assets)))
             session = self.command == "POST" and route == "/api/reviewer/session"
@@ -2592,6 +2599,34 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
         return (packed, compressed) if len(packed) < len(body) else (body, False)
 
+    def _with_cards(self, store: dict, also: tuple, meta: dict) -> dict:
+        """#40118: the page view plus the cards `also` names, which it left out: the reviewer's typed text sits on them."""
+        from .cold import AREAS, live_id
+        from .review_versions import visible_store
+        hot = self._v2_load(read_only=True)
+        want = set(also) - {c.get("id") for area in AREAS for items in store[area].values() for c in items}
+        found = {area: {} for area in AREAS}
+        for area in AREAS:
+            for aid, items in (hot.get(area) or {}).items():
+                for c in items:
+                    if c.get("id") in want:
+                        want.discard(c["id"])
+                        found[area].setdefault(aid, []).append(c)
+        for area, aid, i in filter(None, (live_id(hot, cid) for cid in sorted(want))):
+            found[area].setdefault(aid, []).append(hot.index.lists[area][aid][i])
+        found = visible_store(self.artifact_dir, found, meta)
+        rules, _ = _rules_for(self._cold_docs(hot, meta))
+        out = {**store, "omitted": {doc: dict(left) for doc, left in store["omitted"].items()}, "numbers": dict(store["numbers"])}
+        for area in AREAS:
+            out[area] = dict(store[area])
+            for aid, items in found[area].items():
+                out[area][aid] = [*out[area].get(aid, ()), *({k: v for k, v in c.items() if k != "carry_history"} for c in items)]
+                for c in items:
+                    _count_omitted(out["omitted"], rules, area, c, -1)
+                    if type(c.get("number")) is int:
+                        out["numbers"].setdefault(c["id"], c["number"])
+        return out
+
     @contextmanager
     def _store_response(self):
         """Prepare one early response and write it only after the store transaction exits successfully."""
@@ -2612,8 +2647,15 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         poll = view in ("poll", "page")
         agent = self._agent_reader()
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
+        named = (urllib.parse.parse_qs(parsed.query).get("also") or [""])[0] if view == "page" and not agent else ""
+        also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         job = None
+        if also:  # #40118: the archive these cards are in is parsed once (FLD 0.45 s), before the lock; it never changes
+            with _locked_store(self.artifact_dir, write=False):
+                index = self._v2_load(read_only=True).index
+            if index is not None:
+                index.lists  # noqa: B018
         for attempt in range(2):
             with _locked_store(self.artifact_dir, write=False):
                 meta = self._read_meta()
@@ -2639,7 +2681,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 key = (view if poll else None, compressed, agent)
                 if since:
                     key += ("marked",)
-                variant = (signature, projection, since)  # with the signature: an entry kept after a save never matches
+                variant = (signature, projection, since, also)  # with the signature: an entry kept after a save never matches
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
                     representation = cached[1]
@@ -2665,6 +2707,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     store, marks = base[1]
                     if since:
                         store = {**store, **self._since_fields(since, marks or self._store_cards(signature, store))}
+                    if also:
+                        store = self._with_cards(store, also, meta)
                     body = json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode()
                     packed = gzip.compress(body, compresslevel=6, mtime=0) if compressed else body
                     representation = (packed, compressed) if len(packed) < len(body) else (body, False)

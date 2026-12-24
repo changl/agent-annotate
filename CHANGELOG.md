@@ -1,5 +1,13 @@
 # agent-annotate — changelog
 
+## 2.43.3
+
+- Text typed on an older card no longer makes the browser read the whole feedback list: the short list also brings the cards it is asked for by id. The rail always shows what it has, and the Send number stays steady while cards load (agent-annotate-ju28).
+- The whole list may take 60 s instead of 10 s. Until it arrives, polls, saves and Send use the short list.
+- Every text typed on the page is kept on the device. A text that lost its box shows on its card with "Put it back", and under "Typed on this device" (agent-annotate-qf1j).
+- The open note editor keeps its words, focus and cursor through saves and redraws (agent-annotate-qf1j).
+- A tab clears typed text only when the server has that very text, and never deletes newer words from another tab.
+
 ## 2.43.2
 
 - A slow read of the whole feedback list no longer holds up saves, Sends and short reads: the server takes a snapshot under the page's lock and builds the list outside it. Readers of the same list share one build (agent-annotate-ju28).

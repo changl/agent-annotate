@@ -1,0 +1,409 @@
+// ── What the reviewer typed, kept apart from everything else (#40118) ──
+// Every text typed on this page is written to the device at each key, as its
+// own record under its own storage key: no redraw, draft, Refresh or other tab
+// can change it. A text that is in no box and not on the server is shown on
+// its card with "Put it back"; all of them are listed in the rail. Nothing
+// here ever changes a box by itself or sends anything.
+// The page is read through AnnotateDocs.typed (shell.js); typing is recorded
+// without it, so it also works while the page loads or if the shell fails.
+(function () {
+'use strict';
+const PAGE = 'annotate:typed:' + location.pathname + ':';
+const DAY = 864e5, CUT = 20, SAVING = 20000;
+const TAB = Math.random().toString(36).slice(2, 8);
+const records = new Map(); // id → record, as stored; a refused one is only here
+const refused = new Set(); // ids the device's storage did not take
+const live = new Map();    // box → { id, text, peak, gone, cut }: the record this tab is typing in
+const saving = new Map();  // id → since when its save is on its way
+let blocked = false, made = 0, isOpen = false, seen = null, timer = 0;
+let look = true; // the store may have changed since settle() last read it
+
+const shell = () => window.AnnotateDocs && window.AnnotateDocs.typed;
+const words = s => String(s || '').replace(/\r\n/g, '\n').trim();
+
+// ── Storage ──
+try {
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k.startsWith(PAGE)) take(k.slice(PAGE.length), localStorage.getItem(k));
+  }
+} catch { blocked = true; }
+prune();
+function take(id, json) {
+  try { const r = JSON.parse(json); if (r && typeof r.text === 'string') records.set(id, r); } catch { /* not a record */ }
+}
+function store(r) {
+  try { localStorage.setItem(PAGE + r.id, JSON.stringify(r)); refused.delete(r.id); return true; } catch { refused.add(r.id); return false; }
+}
+// Off the device, still known in this tab. False: it was not there, so it made no room.
+function free(r) {
+  try { if (localStorage.getItem(PAGE + r.id) === null) return false; localStorage.removeItem(PAGE + r.id); return true; } catch { return false; }
+}
+const retry = () => { for (const id of [...refused]) if (!store(records.get(id))) return; };
+// What the server has makes room first: the sent ones, then the saved ones, the oldest first.
+const spare = not => [...records.values()].filter(x => x !== not && (x.sent || x.saved)).sort((a, b) => !a.sent - !b.sent || a.at - b.at);
+function write(r) {
+  records.set(r.id, r);
+  if (store(r) || spare(r).some(x => free(x) && store(r))) { blocked = false; retry(); }
+}
+// The device refused the draft `key` of this text (`again` writes it): records of words the server has make room.
+// Of the unsaved ones only this tab's own record of this very text, which begins the new one and is written again.
+function room(again, key, text) {
+  const done = () => { try { again(); return true; } catch { return false; } };
+  if (spare().some(x => free(x) && done())) return;
+  for (const { id } of live.values()) {
+    const r = records.get(id);
+    if (!r || ({ say: 'say:' + r.card, reply: r.card, edit: 'edit:' + r.card, note: 'note:' + r.card + '|' + r.part }[r.kind] || r.kind) !== key) continue;
+    try {
+      const was = localStorage.getItem(PAGE + id);
+      if (!was || !text.startsWith(JSON.parse(was).text)) continue;
+      free(r);
+      refused.add(id);
+      if (!done()) localStorage.setItem(PAGE + id, was);
+    } catch { /* blocked */ }
+  }
+  soon();
+}
+function remove(id) {
+  records.delete(id);
+  refused.delete(id);
+  try { localStorage.removeItem(PAGE + id); } catch { /* refused */ }
+}
+// Sent ones stay a day; of the others the newest 200, and all of the last 7 days.
+function prune() {
+  const now = Date.now();
+  const all = [...records.values()].sort((a, b) => b.at - a.at);
+  all.filter(r => r.sent && now - r.sent > DAY).forEach(r => remove(r.id));
+  all.filter(r => !r.sent).slice(200).filter(r => now - r.at > 7 * DAY).forEach(r => remove(r.id));
+}
+window.addEventListener('storage', e => {
+  if (!e.key || !e.key.startsWith(PAGE)) return;
+  const id = e.key.slice(PAGE.length);
+  if (e.newValue) take(id, e.newValue); else { records.delete(id); refused.delete(id); }
+  soon();
+});
+
+// ── Typing ──
+function boxOf(ta) {
+  const d = (ta && ta.dataset) || {};
+  if (d.decisionSayTa) return { kind: 'say', card: d.decisionSayTa, label: 'Answer or note' };
+  if (d.replyFor) return { kind: 'reply', card: d.replyFor, label: 'Reply' };
+  if (d.noteEdit) return { kind: 'note', card: d.noteEdit, part: d.key, label: 'Note' };
+  if (d.editFor) return { kind: 'edit', card: d.editFor, label: 'Comment' };
+  if (ta.id === 'gf-ta' || ta.id === 'sum-gf-ta') return { kind: 'gf', label: 'General feedback' };
+  if (ta.id === 'pop-ta') return { kind: 'pop', label: 'Comment' };
+  if (ta.id === 'f-compose' || ta.id === 'f-reopen-ta') return { kind: ta.id, part: ta.getAttribute('aria-label'), label: ta.getAttribute('aria-label') };
+  return null;
+}
+const keyOf = b => [b.kind, b.card || b.doc, b.part || ''].join('|');
+// The same box, also on the question's copy in another version (it keeps its number).
+const same = (a, b) => a.kind === b.kind && (a.part || '') === (b.part || '')
+  && (a.card ? a.card === b.card || (!!a.n && a.n === b.n) : a.doc === b.doc);
+
+let before = null; // the box as it was just before the key
+function onBefore(e) { if (boxOf(e.target)) before = { ta: e.target, value: e.target.value }; }
+function onInput(e) { // after the page's own handlers: the draft comes first, the record takes what room is left
+  const ta = e.target, box = boxOf(ta);
+  if (!box) return;
+  const was = before && before.ta === ta ? before.value : null;
+  before = null;
+  const s = shell(), now = Date.now(), v = ta.value;
+  box.doc = (s && s.doc()) || 'review';
+  const key = keyOf(box);
+  const make = (text, more) => {
+    const r = Object.assign({ id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB }, box, more);
+    r.framed = ta.ownerDocument !== document;
+    if (box.card && s) Object.assign(r, { n: s.number(box.card), q: s.question(box.card) });
+    if (box.kind === 'pop' && s) r.where = s.popAt();
+    return r;
+  };
+  let c = live.get(key), r = c && records.get(c.id);
+  // The page changed the box since the last key, or its text is on the server: that record stays as it is.
+  if (c && (!r || r.saved || (was !== null && was !== c.text))) c = null;
+  if (!c) {
+    r = make(was || '', { base: was || undefined });
+    c = { id: r.id, text: was || '', peak: was || '', gone: 0, cut: false };
+    live.set(key, c);
+  }
+  // One key changes one stretch of the text: what it took out and what it put in.
+  const a = c.text;
+  let i = 0, j = 0;
+  while (i < a.length && i < v.length && a[i] === v[i]) i++;
+  while (j < a.length - i && j < v.length - i && a[a.length - 1 - j] === v[v.length - 1 - j]) j++;
+  const out = a.length - i - j, added = v.length - i - j;
+  const keepCut = text => { if (text.trim()) write(make(text, { cut: true, start: r.base ? 0 : r.start })); };
+  if (added) {
+    if (out > CUT) keepCut(a);
+    Object.assign(c, { peak: v, gone: 0, cut: false });
+  } else {
+    c.gone += out;
+    if (!c.cut && (c.gone > CUT || !v.trim())) { keepCut(c.peak); c.cut = true; }
+  }
+  c.text = v;
+  if (v.trim()) write(Object.assign(r, { text: v, at: now, had: undefined }));
+  else { remove(r.id); live.delete(key); }
+  if (made % 20 === 0) prune();
+  soon();
+}
+// Cancel is the reviewer's own: the text stays in the list, not on the card.
+const CANCEL = { '[data-note-action="cancel"]': 'note', '[data-action="edit-cancel"]': 'edit', '#gf-cancel': 'gf', '#pop-cancel': 'pop', '#f-reopen-cancel': 'f-reopen-ta' };
+function onClick(e) {
+  const t = e.target && e.target.closest ? e.target : null;
+  for (const sel of t ? Object.keys(CANCEL) : []) {
+    const b = t.closest(sel);
+    if (!b) continue;
+    boxes = new Map();
+    drawn = new Map();
+    for (const r of [...records.values()]) {
+      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && inBox(r, t.ownerDocument)) write(Object.assign(r, { cut: true }));
+    }
+    for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
+  }
+}
+const heard = new WeakSet();
+function listen(win) {
+  try {
+    if (!win || heard.has(win.document)) return;
+    heard.add(win.document);
+    win.addEventListener('beforeinput', onBefore, true);
+    win.addEventListener('input', onInput);
+    win.addEventListener('click', onClick, true);
+    watch(win.document.documentElement);
+  } catch { /* another origin */ }
+}
+const frame = () => { const f = document.getElementById('content-frame'); try { return f && f.contentDocument; } catch { return null; } };
+document.addEventListener('load', e => { if (e.target && e.target.tagName === 'IFRAME') listen(e.target.contentWindow); }, true);
+
+// ── What the server has ──
+// The whole text is in an answer, note or comment of the reviewer's written since:
+// alone, or as its own part of a longer one (a choice and a note, two answers joined).
+const holds = (whole, text) => ('\n\n' + whole + '\n\n').includes('\n\n' + text + '\n\n');
+// Its words are all in a box or a later text; a short one ("no") only as its own part, never inside "not now".
+const within = (whole, text) => holds(words(whole), text) || (text.length > CUT && words(whole).includes(text));
+// A text still being typed in its box is looked at once the keys rest: on its way it can equal an earlier one.
+const typing = r => r.tab === TAB && Date.now() - r.at < 2000 && [...live.values()].some(c => c.id === r.id)
+  && [document, frame()].some(d => d && inBox(r, d));
+function settle() {
+  const s = shell();
+  if (!s) return;
+  for (const r of [...records.values()]) {
+    const text = words(r.text);
+    if (r.sent || !text || typing(r)) continue;
+    let saved = false, sent = false, pending = false;
+    for (const w of s.words(r, r.tab === TAB && Date.now() - r.at < 60000)) {
+      // Saved after its last key: an older "OK" never stands for a new one. A cut text may have been saved before the cut.
+      const after = Date.parse(w.ts) - s.ahead() - (r.cut ? r.start : r.at); // the clocks agree within 3 s
+      if (!(after >= -3000) || !holds(words(w.text), text)) continue;
+      if (w.pending) { pending = true; continue; }
+      // Within those 3 s only words that came after its own save left (`had`: what the server had by then).
+      if (!r.saved && after < 3000 && !(r.had && !r.had.includes(w.ts))) continue;
+      saved = true; sent = sent || w.sent;
+      if (!r.card) r.n = r.n || w.n;
+    }
+    if (pending && !saved) { if (!saving.has(r.id)) saving.set(r.id, Date.now()); } else saving.delete(r.id);
+    if (saved && (!r.saved || sent)) write(Object.assign(r, { saved: r.saved || Date.now(), sent: sent ? Date.now() : undefined }));
+  }
+}
+
+// ── What is shown ──
+const ids = r => !r.card ? [r.kind + '|' + (r.part || '')] : (shell() ? shell().ids(r) : [r.card]);
+// Every box of a document by its card, read in one go: the list can hold tens of thousands of cards.
+let boxes = new Map();
+function boxesIn(doc) {
+  if (!boxes.has(doc)) {
+    const at = new Map();
+    for (const ta of doc.getElementsByTagName('textarea')) {
+      const b = boxOf(ta);
+      if (!b) continue;
+      const k = b.card || b.kind + '|' + (b.part || '');
+      if (at.has(k)) at.get(k).push(ta); else at.set(k, [ta]);
+    }
+    boxes.set(doc, at);
+  }
+  return boxes.get(doc);
+}
+const CARDS = { list: '#comment-list .citem[data-comment-id]', document: '[data-strip-item]' };
+let drawn = new Map();
+function cardsIn(doc) {
+  if (!drawn.has(doc)) drawn.set(doc, new Map([...doc.querySelectorAll(doc === document ? CARDS.list : CARDS.document)].map(n => [n.dataset.commentId || n.dataset.stripItem, n])));
+  return drawn.get(doc);
+}
+// The text is in a box of its card, in the list or in the document. In the one it was typed in, its own box must have it.
+function inBox(r, doc) {
+  const text = words(r.text), all = [document, frame()].filter(Boolean).flatMap(d => ids(r).flatMap(id => boxesIn(d).get(id) || []));
+  const own = all.filter(b => boxOf(b).kind === r.kind), holding = all.filter(b => within(b.value, text) && (r.kind !== 'pop' || b.closest('.vis')));
+  const here = b => b.ownerDocument === doc;
+  if (holding.length) return !(r.tab === TAB && r.framed === (doc !== document) && own.some(here) && !holding.some(here));
+  if (r.tab === TAB && (own.length || (r.card && ids(r).some(id => cardsIn(document).has(id))))) return false;
+  // No box is drawn: in the draft the box will be filled from.
+  return !!shell() && ids(r).some(id => shell().drafts(r, id).some(d => within(d, text)));
+}
+// The reviewer went on from it: a later record of the same box holds it, or started from it.
+const wentOn = r => [...records.values()].some(o => o !== r && o.at >= r.at && o.start > r.start && same(o, r)
+  && (within(o.text, words(r.text)) ||(o.base && words(o.base) === words(r.text))));
+const onItsWay = r => saving.has(r.id) && Date.now() - saving.get(r.id) < SAVING;
+const isLost = (r, root) => !r.saved && !r.cut && !!words(r.text) && !r.kind.startsWith('f-') && !onItsWay(r) && !inBox(r, root) && !wentOn(r);
+const clock = ms => {
+  const d = new Date(ms), t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ', ' + t;
+};
+function stateOf(r) {
+  if (r.sent) return 'Sent';
+  if (r.saved) return 'Saved';
+  if (onItsWay(r)) return 'Saving…';
+  if (r.kind.startsWith('f-')) return 'Not known if saved';
+  if (r.cut) return 'Not saved, removed by you';
+  return inBox(r, document) ? 'Not saved yet, still in its box' : 'Not saved';
+}
+function el(doc, tag, cls, text) {
+  const n = doc.createElement(tag);
+  if (cls) n.className = cls;
+  if (text) n.textContent = text;
+  return n;
+}
+function button(doc, cls, text, run) {
+  const b = el(doc, 'button', cls, text);
+  b.type = 'button';
+  b.addEventListener('click', e => { e.stopPropagation(); run(b); });
+  return b;
+}
+function putBack(r, inFrame) {
+  settle(); // a late save may have come in since the button was drawn
+  r = records.get(r.id) || r;
+  if (shell() && !r.saved && !onItsWay(r)) shell().putBack(r, inFrame);
+  draw();
+}
+// "You typed this at 05:46. Not saved." on the card, wherever the card is drawn.
+const put = new WeakMap(); // document → record id → what is drawn there
+function drawOnCards(doc, cls) {
+  const was = put.get(doc) || new Map(), now = new Map();
+  const lost = [...records.values()].filter(r => r.card && isLost(r, doc));
+  for (const r of lost) {
+    const card = ids(r).map(id => cardsIn(doc).get(id)).find(Boolean);
+    if (!card) continue;
+    let box = was.get(r.id);
+    const can = shell().canPutBack(r);
+    if (!box || box.parentNode !== card || box.dataset.text !== r.text || box.dataset.can !== String(can)) {
+      box = el(doc, 'div', cls.box);
+      box.dataset.typedLost = r.id;
+      box.dataset.text = r.text;
+      box.dataset.can = can;
+      box.append(el(doc, 'div', cls.say, `You typed this at ${clock(r.at)}. Not saved.`), el(doc, 'div', cls.words, r.text));
+      if (can) box.append(button(doc, cls.btn, 'Put it back', () => putBack(r, doc !== document)));
+      card.append(box);
+    }
+    now.set(r.id, box);
+  }
+  for (const box of was.values()) if (![...now.values()].includes(box)) box.remove();
+  put.set(doc, now);
+}
+function drawList() {
+  const host = document.getElementById('typed-here'), full = document.getElementById('typed-full');
+  if (!host || !full) return;
+  const bad = blocked || refused.size > 0;
+  full.hidden = !bad;
+  const hasRow = shell() ? shell().hasRow() : () => false;
+  const rows = [...records.values()].filter(r => words(r.text) && (r.saved || (!wentOn(r) && !hasRow(r)))).sort((a, b) => b.at - a.at);
+  const lost = rows.filter(r => isLost(r, document)).length;
+  const now = JSON.stringify([bad, isOpen, lost, rows.length, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
+  if (host.dataset.drawn === now) return;
+  host.dataset.drawn = now;
+  host.hidden = !rows.length && !bad;
+  const row = button(document, 'gf-row' + (lost ? ' has-text' : ''), 'Typed on this device', () => { isOpen = !isOpen; draw(); });
+  row.setAttribute('aria-expanded', String(isOpen));
+  row.append(el(document, 'span', 'typed-n', lost ? lost + ' not saved' : String(rows.length)));
+  const list = el(document, 'div', 'typed-list');
+  if (isOpen) for (const r of rows) {
+    const it = el(document, 'div', 'typed-item');
+    const foot = el(document, 'div', 'gf-ft');
+    if (canPutBack(r)) foot.append(button(document, 'btn btn-ghost btn-xs', 'Put it back', () => putBack(r, false)));
+    foot.append(button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(r.text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; })));
+    it.append(el(document, 'div', 'typed-say', [r.n ? '#' + r.n : '', r.label, clock(r.at), stateOf(r)].filter(Boolean).join(' · ')),
+      el(document, 'div', 'typed-words', r.text), foot);
+    list.append(it);
+  }
+  host.replaceChildren(...(bad ? [Object.assign(el(document, 'div', 'decision-feedback is-error', full.textContent.trim()), { role: 'alert' })] : []), row, ...(isOpen ? [list] : []));
+}
+const canPutBack = r => !r.saved && !onItsWay(r) && !inBox(r, document) && !!shell() && shell().canPutBack(r);
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* asks for https or a permission */ }
+  const ta = document.body.appendChild(Object.assign(el(document, 'textarea'), { value: text }));
+  ta.select();
+  try { return document.execCommand('copy'); } finally { ta.remove(); }
+}
+let took = 0; // ms of the last draw: with a very long list the next one waits ten times that
+function draw() {
+  clearTimeout(timer);
+  timer = 0;
+  const t = performance.now(), doc = frame();
+  boxes = new Map();
+  drawn = new Map();
+  if (shell() && shell().store() !== seen) { seen = shell().store(); look = true; } // a save was confirmed since: first what the server has
+  if (look) { look = false; settle(); }
+  drawOnCards(document, { box: 'typed-lost', say: 'typed-say', words: 'typed-words', btn: 'btn btn-xs' });
+  if (doc) drawOnCards(doc, { box: 'annotate-answer-note annotate-typed-lost', say: 'annotate-typed-say', words: 'annotate-answer-note-txt annotate-typed-words', btn: 'annotate-decision-btn annotate-note-add' });
+  drawList();
+  boxes = new Map();
+  drawn = new Map();
+  took = performance.now() - t;
+}
+function soon() { if (!timer) timer = setTimeout(draw, Math.max(150, took * 10)); }
+// A redraw of the page's cards asks for a look; the timer sees a box changed by script, and a new store read.
+function watch(root) {
+  new root.ownerDocument.defaultView.MutationObserver(list => {
+    if (records.size && list.some(m => ![...m.addedNodes, ...m.removedNodes].every(n => n.dataset && (n.dataset.typedLost || n.closest('#typed-here'))))) { look = true; soon(); }
+  }).observe(root, { childList: true, subtree: true });
+}
+listen(window);
+// For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
+window.AnnotateTyped = {
+  room,
+  // A save with this text leaves now; the function returned is called when the server has it.
+  going({ kind, card, doc, text }) {
+    if (!shell() || !words(text)) return () => {};
+    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
+    // Another tab's newer words may be on the device before its storage event is here: never write over them.
+    const same = (id, was) => { try { const d = localStorage.getItem(PAGE + id); return !d || JSON.parse(d).text === was; } catch { return true; } };
+    for (const r of mine) if (same(r.id, r.text)) write(Object.assign(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) }));
+    const as = mine.map(r => r.text);
+    return () => {
+      // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
+      mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.text === as[i] && same(r.id, as[i])) write(Object.assign(r, { saved: Date.now() })); });
+      look = true;
+      soon();
+    };
+  },
+  // Whether this very text, as last typed in this box, is on the server. Without a record of it: not known, so no.
+  posted({ key, card, doc, text }) {
+    boxes = new Map();
+    drawn = new Map();
+    settle();
+    const kind = key === 'gf' ? 'gf' : key.startsWith('say:') ? 'say' : key.startsWith('edit:') ? 'edit' : key.startsWith('note:') ? 'note' : 'reply';
+    const last = [...records.values()].filter(r => r.kind === kind && (kind === 'gf' ? r.doc === doc : ids(r).includes(card)) && words(r.text) === words(text)).sort((a, b) => b.at - a.at)[0];
+    return !!last && !!last.saved && !last.cut; // the newest one: deleted by hand in the other tab is not posted
+  },
+  // True once the text can be read back from the device; until then the page must not let go of it.
+  keep({ kind = 'say', card, part, text }) {
+    if (!words(text)) return true;
+    const s = shell(), now = Date.now(), n = s && s.number(card);
+    const has = [...records.values()].find(r => (r.card === card || (n && r.n === n)) && words(r.text) === words(text) && !r.saved);
+    const r = has || { id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB, kind, card, part, n, q: s && s.question(card),
+      label: { say: 'Answer or note', reply: 'Reply', note: 'Note', edit: 'Comment' }[kind], doc: (s && s.doc()) || 'review' };
+    for (const [key, c] of live) if (c.id === r.id) live.delete(key); // typing on starts a new record
+    write(Object.assign(r, { cut: undefined }));
+    look = true;
+    soon();
+    try { return words(JSON.parse(localStorage.getItem(PAGE + r.id)).text) === words(text); } catch { return false; }
+  },
+};
+setInterval(() => {
+  const f = document.getElementById('content-frame');
+  if (f) listen(f.contentWindow);
+  if (refused.size) { retry(); if (!refused.size) soon(); } // room again
+  if (document.hidden || (!records.size && !blocked)) return;
+  const open = [...records.values()].filter(r => !r.saved && !r.cut);
+  if (saving.size || open.some(r => r.tab === TAB && Date.now() - r.at < 5000)) look = true;
+  if (look || open.length || (shell() && shell().store() !== seen)) soon();
+}, 1000);
+document.addEventListener('DOMContentLoaded', soon);
+})();

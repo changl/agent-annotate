@@ -772,8 +772,8 @@ def test_p3_earlier_feedback_draws_when_two_saves_overtake_its_reads(tmp_path):
             gate.mode = "hold" if i == 0 else "pass"  # Earlier feedback's next read: held once more, then through
             gate.land()  # lands after the save: skipped
         page.wait_for_timeout(3000)
-        # Its read, the save's, its read again, the save's, then its third read.
-        assert gate.log[:5] == ["hold", "fail", "hold", "fail", "pass"], gate.log
+        # Its read three times: a save during a whole read asks for the short list (#40118).
+        assert gate.log[:3] == ["hold", "hold", "pass"], gate.log
         body = page.locator("#sec-body-earlier")
         assert "Loading earlier feedback" not in body.inner_text()
         assert body.locator("[data-comment-id]").count() > 0

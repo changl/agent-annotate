@@ -635,16 +635,18 @@
       out.push({ id: t.id, label: t.label, n });
       total += n;
     });
-    return { tabs: out, total };
+    const docs = window.AnnotateDocs;
+    return { tabs: out, total, loading: !!docs && docs.docs.some(d => docs.sendables(d).loading) };
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
   function refresh(counts) {
     const p = plan();
     const btn = $('#send-btn');
-    $('#send-count').textContent = String(p.total);
-    btn.disabled = p.total === 0 || sending;
-    btn.title = p.total === 0 ? 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
+    // #40118: no number while what goes out is not known, so it never counts up and down.
+    $('#send-count').textContent = p.loading ? '…' : String(p.total);
+    btn.disabled = (p.total === 0 && !p.loading) || sending;
+    btn.title = p.loading ? 'Loading what you wrote…' : p.total === 0 ? 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
     // B1: "x of n decided" belongs to the document on screen.
     const docs = window.AnnotateDocs;
     const doc = AA.isDoc(AA.view) && docs && docs.docs.includes(AA.view) ? AA.view : null;
@@ -660,11 +662,13 @@
     const live = note && Date.now() < note.until;
     const last = receipts()[0];
     const n = $('#send-note');
+    const stuck = p.loading && docs.cardsStuck(); // #40118: "…" never stands alone once a read has failed
     // av1: where that Send got to replaces "Sent", when the server's latest delivery is this Send.
     const dn = last && docs && docs.deliveryNote();
     const lastWords = dn && (last.delivery_ids || [last.delivery_id]).includes(dn.id) ? dn.text + ' (' + last.items.length + ')' : last && last.result;
     n.title = live || !lastWords || lastWords === (last && last.result) ? '' : dn.title;
     if (live) { n.textContent = note.text; n.className = 'send-note' + (note.cls ? ' ' + note.cls : ''); }
+    else if (stuck) { n.textContent = 'Older cards not loaded; your text is kept'; n.className = 'send-note'; }
     else if (last) { n.textContent = lastWords + ' · ' + UI.fmtTs(last.ts); n.className = 'send-note unified-durable-receipt'; }
     else { n.textContent = ''; n.className = 'send-note'; }
     // D2: the phone bar, on every tab.
@@ -674,15 +678,15 @@
     bar.classList.toggle('is-on', show);
     bar.style.display = show ? '' : 'none';
     document.body.classList.toggle('has-round-bar', show);
-    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
-    $('#round-pending-n').textContent = String(p.total);
+    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : p.loading ? (stuck ? 'Older cards not loaded' : 'Loading what you wrote…') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
+    $('#round-pending-n').textContent = p.loading ? '…' : String(p.total);
     const fb = $('#round-finish-btn');
-    fb.disabled = p.total === 0 || sending;
+    fb.disabled = btn.disabled;
     fb.title = btn.title;
     const k = counts || AA.counts();
     const elsewhere = AA.TABS.filter(t => t.id !== AA.view && k[t.id].needs).map(t => t.label + ' ' + k[t.id].needs);
     const sub = $('#round-bar-sub');
-    sub.textContent = live ? note.text : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
+    sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
     if (open && !sending) syncCounts();
   }
@@ -736,6 +740,10 @@
       }
       if (!sub.textContent) sub.hidden = true;
     });
+    // #40118: typed text that cannot go yet, or whose card is gone, is named here and stays on this device.
+    const kept = docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : [];
+    if (kept.length) list.insertAdjacentHTML('afterbegin', '<section class="kept-drafts"><div class="sp-sum-cat">Not in this Send, kept on this device</div>'
+      + kept.map(k => `<div class="kept-draft"><div class="kept-draft-say">${esc(k.why)}</div><p>${esc(k.text)}</p></div>`).join('') + '</section>');
     list.querySelectorAll('[data-sum-open]').forEach(a => a.addEventListener('click', () => close()));
     $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
@@ -746,7 +754,7 @@
   function syncCounts() {
     const p = plan();
     $('#round-submit-btn').disabled = p.total === 0 || sending;
-    $('#sum-send-n').textContent = String(p.total);
+    $('#sum-send-n').textContent = p.loading ? '…' : String(p.total);
     p.tabs.forEach(t => { const b = document.querySelector(`[data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.pageRoundPending() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
@@ -760,6 +768,8 @@
     $('#round-confirm-backdrop').classList.add('vis');
     const b = $('#round-submit-btn');
     if (!b.disabled) b.focus(); else $('#round-cancel-btn').focus();
+    // Answers saved in another tab since the last poll are listed too.
+    window.AnnotateDocs?.readUnsent().then(() => { if (open && !sending) render(); });
   }
   function close() {
     open = false;
@@ -837,6 +847,7 @@
       r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
       already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
+      keptSay(docs, r && r.late),
     ].filter(Boolean).join(' ');
     if (!sent.length) {
       // em5q: the result never waits for a read; while the summary shows this Send, every redraw keeps its line.
@@ -864,6 +875,15 @@
     close();
     setNote(result, r.delivered ? 'is-success' : 'is-queued');
     afterSend(r);
+  }
+  // #40118: what this Send left behind, and why.
+  function keptSay(docs, late) {
+    const kept = docs.docs.flatMap(d => docs.lostDrafts(d));
+    const loading = kept.filter(k => k.loading).length, over = kept.filter(k => k.over).length, gone = kept.length - loading - over;
+    return [loading && loading + ' kept on this device, not sent: ' + (loading === 1 ? 'its card is' : 'their cards are') + ' not loaded yet.',
+      late && late + ' kept on this device, not sent: ' + (late === 1 ? 'its card' : 'their cards') + ' loaded while this was being sent. Press Send again.',
+      over && over + ' kept on this device, not sent: more than 200 older cards have text.',
+      gone && gone + ' kept on this device, not sent: ' + (gone === 1 ? 'its card is' : 'their cards are') + ' no longer on this page.'].filter(Boolean).join(' ');
   }
   // em5q: the read-back lands when it lands; the result above does not wait for
   // it, and a read-back that fails leaves that result as it is.

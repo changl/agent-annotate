@@ -1113,6 +1113,8 @@ function ensureStripStyle() {
     .annotate-answer-change, .annotate-note-cancel { background: transparent !important; color: var(--link) !important; font-weight: 600 !important; padding: 4px 8px !important; border-radius: .25rem !important; }
     .annotate-answer-notes { display: flex !important; flex-direction: column !important; gap: 6px !important; margin-top: 10px !important; }
     .annotate-answer-note { display: flex !important; align-items: flex-start !important; gap: 8px !important; padding: 8px 10px !important; border-radius: .375rem !important; background: var(--color-base-200) !important; }
+    .annotate-typed-lost { flex-direction: column !important; margin-top: 8px !important; }
+    .annotate-typed-say { font-size: calc(11px * var(--aa-text, 1)) !important; font-weight: 600 !important; }
     .annotate-answer-note.is-editing { flex-direction: column !important; align-items: stretch !important; }
     .annotate-answer-note-txt { flex: 1 1 auto !important; min-width: 0 !important; white-space: pre-wrap !important; overflow-wrap: anywhere !important; font-size: calc(12px * var(--aa-text, 1)) !important; line-height: 1.45 !important; }
     .annotate-note-actions { display: flex !important; align-items: center !important; justify-content: flex-end !important; gap: 4px !important; flex: 0 0 auto !important; }
@@ -1447,11 +1449,7 @@ function renderDecisionStrips() {
 function drawDecisionStrips() {
   ensureStripStyle();
   lastExcerpts = excerptMap();
-  // v9o: a rebuild under the reviewer's typing keeps the box focused with
-  // its caret (its text is the card's draft, kept by the shell).
-  const ae = document.activeElement;
-  const typing = ae && ae.matches && ae.matches('textarea[data-strip-say]')
-    ? { id: ae.dataset.stripSay, start: ae.selectionStart, end: ae.selectionEnd, dir: ae.selectionDirection } : null;
+  const typeOn = typingPlace();
   document.querySelectorAll('[data-annotate-strip]').forEach(n => n.remove());
   // One card per question in the body. A generated card whose question the
   // interactive strip now renders is hidden (it stays in the HTML as the
@@ -1502,11 +1500,25 @@ function drawDecisionStrips() {
     sec.dataset.annotateMoved = '1';
   });
   syncAllExcerptClamps();
-  const back = typing && document.querySelector('textarea[data-strip-say="' + CSS.escape(typing.id) + '"]');
-  if (back) {
+  typeOn();
+}
+// v9o: a redraw under the reviewer's typing keeps the box, or the open note editor (#40118), focused
+// with its caret (the shell keeps the text). Otherwise the next keys are lost or read as shortcuts.
+// Not while he is in the list: this document still remembers its last box then.
+function typingPlace() {
+  const ae = document.activeElement;
+  let here = true;
+  try { here = window.parent.document.activeElement === window.frameElement; } catch {}
+  if (!here || !ae || !ae.matches('textarea[data-strip-say], textarea[data-note-edit]')) return () => {};
+  const at = n => '[' + n + '="' + CSS.escape(ae.getAttribute(n)) + '"]';
+  const sel = 'textarea' + (ae.dataset.stripSay ? at('data-strip-say') : at('data-note-edit') + at('data-key'));
+  const { selectionStart: start, selectionEnd: end, selectionDirection: dir } = ae;
+  return () => {
+    const back = document.querySelector(sel);
+    if (!back || back === ae) return;
     back.focus({ preventScroll: true });
-    try { back.setSelectionRange(typing.start, typing.end, typing.dir); } catch {}
-  }
+    try { back.setSelectionRange(start, end, dir); } catch {}
+  };
 }
 
 // Reading order of anchors, with a question counted where its strip renders,
@@ -2344,7 +2356,7 @@ function wireBridge() {
         const old = document.querySelector('[data-strip-item="' + cssEsc(data.commentId) + '"]');
         const api = cardApi();
         const fresh = old && api && api.stripCard(document, data.commentId, lastExcerpts);
-        if (fresh) { old.replaceWith(fresh); syncAllExcerptClamps(fresh); }
+        if (fresh) { const typeOn = typingPlace(); old.replaceWith(fresh); syncAllExcerptClamps(fresh); typeOn(); }
         renderBadges(aid);
         viewerPins(aid);
         return;
