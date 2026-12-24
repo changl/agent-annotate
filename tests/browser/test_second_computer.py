@@ -44,6 +44,7 @@ def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, m
     """Both pages are open when the first one answers and sends: the other never had anything unsent on these cards."""
     with _computers(tmp_path, monkeypatch, width) as (computer, directory, _base, sends):
         a, b = computer(), computer()
+        b.route("**/api/delivery*", lambda route: route.abort())  # a receipt colours the numbers too, when it comes last
         for page in (a, b):
             assert page.evaluate("() => window.AnnotateDocs.counts('review').needs") == N
         in_document = b.frame_locator("#content-frame")
@@ -74,6 +75,7 @@ def test_a_page_that_was_open_before_shows_the_answers_that_went_out(tmp_path, m
         assert box.input_value() == "My own words, and more" and box.get_attribute("data-same") == "1"
         playwright.expect(card).to_contain_text(SAID)
         playwright.expect(card).not_to_contain_text("it counts as your answer")
+        assert "is-pending" in card.locator('[data-num-for="question-2"]').first.get_attribute("class")
         assert _count(b) == "1"
         # Once he has left it, the card shows the answer that went out, and his words below it as a new note.
         b.evaluate("() => { for (const d of [document, document.getElementById('content-frame').contentDocument]) d.activeElement && d.activeElement.blur(); }")

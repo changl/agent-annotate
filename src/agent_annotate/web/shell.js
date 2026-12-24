@@ -583,7 +583,10 @@ function drawCards(ids) {
   ids.forEach(id => LATER.add(id));
   const now = [...LATER].filter(id => !typingOn(id));
   now.forEach(id => LATER.delete(id));
-  if (LATER.size) for (const root of [document, frameDoc()]) sayAnswered(root);
+  if (LATER.size) for (const root of [document, frameDoc()].filter(Boolean)) {
+    sayAnswered(root);
+    recolourChips(root, [...LATER].map(id => '[data-num-for="' + cssEsc(id) + '"]').join());
+  }
   if (!VIEW_DOC || !(ids.length || now.length)) return;
   withDoc(VIEW_DOC, () => withIdIndex(() => {
     const cards = now.map(findCommentById), here = cards.filter(c => c && docOf(c) === DOC);
@@ -2098,8 +2101,8 @@ function numChipHtml(c, cls) {
   return `<span class="${cls}${st ? ' is-' + st : ''}" data-num-for="${escAttr(c.id)}"${st || unread ? ` role="img" aria-label="#${n}${st ? ', ' + NUM_STATE_TEXT[st] : ''}${unread}"` : ''}${st ? ` title="${NUM_STATE_TEXT[st][0].toUpperCase() + NUM_STATE_TEXT[st].slice(1)}"` : ''}>#${n}</span>`;
 }
 // A receipt arriving turns a sent item's chip yellow where it stands; nothing else re-renders.
-function recolourChips(root) {
-  withIdIndex(() => root.querySelectorAll('[data-num-for]').forEach(chip => {
+function recolourChips(root, chips = '[data-num-for]') {
+  withIdIndex(() => root.querySelectorAll(chips).forEach(chip => {
     const c = findCommentById(chip.dataset.numFor);
     if (!c) return;
     const st = numState(c), cls = chip.className.replace(/\s*is-(needs|pending|working|done)\b/g, '') + (st ? ' is-' + st : '');
