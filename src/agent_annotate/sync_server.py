@@ -2639,7 +2639,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 key = (view if poll else None, compressed, agent)
                 if since:
                     key += ("marked",)
-                variant = (projection, since)
+                variant = (signature, projection, since)  # with the signature: an entry kept after a save never matches
                 cached = cache.get(key)
                 if cached is not None and cached[0] == variant:
                     representation = cached[1]
@@ -2678,7 +2678,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if mine:
                 try:
                     build.set_result(self._build_whole(snapshot, view, agent, meta, compressed))
-                    if cache.get("signature") == signature:  # no save since: the next reader takes it from here
+                    if cache.get("signature") == signature:  # else a save has made it old: not worth its memory
                         cache[key] = (variant, build.result())
                 except BaseException as exc:
                     build.set_exception(exc)

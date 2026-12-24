@@ -1107,6 +1107,21 @@ def test_a_slow_whole_read_never_holds_up_a_save_a_send_or_a_short_read(round_se
     assert next(c for c in after["anchors"]["d:q1"] if c["id"] == "now")["decision"]["text"] == "Yes" and len(builds) == 2
 
 
+def test_a_list_built_before_a_save_and_kept_after_it_is_never_served(round_server):
+    # A build ends without the lock: a save, and a reader after it, can come between its check and its entry in the cache.
+    directory, httpd = round_server
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
+        "anchors": {"d:q1": [dict(_card(), id="now", version="v1", author="agent:test", status="open")]}}))
+    _get(httpd, "/comments.json?view=poll")
+    cache = httpd.RequestHandlerClass._store_responses
+    late = {key: entry for key, entry in cache.items() if key[0] == "poll"}
+    assert late
+    _pick(httpd, "now", "yes")
+    _get(httpd, "/comments.json?view=page")  # the cache now stands for the store after the save
+    cache.update(late)
+    assert _get(httpd, "/comments.json?view=poll")[1]["anchors"]["d:q1"][0]["decision"]["text"] == "Yes"
+
+
 def test_a_whole_read_that_fails_to_build_is_built_again(round_server, monkeypatch):
     directory, httpd = round_server
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "archived": {},
@@ -1132,7 +1147,7 @@ def test_the_whole_list_is_written_as_json_dumps_writes_it():
 
 def _get(httpd, path):
     conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=20)
-    conn.request('GET', path, headers={"Accept-Encoding": "gzip"})
+    conn.request('GET', path, headers={"Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin"})  # the reviewer's browser
     response = conn.getresponse()
     body = response.read()
     conn.close()
