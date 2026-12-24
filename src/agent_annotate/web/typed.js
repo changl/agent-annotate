@@ -195,6 +195,13 @@ function hold(root, scroller) {
     if (Math.abs(by) >= 1) scroller.scrollBy({ top: by, behavior: 'instant' }); // never for nothing: it can stop a swipe that runs on
   };
 }
+// In the list, the Send window and the document. Around what comes by itself, never around what he pressed.
+function holdAll() {
+  const at = id => document.getElementById(id), view = frame();
+  const held = [[at('comment-list'), at('drawer-body')], [at('sum-list'), at('sum-list')], [view?.body, view?.scrollingElement]]
+    .map(([root, scroller]) => root && scroller && hold(root, scroller));
+  return () => held.forEach(release => release?.());
+}
 const heard = new WeakSet();
 function listen(win) {
   try {
@@ -392,7 +399,7 @@ function draw() {
   drawn = new Map();
   took = performance.now() - t;
 }
-function soon() { if (!timer) timer = setTimeout(draw, Math.max(150, took * 10)); }
+function soon() { if (!timer) timer = setTimeout(() => { const held = holdAll(); draw(); held(); }, Math.max(150, took * 10)); }
 // A redraw of the page's cards asks for a look; the timer sees a box changed by script, and a new store read.
 function watch(root) {
   new root.ownerDocument.defaultView.MutationObserver(list => {
@@ -404,6 +411,7 @@ listen(window);
 window.AnnotateTyped = {
   room,
   hold,
+  holdAll,
   // A save with this text leaves now; the function returned is called when the server has it.
   going({ kind, card, doc, text }) {
     if (!shell() || !words(text)) return () => {};

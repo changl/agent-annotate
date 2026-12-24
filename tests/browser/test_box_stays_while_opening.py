@@ -68,3 +68,27 @@ def test_a_slow_whole_list_moves_nothing(tmp_path, monkeypatch, place, width, le
         page.wait_for_timeout(1000)
         assert _moves(page) == "ok"
         assert box.input_value().endswith("My own words")
+
+
+@WIDTHS
+@pytest.mark.parametrize("card", ["question-1", "question-10"], ids=["at the top", "further down"])
+def test_the_row_of_typed_texts_moves_nothing_when_it_comes(tmp_path, monkeypatch, card, width):
+    """It comes above the list with the first words typed on this device. Opened by hand, it opens where it is."""
+    with test_send_window_rows._computers(tmp_path, monkeypatch, width) as (computer, _directory, _base, _sends):
+        page = computer()
+        box = _place(page, "list", card)
+        box.click()
+        page.wait_for_timeout(500)
+        assert not page.locator("#typed-here").is_visible()
+        box.evaluate(WATCH)
+        page.keyboard.type("My own words", delay=5)
+        page.wait_for_timeout(1500)
+        assert page.locator("#typed-here").is_visible()
+        assert _moves(page, stop=True) == "ok"
+        row = page.locator("#typed-here > button")
+        row.scroll_into_view_if_needed()
+        at = "() => Math.round(document.querySelector('#typed-here > button').getBoundingClientRect().top)"
+        before = page.evaluate(at)
+        row.click()
+        page.wait_for_timeout(1500)
+        assert page.locator("#typed-here .typed-words").is_visible() and page.evaluate(at) == before

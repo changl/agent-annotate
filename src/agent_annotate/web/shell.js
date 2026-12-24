@@ -456,13 +456,7 @@ let alsoFailed = false; // a read for them failed since the last one that answer
 // `whole`: the first read of the whole list (wantFullStore). It may take a minute; polls, saves and a Send read the
 // short list meanwhile. It lands unless something changed since it was asked (storeNew).
 let storeNew = 0;
-// Around what a read changes by itself: in the list, the Send window and the document, the box with his words stays where it stands.
-function holdBoxes() {
-  const hold = window.AnnotateTyped?.hold, at = id => document.getElementById(id), view = frameDoc();
-  const held = [[at('comment-list'), at('drawer-body')], [at('sum-list'), at('sum-list')], [view?.body, view?.scrollingElement]]
-    .map(([root, scroller]) => root && scroller && hold?.(root, scroller));
-  return () => held.forEach(release => release?.());
-}
+const holdBoxes = () => window.AnnotateTyped?.holdAll() || (() => {}); // see typed.js
 async function pollStore(asked = ++storeAsked, whole = false) {
   // A tab that shows the whole list asks for what changed since the one it read last; without its mark, for all of it.
   const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && SERVED && !SERVED.partial && SERVED.store_mark ? SERVED : null;
