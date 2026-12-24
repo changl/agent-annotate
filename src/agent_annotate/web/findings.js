@@ -271,7 +271,13 @@
     const ae = document.activeElement;
     const typing = ae && (ae.id === 'f-compose' || ae.id === 'f-reopen-ta') && rail.contains(ae)
       ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd } : null;
+    const pictures = [...rail.querySelectorAll('img')].filter(img => img.complete);
     rail.innerHTML = html || '<p class="project-detail rail-note">No findings yet.</p>';
+    // A picture that is there stays: loaded again, it has no height for a moment and moves what is below it.
+    rail.querySelectorAll('img').forEach(img => {
+      const i = pictures.findIndex(was => was.outerHTML === img.outerHTML);
+      if (i >= 0) img.replaceWith(pictures.splice(i, 1)[0]);
+    });
     if (typing) {
       const el = document.getElementById(typing.id);
       if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(typing.start, typing.end); } catch {} }
@@ -405,7 +411,13 @@
   }
 
   // ── The tab's part of the page ─────────────────────────────────────────
-  document.addEventListener('annotate:store', () => { load(); if (shown) renderAll(); });
+  document.addEventListener('annotate:store', () => {
+    load();
+    if (!shown) return;
+    const rail = $('#rail-findings'), held = window.AnnotateTyped?.hold(rail, rail); // #40118: the box with his words stays where it is
+    renderAll();
+    held?.();
+  });
   AA.provider('findings', {
     pending: () => { load(); return pendingItems(); },
     afterSend() { load(); if (shown) renderAll(); },

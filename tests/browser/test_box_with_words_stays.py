@@ -81,10 +81,10 @@ def _seen(box, text):
 
 # Looks at the box in every frame from now on. A move counts, unless the list or the document had to: down only at its
 # very end, up only at its very top, where nothing can be scrolled any more. The function given back says what counted.
-WATCH = """el => { const d = el.ownerDocument, root = el.closest('#comment-list, #sum-list') || d.body;
-    const s = el.closest('#drawer-body, #sum-list') || d.scrollingElement;
+WATCH = """el => { const d = el.ownerDocument, root = el.closest('#comment-list, #sum-list, .drawer-body') || d.body;
+    const s = el.closest('.drawer-body, #sum-list') || d.scrollingElement;
     const key = ['data-note-edit', 'data-strip-say', 'data-decision-say-ta'].find(k => el.hasAttribute(k));
-    const box = () => root.querySelector('textarea[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]');
+    const box = () => root.querySelector(key ? 'textarea[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]' : '#' + el.id);
     const topOf = b => Math.round(b.getBoundingClientRect().top), moves = [];
     let last = topOf(el), on = true;
     const look = () => { const b = box(), y = b && b.getClientRects().length ? topOf(b) : null;
