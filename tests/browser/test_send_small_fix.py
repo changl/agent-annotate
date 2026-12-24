@@ -786,7 +786,7 @@ def _reviewer(base, path, body):
     request = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=10) as response:
-        assert response.status == 200
+        assert response.status in (200, 201)
 
 
 def _locked(page):

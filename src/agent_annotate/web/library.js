@@ -132,7 +132,7 @@
     const d = D(), out = [];
     ITEMS.forEach(it => {
       if (myPendingRevs(it).length) out.push({ item: it.id, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
-      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, id: c.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: 'Comment: ' + d.sendCommentText(c.comment) }));
+      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, id: c.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: d.commentLine(c.comment), kind: 'push' }));
     });
     const q = questionComment();
     if (q && d.isRoundPending(q)) out.push({ item: null, id: q.id, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: [qAnswer(q), ...d.goingNotes(q)].join('\n\n') });

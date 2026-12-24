@@ -5108,7 +5108,8 @@ function needsPush(c) {
   // The server's _comment_needs_push: a pending reopen goes with the round.
   if (c.round_pending || (c.decision && c.decision.round_pending)) return false;
   if (c.status === 'archived') return false;
-  if (c.status !== 'open' && !cardNotes(c).some(n => n.pending)) return false;
+  const edited = isMine(c.author) && ownEdited(c);
+  if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
   const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
   let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
   if (c.edited_at && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
@@ -5116,7 +5117,7 @@ function needsPush(c) {
     if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
   }
   if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
-  if ((c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
+  if (edited || (c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;
   return latest > flaggedAt;
@@ -5126,8 +5127,13 @@ function goingNotes(c) {
   const d = decisionAnswer(c);
   return cardNotes(c).filter(n => n.pending && n.key !== 'decision' && !(d && d.via === 'reply' && n.ts === d.ts && n.text === d.text)).map(n => n.text);
 }
+// The server's _own_edited and _own_words: his comment itself goes the first time, and again when he edited it.
+const ownEdited = c => !!c.flagged_at && !c.flagged_for_session && !c.decision_request;
+const ownWords = c => c.decision_request || c.flagged_for_session || !isMine(c.author) ? '' : (ownEdited(c) ? 'Edited comment: ' : '') + c.text;
+// A comment's line in Findings and the Library.
+const commentLine = c => (ownEdited(c) ? '' : 'Comment: ') + sendCommentText(c);
 function sendCommentText(c) {
-  const notes = cardNotes(c).filter(n => n.pending).map(n => n.text);
+  const notes = [ownWords(c), ...cardNotes(c).filter(n => n.pending).map(n => n.text)].filter(Boolean);
   if (sayIsNew(c)) notes.push(sayDraft(c));
   if (replyDraft(c)) notes.push(replyDraft(c));
   return notes.join('\n\n') || c.text;
@@ -5254,7 +5260,7 @@ function renderSummaryInto(list, editable) {
     const num = NUM_MAP[c.id];
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const text = sendCommentText(c);
-    const key = strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
+    const key = ownWords(c) ? 'Comment' : strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
     // Words typed on an answer that went out meanwhile go as a note: their box stays.
     const box = editable && sumEditing === c.id && strandedSay(c);
     return `<div class="sum-row rl-row" data-sum-id="${escAttr(c.id)}">
@@ -5357,7 +5363,7 @@ function sendItems() {
   const p = sendPlan();
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
-    const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
+    const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last && !ownWords(c) ? last.text : c.text);
     const answer = p.push.includes(c) ? sendCommentText(c) : [hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '', ...goingNotes(c)].filter(Boolean).join('\n\n');
     // UI-2: `kind` says which call carries the line (the round or the push)
     // and `id` lets a failed draft drop its line; neither goes to the server.
@@ -6537,7 +6543,7 @@ window.AnnotateDocs = {
   sendables: (doc) => withDoc(doc, sendables),
   elsewhere: (tab) => tabElsewhere(tab, true).length,
   goingNotes,
-  sendCommentText,
+  commentLine,
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),
   openQuestions: (doc) => withDoc(doc, () => flattenAll(false).filter(isOpenQuestion).length),

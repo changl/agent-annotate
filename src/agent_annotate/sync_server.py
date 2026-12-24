@@ -547,6 +547,22 @@ def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
     comment["decision"] = sent
 
 
+def _own_edited(comment: dict, authors: set[str] | None = None) -> bool:
+    """The reviewer changed the words of their own comment since it last went out: the edit takes the sent mark off and
+    leaves the time. The edit times do not tell: a move is an edit too, and an agent's update writes over them."""
+    return bool(comment.get("flagged_at") and not comment.get("flagged_for_session") and human(comment.get("author"))
+                and not comment.get("decision_request") and (authors is None or comment.get("author") in authors))
+
+
+def _own_words(comment: dict, authors: set[str] | None = None) -> str:
+    """What goes out of the reviewer's own comment, beside its replies: all of it the first time, then only when edited."""
+    if comment.get("decision_request") or not human(comment.get("author")) or (authors is not None and comment.get("author") not in authors):
+        return ""
+    if comment.get("flagged_for_session"):
+        return ""
+    return ("Edited comment: " if _own_edited(comment) else "") + str(comment.get("text") or "")
+
+
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
     for r in comment.get("replies") or []:
@@ -860,6 +876,8 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
             decision = {"verdict": "comment", "text": "\n\n".join(notes), "by": reply.get("author")}
         elif _iso_timestamp(reply.get("ts")) > _iso_timestamp(decision.get("ts")):
             decision = {"verdict": "comment", "text": "\n\n".join(notes) or reply.get("text", ""), "by": reply.get("author")}
+        if own := _own_words(comment, authors):
+            decision = {"verdict": "comment", "text": "\n\n".join([own, *notes]), "by": reply.get("author") or comment.get("author")}
         target = comment.get("target") if isinstance(comment.get("target"), dict) else {}
         answers.append({"comment_id": comment["id"], "number": comment.get("number"),
             **({key: target[key] for key in ("image", "image_src") if isinstance(target.get(key), str)}
@@ -885,7 +903,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
         return False
     if comment.get("status") == "archived":
         return False
-    if comment.get("status") != "open" and not _unsent_notes(comment, authors):
+    if comment.get("status") != "open" and not _unsent_notes(comment, authors) and not _own_edited(comment, authors):
         return False
     if authors is not None and human(comment.get("author")) and comment.get("author") not in authors and not comment.get("flagged_for_session"):
         return False
@@ -901,7 +919,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
             latest = max(latest, _iso_timestamp(reply.get("ts")))
     if decision and not str(decision.get("by") or "").startswith("agent:") and (authors is None or decision.get("by") in authors):
         latest = max(latest, _iso_timestamp(decision.get("ts")))
-    if _unsent_notes(comment, authors):
+    if _unsent_notes(comment, authors) or _own_edited(comment, authors):
         return True
     return bool(latest) and (not comment.get("flagged_for_session") or latest > flagged_at)
 
@@ -4117,10 +4135,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if "response_text" in payload:
                 c["response_text"] = payload["response_text"]
             if "text" in payload:
-                c["text"] = (payload["text"] or "").strip()
+                was, c["text"] = c.get("text"), (payload["text"] or "").strip()
                 # A reviewer's edit goes with the next Send, even one made within
                 # the same second as the last (timestamps are whole seconds).
-                if not str(author).startswith("agent:"):
+                if not str(author).startswith("agent:") and c["text"] != was:
                     c["flagged_for_session"] = False
             # Re-anchoring (manual re-pin or agent migration): a NEW granular
             # target and its provenance. The creation-time record fields are

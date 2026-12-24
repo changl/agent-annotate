@@ -115,7 +115,7 @@
         const notes = d.goingNotes(f).join('\n\n');
         out.push({ item: f.id, id: f.id, label, answer: notes ? 'Comment: ' + notes : d.decisionAnswer(f) ? d.answerLabel(f).text : 'Comment: ' + (f.text || ''), kind: 'push' });
       }
-      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: 'Comment: ' + d.sendCommentText(c), kind: 'push' }));
+      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: d.commentLine(c), kind: 'push' }));
     });
     return out;
   }
