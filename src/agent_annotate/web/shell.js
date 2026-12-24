@@ -5235,7 +5235,7 @@ async function submitPage(alsoPending, receipt) {
     const come = new Set([...says, ...replies].map(x => x.c.id));
     if (come.size) lines.push(...sendItems().filter(it => come.has(it.id) && !lines.some(l => l.cat === doc && l.id === it.id)).map(it => ({ cat: doc, ...it })));
   });
-  let wrote = 0;
+  let unsure = 0; // saves tried in a document where one was refused or had no answer
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // every draft of this Send: 15 s in all, waiting for its turn included
   try {
     for (const doc of Object.keys(taken)) {
@@ -5243,7 +5243,7 @@ async function submitPage(alsoPending, receipt) {
       let started = false;
       const job = withDocAsync(doc, () => { if (by.over) return null; started = true; return prepareDocCore(taken[doc], held, by); });
       const r = await Promise.race([job, new Promise(go => setTimeout(() => { if (!started) by.over = true; go(); }, Math.max(0, by.at - Date.now()))).then(() => started ? job : null)]);
-      if (r) { r.failed.forEach(id => failedIds.add(doc + '|' + id)); wrote += r.wrote; continue; }
+      if (r) { r.failed.forEach(id => failedIds.add(doc + '|' + id)); if (!r.ok) unsure += r.wrote; continue; }
       const { says, replies, gf } = taken[doc];
       says.concat(replies).forEach(({ c }) => { held.add(c.id).add(withDoc(doc, () => feedbackTarget(c).id)); failedIds.add(doc + '|' + c.id); });
       if (gf.trim()) failedIds.add(doc + '|gf:' + doc);
@@ -5258,8 +5258,9 @@ async function submitPage(alsoPending, receipt) {
   const kindOf = (it) => it.kind || (/^Comment: /.test(it.answer || '') ? 'push' : 'round');
   let roundLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'round');
   let pushLines = lines.filter(it => !failed.includes(it) && kindOf(it) === 'push');
-  // uzd.10: the store read above is current unless a draft was saved since.
-  if (wrote) await inTime(pollStore());
+  // uzd.10: the store read above is current, and the server's answer to each save is in it (keepSaved).
+  // Only a save that failed may have changed more. The whole list takes 1.5 s to read (FLD).
+  if (unsure) await inTime(pollStore());
   applyLive();
   // A round line asks the server even when the store read after the saves failed.
   let doRound = pageRoundPending() > 0 || alsoPending || roundLines.length > 0;
@@ -5841,13 +5842,16 @@ async function loadDocState(doc) {
 // shown store stale as of the action's finish (called right after its POST
 // succeeded); the first store read asked after that which succeeds, a poll's
 // too, shows it, even one that landed before the failure. An earlier read cannot.
+let backRead = null; // that read of the whole list while it is on its way: a poll meanwhile asks for no second one
 function readBack() {
   const done = storeAsked;
   const store = loadStore().then(ok => {
     // A skipped read (a save overtook it) is not this action's page either: the next read shows it.
     if (ok === 'skipped' || (!ok && storeTaken <= done)) staleAfter = done; else if (!ok) applyLive(); // reloadPage shows it
+    if (backRead === store) backRead = null;
     return ok === true;
   });
+  if (STORE_VIEW === 'poll') backRead = store;
   return { store, read: loadReadState(), cats: loadCategories() };
 }
 async function reloadPage(back) {
@@ -6210,7 +6214,7 @@ async function init() {
       // Where the last Send got to comes with the page's meta: read it with
       // the rest, not after it.
       const delivery = onDoc ? gated(gate, loadMeta).then(() => gated(gate, loadDelivery)) : gated(gate, loadDelivery);
-      await gated(gate, () => Promise.all([pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
+      await gated(gate, () => Promise.all([backRead || pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
       if (historyDirty) loadHistory();
       gated(gate, loadBoard);
       pollReads = [...new Set(gate.reads)];
