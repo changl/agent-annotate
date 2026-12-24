@@ -4,8 +4,9 @@ import json
 
 import pytest
 from single_page import CHROME, feedback
+from test_explicit_send_browser import wait_sends
 from test_send_small_fix import N, _reviewer, _store
-from test_send_window_rows import WIDTHS, _add, _computers, _count, _open, _polls, _send
+from test_send_window_rows import WIDTHS, _add, _box, _computers, _count, _open, _polls, _send
 
 from agent_annotate.sync_server import _comment_needs_push
 
@@ -98,3 +99,90 @@ def test_page_and_server_agree_on_a_note_and_on_a_card_discarded_before(tmp_path
         _discard(a, 1440)  # nothing else is pending: the button takes the old card, not the note
         assert _alike(a, directory) == ["question-1"] and _count(a) == "1"
         playwright.expect(a.locator('#comment-list [data-comment-id="question-2"] [data-discarded]')).to_have_text(SAID + "Answer 2")
+
+
+NOTE = "A note of its own"
+
+
+def _answer_and_note(base, directory, kind, note):
+    """question-1 with an unsent answer and a separate unsent note. `changed`: an earlier answer was sent;
+    `old`: discarded by 2.43.4, so its message still waits."""
+    if kind == "changed":
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "The first one", "defer_push": True})
+        _reviewer(base, "api/rounds/submit", {})
+    _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "Discard me", "defer_push": True})
+    if kind == "old":
+        _reviewer(base, "api/rounds/discard", {})
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    card = next(c for items in store["anchors"].values() for c in items if c["id"] == "question-1")
+    if kind == "old":
+        for part in [card["decision"], *card["replies"]]:
+            part.pop("discarded_at")
+    at = 0 if note == "before" else len(card["replies"])
+    card["replies"].insert(at, {"author": card["decision"]["by"], "text": NOTE, "ts": "2026-10-01T00:00:00Z" if note == "before" else card["decision"]["ts"], "sent_at": None})
+    path.write_text(json.dumps(store))
+
+
+def _last_round(directory):
+    """(the words History lists, the words the round held)."""
+    last = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])
+    return [line.get("answer") for line in last["receipt"]], [a["text"] for a in last["answers"]]
+
+
+@pytest.mark.parametrize("note", ["before", "after"])
+@pytest.mark.parametrize("kind", ["new", "changed", "old"])
+def test_a_discard_elsewhere_arrives_beside_a_note_that_still_waits(tmp_path, monkeypatch, kind, note):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+        _answer_and_note(base, directory, kind, note)
+        before = 1 if kind == "changed" else 0
+        wait_sends(sends, before)
+        a, b = computer(), computer()
+        assert _count(a) == _count(b) == "1"
+        _discard(a, 1440)
+        _polls(b)
+        needs = "() => window.AnnotateDocs.counts('review').needs"
+        state = """() => { const c = window.AnnotateDocs.findComment('question-1'), d = window.AnnotateDocs.decisionAnswer(c);
+            return [d && d.text, !!(c.decision || {}).round_pending, window.AnnotateDocs.needsPush(c), window.AnnotateDocs.items('review').map(i => i.answer)]; }"""
+        assert b.evaluate(state) == a.evaluate(state) == [{"changed": "The first one"}.get(kind), False, True, [NOTE]]
+        assert _count(b) == _count(a) == "1" and b.evaluate(needs) == a.evaluate(needs)
+        assert _alike(b, directory) == ["question-1"]
+        _send(b, 1440, sends, before + 1)
+        assert _last_round(directory) == ([NOTE], [NOTE])
+        assert _count(b) == "0" and _alike(b, directory) == []
+
+
+@pytest.mark.parametrize("cursor", ["in the box", "elsewhere"])
+def test_words_typed_on_that_card_stay_when_the_discard_arrives(tmp_path, monkeypatch, cursor):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, _sends):
+        _answer_and_note(base, directory, "new", "after")
+        a, b = computer(), computer()
+        _box(b, "question-1").click()
+        b.keyboard.type("Still typing", delay=5)
+        if cursor == "elsewhere":
+            b.locator("#hdr-progress").evaluate("() => document.activeElement.blur()")
+        _discard(a, 1440)
+        _polls(b)
+        if cursor == "in the box":
+            b.keyboard.type(" here", delay=5)
+        words = "Still typing here" if cursor == "in the box" else "Still typing"
+        assert _box(b, "question-1").input_value() == words
+        assert NOTE in b.evaluate("() => window.AnnotateDocs.findComment('question-1').replies.map(r => r.text)")
+        assert _count(b) == "1" and not b.evaluate("() => !!window.AnnotateDocs.findComment('question-1').decision.round_pending")
+
+
+def test_history_has_what_the_round_held_when_the_tab_could_not_read(tmp_path, monkeypatch):
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, directory, base, sends):
+        _answer_and_note(base, directory, "new", "after")
+        _reviewer(base, "api/comments/question-2/decision", {"verdict": "comment", "text": "Discard me too", "defer_push": True})
+        a, b = computer(), computer()
+        assert _count(b) == "2"
+        b.route("**/comments.json*", lambda route: route.abort())  # it never hears of the discard
+        _discard(a, 1440)
+        _open(b, 1440)
+        b.locator("#round-submit-btn").click()
+        wait_sends(sends, 1)
+        b.wait_for_function("() => /Nothing new/.test(document.getElementById('round-confirm-sub').textContent)", timeout=40000)
+        assert _last_round(directory) == ([NOTE], [NOTE])
+        assert b.locator("#round-confirm-sub").text_content() == "Nothing new to send: #2 had already gone or been discarded."
+        assert "(1)" in b.locator("#send-note").text_content()

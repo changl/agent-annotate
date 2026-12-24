@@ -132,12 +132,12 @@
     const d = D(), out = [];
     ITEMS.forEach(it => {
       if (myPendingRevs(it).length) out.push({ item: it.id, label: labelOf(it), answer: myPendingApproval(it) ? 'Approved' : 'Edited' });
-      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60) }));
+      storedComments(it).filter(c => !c.agent && d.needsPush(c.comment)).forEach(c => out.push({ item: it.id, id: c.id, label: labelOf(it) + (c.quote ? ' · “' + c.quote + '”' : ''), answer: 'Comment: ' + c.text.split('\n')[0].slice(0, 60) }));
     });
     const q = questionComment();
-    if (q && d.isRoundPending(q)) out.push({ item: null, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) });
+    if (q && d.isRoundPending(q)) out.push({ item: null, id: q.id, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) });
     // UI-5: an answer given outside a Send goes with Send's push; list it.
-    else if (q && d.needsPush(q)) out.push({ item: null, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) || 'Comment', kind: 'push' });
+    else if (q && d.needsPush(q)) out.push({ item: null, id: q.id, label: '#' + (d.number(q.id) || '') + ' ' + d.displayPrompt(q), answer: qAnswer(q) || 'Comment', kind: 'push' });
     return out;
   }
   const readKey = (it) => 'copy:' + it.id;

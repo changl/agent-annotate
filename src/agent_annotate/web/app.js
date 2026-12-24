@@ -874,7 +874,7 @@
     const failedSay = [
       r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       unsure.length ? 'Not confirmed: the server did not answer about ' + unsure.join(', ') + '. Your answers are saved, and pressing Send again is safe.' : '',
-      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone.' : '',
+      already.length ? 'Nothing new to send: ' + already.join(', ') + ' had already gone or been discarded.' : '',
       keptSay(docs, r && r.late),
     ].filter(Boolean).join(' ');
     if (!sent.length) {

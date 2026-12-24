@@ -617,7 +617,8 @@ def test_a_held_copy_with_a_long_id_keeps_its_words_out(round_server, send):
     status, sent = _reviewer_post(httpd, send, {"held": ["old"], "send_id": "send-0001",
                                                 "receipt": [_line(long, "Held words"), _line("other", "Other words")]})
     assert status == 200 and sent["comment_ids"] == ["other"] and long in sent["held_ids"], sent
-    assert [line["answer"] for line in _saved_lines(directory)] == ["Other words"]
+    # Review 15: History lists what went, whatever the summary's line said.
+    assert [line["answer"] for line in _saved_lines(directory)] == ["A note" if send == "/api/push-session" else "Other words"]
 
 
 def test_ids_that_share_their_first_200_characters_are_different_cards(round_server):
