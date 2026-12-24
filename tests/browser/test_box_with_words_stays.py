@@ -213,61 +213,67 @@ def test_a_send_from_a_card_whose_answer_was_discarded_elsewhere(tmp_path, monke
         assert page.locator("#send-count").text_content() == "0" and len(_rounds(directory)) == 1
 
 
-SCROLLED = "() => Math.round(document.getElementById('drawer-body').scrollTop)"
-
-
-@pytest.mark.parametrize("why", ["the box is out of view", "he is scrolling"])
-def test_the_list_does_not_scroll_when(tmp_path, monkeypatch, why):
+def test_the_list_does_not_scroll_when_the_box_is_out_of_view(tmp_path, monkeypatch):
     """A question above the box is answered and sent elsewhere: its card leaves the section."""
     with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
         page = computer()
         box = _place(page, "list", "question-7")  # in the middle: the list can scroll both ways
         box.click()
         page.keyboard.type("My own words", delay=5)
-        page.wait_for_timeout(600)
         _leave(page)
-        if why == "the box is out of view":
-            page.evaluate("() => { document.getElementById('drawer-body').scrollTop += 1400; }")
-            page.wait_for_timeout(700)
-        else:  # one pixel at a time, back and forth
-            page.evaluate("""() => { const b = document.getElementById('drawer-body');
-                window.__from = b.scrollTop; let n = 0; window.__scrolls = setInterval(() => { b.scrollTop += ++n % 2 ? -1 : 1; }, 40); }""")
-            page.wait_for_timeout(300)
-        before = page.evaluate(SCROLLED)
+        page.evaluate("() => { document.getElementById('drawer-body').scrollTop += 1400; }")
+        page.wait_for_timeout(300)
+        scrolled = "() => Math.round(document.getElementById('drawer-body').scrollTop)"
+        before = page.evaluate(scrolled)
         _reviewer(base, "api/comments/question-1/decision", LATER)
         _reviewer(base, "api/rounds/submit", {})
         _polls(page, 1)
         assert page.locator('#comment-list [data-section="needs"] [data-comment-id="question-1"]').count() == 0
-        page.evaluate("() => clearInterval(window.__scrolls)")
-        assert abs(page.evaluate(SCROLLED) - before) <= 2
+        assert abs(page.evaluate(scrolled) - before) <= 2
 
 
-def test_a_scroll_right_after_an_unchanged_poll_is_his(tmp_path, monkeypatch):
-    """Review 21: every unchanged poll made the helper take his next scroll for its own."""
-    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, _base, _sends):
+# In every frame: how far the box and the next card after it went since the last one, on the screen.
+FRAMES = """([where, id]) => { const doc = where === 'list' ? document : document.getElementById('content-frame').contentDocument;
+    const attr = where === 'list' ? 'data-comment-id' : 'data-strip-item', root = where === 'list' ? document.getElementById('comment-list') : doc;
+    const at = i => root.querySelector('[' + attr + '="question-' + i + '"]');
+    const tops = () => [at(id).querySelector('textarea'), at(id + 1)].map(e => e.getBoundingClientRect().top), steps = window.__steps = [];
+    let last = tops();
+    const look = () => { const now = tops(); if (now.some((y, i) => Math.abs(y - last[i]) >= 1)) steps.push(now.map((y, i) => Math.round(y - last[i]))); last = now; requestAnimationFrame(look); };
+    requestAnimationFrame(look); }"""
+
+
+@pytest.mark.parametrize("wheel, place", [("list", "list"), ("document", "document"), ("document", "list")],
+                         ids=["in the list", "in the document", "in the document, box in the list"])
+def test_only_the_wheel_moves_the_box(tmp_path, monkeypatch, wheel, place):
+    """Review 21: reads land while he scrolls. The box and the card after it go where the wheel takes them, and only there."""
+    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
         page = computer()
-        box = _place(page, "list", "question-7")
+        box = _place(page, place, "question-7")
         box.click()
         page.keyboard.type("My own words", delay=5)
-        page.wait_for_timeout(600)
-        _polls(page, 2)
-        assert page.evaluate("""async scrolls => {
-            const list = document.getElementById('comment-list'), body = document.getElementById('drawer-body');
-            const frame = () => new Promise(go => requestAnimationFrame(go)), moved = [];
-            body.style.overflowAnchor = 'none';  // the helper alone, without what Chrome does by itself
-            for (const by of scrolls) {
-              await new Promise(go => setTimeout(go, 400));
-              body.scrollTop += by;
-              await frame(); await frame();
-              const from = body.scrollTop, held = window.AnnotateTyped.hold(list, body), line = document.createElement('div');
-              line.style.height = '100px';
-              list.prepend(line);
-              held();
-              moved.push(Math.round(body.scrollTop - from));
-              line.remove();
-              body.scrollTop = from;
-            }
-            return moved; }""", [30, 0, 30]) == [0, 100, 0]
+        page.wait_for_timeout(500)
+        _leave(page)
+        _polls(page, 1)
+        page.evaluate(FRAMES, [place, 7])
+        area = page.locator("#drawer-body" if wheel == "list" else "#content-frame").bounding_box()
+        page.mouse.move(area["x"] + area["width"] / 2, area["y"] + area["height"] / 2)
+        for n in range(30):  # 6 px each, about a second and a half; the reads come in the middle
+            page.mouse.wheel(0, 6 if n < 15 else -6)
+            page.wait_for_timeout(40)
+            if n in (6, 20):
+                _reviewer(base, f"api/comments/question-{1 if n == 6 else 2}/decision", LATER)
+                _reviewer(base, "api/rounds/submit", {})
+                page.evaluate("() => { document.dispatchEvent(new Event('visibilitychange')); }")
+        page.wait_for_timeout(1200)
+        assert page.evaluate("() => ['question-1', 'question-2'].every(id => window.AnnotateDocs.findComment(id).decision)")  # both were read
+        steps = page.evaluate("() => window.__steps")
+        if wheel != place:
+            assert steps == []
+            return
+        turn = next(i for i, (box_by, _) in enumerate(steps) if box_by > 0)
+        assert all(a <= 0 and b <= 0 for a, b in steps[:turn]) and all(a >= 0 and b >= 0 for a, b in steps[turn:]), steps  # never backwards
+        assert max(abs(y) for step in steps for y in step) <= 60, steps  # no jump: a card above is hundreds of px high
+        assert abs(sum(step[0] for step in steps)) <= 3 and abs(sum(step[1] for step in steps)) <= 3, steps  # as far back as forth
 
 
 @pytest.mark.parametrize("place", ["list", "document", "window"])

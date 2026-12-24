@@ -178,30 +178,21 @@ function onClick(e) {
   }
 }
 // ── The box stays where it is on the screen ──
-let own = 0; // when he last scrolled
-const left = new WeakMap(); // scrolling element → where the last redraw or scroll left it: an event there is not his
-function onScroll(e) {
-  const at = e.target.scrollingElement || e.target;
-  if (at.matches('textarea') || (left.get(at) || 0) === at.scrollTop) return;
-  left.set(at, at.scrollTop);
-  own = Date.now();
-}
 // Called before a read draws again in `root`; the function returned scrolls `scroller` by what the box moved meanwhile.
-// The box: the one with the cursor, else the one typed in last, and only one in view. Nothing scrolls while he scrolls.
+// The box: the one with the cursor, else the one typed in last, and only one in view. What he scrolls himself is not in
+// the difference: before and after are measured in the same step.
 function hold(root, scroller) {
-  const from = scroller.scrollTop, none = () => { if (scroller.scrollTop !== from) left.set(scroller, scroller.scrollTop); };
-  if (Date.now() - own < 200) return none;
   const doc = root.ownerDocument, all = () => [...root.querySelectorAll('textarea')].filter(boxOf), topOf = t => t.getBoundingClientRect().top;
   const view = scroller === doc.scrollingElement ? { top: 0, bottom: doc.defaultView.innerHeight } : scroller.getBoundingClientRect();
   const typedAt = t => Math.max(0, ...[...records.values()].filter(r => same(r, boxOf(t))).map(r => r.at));
   const seen = all().filter(t => (t === doc.activeElement || t.value.trim()) && t.getClientRects().length && topOf(t) < view.bottom && t.getBoundingClientRect().bottom > view.top);
   const box = seen.find(t => t === doc.activeElement) || seen.sort((a, b) => typedAt(b) - typedAt(a))[0];
-  if (!box) return none;
+  if (!box) return () => {};
   const top = topOf(box), was = boxOf(box);
   return () => {
     const now = box.isConnected ? box : all().find(t => same(boxOf(t), was));
-    if (now && now.getClientRects().length) scroller.scrollBy({ top: topOf(now) - top, behavior: 'instant' });
-    none();
+    const by = now && now.getClientRects().length ? topOf(now) - top : 0;
+    if (Math.abs(by) >= 1) scroller.scrollBy({ top: by, behavior: 'instant' }); // never for nothing: it can stop a swipe that runs on
   };
 }
 const heard = new WeakSet();
@@ -212,7 +203,6 @@ function listen(win) {
     win.addEventListener('beforeinput', onBefore, true);
     win.addEventListener('input', onInput);
     win.addEventListener('click', onClick, true);
-    win.addEventListener('scroll', onScroll, true);
     watch(win.document.documentElement);
   } catch { /* another origin */ }
 }
