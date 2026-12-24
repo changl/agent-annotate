@@ -90,6 +90,7 @@ function onInput(e) {
   const key = keyOf(box);
   const make = (text, more) => {
     const r = Object.assign({ id: TAB + '-' + (++made) + '-' + now.toString(36), text, start: now, at: now, tab: TAB }, box, more);
+    r.framed = ta.ownerDocument !== document;
     if (box.card && s) r.n = s.number(box.card);
     if (box.kind === 'pop' && s) r.where = s.popAt();
     write(r);
@@ -202,12 +203,14 @@ function cardsIn(doc) {
   if (!drawn.has(doc)) drawn.set(doc, new Map([...doc.querySelectorAll(doc === document ? CARDS.list : CARDS.document)].map(n => [n.dataset.commentId || n.dataset.stripItem, n])));
   return drawn.get(doc);
 }
-// The text is in a box of its card in `doc`; where its own box is not drawn, in the draft that box will be filled from.
+// The text is in a box of its card, in the list or in the document. In the one it was typed in, its own box must have it.
 function inBox(r, doc) {
-  const text = words(r.text), docs = r.kind === 'note' && frame() ? [document, frame()] : [doc]; // a note's editor opens in one place only
-  const all = ids(r).flatMap(id => docs.flatMap(d => boxesIn(d).get(id) || []));
-  if (all.some(b => within(b.value, text) && (r.kind !== 'pop' || b.closest('.vis')))) return true;
-  if (r.tab === TAB && (all.some(b => boxOf(b).kind === r.kind) || (doc === document && r.card && ids(r).some(id => cardsIn(doc).has(id))))) return false;
+  const text = words(r.text), all = [document, frame()].filter(Boolean).flatMap(d => ids(r).flatMap(id => boxesIn(d).get(id) || []));
+  const own = all.filter(b => boxOf(b).kind === r.kind), holding = all.filter(b => within(b.value, text) && (r.kind !== 'pop' || b.closest('.vis')));
+  const here = b => b.ownerDocument === doc;
+  if (holding.length) return !(r.tab === TAB && r.framed === (doc !== document) && own.some(here) && !holding.some(here));
+  if (r.tab === TAB && (own.length || (r.card && ids(r).some(id => cardsIn(document).has(id))))) return false;
+  // No box is drawn: in the draft the box will be filled from.
   return !!shell() && ids(r).some(id => shell().drafts(r, id).some(d => within(d, text)));
 }
 // The reviewer went on from it: a later record of the same box holds it, or started from it.
@@ -305,6 +308,7 @@ function draw() {
   const t = performance.now(), doc = frame();
   boxes = new Map();
   drawn = new Map();
+  if (shell() && shell().store() !== seen) { seen = shell().store(); look = true; } // a save was confirmed since: first what the server has
   if (look) { look = false; settle(); }
   drawOnCards(document, { box: 'typed-lost', say: 'typed-say', words: 'typed-words', btn: 'btn btn-xs' });
   if (doc) drawOnCards(doc, { box: 'annotate-answer-note annotate-typed-lost', say: 'annotate-typed-say', words: 'annotate-answer-note-txt annotate-typed-words', btn: 'annotate-decision-btn annotate-note-add' });
@@ -339,10 +343,9 @@ setInterval(() => {
   const f = document.getElementById('content-frame');
   if (f) listen(f.contentWindow);
   if (document.hidden || (!records.size && !blocked)) return;
-  const s = shell(), store = s && s.store();
   const open = [...records.values()].filter(r => !r.saved && !r.cut);
-  if (store !== seen || saving.size || open.some(r => r.tab === TAB && Date.now() - r.at < 5000)) { seen = store; look = true; }
-  if (look || open.length) soon();
+  if (saving.size || open.some(r => r.tab === TAB && Date.now() - r.at < 5000)) look = true;
+  if (look || open.length || (shell() && shell().store() !== seen)) soon();
 }, 1000);
 document.addEventListener('DOMContentLoaded', soon);
 })();
