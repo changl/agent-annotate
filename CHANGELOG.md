@@ -7,6 +7,9 @@
 - After a Send the window says how many went before it names what had already been sent, discarded or deleted.
 - The open Send window's number of unanswered questions follows what happens on another computer.
 - Findings and the Library follow an answer sent on another computer. Before, a finding stayed at "Needs you" until something else changed.
+- A box with typed words, or with the cursor in it, also stays where it is when a slow document loads, when the row "Typed on this device" appears, when Findings is drawn again, and when rows come, go or change in the open Send window. That window's top stays and its list scrolls.
+- A proof picture that failed to load is asked for again with the next read, and pictures that are loaded are kept.
+- An answer that came as a reply no longer keeps the Send number at 1 after a Send.
 
 ## 2.43.5
 
