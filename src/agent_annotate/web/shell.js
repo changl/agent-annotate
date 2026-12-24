@@ -488,6 +488,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const fresh = also.filter(id => lost.has(id) && !ALSO_READ.has(id)); // cards typed text was waiting for
     alsoFailed = false;
     also.forEach(id => ALSO_READ.add(id));
+    const held = window.AnnotateTyped?.hold(document.getElementById('comment-list'), document.getElementById('drawer-body'));
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
@@ -496,6 +497,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     const cleared = clearSentDrafts();
     if (fresh.length || more.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...cleared.filter(Boolean)]);
+    held?.();
     return true;
   } catch { return readFailed(also); }
 }

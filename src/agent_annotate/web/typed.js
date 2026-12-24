@@ -177,6 +177,32 @@ function onClick(e) {
     for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
   }
 }
+// ── The box stays where it is on the screen ──
+let own = 0, ours = null; // when he last scrolled or pressed a button; the element a redraw has scrolled
+function onOwn(e) {
+  if (e.type === 'click') { if (e.target.closest?.('button, a, summary')) own = Date.now(); return; }
+  const at = e.target.scrollingElement || e.target;
+  if (at === ours) ours = null; else if (!at.matches('textarea')) own = Date.now();
+}
+// Called before a read draws again in `root`; the function returned scrolls `scroller` by what the box moved meanwhile.
+// The box: the one with the cursor, else the one typed in last, and only one in view. Nothing scrolls while he scrolls,
+// or right after a press of his.
+function hold(root, scroller) {
+  const none = () => { ours = scroller; };
+  if (Date.now() - own < 200) return none;
+  const doc = root.ownerDocument, all = () => [...root.querySelectorAll('textarea')].filter(boxOf), topOf = t => t.getBoundingClientRect().top;
+  const view = scroller === doc.scrollingElement ? { top: 0, bottom: doc.defaultView.innerHeight } : scroller.getBoundingClientRect();
+  const typedAt = t => Math.max(0, ...[...records.values()].filter(r => same(r, boxOf(t))).map(r => r.at));
+  const seen = all().filter(t => (t === doc.activeElement || t.value.trim()) && t.getClientRects().length && topOf(t) < view.bottom && t.getBoundingClientRect().bottom > view.top);
+  const box = seen.find(t => t === doc.activeElement) || seen.sort((a, b) => typedAt(b) - typedAt(a))[0];
+  if (!box) return none;
+  const top = topOf(box), was = boxOf(box);
+  return () => {
+    const now = box.isConnected ? box : all().find(t => same(boxOf(t), was));
+    if (now && now.getClientRects().length) scroller.scrollBy({ top: topOf(now) - top, behavior: 'instant' });
+    none();
+  };
+}
 const heard = new WeakSet();
 function listen(win) {
   try {
@@ -185,6 +211,8 @@ function listen(win) {
     win.addEventListener('beforeinput', onBefore, true);
     win.addEventListener('input', onInput);
     win.addEventListener('click', onClick, true);
+    win.addEventListener('click', onOwn, true);
+    win.addEventListener('scroll', onOwn, true);
     watch(win.document.documentElement);
   } catch { /* another origin */ }
 }
@@ -385,6 +413,7 @@ listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
   room,
+  hold,
   // A save with this text leaves now; the function returned is called when the server has it.
   going({ kind, card, doc, text }) {
     if (!shell() || !words(text)) return () => {};
