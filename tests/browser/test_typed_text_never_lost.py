@@ -577,17 +577,58 @@ def test_making_room_never_removes_what_another_tab_typed(typed):
     playwright.expect(page.locator("#typed-here [role=alert]").first).to_contain_text("storage is full or blocked")
 
 
-def test_the_same_words_posted_in_a_plan_do_not_prove_general_feedback(typed):
+@pytest.mark.parametrize("place", [{"anchor_id": "general:v1", "category": "plans", "doc": "plan:alpha"}, {"anchor_id": "d:q1"}],
+                         ids=["in a plan", "on a card"])
+def test_the_same_words_posted_elsewhere_do_not_prove_general_feedback(typed, place):
     page = typed
     publish_plan_revision(page.directory, "alpha", "<h1>Alpha</h1><p>First plan.</p>", title="Alpha")
     page.locator("#general-feedback-toggle").click()
     _type(page, page.locator("#gf-ta"), FIRST)
     page.wait_for_timeout(3500)  # past any doubt about the clocks
-    assert page.evaluate("""text => fetch('./api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
-        { anchor_id: 'general:v1', anchor_label: 'General feedback', text, version: 'v1', category: 'plans', doc: 'plan:alpha' }) }).then(r => r.status)""", FIRST) == 201
+    assert page.evaluate("""body => fetch('./api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
+        body) }).then(r => r.status)""", {"anchor_label": "Elsewhere", "text": FIRST, "version": "v1", **place}) == 201
     _poll(page)
     page.wait_for_timeout(1500)
     assert "Not saved" in _states(page)[0]
+
+
+def test_a_save_never_writes_the_record_another_tab_types_in(typed):
+    page = typed
+    cid = _box(page, 1).get_attribute("data-decision-say-ta")
+    page.evaluate("""([cid, text]) => { const now = Date.now(); localStorage.setItem('annotate:drafts:/:review', JSON.stringify({ ['say:' + cid]: text }));
+        localStorage.setItem('annotate:typed:/:other', JSON.stringify({ id: 'other', kind: 'say', card: cid, doc: 'review', label: 'Answer or note', text, start: now, at: now, tab: 'other' })); }""",
+        [cid, FIRST])
+    _reload(page)
+    page.evaluate("""() => { window.__wrote = []; const put = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (k, v) { __wrote.push(k); return put.call(this, k, v); }; }""")
+    _card(page, 1).locator('[data-note-action="add"]').click()
+    page.wait_for_function("id => { const d = window.AnnotateDocs.comments().find(c => c.id === id).decision; return d && !d.pending; }", arg=cid)
+    page.wait_for_timeout(1500)
+    assert "annotate:typed:/:other" not in page.evaluate("() => window.__wrote")
+    assert "Saved" in _states(page)[0]
+    _reload(page)
+    assert "Saved" in _states(page)[0]
+
+
+def test_general_feedback_in_a_plan_never_takes_the_room_of_the_same_words_in_review(typed):
+    page = typed
+    publish_plan_revision(page.directory, "alpha", "<h1>Alpha</h1><p>First plan.</p>", title="Alpha")
+    _reload(page)
+    page.locator("#general-feedback-toggle").click()
+    _type(page, page.locator("#gf-ta"), FIRST)
+    page.evaluate("() => localStorage.removeItem('annotate:drafts:/:review')")  # another tab cleared it
+    page.evaluate("() => window.AA.go({ view: 'plans', plan: 'alpha' })")
+    playwright.expect(page.frame_locator("#content-frame").locator("h1")).to_have_text("Alpha")
+    ready(page)
+    feedback(page)
+    if not page.locator("#gf-ta").is_visible():
+        page.locator("#general-feedback-toggle").click()
+    page.locator("#gf-ta").click()
+    page.evaluate(FILL, 0)
+    page.keyboard.insert_text(FIRST + " And more.")
+    page.wait_for_timeout(500)
+    kept = page.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('annotate:typed:') && !k.endsWith('~')).map(k => JSON.parse(localStorage.getItem(k)))")
+    assert [r["text"] for r in kept if r["doc"] == "review"] == [FIRST]
 
 
 def test_an_earlier_note_with_the_same_words_does_not_prove_a_new_one(typed):

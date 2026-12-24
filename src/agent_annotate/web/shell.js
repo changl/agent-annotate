@@ -208,7 +208,7 @@ function setDraft(key, value, drafts = DRAFTS) {
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
-    try { put(); } catch { if (value) window.AnnotateTyped?.room(put, key, value.text || value); }
+    try { put(); } catch { if (value) window.AnnotateTyped?.room(put, k, key, value.text || value); }
   } catch {}
 }
 // A draft the reviewer typed or cleared in a box on screen.
@@ -521,6 +521,7 @@ function clearSentDrafts() {
     delete DRAFTS[key];
     hit = true;
     const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(id) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
+    if (key === 'gf' && doc !== VIEW_DOC) return; // the box on screen is another document's
     for (const root of [document, frameDoc()]) root?.querySelectorAll(box).forEach(ta => { if (ta.value === text) ta.value = ''; });
   });
   return hit;
@@ -4294,16 +4295,17 @@ const TYPED = {
   words(r, recent) {
     if (typedLive.of !== LIVE) {
       typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [] };
-      for (const area of ['anchors', 'archived']) for (const c of Object.values((LIVE && LIVE[area]) || {}).flat()) {
+      for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
         typedLive.ids.set(c.id, c);
         if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
-        if (isMine(c.author)) typedLive.own.push(c);
+        if (isMine(c.author)) typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
       }
     }
     const kept = r.card ? [typedLive.ids.get(r.card), ...(typedLive.numbers.get(r.n) || [])] : typedLive.own;
     const now = !recent ? [] : r.card ? typedIds(r).map(storedComment) : flattenStore(false).filter(c => c.pending);
-    // General feedback and a new comment are proved only by words in their own document.
-    const here = c => r.card || r.kind.startsWith('f-') || (commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc;
+    // General feedback and a new comment are proved only by words in their own document and place.
+    const here = c => r.card || r.kind.startsWith('f-') || ((commentCategory(c) === 'review' ? 'review' : c.doc) === r.doc
+      && (r.kind === 'gf' ? c.anchor_id.startsWith('general:') : !!r.where && c.anchor_id === r.where.anchorId));
     return [...new Set([...kept, ...now])].filter(c => c && here(c)).flatMap(c => myWords(c).map(w => Object.assign(w, { n: c.number })));
   },
   drafts(r, id) {
