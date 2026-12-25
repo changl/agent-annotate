@@ -106,6 +106,9 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
             numbers.update(page["numbers"])
         with urllib.request.urlopen(base + "comments.json?view=poll") as r:
             whole = _item_numbers(json.load(r))
+        with urllib.request.urlopen(base + "comments.json?view=page&also=old-2,old-4,old-6") as r:
+            named = json.load(r)["numbers"]  # a poll brings them by id: the labels stay
+        assert {i: named[i] for i in ("old-2", "old-4", "old-6")} == {i: whole[i] for i in ("old-2", "old-4", "old-6")}
         assert numbers == {cid: whole[cid] for cid in seen} and {numbers[f"old-{i}"] for i in (2, 4, 6)} == {77, "77·2", "77·3"}
         assert len(seen) == len(set(seen)) and {f"old-{i}" for i in range(n)} <= set(seen)
         assert len(set(seen) - _kept(short)) == short["omitted"]["review"]["earlier"]
