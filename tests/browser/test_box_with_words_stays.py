@@ -224,23 +224,37 @@ def test_a_send_from_a_card_whose_answer_was_discarded_elsewhere(tmp_path, monke
         assert page.locator("#send-count").text_content() == "0" and len(_rounds(directory)) == 1
 
 
-def test_the_list_does_not_scroll_when_the_box_is_out_of_view(tmp_path, monkeypatch):
-    """A question above the box is answered and sent elsewhere: its card leaves the section."""
-    with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
+# In every frame: where the first two cards in view stand on the screen. Each place once, as [first, second].
+IN_VIEW = """() => { const edge = document.getElementById('drawer-body').getBoundingClientRect(), at = id => document.querySelector('#comment-list [data-comment-id="' + id + '"]');
+    const rect = id => at(id).getBoundingClientRect(), all = [...document.querySelectorAll('#comment-list [data-comment-id]')].map(e => e.dataset.commentId);
+    const ids = all.filter(id => rect(id).bottom > edge.top && rect(id).top < edge.bottom).slice(0, 2), places = window.__places = [];
+    const look = () => { const now = ids.map(id => at(id) ? Math.round(rect(id).top) : null); if (now.join() !== String(places.at(-1))) places.push(now); requestAnimationFrame(look); };
+    look();
+    return { ids, above: ['question-1', 'question-7', 'question-8'].filter(id => rect(id).bottom <= edge.top) }; }"""
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+def test_the_cards_in_view_stay_when_the_box_is_out_of_view(tmp_path, monkeypatch, width):
+    """Questions are answered and sent elsewhere and leave the section: one above the box, then one between the box and
+    the view. What he looks at stays, and the box with his words does not pull the list to itself."""
+    with _computers(tmp_path, monkeypatch, width) as (computer, _directory, base, _sends):
         page = computer()
-        box = _place(page, "list", "question-7")  # in the middle: the list can scroll both ways
+        box = _place(page, "list", "question-7", width)  # in the middle: the list can scroll both ways
         box.click()
         page.keyboard.type("My own words", delay=5)
         _leave(page)
         page.evaluate("() => { document.getElementById('drawer-body').scrollTop += 1400; }")
         page.wait_for_timeout(300)
-        scrolled = "() => Math.round(document.getElementById('drawer-body').scrollTop)"
-        before = page.evaluate(scrolled)
-        _reviewer(base, "api/comments/question-1/decision", LATER)
-        _reviewer(base, "api/rounds/submit", {})
-        _polls(page, 1)
-        assert page.locator('#comment-list [data-section="needs"] [data-comment-id="question-1"]').count() == 0
-        assert abs(page.evaluate(scrolled) - before) <= 2
+        seen = page.evaluate(IN_VIEW)
+        assert len(seen["ids"]) == 2 and seen["above"] == ["question-1", "question-7", "question-8"], seen
+        for card in ("question-1", "question-8"):
+            _reviewer(base, f"api/comments/{card}/decision", LATER)
+            _reviewer(base, "api/rounds/submit", {})
+            _polls(page, 1)
+            playwright.expect(page.locator(f'#comment-list [data-section="needs"] [data-comment-id="{card}"]')).to_have_count(0)
+            page.wait_for_timeout(300)
+        places = page.evaluate("() => window.__places")
+        assert all(abs(y - was) <= 2 for now in places for y, was in zip(now, places[0])), (seen, places)
 
 
 # In every frame: how far the box and the next card after it went since the last one, on the screen.
