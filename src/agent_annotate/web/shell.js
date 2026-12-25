@@ -546,6 +546,7 @@ function tidyList(got) {
   for (const area of ['anchors', 'archived']) for (const items of Object.values(got?.[area] || {})) for (const c of (Array.isArray(items) ? items : []).filter(row)) {
     if (c.replies) c.replies = rows(c.replies);
     if (c.reopened) c.reopened = rows(c.reopened);
+    if (c.typed) c.typed = rows(c.typed);
     if (c.decision && !row(c.decision)) c.decision = null;
     words(c, 'author', 'edited_by');
     if (c.replies) c.replies.forEach(r => words(r, 'author', 'edited_by', 'text'));

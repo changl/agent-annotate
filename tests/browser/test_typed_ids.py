@@ -98,6 +98,29 @@ def _keeps(tab, text):
 
 
 @WIDTHS
+@pytest.mark.parametrize("odd", [[None], ["x"], "x", 5], ids=["null", "text in it", "text", "number"])
+def test_an_oddly_stored_list_of_ids_stops_nothing(tmp_path, monkeypatch, width, odd):
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        show(page, "v3")
+        page.locator("#gf-ta").fill(GENERAL)
+        send(page, 1)
+        path = next(tmp_path.rglob("comments.json"))
+        store = json.loads(path.read_text())
+        card = next(c for items in store["anchors"].values() for c in items if c["text"] == GENERAL)
+        card["typed"] = [*odd, *card["typed"]] if isinstance(odd, list) else odd
+        path.write_text(json.dumps(store))
+        wrong = []
+        page.on("pageerror", lambda e: wrong.append(str(e)))
+        page.reload(wait_until="networkidle")
+        show(page, "v2")
+        assert page.evaluate("id => 'typed' in AnnotateDocs.typed.store().anchors[id][0]", card["anchor_id"])  # the page has read it
+        page.locator("#gf-ta").fill("Other words.")
+        _keeps(page, "Other words.")
+        send(page, 2)
+        assert not wrong and sent() == ["v3"] and _goes(page, "Other words.") == 1
+
+
+@WIDTHS
 @pytest.mark.parametrize("first", ["old-release", "goes-on-to-v3", "reloads"])
 def test_the_same_words_typed_on_two_versions_are_two_texts(tmp_path, monkeypatch, width, first):
     """Review 24. The first tab sends its own; the second keeps its words, and they can still go."""
