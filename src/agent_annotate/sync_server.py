@@ -473,6 +473,50 @@ def _answer_message(comment: dict, decision: dict) -> dict | None:
                  and (r.get("author"), r.get("ts")) == (decision.get("by"), decision.get("ts")) and repeats(r)), None)
 
 
+def _answering_reply(comment: dict) -> dict | None:
+    """The reply that gave this card's unsent answer (5wxh: the two are one text)."""
+    d = comment.get("decision")
+    if not (isinstance(d, dict) and d.get("via") == "reply" and d.get("round_pending")):
+        return None
+    same = [r for r in comment.get("replies") or [] if isinstance(r, dict) and (r.get("author"), r.get("ts")) == (d.get("by"), d.get("ts"))]
+    return next((r for r in same if r.get("text") == d.get("text")), same[0] if same else None)
+
+
+def _join_reply_answers(store: dict) -> None:
+    """Cards an earlier release left apart: the answer says what its reply says now. With the reply gone the words stay
+    to be read, and nothing goes out."""
+    for items in (store.get("anchors") or {}).values():
+        for c in items:
+            d = c.get("decision")
+            if not (isinstance(d, dict) and d.get("via") == "reply" and d.get("round_pending")):
+                continue
+            if reply := _answering_reply(c):
+                d["text"] = reply.get("text")
+            else:
+                d.pop("round_pending")
+                d.update(discarded=True, discarded_at=_now_iso())
+
+
+def _take_answer_back(comment: dict) -> None:
+    """Its reply was deleted: the reviewer's next unsent note answers the question now, else what answered it before, if anything."""
+    d, history = comment["decision"], comment.get("decision_history") or []
+    if note := next((r for r in _reviewer_notes(comment) if r.get("author") == d.get("by") and _note_unsent(comment, r)), None):
+        d.update(id=uuid.uuid4().hex, text=note.get("text"), ts=note.get("ts"))
+        return
+    if sent := _sent_before(history):
+        history.remove(sent)
+        comment["decision"] = sent
+    else:
+        comment.pop("decision")
+    if comment.get("status") == "open":
+        comment["status"] = (comment_view(comment) or {}).get("status") or "open"
+
+
+def _sent_before(history: list) -> dict | None:
+    return next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
+                 and not h.get("round_pending") and not h.get("discarded")), None)
+
+
 def _discarded_before(comment: dict, authors: set[str]) -> bool:
     """He discarded this answer before `discarded_at` was written, and it still goes out: pressing Discard again takes it."""
     d = comment.get("decision")
@@ -494,14 +538,33 @@ def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
         d.update(discarded=True, discarded_at=now)
         if message:
             message["discarded_at"] = now
-    sent = next((h for h in reversed(history) if isinstance(h, dict) and h.get("verdict")
-                 and not h.get("round_pending") and not h.get("discarded")), None)
+    sent = _sent_before(history)
     if sent is None:
         return
     # UI-14: the card shows what the agent has.
     history.remove(sent)
     history.append(decision)
     comment["decision"] = sent
+
+
+def _own_edited(comment: dict, authors: set[str] | None = None) -> bool:
+    """The reviewer changed the words of their own comment since it last went out: the edit noted that delivery's time.
+    A missing sent mark alone proves nothing: up to 2.43.6 a Save without a change took it off too. Nor does a note of
+    an earlier delivery: 2.43.6, put back for a while, sends the words and leaves the note."""
+    return bool(comment.get("flagged_at") and comment.get("edited_since") == comment["flagged_at"]
+                and not comment.get("flagged_for_session") and human(comment.get("author"))
+                and not comment.get("decision_request") and (authors is None or comment.get("author") in authors))
+
+
+def _own_words(comment: dict, authors: set[str] | None = None) -> str:
+    """What goes out of the reviewer's own comment, beside its replies: all of it the first time, then only when edited."""
+    if comment.get("decision_request") or not human(comment.get("author")) or (authors is not None and comment.get("author") not in authors):
+        return ""
+    if comment.get("flagged_for_session"):
+        return ""
+    if _own_edited(comment):
+        return "Edited comment: " + str(comment.get("text") or "")
+    return "" if comment.get("flagged_at") else str(comment.get("text") or "")
 
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
@@ -570,14 +633,26 @@ def _round_words(answers: list[dict], cards: list[dict], authors: set[str]) -> d
     return words
 
 
-def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, dict]:
+def _sent_line(card: dict, said: str) -> dict:
+    """The receipt line of a card the sending tab did not list."""
+    from .categories import comment_category
+    title = ((card.get("finding") or {}).get("title") or (card.get("decision_request") or {}).get("prompt")
+             or ("General feedback" if str(card.get("anchor_id") or "").startswith("general:") else str(card.get("text") or "").split("\n")[0]))
+    number = f"#{card['number']} · " if card.get("number") else ""
+    return {"cat": comment_category(card), "label": (number + str(title))[:300], "answer": said[:600],
+            **({"doc": card["doc"]} if card.get("doc") else {})}
+
+
+def _sent_lines(send: dict, held: set, words: dict, store: dict, cards: list[dict], edits: list[dict] = ()) -> tuple[dict, dict]:
     """(what History keeps of the summary, the cards whose line is left out: `gone_ids`, this round has nothing of the
     question; `unlisted_ids`, it has another copy of it, without these words).
-    A tab may be behind: a line that names its card says what the round holds, not what the tab believed.
+    A tab may be behind: a line that names its card says what the round holds, not what the tab believed, and what goes
+    out of `cards` and of the Library's `edits` without a line gets one.
     em5q H4: lines of cards held back are left out too; ids are never stored."""
     if "receipt" not in send:
         return send, {"gone_ids": [], "unlisted_ids": []}
-    numbers = {cid: place[2] for cid, place in _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words}).items()}
+    places = _places(store, {line["id"] for line in send["receipt"] if line.get("id")} | {cid for cid, _ in words})
+    numbers = {cid: place[2] for cid, place in places.items()}
     lines = [dict(line) for line in send["receipt"] if line.get("id") not in held]
     # Each part of the round stands in one line: first that of the very card, then, of what is left, that of another copy.
     left, took = dict(words), {}
@@ -593,11 +668,20 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
                 if key in left:
                     took[i] = left.pop(key)
     named = {lines[i]["id"] for i in took}
+    said_already = {(places[lines[i]["id"]], said) for i, said in took.items()}
+    # A line of general feedback or of a comment just posted names no card yet: its words are its card's.
+    unnamed = [str(line.get("answer") or "").strip() for line in lines if str(line.get("id") or "").startswith(("gf:", "pending-"))]
+    edited = {"copy:" + e["block_id"]: {"cat": "library", "label": e["title"][:300] or e["block_id"], "answer": "Approved" if e["status"] == "approved" else "Edited"} for e in edits}
+    # A page from before lines had ids cannot tell what it listed.
+    if any(not line.get("id") for line in lines):
+        left, unlisted_edits = {}, []
+    else:
+        unlisted_edits = [line for key, line in edited.items() if key not in {line["id"] for line in lines}]
     kept, gone, unlisted = [], [], []
     for i, line in enumerate(lines):
         cid = line.pop("id", None)
-        # General feedback, a comment still being saved at the press and a Library edit name no card yet: their lines stay.
-        if cid and i not in took and not cid.startswith(("gf:", "pending-")):
+        # General feedback and a comment still being saved at the press name no card yet: their lines stay.
+        if cid and i not in took and cid not in edited and not cid.startswith(("gf:", "pending-")):
             if cid not in named:
                 # A draft on an older copy goes with the newest one (feedbackTarget) and stands in that line.
                 same = [said for (k, _), said in words.items() if numbers.get(cid) is not None and numbers.get(k) == numbers[cid]]
@@ -609,7 +693,13 @@ def _sent_lines(send: dict, held: set, words: dict, store: dict) -> tuple[dict, 
         if took.get(i):
             line["answer"] = took[i][:600]
         kept.append(line)
-    return {**send, "receipt": kept}, {"gone_ids": gone, "unlisted_ids": unlisted}
+    by_id = {c["id"]: c for c in cards}
+    for (cid, _), said in left.items():
+        if (text := said[:600].strip()) in unnamed:
+            unnamed.remove(text)
+        elif numbers.get(cid) is None or (places[cid], said) not in said_already:  # else: another copy's line says it
+            kept.append(_sent_line(by_id[cid], said))
+    return {**send, "receipt": kept + unlisted_edits}, {"gone_ids": gone, "unlisted_ids": unlisted}
 
 
 def _newest_unsent_answer(lineage: list) -> dict | None:
@@ -793,6 +883,8 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
             decision = {"verdict": "comment", "text": "\n\n".join(notes), "by": reply.get("author")}
         elif _iso_timestamp(reply.get("ts")) > _iso_timestamp(decision.get("ts")):
             decision = {"verdict": "comment", "text": "\n\n".join(notes) or reply.get("text", ""), "by": reply.get("author")}
+        if own := _own_words(comment, authors):
+            decision = {"verdict": "comment", "text": "\n\n".join([own, *notes]), "by": reply.get("author") or comment.get("author")}
         target = comment.get("target") if isinstance(comment.get("target"), dict) else {}
         answers.append({"comment_id": comment["id"], "number": comment.get("number"),
             **({key: target[key] for key in ("image", "image_src") if isinstance(target.get(key), str)}
@@ -804,6 +896,15 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
             "text": decision.get("text") or reply.get("text") or comment.get("text", ""),
             "by": decision.get("by") or reply.get("author") or comment.get("author")})
     return answers
+
+
+def _only_moved(comment: dict) -> bool:
+    """The edit time of the reviewer's own comment is that of a moved pin: up to 2.43.6 a move set it, which then sent the
+    old words again. Not when they opened the comment again since it went out: the agent still sees it as handled."""
+    move, seen = comment.get("reanchor"), comment.get("agent_snapshot")
+    return (human(comment.get("author")) and isinstance(move, dict) and move.get("strategy") == "manual-repin"
+            and abs(_iso_timestamp(comment.get("edited_at")) - _iso_timestamp(move.get("ts"))) <= 2
+            and not (isinstance(seen, dict) and seen.get("status", "open") != "open" == comment.get("status")))
 
 
 def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
@@ -818,7 +919,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
         return False
     if comment.get("status") == "archived":
         return False
-    if comment.get("status") != "open" and not _unsent_notes(comment, authors):
+    if comment.get("status") != "open" and not _unsent_notes(comment, authors) and not _own_edited(comment, authors):
         return False
     if authors is not None and human(comment.get("author")) and comment.get("author") not in authors and not comment.get("flagged_for_session"):
         return False
@@ -826,7 +927,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     latest = 0.0
     if not str(comment.get("author") or "").startswith("agent:") and (authors is None or comment.get("author") in authors):
         latest = _iso_timestamp(comment.get("created_at"))
-    if not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
+    if not _only_moved(comment) and not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
         latest = max(latest, _iso_timestamp(comment.get("edited_at")))
     for reply in comment.get("replies") if isinstance(comment.get("replies"), list) else []:
         if (isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author") or "").startswith("agent:")
@@ -834,7 +935,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
             latest = max(latest, _iso_timestamp(reply.get("ts")))
     if decision and not str(decision.get("by") or "").startswith("agent:") and (authors is None or decision.get("by") in authors):
         latest = max(latest, _iso_timestamp(decision.get("ts")))
-    if _unsent_notes(comment, authors):
+    if _unsent_notes(comment, authors) or _own_edited(comment, authors):
         return True
     return bool(latest) and (not comment.get("flagged_for_session") or latest > flagged_at)
 
@@ -2358,6 +2459,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if reply.get("author") != author:
                 return self._respond(403, b'{"error":"only your own notes can be changed"}')
             remember(c, author)
+            answers = reply is _answering_reply(c)
             if method == "PUT":
                 text = str(payload.get("text") or "").strip()
                 if not text:
@@ -2366,10 +2468,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["edited_at"] = _now_iso()
                 reply["sent_at"] = None  # the edit goes with the next Send
                 reply.pop("discarded_at", None)  # also words he takes up again
+                if answers:
+                    c["decision"]["text"] = text
             else:
                 if not _note_unsent(c, reply):
                     return self._respond(409, b'{"error":"a sent note is edited, not deleted"}')
                 replies.pop(index)
+                if answers:
+                    _take_answer_back(c)
             self._v2_save(store)
         _bus_append(self.bus_dir, self.slug, {"event": "comment_reply_edited" if method == "PUT" else "comment_reply_deleted",
                                               "comment_id": cid, "reply_ts": ts, "author": author, **self._session_fields()})
@@ -2388,7 +2494,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             anchor_id, c = found
             if c.get("author") != author:
                 return self._respond(403, b'{"error":"only your own comments can be deleted"}')
-            if (c.get("flagged_for_session") or c.get("replies") or c.get("response_text") or c.get("decision_request")
+            # `flagged_at`: it went out once, also when an edit or Re-open has taken the sent mark off since.
+            if (c.get("flagged_for_session") or c.get("flagged_at") or c.get("replies") or c.get("response_text") or c.get("decision_request")
                     or c.get("decision") or c.get("round_pending")):
                 return self._respond(409, b'{"error":"sent or answered comments are archived, not deleted"}')
             store["anchors"][anchor_id].remove(c)
@@ -2514,6 +2621,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # projection or ETag outlives the fault, and the next request reads again.
                 for _ in range(3):  # a restore replacing files mid-read (no lock holds it off): read again
                     store = attach(self.artifact_dir, _load_v2_store(self._store_path()), lazy=True)
+                    _join_reply_answers(store)
                     before, signature = signature, self._store_signature()
                     if signature == before:
                         break
@@ -4001,6 +4109,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     self._respond(400, _anchor_miss(self.artifact_dir, resolution_version,
                                                     resolution_anchor, "resolution"))
                     return
+            # What the reviewer changes here: a pin's place alone is no edit, and a Save without a change is nothing at all.
+            changes = payload.keys() - {"author", "author_name", "author_email"} if human(author) else set()
+            if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
+                    and str(payload["text"] or "").strip() == c.get("text")):
+                return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
+            only_moved = bool(changes) and changes <= {"anchor_id", "anchor_label", "target", "reanchor"}
             try:
                 c.update(self._comment_category_fields(payload))
             except DecisionRequestError as exc:
@@ -4027,6 +4141,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     return self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             if new_status:
                 c["status"] = new_status
+                if human(author) and human(c.get("author")) and new_status == "open" != old_status:
+                    c["flagged_for_session"] = False  # opened again: it goes with the next Send
             if item_number is not None:
                 c["number"] = item_number
             resolved_now = new_status == "resolved_in_version"
@@ -4044,11 +4160,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if "response_text" in payload:
                 c["response_text"] = payload["response_text"]
             if "text" in payload:
-                c["text"] = (payload["text"] or "").strip()
+                was, c["text"] = c.get("text"), (payload["text"] or "").strip()
                 # A reviewer's edit goes with the next Send, even one made within
                 # the same second as the last (timestamps are whole seconds).
-                if not str(author).startswith("agent:"):
+                if not str(author).startswith("agent:") and c["text"] != was:
                     c["flagged_for_session"] = False
+                    if c.get("flagged_at"):
+                        c["edited_since"] = c["flagged_at"]
             # Re-anchoring (manual re-pin or agent migration): a NEW granular
             # target and its provenance. The creation-time record fields are
             # never rewritten; these are additive facts with their own
@@ -4107,10 +4225,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     c["anchor_label"] = payload["anchor_label"]
                 anchor_id = new_anchor
                 repinned = True
-            c["edited_at"] = _now_iso()
-            c["edited_by"] = author
-            c["edited_by_email"] = identity["email"]
-            c["edited_by_name"] = identity["name"] or (payload.get("author_name") if identity["authenticated"] else None)
+            if not only_moved:
+                c["edited_at"] = _now_iso()
+                c["edited_by"] = author
+                c["edited_by_email"] = identity["email"]
+                c["edited_by_name"] = identity["name"] or (payload.get("author_name") if identity["authenticated"] else None)
             if not human(author) and isinstance(c.get("agent_snapshot"), dict) and old_status != c.get("status"):
                 c["agent_snapshot"]["status"] = c.get("status")
             self._v2_save(store)
@@ -4495,7 +4614,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # History merges this record with the Send's
                 # round by send_id and lists the Send summary's lines.
                 mine = self._reviewer_authors(author)
-                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store)
+                lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store, feedback)
                 self._queue_feedback_delivery(delivery, feedback, author, send=lines)
                 for items in store["anchors"].values():
                     for c in items:
@@ -5017,7 +5136,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                          "verdict": "reopen", "text": unsent_reopen_text(c),
                          "by": c["reopened"][-1]["by"], "ts": c["reopened"][-1]["ts"]} for c in reopens]
             answers += _push_answers(pushed, reviewer_authors)
-            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store)
+            lines, left_out = _sent_lines(send, held, _round_words(answers, pending + reopens + pushed, reviewer_authors), store, pending + reopens + pushed, edits)
             _bus_append(self.bus_dir, self.slug, {"event": "round_submitted", "by": author,
                                                 "round_id": delivery["delivery_id"], "version": version, "answers": answers, **event})
             from .delivery import outbox_lock

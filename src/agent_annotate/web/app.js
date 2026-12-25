@@ -138,7 +138,7 @@
     try {
       if (isDoc(id)) { const s = d && d.docs.includes(id) ? d.sendables(id) : null; return { pending: s ? s.total : 0, loading: !!(s && s.loading) }; }
       const p = providers[id];
-      return { pending: p && p.pending ? p.pending().length : 0, loading: false };
+      return { pending: (p && p.pending ? p.pending().length : 0) + (d ? d.elsewhere(id) : 0), loading: false };
     } catch (e) { console.warn('[annotate] send count', id, e); return { pending: 0, loading: false }; }
   }
   function counts() {
@@ -710,7 +710,7 @@
     const docs = window.AnnotateDocs, box = $('#sum-list .sum-edit'), own = box && box.closest('[data-sum-id]').dataset.sumId;
     const c = own && docs.findComment(own), d = c && c.decision;
     if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
-    return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending]], p.tabs.map(t => !AA.isDoc(t.id) || !docs || !docs.docs.includes(t.id) ? t.n
+    return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending], docs.goingNotes(c)], p.tabs.map(t => !AA.isDoc(t.id) ? [t.n, AA.providers[t.id]?.pending?.().map(it => [it.id, it.label, it.answer])] : !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
     docs ? docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]) : []]); // the window says how many are not answered
   }
@@ -825,7 +825,8 @@
     $('#round-confirm-backdrop').classList.add('vis');
     const b = $('#round-submit-btn');
     if (!b.disabled) b.focus(); else $('#round-cancel-btn').focus();
-    // Answers saved in another tab since the last poll are listed too.
+    // Answers saved in another tab since the last poll are listed too, and Library edits.
+    if (AA.tab('library')) AA.providers.library?.check();
     window.AnnotateDocs?.readUnsent().then(() => { if (open && !sending) render(); });
   }
   function close() {

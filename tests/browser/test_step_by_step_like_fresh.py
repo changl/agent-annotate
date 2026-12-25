@@ -84,6 +84,7 @@ def test_a_page_drawn_step_by_step_is_like_one_opened_fresh(tmp_path, monkeypatc
             ("two answers elsewhere", lambda: (answer(5), answer(6, "accept", ""))),
             ("one that was set aside is answered", lambda: answer(4)),
             ("a note on a sent one and on an old one", lambda: (note("question-2"), note("old-0"))),
+            ("the card listed for its note is answered anew", lambda: answer(2, text="Said anew")),
             ("all of it discarded", lambda: _reviewer(base, "api/rounds/discard", {})),
             ("one answered again, another anew", lambda: (answer(5, text="Said again"), answer(9))),
             ("another answered elsewhere, the first ones wait", lambda: answer(12)),
@@ -140,7 +141,6 @@ def test_findings_and_the_library_step_by_step_are_like_opened_fresh(tmp_path, m
         def submit():
             _reviewer(base, "api/rounds/submit", {})
 
-        # A finding or the Library's question saved elsewhere and not sent is not followed yet, so those go at once.
         chosen, other = ("findings-1", "findings-2") if view == "findings" else ("library-1", "library-1")
         page = opened(6)
 
@@ -155,6 +155,8 @@ def test_findings_and_the_library_step_by_step_are_like_opened_fresh(tmp_path, m
             ("the one chosen, sent elsewhere", 1, lambda: (answer(chosen), submit())),
             ("the window opens", 1, lambda: page.evaluate("() => AA.send.open()")),
             ("a question of the review answered elsewhere", 1, lambda: answer("question-1", "Ship now")),
+            ("the one chosen answered anew, not sent", 1, lambda: answer(chosen, "Leave it")),
+            ("a note on it", 1, lambda: note(chosen)),
             ("the one chosen answered anew and sent", 1, lambda: (answer(chosen, "Leave it"), submit())),
             ("another question of the review answered", 1, lambda: answer("question-2", "Ship now")),
             ("a note on it and on a sent one", 1, lambda: (note("question-2"), note("question-1"))),

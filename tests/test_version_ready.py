@@ -574,14 +574,14 @@ def test_held_words_never_reach_the_rounds_history(round_server, ids):
              {"cat": "review", "label": "#2 · Ship?", "answer": "Other words", "id": "other"}]
     if not ids:
         lines = [{k: v for k, v in line.items() if k != "id"} for line in lines]
-    if ids == "only-held":  # every line dropped: History lists the round from what it delivered (legacyRound)
+    if ids == "only-held":  # f53p: the card that went without a line gets one
         lines = lines[:1]
     status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"held": ["old"], "send_id": "send-0001", "receipt": lines})
     assert status == 200 and sent["comment_ids"] == ["other"], sent
     status, history = _http(httpd, "GET", "/api/history")
     (round_,) = [r for r in history["rounds"] if r.get("send_id") == "send-0001"]
     answers = [line["answer"] for line in round_["receipt"]]
-    assert answers == {True: ["Other words"], False: ["Held words", "Other words"], "only-held": []}[ids], round_["receipt"]
+    assert answers == {True: ["Other words"], False: ["Held words", "Other words"], "only-held": ["Other words"]}[ids], round_["receipt"]
     assert [a["comment_id"] for a in round_["answers"]] == ["other"]
     assert all("id" not in line for line in round_["receipt"])
     (saved,) = [json.loads(x) for x in (directory / "rounds.ndjson").read_text().splitlines()]
@@ -694,8 +694,32 @@ def test_an_odd_line_id_never_stops_the_send_and_no_id_is_stored(round_server, c
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q2": [other]}, "archived": {}}))
     status, sent = _reviewer_post(httpd, "/api/rounds/submit", {"send_id": "send-0001", "receipt": [_line(cid, "Other words")]})
     assert status == 200 and sent["comment_ids"] == ["other"], sent
-    # A line that names a card this page does not have (any more) is not listed as sent (review 17).
-    assert _saved_lines(directory) == ([] if cid == "other\u0001" else [{"cat": "review", "label": "#1 · Ship?", "answer": "Other words"}])
+    # A line that names a card this page does not have (any more) is not listed as sent (review 17); the card that went is (f53p).
+    assert _saved_lines(directory) == [{"cat": "review", "label": "#2 · Ship?" if cid == "other\u0001" else "#1 · Ship?", "answer": "Other words"}]
+
+
+@pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
+def test_every_card_that_goes_has_one_line(round_server, send):
+    """agent-annotate-f53p: the tab may not have read yet what was saved elsewhere."""
+    directory, httpd = round_server
+    asked = [_copy(f"card{n}", "2026-11-10T01:00:00Z", "comment", f"Words {n}", number=n) for n in (1, 2, 3)]
+    if send == "/api/push-session":
+        _with_notes(*asked)
+        for n, card in enumerate(asked, 1):
+            card["replies"][0]["text"] = f"Words {n}"
+    asked[1].update(category="findings", finding={"set": "design", "title": "The gap"})
+    asked[2].update(category="plans", doc="plan:p1")
+    said = {"version": "v1", "author": "anonymous", "created_at": "2026-11-10T01:00:00Z", "status": "open", "replies": []}
+    general = [dict(said, id=f"g{n}", anchor_id="general:v1", number=9 + n, text=text) for n, text in enumerate(("Mine", "From elsewhere"))]
+    (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {**{f"d:q{n}": [c] for n, c in enumerate(asked, 1)}, "general:v1": general}, "archived": {}}))
+    assert _reviewer_post(httpd, send, {"send_id": "send-0001", "receipt": [_line("card1", "Words 1"),
+        {"cat": "review", "label": "General feedback", "answer": "Mine", "id": "gf:review"}]})[0] == 200
+    assert _saved_lines(directory) == [
+        {"cat": "review", "label": "#1 · Ship?", "answer": "Words 1"},
+        {"cat": "review", "label": "General feedback", "answer": "Mine"},
+        {"cat": "findings", "label": "#2 · The gap", "answer": "Words 2"},
+        {"cat": "plans", "label": "#3 · Ship?", "answer": "Words 3", "doc": "plan:p1"},
+        {"cat": "review", "label": "#10 · General feedback", "answer": "From elsewhere"}]
 
 
 def test_the_server_says_its_lines_may_name_their_card(round_server):

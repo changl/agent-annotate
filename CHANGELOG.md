@@ -1,5 +1,13 @@
 # agent-annotate — changelog
 
+## 2.43.7
+
+- A comment the reviewer edited after it went out reaches the agent as "Edited comment: …", together with a reply on it. Before, only the reply went out, and an edit was never sent when the agent marked the comment as handled before the next Send. Moving a pin or saving without a change no longer sends the old words again, and a comment that went out can no longer be deleted (agent-annotate-9tm9).
+- A reply that answers a question is one text with that answer: edited, the new words go out; deleted, nothing of it goes out (agent-annotate-5wxh).
+- The Send window follows an answer or a note that was edited, added or deleted on another computer, and shows an answer together with the notes that go with it (agent-annotate-ffbu).
+- An answer or a comment saved on another computer in Findings or the Library, and a comment made there on a document, counts in the Send number and stands in the Send window (agent-annotate-f53p).
+- History has a line for every card and every Library edit that went out, also when the sending page had not read it yet (agent-annotate-f53p).
+
 ## 2.43.6
 
 - With 26,000 cards loaded, a letter typed in the open Send window shows after 0.05 to 0.08 s instead of 0.4 to 1.1 s. The cards are counted once per change, and Earlier feedback is not drawn while the reviewer types (agent-annotate-vi0u).

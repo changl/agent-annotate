@@ -137,7 +137,7 @@ def test_words_a_late_save_brought_are_not_put_back(typed, width):
     """The read that has them comes in after the button was drawn; the press lands before the next draw."""
     page = typed
     _lose(page)
-    page.wait_for_timeout(3500)  # the clocks agree within 3 s: only words written after that prove a save
+    page.wait_for_timeout(4200)  # 3 s for the clocks, and the server cuts its time to whole seconds: only words written after that prove a save
     _reviewer(page.base, f"api/comments/{ID}/decision", {"verdict": "comment", "text": WORDS, "defer_push": True})
     drawn = page.evaluate("""([sel, id]) => new Promise(done => {
         const typed = window.AnnotateDocs.typed, was = typed.store();

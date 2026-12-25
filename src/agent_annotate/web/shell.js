@@ -495,7 +495,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length) adoptCards(fresh);
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
-    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id) : [];
+    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? changedCards() : [];
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
@@ -593,7 +593,7 @@ function markGone(c, now, gone) {
   const d = c.decision, sent = sentParts(now), went = part => gone.has(part) && sent.has(part);
   if (d && went(answerKey(d))) c.decision = Object.assign({}, d, { round_pending: undefined });
   c.replies = (c.replies || []).map(r => went(noteKey(r)) ? Object.assign({}, r, { sent_at: now.flagged_at }) : r);
-  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
+  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, edited_since: now.edited_since, delivery_id: now.delivery_id });
 }
 // Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
 const ANSWERED = new Map(); // card id → that question
@@ -2340,22 +2340,50 @@ function sendables() {
 }
 // This document's cards with something unsent on the server that the list here does not show as unsent.
 let liveUnsent = null;
-function savedElsewhere() {
+function unsentThere() {
   if (!LIVE || LIVE === SHOWN) return [];
   if (!liveUnsent || liveUnsent.live !== LIVE) {
-    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(unsentMine).map(c => ({ ...c, anchor_id: aid }))) };
+    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(c => unsentMine(c) || ownUnsent(c)).map(c => ({ ...c, anchor_id: aid }))) };
   }
-  if (!liveUnsent.cards.length) return [];
+  // A comment on its way from here may be on the server already, and is shown here under another id.
+  return pendingEdits.size ? liveUnsent.cards.filter(unsentMine) : liveUnsent.cards;
+}
+const ownUnsent = c => isMine(c.author) && needsPush(c);
+// All that goes out with card `c`, to see whether two copies of it differ: also the words of a comment of his own.
+const partsOf = c => [...unsentParts(c), ...(ownUnsent(c) && !pendingEdits.size ? ['comment|' + c.text] : [])].sort().join('\n');
+function savedElsewhere() {
+  const cards = unsentThere();
+  if (!cards.length) return [];
   const p = sendPlan(), mine = [...p.round, ...p.answers, ...p.push], here = new Set(mine.map(c => c.id));
   const numbers = new Set(mine.map(liveNumber).filter(Boolean)); // the same question's other copy: listed already
-  return liveUnsent.cards.filter(c => docOf(c) === DOC && !here.has(c.id) && !numbers.has(liveNumber(c)));
+  return cards.filter(c => docOf(c) === DOC && !here.has(c.id) && !numbers.has(liveNumber(c)));
 }
+// Those, and the cards listed here whose unsent answer or notes are others on the server (ffbu, f53p): edited, added or
+// deleted there. One that keeps another question here waits (NEWS), and one being saved here has its own words.
+function changedElsewhere() {
+  const out = savedElsewhere();
+  const p = sendPlan(), listed = new Map([...p.round, ...p.answers, ...p.push].map(c => [c.id, c]));
+  return [...out, ...unsentThere().filter(now => {
+    const c = listed.get(now.id);
+    return c && !cardSaves.has(c.id) && now.version === c.version && questionKey(now) === questionKey(c) && partsOf(now) !== partsOf(c);
+  })];
+}
+// Findings and the Library: the cards there with other unsent words than the copy shown here. `unlisted`: not in the tab's list at all.
+const TABS = ['findings', 'library'];
+function tabElsewhere(tab, unlisted) {
+  return unsentThere().filter(now => {
+    if (commentCategory(now) !== tab || cardSaves.has(now.id)) return false;
+    const c = findCommentById(now.id), had = c ? partsOf(c) : '';
+    return unlisted ? !had : had !== partsOf(now);
+  });
+}
+const changedCards = () => [...DOCS.flatMap(doc => withDoc(doc, changedElsewhere)), ...countOnce(() => TABS.flatMap(tab => tabElsewhere(tab)))].map(c => c.id);
 // The Send summary opens on what the server has now: answers saved in another tab join the list.
 let summaryRead = { at: 0, done: null };
 async function readUnsent() {
   summaryRead = { at: Date.now(), done: pollStore() };
   await summaryRead.done;
-  const ids = DOCS.flatMap(doc => withDoc(doc, savedElsewhere)).map(c => c.id);
+  const ids = changedCards();
   if (!ids.length) return;
   adoptCards(ids);
   showStore();
@@ -3264,7 +3292,7 @@ function canEditComment(c) {
 // Not sent and not answered: nothing to archive, so it can simply go (Chang,
 // 2026-10-30). The server refuses anything else.
 function canDeleteComment(c) {
-  return canEditComment(c) && !c.flagged_for_session && !(c.replies || []).length && !c.response_text && !c.round_pending;
+  return canEditComment(c) && !c.flagged_for_session && !c.flagged_at && !(c.replies || []).length && !c.response_text && !c.round_pending;
 }
 function editBoxHtml(c) {
   return `<div class="comment-edit">
@@ -3372,7 +3400,9 @@ function cardNotes(c) {
   const notes = [];
   const d = decisionAnswer(c);
   const dn = decisionNote(c);
-  if (dn && isMine(d.by)) notes.push({ key: 'decision', text: dn, delivery_id: d.delivery_id, pending: !!(d.round_pending || d.pending) });
+  // 5wxh: an answer given by a reply stands in that reply's row, with its Edit and Delete.
+  const inReply = dn && d.via === 'reply' && (c.replies || []).some(r => r.author === d.by && r.ts === d.ts && r.text === d.text && !r.discarded_at);
+  if (dn && isMine(d.by) && !inReply) notes.push({ key: 'decision', text: dn, delivery_id: d.delivery_id, pending: !!(d.round_pending || d.pending) });
   (c.replies || []).forEach((r, i) => {
     if (!isMine(r.author) || r.pending || r.discarded_at || GENERATED_REPLY.test(r.text || '')) return;
     const pending = noteUnsent(c, r);
@@ -5078,21 +5108,36 @@ function needsPush(c) {
   // The server's _comment_needs_push: a pending reopen goes with the round.
   if (c.round_pending || (c.decision && c.decision.round_pending)) return false;
   if (c.status === 'archived') return false;
-  if (c.status !== 'open' && !cardNotes(c).some(n => n.pending)) return false;
+  const edited = isMine(c.author) && ownEdited(c);
+  if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
   const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
   let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
-  if (c.edited_at && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
+  // The server's _only_moved: up to 2.43.6 a moved pin set the edit time. One opened again since is still handled for the agent.
+  const openedAgain = c.agent_snapshot && (c.agent_snapshot.status || 'open') !== 'open' && c.status === 'open';
+  const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && !openedAgain
+    && Math.abs(new Date(c.edited_at).getTime() - new Date(c.reanchor.ts).getTime()) <= 2000;
+  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
   for (const r of (c.replies || [])) {
     if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
   }
   if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
-  if ((c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
+  if (edited || (c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;
   return latest > flaggedAt;
 }
+// The notes that go out with an answer: every waiting one but the reply that is the answer itself.
+function goingNotes(c) {
+  const d = decisionAnswer(c);
+  return cardNotes(c).filter(n => n.pending && n.key !== 'decision' && !(d && d.via === 'reply' && n.ts === d.ts && n.text === d.text)).map(n => n.text);
+}
+// The server's _own_edited and _own_words: his comment itself goes the first time, and again when he edited it.
+const ownEdited = c => !!c.flagged_at && c.edited_since === c.flagged_at && !c.flagged_for_session && !c.decision_request;
+const ownWords = c => c.decision_request || c.flagged_for_session || !isMine(c.author) ? '' : ownEdited(c) ? 'Edited comment: ' + c.text : c.flagged_at ? '' : c.text;
+// A comment's line in Findings and the Library.
+const commentLine = c => (ownEdited(c) ? '' : 'Comment: ') + sendCommentText(c);
 function sendCommentText(c) {
-  const notes = cardNotes(c).filter(n => n.pending).map(n => n.text);
+  const notes = [ownWords(c), ...cardNotes(c).filter(n => n.pending).map(n => n.text)].filter(Boolean);
   if (sayIsNew(c)) notes.push(sayDraft(c));
   if (replyDraft(c)) notes.push(replyDraft(c));
   return notes.join('\n\n') || c.text;
@@ -5207,6 +5252,7 @@ function renderSummaryInto(list, editable) {
       ans = (label ? `<span class="rl-label">${esc(label)}</span>` : '') + (note ? `<p class="rl-note">${esc(note)}</p>` : '');
       if (sent) ans += `<span class="rl-sent">${deliveryHtml(c.delivery_id)}</span>`;
     }
+    if (inSend.has(c.id)) ans += goingNotes(c).map(t => `<p class="rl-note">${esc(t)}</p>`).join('');
     return `<div class="sum-row rl-row${missing ? ' is-missing' : ''}${sent ? ' is-sent' : ''}" data-sum-id="${escAttr(c.id)}">
       <div class="rl-k">${num ? `<span class="rl-num">#${num}</span>` : '<span class="rl-num"></span>'}<span class="rl-q">${esc(displayPrompt(c))}</span></div>
       <div class="rl-a">${ans}</div>
@@ -5215,16 +5261,18 @@ function renderSummaryInto(list, editable) {
     </div>`;
   };
   const commentRow = (c) => {
+    // The question being changed keeps its row, with its box, in whichever list it stands: a note from elsewhere brings it here.
+    const open = editable && sumEditing === c.id;
+    if (open && hasDecisionRequest(c)) return decisionRow(c);
     const num = NUM_MAP[c.id];
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const text = sendCommentText(c);
-    const key = strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
-    // Words typed on an answer that went out meanwhile go as a note: their box stays.
-    const box = editable && sumEditing === c.id && strandedSay(c);
+    const key = ownWords(c) ? 'Comment' : strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
+    // Words typed on a question withdrawn meanwhile go as a note: their box stays.
     return `<div class="sum-row rl-row" data-sum-id="${escAttr(c.id)}">
       <div class="rl-k"><span class="rl-num">${num ? '#' + num : ''}</span><span class="rl-q">${esc(key)}</span></div>
-      <div class="rl-a">${box ? '' : `<p class="rl-note">${esc(text)}</p>`}</div>
-      ${box ? `<div class="sum-edit"><textarea class="textarea textarea-sm sum-gf-ta" data-decision-say-ta="${escAttr(c.id)}" aria-label="Your note on #${num || ''}" rows="2"></textarea></div>` : ''}
+      <div class="rl-a">${(open ? goingNotes(c) : [text]).map(t => `<p class="rl-note">${esc(t)}</p>`).join('')}</div>
+      ${open ? `<div class="sum-edit"><textarea class="textarea textarea-sm sum-gf-ta" data-decision-say-ta="${escAttr(c.id)}" aria-label="Your note on #${num || ''}" rows="2"></textarea></div>` : ''}
     </div>`;
   };
   const group = (label, n) => `<div class="sum-group">${label}${n == null ? '' : ` <span class="badge badge-sm badge-ghost">${n}</span>`}</div>`;
@@ -5321,8 +5369,8 @@ function sendItems() {
   const p = sendPlan();
   const items = [...p.round, ...p.answers, ...p.push].map(c => {
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
-    const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last ? last.text : c.text);
-    const answer = p.push.includes(c) ? sendCommentText(c) : hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '';
+    const label = hasDecisionRequest(c) ? displayPrompt(c) : firstLine(last && !ownWords(c) ? last.text : c.text);
+    const answer = p.push.includes(c) ? sendCommentText(c) : [hasSayDraft(c) ? sayDraft(c) : decisionAnswer(c) ? answerLabel(c).text : '', ...goingNotes(c)].filter(Boolean).join('\n\n');
     // UI-2: `kind` says which call carries the line (the round or the push)
     // and `id` lets a failed draft drop its line; neither goes to the server.
     return { label: '#' + (NUM_MAP[c.id] || '') + ' · ' + label, answer, kind: p.push.includes(c) ? 'push' : 'round', id: c.id };
@@ -5454,6 +5502,13 @@ async function submitPage(alsoPending, receipt) {
     const late = new Set(savedElsewhere().map(c => c.id));
     if (late.size) { adoptCards([...late]); lines.push(...sendItems().filter(it => late.has(it.id)).map(it => ({ cat: doc, ...it }))); }
   });
+  for (const tab of TABS) {
+    const late = new Set(tabElsewhere(tab).map(c => c.id));
+    if (!late.size) continue;
+    adoptCards([...late]);
+    const its = window.AA.providers[tab]?.pending() || [];
+    lines.push(...its.filter(it => late.has(it.id) && !lines.some(l => l.cat === tab && l.id === it.id)).map(it => ({ cat: tab, ...it })));
+  }
   // Text typed on a card the agent has since withdrawn goes as a reply to it.
   applyLive();
   for (const doc of Object.keys(taken)) withDoc(doc, () => {
@@ -6492,6 +6547,9 @@ window.AnnotateDocs = {
   roundStats: (doc) => withDoc(doc, roundStats),
   countOnce,
   sendables: (doc) => withDoc(doc, sendables),
+  elsewhere: (tab) => tabElsewhere(tab, true).length,
+  goingNotes,
+  commentLine,
   sentence: (doc) => withDoc(doc, summarySentence),
   warning: (doc) => withDoc(doc, summaryWarning),
   openQuestions: (doc) => withDoc(doc, () => flattenAll(false).filter(isOpenQuestion).length),
