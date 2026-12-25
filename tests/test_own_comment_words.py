@@ -1,8 +1,11 @@
 """What goes out of the reviewer's own comment: its words the first time and when edited, together with the replies."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_comment_carryover import _call, server  # noqa: F401
+
+from agent_annotate import review_history
 
 ME, OTHER = "reviewer@example.com", "other@example.com"
 
@@ -14,7 +17,7 @@ def _rounds(directory):
 
 @pytest.fixture
 def page(server):  # noqa: F811
-    httpd, directory, _ = server
+    httpd, directory, bus = server
 
     class Page:
         def __init__(self):
@@ -26,11 +29,44 @@ def page(server):  # noqa: F811
             code, out = _call(httpd, "PUT", f"/api/comments/{self.id}", {"text": text, **more}, author=author)
             assert code == 200, out
 
+        def went_out_before(self):
+            """Sent long ago: times are whole seconds, and these tests take less than one."""
+            self.on_disk(created_at="2020-01-01T00:00:00Z", flagged_at="2020-01-02T00:00:00Z")
+
+        def change(self, **fields):
+            assert _call(httpd, "PUT", f"/api/comments/{self.id}", fields, author=ME)[0] == 200
+
+        def delete(self):
+            return _call(httpd, "DELETE", f"/api/comments/{self.id}", author=ME)[0]
+
+        def stored(self):
+            store = json.loads((directory / "comments.json").read_text())
+            return store, next(c for items in store["anchors"].values() for c in items if c["id"] == self.id)
+
+        def on_disk(self, **fields):
+            """The card as another release left it."""
+            store, card = self.stored()
+            card.update(fields)
+            (directory / "comments.json").write_text(json.dumps(store))
+
         def reply(self, text, author=ME):
             assert _call(httpd, "POST", f"/api/comments/{self.id}/reply", {"text": text}, author=author)[0] == 200
 
         def agent(self, **body):
             assert _call(httpd, "PUT", f"/api/comments/{self.id}", body)[0] == 200
+
+        def rounds(self):
+            return _rounds(directory)
+
+        def bus(self):
+            return bus.read_text()
+
+        def agent_reads(self):
+            store = _call(httpd, "GET", "/comments.json")[1]
+            return next(c for items in store["anchors"].values() for c in items if c["id"] == self.id)
+
+        def press(self, route):
+            assert _call(httpd, "POST", route, {}, author=ME)[0] == 200
 
         def send(self, route="/api/push-session", author=ME, held=()):
             """The words that went out, the same in the round and in the receipt; None: nothing went."""
@@ -99,3 +135,150 @@ def test_another_reviewer_does_not_send_an_edit(page):
     page.edit("New words")
     assert page.send(author=OTHER) is None
     assert page.send() == "Edited comment: New words"
+
+
+ADDRESSED = {"status": "addressed_by_agent", "response_text": "Done."}
+
+
+@pytest.mark.parametrize("route", ["/api/push-session", "/api/rounds/submit"])
+@pytest.mark.parametrize("text", ["First words", "New words"], ids=["unchanged", "changed"])
+@pytest.mark.parametrize("addressed", [False, True], ids=["open", "addressed"])
+@pytest.mark.parametrize("reply", [False, True], ids=["alone", "with-reply"])
+def test_a_save_from_before_this_version_goes_as_it_did(page, text, addressed, reply, route):
+    """Up to 2.43.6 every Save took the sent mark off, changed or not. What 2.43.6 did with such a card stays: this test
+    passes there too."""
+    page.send(route)
+    page.on_disk(text=text, flagged_for_session=False)
+    if addressed:
+        page.agent(**ADDRESSED)
+    if reply:
+        page.reply("A reply")
+    assert page.send(route) == ("A reply" if reply else None if addressed else text)
+    assert page.send(route) is None
+
+
+def test_an_edit_on_top_of_such_a_save_goes(page):
+    page.send()
+    page.on_disk(flagged_for_session=False)
+    page.edit("New words")
+    page.agent(**ADDRESSED)
+    assert page.send() == "Edited comment: New words"
+
+
+def test_a_note_of_an_edit_that_2436_sent_counts_no_more(page):
+    """Back to 2.43.6 between the edit and the Send, and forward again: it sends the words and leaves the note."""
+    page.send()
+    page.edit("New words")
+    page.on_disk(flagged_for_session=True, flagged_at="2099-01-01T00:00:00Z")
+    page.on_disk(flagged_for_session=False)  # then a Save there without a change
+    page.agent(**ADDRESSED)
+    assert page.send() is None
+
+
+@pytest.mark.parametrize("route", ["/api/push-session", "/api/rounds/submit"])
+def test_a_send_that_failed_takes_the_edit_the_next_time(page, monkeypatch, route):
+    page.send(route)
+    page.edit("New words")
+    page.agent(**ADDRESSED)
+    with monkeypatch.context() as broken:
+        def full(*_args, **_kwargs):
+            raise OSError("no space left")
+        broken.setattr(review_history, "save_round", full)
+        with pytest.raises((OSError, AssertionError)):
+            page.send(route)
+    assert page.stored()[1]["edited_since"]
+    assert page.send(route) == "Edited comment: New words"
+    assert page.send(route) is None
+
+
+def test_two_sends_at_once_carry_an_edit_once(page):
+    page.send()
+    page.edit("New words")
+    page.agent(**ADDRESSED)
+    before = len(page.rounds())
+    with ThreadPoolExecutor(2) as both:
+        list(both.map(lambda route: page.press(route), ["/api/push-session", "/api/rounds/submit"]))
+    assert [a["text"] for r in page.rounds()[before:] for a in r["answers"]] == ["Edited comment: New words"]
+
+
+def test_the_note_of_an_edit_stays_on_the_card(page):
+    """Not in what the agent reads, nor in the round or the bus; gone after the Send."""
+    page.send()
+    page.edit("New words")
+    page.agent(**ADDRESSED)
+    page.on_disk(delivery_id=page.stored()[1]["delivery_id"])  # read from the file again, as after a restart
+    assert page.stored()[1]["edited_since"]
+    assert page.agent_reads()["text"] == "First words" and "edited_since" not in json.dumps(page.agent_reads())
+    assert page.send() == "Edited comment: New words"
+    assert "edited_since" not in page.stored()[1] and page.agent_reads()["text"] == "New words"
+    assert "edited_since" not in json.dumps(page.rounds()) + page.bus()
+
+
+MOVE = {"anchor_id": "s:other", "anchor_label": "Other", "target": None,
+        "reanchor": {"strategy": "manual-repin", "confidence": 1.0, "ts": "2099-01-01T00:00:00Z", "by": ME}}
+
+
+@pytest.mark.parametrize("route", ["/api/push-session", "/api/rounds/submit"])
+@pytest.mark.parametrize("addressed", [False, True], ids=["open", "addressed"])
+@pytest.mark.parametrize("did, said", [
+    (["move"], None), (["move", "move"], None), (["move", "edit"], "Edited comment: New words"), (["edit", "move"], "Edited comment: New words"),
+    (["move", "reply"], "A reply"), (["reply", "move"], "A reply"), (["same", "move"], None)], ids=lambda did: "-".join(did) if isinstance(did, list) else "")
+def test_a_moved_pin_does_not_send_the_words_again(page, did, said, addressed, route):
+    page.send(route)
+    page.went_out_before()
+    if addressed:
+        page.agent(**ADDRESSED)
+    for what in did:
+        {"move": lambda: page.change(**MOVE), "edit": lambda: page.edit("New words", status="open"),
+         "same": lambda: page.edit("First words", status="open"), "reply": lambda: page.reply("A reply")}[what]()
+    assert page.stored()[1]["anchor_id"] == "s:other"
+    assert page.send(route) == said
+    assert page.send(route) is None
+
+
+def test_a_comment_moved_before_it_went_out_goes_once_from_its_new_place(page):
+    page.change(**MOVE)
+    assert page.send() == "First words" and page.agent_reads()["anchor_id"] == "s:other"
+    assert page.send() is None
+
+
+@pytest.mark.parametrize("before", [[], ["move"]], ids=["alone", "moved-first"])
+@pytest.mark.parametrize("after", [[], ["move"]], ids=["", "moved-after"])
+def test_a_comment_opened_again_goes(page, before, after):
+    """Re-open on a comment the agent handled tells it so, as before; a move hides nothing."""
+    page.send()
+    page.went_out_before()
+    page.agent(**ADDRESSED)
+    for _ in before:
+        page.change(**MOVE)
+    page.change(status="open")
+    for _ in after:
+        page.change(**MOVE)
+    assert page.send() == "First words"
+    assert page.send() is None
+
+
+def test_a_move_saved_before_this_version_sends_nothing(page):
+    """Up to 2.43.6 a move set the edit time."""
+    page.send()
+    page.on_disk(reanchor=MOVE["reanchor"], edited_at="2099-01-01T00:00:01Z", edited_by=ME)
+    assert page.send() is None
+    page.change(status="user_confirmed")
+    page.change(status="open")
+    assert page.send() == "First words"
+
+
+def test_a_save_without_a_change_changes_nothing(page):
+    page.send()
+    page.went_out_before()
+    page.agent(**ADDRESSED)
+    before = page.stored()[1]
+    page.edit("First words", status="open")
+    assert page.stored()[1] == before and page.send() is None
+
+
+def test_a_comment_that_went_out_is_never_deleted(page):
+    """Edited or opened again it waits for a Send, but the agent has it."""
+    page.send()
+    page.edit("New words")
+    assert page.delete() == 409

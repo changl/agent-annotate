@@ -2,7 +2,7 @@
 
 ## 2.43.7
 
-- A comment the reviewer edited after it went out reaches the agent as "Edited comment: …", together with a reply on it. Before, only the reply went out, and an edit was never sent when the agent marked the comment as handled before the next Send (agent-annotate-9tm9).
+- A comment the reviewer edited after it went out reaches the agent as "Edited comment: …", together with a reply on it. Before, only the reply went out, and an edit was never sent when the agent marked the comment as handled before the next Send. Moving a pin or saving without a change no longer sends the old words again, and a comment that went out can no longer be deleted (agent-annotate-9tm9).
 - A reply that answers a question is one text with that answer: edited, the new words go out; deleted, nothing of it goes out (agent-annotate-5wxh).
 - The Send window follows an answer or a note that was edited, added or deleted on another computer, and shows an answer together with the notes that go with it (agent-annotate-ffbu).
 - An answer or a comment saved on another computer in Findings or the Library, and a comment made there on a document, counts in the Send number and stands in the Send window (agent-annotate-f53p).

@@ -705,13 +705,12 @@
   // #40118: what the rows were drawn for. A read that changes it draws them again, so they never differ from the number.
   // Left out: the words typed in this window (its general feedback, the answer being changed), which are in their boxes.
   // The row being changed follows its card at once; what is typed in it moves it when the cursor has left it.
-  // So does a note that first brings it into the Send: that draws a row without the box.
   let drawnFor = '', drawnOwn = null, composing = false;
   function contents(p) {
     const docs = window.AnnotateDocs, box = $('#sum-list .sum-edit'), own = box && box.closest('[data-sum-id]').dataset.sumId;
     const c = own && docs.findComment(own), d = c && c.decision;
     if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
-    return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending], drawnOwn && docs.goingNotes(c)], p.tabs.map(t => !AA.isDoc(t.id) ? [t.n, AA.providers[t.id]?.pending?.().map(it => [it.id, it.label, it.answer])] : !docs || !docs.docs.includes(t.id) ? t.n
+    return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending], docs.goingNotes(c)], p.tabs.map(t => !AA.isDoc(t.id) ? [t.n, AA.providers[t.id]?.pending?.().map(it => [it.id, it.label, it.answer])] : !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
     docs ? docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]) : []]); // the window says how many are not answered
   }

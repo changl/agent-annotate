@@ -548,9 +548,11 @@ def _discard_answer(comment: dict, authors: set[str], now: str) -> None:
 
 
 def _own_edited(comment: dict, authors: set[str] | None = None) -> bool:
-    """The reviewer changed the words of their own comment since it last went out: the edit takes the sent mark off and
-    leaves the time. The edit times do not tell: a move is an edit too, and an agent's update writes over them."""
-    return bool(comment.get("flagged_at") and not comment.get("flagged_for_session") and human(comment.get("author"))
+    """The reviewer changed the words of their own comment since it last went out: the edit noted that delivery's time.
+    A missing sent mark alone proves nothing: up to 2.43.6 a Save without a change took it off too. Nor does a note of
+    an earlier delivery: 2.43.6, put back for a while, sends the words and leaves the note."""
+    return bool(comment.get("flagged_at") and comment.get("edited_since") == comment["flagged_at"]
+                and not comment.get("flagged_for_session") and human(comment.get("author"))
                 and not comment.get("decision_request") and (authors is None or comment.get("author") in authors))
 
 
@@ -560,7 +562,9 @@ def _own_words(comment: dict, authors: set[str] | None = None) -> str:
         return ""
     if comment.get("flagged_for_session"):
         return ""
-    return ("Edited comment: " if _own_edited(comment) else "") + str(comment.get("text") or "")
+    if _own_edited(comment):
+        return "Edited comment: " + str(comment.get("text") or "")
+    return "" if comment.get("flagged_at") else str(comment.get("text") or "")
 
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
@@ -894,6 +898,13 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
     return answers
 
 
+def _moved_since(comment: dict, flagged_at: float) -> bool:
+    """The reviewer moved the pin of their own comment after it last went out. Up to 2.43.6 a move set the edit time, which
+    then sent the old words again."""
+    move = comment.get("reanchor")
+    return human(comment.get("author")) and isinstance(move, dict) and move.get("strategy") == "manual-repin" and _iso_timestamp(move.get("ts")) > flagged_at
+
+
 def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     """Server-side mirror of shell.js needsPush().
 
@@ -914,7 +925,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     latest = 0.0
     if not str(comment.get("author") or "").startswith("agent:") and (authors is None or comment.get("author") in authors):
         latest = _iso_timestamp(comment.get("created_at"))
-    if not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
+    if not _moved_since(comment, flagged_at) and not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
         latest = max(latest, _iso_timestamp(comment.get("edited_at")))
     for reply in comment.get("replies") if isinstance(comment.get("replies"), list) else []:
         if (isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author") or "").startswith("agent:")
@@ -2481,7 +2492,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             anchor_id, c = found
             if c.get("author") != author:
                 return self._respond(403, b'{"error":"only your own comments can be deleted"}')
-            if (c.get("flagged_for_session") or c.get("replies") or c.get("response_text") or c.get("decision_request")
+            # `flagged_at`: it went out once, also when an edit or Re-open has taken the sent mark off since.
+            if (c.get("flagged_for_session") or c.get("flagged_at") or c.get("replies") or c.get("response_text") or c.get("decision_request")
                     or c.get("decision") or c.get("round_pending")):
                 return self._respond(409, b'{"error":"sent or answered comments are archived, not deleted"}')
             store["anchors"][anchor_id].remove(c)
@@ -4095,6 +4107,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     self._respond(400, _anchor_miss(self.artifact_dir, resolution_version,
                                                     resolution_anchor, "resolution"))
                     return
+            # What the reviewer changes here: a pin's place alone is no edit, and a Save without a change is nothing at all.
+            changes = payload.keys() - {"author", "author_name", "author_email"} if human(author) else set()
+            if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
+                    and str(payload["text"] or "").strip() == c.get("text")):
+                return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
+            only_moved = bool(changes) and changes <= {"anchor_id", "anchor_label", "target", "reanchor"}
             try:
                 c.update(self._comment_category_fields(payload))
             except DecisionRequestError as exc:
@@ -4121,6 +4139,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     return self._respond(exc.status, json.dumps({"error": str(exc)}).encode())
             if new_status:
                 c["status"] = new_status
+                if human(author) and human(c.get("author")) and new_status == "open" != old_status:
+                    c["flagged_for_session"] = False  # opened again: it goes with the next Send
             if item_number is not None:
                 c["number"] = item_number
             resolved_now = new_status == "resolved_in_version"
@@ -4143,6 +4163,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # the same second as the last (timestamps are whole seconds).
                 if not str(author).startswith("agent:") and c["text"] != was:
                     c["flagged_for_session"] = False
+                    if c.get("flagged_at"):
+                        c["edited_since"] = c["flagged_at"]
             # Re-anchoring (manual re-pin or agent migration): a NEW granular
             # target and its provenance. The creation-time record fields are
             # never rewritten; these are additive facts with their own
@@ -4201,10 +4223,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     c["anchor_label"] = payload["anchor_label"]
                 anchor_id = new_anchor
                 repinned = True
-            c["edited_at"] = _now_iso()
-            c["edited_by"] = author
-            c["edited_by_email"] = identity["email"]
-            c["edited_by_name"] = identity["name"] or (payload.get("author_name") if identity["authenticated"] else None)
+            if not only_moved:
+                c["edited_at"] = _now_iso()
+                c["edited_by"] = author
+                c["edited_by_email"] = identity["email"]
+                c["edited_by_name"] = identity["name"] or (payload.get("author_name") if identity["authenticated"] else None)
             if not human(author) and isinstance(c.get("agent_snapshot"), dict) and old_status != c.get("status"):
                 c["agent_snapshot"]["status"] = c.get("status")
             self._v2_save(store)

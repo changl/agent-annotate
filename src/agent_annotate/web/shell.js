@@ -593,7 +593,7 @@ function markGone(c, now, gone) {
   const d = c.decision, sent = sentParts(now), went = part => gone.has(part) && sent.has(part);
   if (d && went(answerKey(d))) c.decision = Object.assign({}, d, { round_pending: undefined });
   c.replies = (c.replies || []).map(r => went(noteKey(r)) ? Object.assign({}, r, { sent_at: now.flagged_at }) : r);
-  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, delivery_id: now.delivery_id });
+  Object.assign(c, { flagged_for_session: now.flagged_for_session, flagged_at: now.flagged_at, edited_since: now.edited_since, delivery_id: now.delivery_id });
 }
 // Questions answered elsewhere while they were open here. Above words typed on one, a line says so; the box itself stays.
 const ANSWERED = new Map(); // card id → that question
@@ -3292,7 +3292,7 @@ function canEditComment(c) {
 // Not sent and not answered: nothing to archive, so it can simply go (Chang,
 // 2026-10-30). The server refuses anything else.
 function canDeleteComment(c) {
-  return canEditComment(c) && !c.flagged_for_session && !(c.replies || []).length && !c.response_text && !c.round_pending;
+  return canEditComment(c) && !c.flagged_for_session && !c.flagged_at && !(c.replies || []).length && !c.response_text && !c.round_pending;
 }
 function editBoxHtml(c) {
   return `<div class="comment-edit">
@@ -5112,7 +5112,9 @@ function needsPush(c) {
   if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
   const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
   let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
-  if (c.edited_at && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
+  // The server's _moved_since: moving a pin is no edit, though up to 2.43.6 it set the edit time.
+  const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && new Date(c.reanchor.ts).getTime() > flaggedAt;
+  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
   for (const r of (c.replies || [])) {
     if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
   }
@@ -5128,8 +5130,8 @@ function goingNotes(c) {
   return cardNotes(c).filter(n => n.pending && n.key !== 'decision' && !(d && d.via === 'reply' && n.ts === d.ts && n.text === d.text)).map(n => n.text);
 }
 // The server's _own_edited and _own_words: his comment itself goes the first time, and again when he edited it.
-const ownEdited = c => !!c.flagged_at && !c.flagged_for_session && !c.decision_request;
-const ownWords = c => c.decision_request || c.flagged_for_session || !isMine(c.author) ? '' : (ownEdited(c) ? 'Edited comment: ' : '') + c.text;
+const ownEdited = c => !!c.flagged_at && c.edited_since === c.flagged_at && !c.flagged_for_session && !c.decision_request;
+const ownWords = c => c.decision_request || c.flagged_for_session || !isMine(c.author) ? '' : ownEdited(c) ? 'Edited comment: ' + c.text : c.flagged_at ? '' : c.text;
 // A comment's line in Findings and the Library.
 const commentLine = c => (ownEdited(c) ? '' : 'Comment: ') + sendCommentText(c);
 function sendCommentText(c) {
@@ -5257,16 +5259,18 @@ function renderSummaryInto(list, editable) {
     </div>`;
   };
   const commentRow = (c) => {
+    // The question being changed keeps its row, with its box, in whichever list it stands: a note from elsewhere brings it here.
+    const open = editable && sumEditing === c.id;
+    if (open && hasDecisionRequest(c)) return decisionRow(c);
     const num = NUM_MAP[c.id];
     const last = (c.replies || []).filter(r => !r.discarded_at && !isAgentAuthor(r.author)).slice(-1)[0];
     const text = sendCommentText(c);
     const key = ownWords(c) ? 'Comment' : strandedSay(c) || last ? (isAgentAuthor(c.author) ? firstLine(c.text) : 'Reply') : 'Comment';
-    // Words typed on an answer that went out meanwhile go as a note: their box stays.
-    const box = editable && sumEditing === c.id && strandedSay(c);
+    // Words typed on a question withdrawn meanwhile go as a note: their box stays.
     return `<div class="sum-row rl-row" data-sum-id="${escAttr(c.id)}">
       <div class="rl-k"><span class="rl-num">${num ? '#' + num : ''}</span><span class="rl-q">${esc(key)}</span></div>
-      <div class="rl-a">${box ? '' : `<p class="rl-note">${esc(text)}</p>`}</div>
-      ${box ? `<div class="sum-edit"><textarea class="textarea textarea-sm sum-gf-ta" data-decision-say-ta="${escAttr(c.id)}" aria-label="Your note on #${num || ''}" rows="2"></textarea></div>` : ''}
+      <div class="rl-a">${(open ? goingNotes(c) : [text]).map(t => `<p class="rl-note">${esc(t)}</p>`).join('')}</div>
+      ${open ? `<div class="sum-edit"><textarea class="textarea textarea-sm sum-gf-ta" data-decision-say-ta="${escAttr(c.id)}" aria-label="Your note on #${num || ''}" rows="2"></textarea></div>` : ''}
     </div>`;
   };
   const group = (label, n) => `<div class="sum-group">${label}${n == null ? '' : ` <span class="badge badge-sm badge-ghost">${n}</span>`}</div>`;
