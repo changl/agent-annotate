@@ -269,6 +269,8 @@ def test_a_note_on_an_old_card_stays_in_sight_after_a_reload(tmp_path, width, th
         page.on("pageerror", lambda e: errors.append(str(e)))
         _open(page, 390)  # there an opened card does not move the document to its version
         page.locator('#comment-list [data-section-toggle="earlier"]').first.click()
+        page.locator("#earlier-search").fill("Old question 100?")  # it stands on the third page of 50
+        page.wait_for_function("() => document.querySelectorAll('#sec-body-earlier .citem').length === 1")
         card = page.locator('#comment-list [data-comment-id="old-100"]')
         card.locator('[data-action="open-card"]').click()
         card.locator("[data-decision-say-ta]").fill(WORDS)
