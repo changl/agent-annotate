@@ -5112,8 +5112,10 @@ function needsPush(c) {
   if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
   const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
   let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
-  // The server's _moved_since: moving a pin is no edit, though up to 2.43.6 it set the edit time.
-  const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && new Date(c.reanchor.ts).getTime() > flaggedAt;
+  // The server's _only_moved: up to 2.43.6 a moved pin set the edit time. One opened again since is still handled for the agent.
+  const openedAgain = c.agent_snapshot && (c.agent_snapshot.status || 'open') !== 'open' && c.status === 'open';
+  const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && !openedAgain
+    && Math.abs(new Date(c.edited_at).getTime() - new Date(c.reanchor.ts).getTime()) <= 2000;
   if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
   for (const r of (c.replies || [])) {
     if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
