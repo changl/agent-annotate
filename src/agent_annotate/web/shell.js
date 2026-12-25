@@ -6993,7 +6993,7 @@ async function init() {
   // reads the store into LIVE and updates only History and the banner at the
   // top, which says what is waiting; the cards, the document and typed text
   // change when he taps it, picks a version, or acts on a card.
-  let refreshing = false;
+  let refreshing = null; // the check on its way: a promise that ends with it
   let refreshTimer;
   let nextAt = 0;
   let idlePolls = 0;
@@ -7004,7 +7004,8 @@ async function init() {
     nextAt = Date.now() + ms;
     refreshTimer = setTimeout(refresh, ms);
   }
-  pollNow = () => { idlePolls = 0; return refresh(); };
+  // A check on its way may have read the versions before the one the button names: so wait for it, then check.
+  pollNow = async () => { idlePolls = 0; await refreshing; return refresh(); };
   async function refresh() {
     clearTimeout(refreshTimer);
     if (document.hidden) return;
@@ -7013,7 +7014,8 @@ async function init() {
     // cycle: under load two skips put a delivery receipt 16 s late (agent-annotate-pla).
     if (refreshing) return;
     if (docBusy || (pendingPosts && Date.now() - postsSince < 60000)) { schedule(1000); return; }
-    refreshing = true;
+    let ended;
+    refreshing = new Promise(done => { ended = done; });
     let changed = false;
     try {
       pollChanged = false;
@@ -7034,7 +7036,8 @@ async function init() {
         if (window.AA) window.AA.changed();
       }
     } finally {
-      refreshing = false;
+      refreshing = null;
+      ended();
       idlePolls = changed ? 0 : idlePolls + 1;
       schedule(pollDelay());
     }
