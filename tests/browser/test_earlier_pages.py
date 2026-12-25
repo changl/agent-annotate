@@ -379,9 +379,9 @@ def test_a_page_that_failed_to_load_says_so_and_comes_with_try_again(visit, widt
 def before_view_old(tmp_path_factory):
     """The code of 2.43.8, the last release whose server does not know view=old."""
     root = tmp_path_factory.mktemp("v2438")
-    got = subprocess.run(["git", "archive", "-o", str(root / "src.tar"), "69a58742", "src"], cwd=Path(__file__).parents[2], capture_output=True)
+    got = subprocess.run(["git", "archive", "-o", str(root / "src.tar"), "v2.43.8", "src"], cwd=Path(__file__).parents[2], capture_output=True)
     if got.returncode:
-        pytest.skip("the commit of 2.43.8 is not in this clone")
+        pytest.skip("the tag v2.43.8 is not in this clone")
     subprocess.run(["tar", "-xf", str(root / "src.tar"), "-C", str(root)], check=True)
     return str(root / "src")
 

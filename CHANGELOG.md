@@ -5,6 +5,7 @@
 - "Earlier feedback" comes from the server 50 cards at a time, newest first, with the next 50 when the reviewer scrolls near the end. Pages far from the screen leave the page again; a card with the reviewer's words or cursor never does. A search box above the cards looks through all of them on the server: words, a card's number, the reviewer's own answers (#40128). The browser's own search (Cmd+F) finds only the cards that are on screen or near it.
 - "Not in this Send" in the Send window lists 50 cards at a time.
 - An older version reads and shows its own cards, not the whole list, so the button for the version's other feedback is gone.
+- What was sent on another computer shows as sent here also when the page has read more than 200 older cards, or when more than 200 old cards have typed words. Before, such a card could stay in the Send window as not sent. A link to an old card opens in that case too.
 - A page that was open while its server restarted says again that something new came. Before, the button at the top counted nothing until it was pressed.
 - The pencil on an answered old card opens the box where it was pressed. Before, on a wide screen, the page went to the card's version, where the box was inside a closed section.
 - A visit no longer opens "Earlier feedback" because it was open the last time. The old cards are read and drawn after a press, in that visit only. On a page with 27,000 cards that is 2.5 MB over the line and about 830 MB of the tab's memory saved per visit (#40128).
