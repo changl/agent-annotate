@@ -236,14 +236,14 @@ def test_the_box_being_typed_in_is_never_replaced(tmp_path, monkeypatch, place, 
         assert b.locator('#comment-list [data-comment-id="question-1"] .answer-note .send-state.is-pending').count() == 0
 
 
-def test_an_answer_replaced_but_not_sent_changes_nothing_here(tmp_path, monkeypatch):
+def test_an_answer_replaced_but_not_sent_shows_here_and_still_counts(tmp_path, monkeypatch):
     with _computers(tmp_path, monkeypatch, 1440) as (computer, _directory, base, _sends):
         a = computer()
         _add(a, "question-1", "Original")
         b = computer()
         _reviewer(base, "api/comments/question-1/decision", {"verdict": "comment", "text": "Latest", "defer_push": True})
         _polls(b)
-        assert b.evaluate("() => window.AnnotateDocs.findComment('question-1').decision.text") == "Original"
+        assert b.evaluate("() => window.AnnotateDocs.findComment('question-1').decision.text") == "Latest"  # it is what goes out
         assert _count(b) == "1"
 
 

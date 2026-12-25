@@ -1,5 +1,6 @@
 """25 December: on a slow line the server had every answer, the page called each one failed and opened its card again.
 No answer is not a failure: the page asks again by itself until it knows, for a save and for a Send. Made-up page."""
+import json
 import re
 import subprocess
 import tarfile
@@ -8,8 +9,10 @@ from pathlib import Path
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
-from test_keep_drafts import _session
+from test_keep_drafts import _directory, _session
+from test_page_budget import _long_history
 from test_send_small_fix import _agent, _box, _card, _open_send, _page, _publish, _reviewer, _rounds, _store
+from test_what_goes_is_shown import _change
 
 from agent_annotate.copy_state import save_copy
 
@@ -250,6 +253,49 @@ def test_other_words_on_their_way_go_on_after_a_reload(tmp_path, monkeypatch, wh
         assert page.locator("#comment-list").inner_text().count(WORDS) == 1 and errors == []
 
 
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("then", ["arrives", "refused"])
+def test_a_note_on_an_old_card_stays_in_sight_after_a_reload(tmp_path, width, then):
+    """Earlier feedback is closed after the reload and the short list leaves the card out: it was read, but not shown."""
+    directory = _directory(tmp_path)
+    _long_history(directory, 120)
+    store = json.loads((directory / "comments.json").read_text())
+    old = next(c for area in ("anchors", "archived") for items in store[area].values() for c in items if c["id"] == "old-100")
+    old["decision"] = {**old["decision"], "ts": "2026-09-01T10:00:00Z", "id": "d-old-100", "text": "Yes"}  # as every real one has
+    old["replies"][0]["ts"] = "2026-09-01T10:00:00Z"
+    (directory / "comments.json").write_text(json.dumps(store))
+    with _session(tmp_path, directory) as (page, _base, _restart):
+        line, errors = Line(page.context), []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _open(page, 390)  # there an opened card does not move the document to its version
+        page.locator('#comment-list [data-section-toggle="earlier"]').first.click()
+        card = page.locator('#comment-list [data-comment-id="old-100"]')
+        card.locator('[data-action="open-card"]').click()
+        card.locator("[data-decision-say-ta]").fill(WORDS)
+        line.how = "dead"
+        card.locator('[data-note-action="add"]').first.click()
+        line.wait(page, 1)
+        page.reload()
+        _open(page, width)
+        card.wait_for(state="attached")
+        page.evaluate("() => document.querySelector('#comment-list [data-comment-id=\"old-100\"] [data-action=\"open-card\"]')?.click()")  # answered: folded
+        page.wait_for_function("words => { const t = document.getElementById('comment-list').innerText; return t.includes(words) && t.includes('aving'); }", arg=WORDS)
+        assert page.evaluate("() => AnnotateDocs.store().partial") is True  # the whole list was not read for it
+        if then == "refused":
+            page.context.route(POSTS, lambda route: route.fallback() if route.request.method == "GET" else
+                               route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
+            box = card.locator("[data-decision-say-ta]")
+            box.wait_for(state="visible", timeout=20000)
+            page.wait_for_function("words => [...document.querySelectorAll('#comment-list [data-decision-say-ta]')].some(t => t.value === words)", arg=WORDS, timeout=20000)
+            assert "Not saved: refused." in card.inner_text()
+        else:
+            line.how = "good"
+            page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=30000)
+            page.wait_for_function("() => !document.getElementById('comment-list').innerText.includes('aving')")
+            assert card.inner_text().count(WORDS) == 1
+        assert (directory / "comments.json").read_text().count(WORDS) == (then == "arrives") and errors == []
+
+
 def test_a_send_that_lands_after_the_page_gave_it_up_goes_once(tmp_path, monkeypatch):
     """The tab was loaded again while its request was still under way, and the request arrives after "did not go out"."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
@@ -277,6 +323,186 @@ def test_a_send_that_lands_after_the_page_gave_it_up_goes_once(tmp_path, monkeyp
         page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
         for n in (2, 3):
             _once(directory, n, "both")
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("change", ["before-the-reply", "after-the-reply"])
+@pytest.mark.parametrize("what", ["note", "words", "reply"])
+def test_a_change_elsewhere_during_a_late_save_is_on_the_card_and_in_the_send_window(tmp_path, monkeypatch, what, change, width):
+    """A late note left "Ship now" on the card while the server and the Send window had "Ship later"."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, _sends):
+        base, held = page.url.split("#")[0], []
+        _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": "Which build?", "version": "v1"}]})
+        if what != "words":
+            _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship now", "option_id": "now", "defer_push": True})
+        page.reload()
+        _open(page, width)
+        card = page.locator("#comment-list [data-comment-id]", has_text="Which build?") if what == "reply" else _card(page, 1)
+        cid = card.get_attribute("data-comment-id")
+        if card.locator('[data-action="open-card"]').count():
+            card.locator('[data-action="open-card"]').click()
+        page.route("**/api/comments/*/*", lambda route: held.append((route, route.fetch())), times=1)
+        card.locator("[data-reply-for]" if what == "reply" else "[data-decision-say-ta]").fill(WORDS)
+        card.locator('[data-action="reply"]' if what == "reply" else '[data-note-action="add"]').first.click()
+        page.wait_for_timeout(500)
+
+        def elsewhere():
+            if what == "reply":
+                _reviewer(base, f"api/comments/{cid}/reply", {"text": "From the other computer"})
+            else:
+                _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship later", "option_id": "later", "defer_push": True})
+
+        def polls():
+            for _ in range(3):
+                page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                page.wait_for_timeout(500)
+
+        if change == "before-the-reply":
+            elsewhere()
+            polls()
+        route, answer = held[0]
+        route.fulfill(response=answer)
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
+        page.wait_for_timeout(500)
+        if change == "after-the-reply":
+            elsewhere()
+        polls()
+        newest = "From the other computer" if what == "reply" else "Ship later"
+        shown = """id => { const c = document.querySelector('#comment-list [data-comment-id="' + id + '"]');
+            return c.querySelector('.answer-choice, .citem-line-txt')?.textContent || c.textContent; }"""
+        text = page.evaluate(shown, cid)  # before Send is opened
+        assert newest in text and "Ship now" not in text
+        _open_send(page, width)
+        page.wait_for_function("([id, t]) => document.querySelector('#sum-list [data-sum-id=\"' + id + '\"]')?.textContent.includes(t)", arg=[cid, newest])
+        page.wait_for_timeout(500)
+        window, text = page.locator(f'#sum-list [data-sum-id="{cid}"]').text_content(), page.evaluate(shown, cid)
+        assert newest in window and newest in text and "Ship now" not in text, (window, text)
+        stored = next(c for c in _store(directory) if c["id"] == cid)
+        assert str(stored).count(WORDS) >= 1 and (what == "reply" or stored["decision"]["option_id"] == "later")
+
+
+def _polls(page):
+    for _ in range(3):
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(500)
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+@pytest.mark.parametrize("what", ["note", "note-alone", "reply"])
+def test_a_late_reply_never_brings_back_words_edited_or_deleted_elsewhere(tmp_path, monkeypatch, what, change, width):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, _sends):
+        base, held = page.url.split("#")[0], []
+        _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": "Which build?", "version": "v1"}]})
+        if what != "reply":
+            _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship now", "option_id": "now", "defer_push": True})
+        if what == "note-alone":  # its answer went out: the note is all that waits
+            _reviewer(base, "api/rounds/submit", {})
+        page.reload()
+        _open(page, width)
+        card = page.locator("#comment-list [data-comment-id]", has_text="Which build?") if what == "reply" else _card(page, 1)
+        cid = card.get_attribute("data-comment-id")
+        card = page.locator(f'#comment-list [data-comment-id="{cid}"]')
+        if card.locator('[data-action="open-card"]').count():
+            card.locator('[data-action="open-card"]').click()
+        page.route("**/api/comments/*/*", lambda route: held.append((route, route.fetch())), times=1)
+        card.locator("[data-reply-for]" if what == "reply" else "[data-decision-say-ta]").fill(WORDS)
+        card.locator('[data-action="reply"]' if what == "reply" else '[data-note-action="add"]').first.click()
+        page.wait_for_timeout(500)
+        _change(base, directory, cid, WORDS, "Other words" if change == "edited" else None)
+        _polls(page)
+        route, answer = held[0]
+        route.fulfill(response=answer)
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
+        _polls(page)
+        there = page.evaluate("id => document.querySelector('#comment-list [data-comment-id=\"' + id + '\"]')?.textContent || ''", cid)
+        assert WORDS not in there and ("Other words" in there) == (change == "edited"), there
+        count = "1" if change == "edited" or what == "note" else "0"
+        assert page.locator("#send-count").text_content() == count
+        if count == "1":
+            _open_send(page, width)
+            window = page.locator("#sum-list").text_content()
+            assert WORDS not in window and ("Other words" in window) == (change == "edited"), window
+            assert page.locator("#send-count").text_content() == count
+
+
+@pytest.mark.parametrize("how", ["desk", "ipad"])
+def test_nothing_in_view_moves_when_a_card_above_it_is_taken_over(tmp_path, how):
+    directory = _page(tmp_path)
+    with _session(tmp_path, directory, ipad=how == "ipad") as (page, base, _restart):
+        for n in range(1, 13):
+            _reviewer(base, f"api/comments/question-{n}/decision", {"verdict": "comment", "text": "In words. " * 9, "defer_push": True})
+        page.set_viewport_size({"width": page.viewport_size["width"], "height": 520})
+        _reviewer(base, "api/comments/question-1/reply", {"text": "Short"})
+        page.reload(wait_until="networkidle")
+        ready(page)
+        feedback(page)
+        card = _card(page, 1)
+        if card.locator('[data-action="open-card"]').count():
+            card.locator('[data-action="open-card"]').click()
+        tops = """() => { const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
+            const rail = [...body.querySelectorAll('[data-comment-id]')].find(e => e.getBoundingClientRect().top > top + 40);
+            const doc = document.getElementById('content-frame').contentDocument, view = doc.scrollingElement;
+            const block = [...doc.querySelectorAll('p, h2, h3, li, button, textarea')].find(e => e.getClientRects().length && e.getBoundingClientRect().top > 60 && !e.closest('[data-strip-item="question-1"], [data-comment-id="question-1"]'));
+            window.seen = window.seen || { rail, block };
+            return { rail: Math.round(seen.rail.getBoundingClientRect().top), block: Math.round(seen.block.getBoundingClientRect().top),
+                scrolled: [Math.round(body.scrollTop), Math.round(view.scrollTop)] }; }"""
+        page.evaluate("""() => { const card = document.querySelector('#comment-list [data-comment-id="question-1"]'), body = document.getElementById('drawer-body');
+            body.scrollTop += card.getBoundingClientRect().bottom - body.getBoundingClientRect().top + 60;
+            const view = document.getElementById('content-frame').contentDocument.scrollingElement; view.scrollTop = view.scrollHeight; }""")
+        page.evaluate("() => document.activeElement.blur()")  # opening the card put the cursor in its box
+        page.wait_for_timeout(400)
+        before = page.evaluate(tops)
+        assert before["scrolled"][0] > 0, before
+        _change(base, directory, "question-1", "Short", "A much longer note than before. " * 30)
+        _polls(page)
+        assert "much longer" in card.text_content()
+        after = page.evaluate(tops)
+        assert abs(after["rail"] - before["rail"]) < 2 and abs(after["block"] - before["block"]) < 2, (before, after)
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("on_it", ["words", "a-save", "open-choices"])
+def test_a_card_in_use_does_not_follow_the_other_computer_until_it_is_free(tmp_path, monkeypatch, on_it, width):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, _sends):
+        base = page.url.split("#")[0]
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship now", "option_id": "now", "defer_push": True})
+        page.reload()
+        _open(page, width)
+        card, line = _card(page, 1), Line(page.context)
+        if card.locator('[data-action="open-card"]').count():
+            card.locator('[data-action="open-card"]').click()
+        box = card.locator("[data-decision-say-ta]")
+        if on_it == "open-choices":
+            card.locator('[data-decision-action="change"]').click()
+        else:
+            box.fill(WORDS)
+        if on_it == "a-save":
+            line.how = "dead"
+            card.locator('[data-note-action="add"]').first.click()
+            line.wait(page, 1)
+        page.evaluate("() => document.activeElement.blur()")
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship later", "option_id": "later", "defer_push": True})
+        for _ in range(3):
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_timeout(500)
+        answer = "() => AnnotateDocs.findComment('question-1').decision.option_id"
+        assert page.evaluate(answer) == "now"
+        if on_it == "words":
+            assert box.input_value() == WORDS
+            box.fill("")
+            box.blur()
+        elif on_it == "a-save":
+            assert WORDS in card.text_content()
+            line.how = "good"
+            page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=30000)
+        else:
+            card.locator('[data-decision-action="cancel-change"]').click()
+        for _ in range(3):
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_timeout(500)
+        assert page.evaluate(answer) == "later"
+        assert (directory / "comments.json").read_text().count(WORDS) >= (on_it == "a-save")
 
 
 def test_a_slow_line_says_so_and_a_note_shows_at_once(tmp_path, monkeypatch):
