@@ -7,6 +7,7 @@ from single_page import CHROME, feedback, ready
 from test_earlier_pages import EARLIER, WIDTHS
 from test_keep_drafts import _directory, _session
 from test_page_budget import _long_history
+from test_send_small_fix import _open_send
 from test_sure_saves import POSTS, Line
 
 from agent_annotate.categories import publish_plan_revision
@@ -195,6 +196,55 @@ def _refused(page):
     page.wait_for_timeout(500)
 
 
+def _a_send_waits(page, width):
+    """A Send of a note on Beta waits for the save of another; after ten seconds the page is free."""
+    line = Line(page.context)
+    _go(page, "plans", "beta")
+    line.how = "dead"
+    _note(page, "beta-open-1")
+    line.wait(page, 1)
+    page.locator('#comment-list [data-decision-say-ta="beta-open-2"]').fill(WORDS)
+    _open_send(page, width)
+    page.locator("#round-submit-btn").click()
+    page.wait_for_function("() => !AA.send.locked() && !document.body.querySelector(':scope > [inert]')", timeout=20000)
+    page.evaluate("() => { if (AA.send.isOpen()) AA.send.close(); }")
+    return line
+
+
+@WIDTHS
+@pytest.mark.parametrize("since", ["nothing", "other-words-in-another-tab"])
+def test_a_waiting_send_takes_the_words_of_the_press_after_another_plan_and_back(plans, width, since):
+    page, directory = plans
+    line = _a_send_waits(page, width)
+    if since != "nothing":
+        other = page.context.new_page()
+        other.set_viewport_size({"width": width, "height": 960})
+        other.goto(page.url, wait_until="networkidle")
+        ready(other)
+        feedback(other)
+        _go(other, "plans", "beta")
+        other.locator('#comment-list [data-decision-say-ta="beta-open-2"]').fill("Other words")
+    _go(page, "plans", "alpha")
+    _go(page, "plans", "beta")
+    line.how = "good"
+    for _ in range(600):
+        card = json.loads((directory / "comments.json").read_text())["anchors"]["s:beta-open-2"][0]
+        if card.get("decision"):
+            break
+        page.wait_for_timeout(50)
+    assert card["decision"]["text"] == WORDS
+    page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=40000)
+    page.wait_for_timeout(1500)
+    left = {} if since == "nothing" else {"plan:beta": {"say:beta-open-2": "Other words"}}
+    for _ in range(2):  # a redraw reads the box on screen back into its draft
+        page.evaluate("() => AnnotateDocs.reload()")
+        page.wait_for_timeout(800)
+    if left:
+        box = page.locator('#comment-list [data-decision-say-ta="beta-open-2"]')
+        assert box.is_visible() and box.input_value() == "Other words"
+    assert _drafts(page) == left
+
+
 def _drafts(page):
     return page.evaluate("() => Object.fromEntries(Object.entries(localStorage).filter(([k, v]) => k.startsWith('annotate:drafts:') && v.length > 2).map(([k, v]) => [k.split(':').slice(3).join(':'), JSON.parse(v)]))")
 
@@ -224,20 +274,10 @@ def test_refused_words_return_to_the_plan_they_were_written_on(plans, width, the
     assert _drafts(page) == {"plan:beta": {"say:beta-open-1": WORDS}}
 
 
-@pytest.mark.parametrize("width", [1440], ids=["desk"])
+@WIDTHS
 def test_words_a_send_saves_keep_their_plan_when_he_goes_to_another(plans, width):
-    """After ten seconds the page is free while the Send still waits for a save."""
     page, _directory = plans
-    line = Line(page.context)
-    _go(page, "plans", "beta")
-    line.how = "dead"
-    _note(page, "beta-open-1")
-    line.wait(page, 1)
-    page.locator('#comment-list [data-decision-say-ta="beta-open-2"]').fill(WORDS)
-    page.locator("#send-btn").click()
-    page.locator("#round-submit-btn").click()
-    page.wait_for_function("() => !AA.send.locked() && !document.body.querySelector(':scope > [inert]')", timeout=20000)
-    page.evaluate("() => { if (AA.send.isOpen()) AA.send.close(); }")
+    line = _a_send_waits(page, width)
     _go(page, "plans", "alpha")
     kept = []
     page.context.route("**/api/comments/beta-open-2/**", lambda route: kept.append(route))

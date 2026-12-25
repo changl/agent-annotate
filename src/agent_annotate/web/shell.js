@@ -168,7 +168,8 @@ let DRAFTS = {};
 // hnc: each drafts object keeps the key it was loaded from, so a plan switch
 // or a withdrawn plan (PLAN_ID changes) never files it under another plan.
 const DRAFTS_KEY = new WeakMap();
-const DRAFTS_OF = new Map(); // its key → that object, the same one however often the plan is opened
+const DRAFTS_OF = new Map(); // key → the object loaded last: a save or Send that waits may hold an older one
+const latestDrafts = drafts => DRAFTS_OF.get(DRAFTS_KEY.get(drafts)) || drafts;
 // The drafts the boxes on screen were filled from, so what the reviewer types
 // goes there even while another document is entered to load: the document's
 // own boxes (general feedback, composer) and the cards drawn in the rail.
@@ -178,11 +179,9 @@ function draftsKey(doc) {
 }
 const typedDoc = doc => doc === 'plans' ? 'plan:' + PLAN_ID : doc;
 function loadDrafts(doc) {
-  const at = draftsKey(doc), now = readDrafts(doc), drafts = DRAFTS_OF.get(at) || {};
-  for (const key of Object.keys(drafts)) delete drafts[key];
-  Object.assign(drafts, now);
-  DRAFTS_OF.set(at, drafts);
-  DRAFTS_KEY.set(drafts, at);
+  const drafts = readDrafts(doc);
+  DRAFTS_KEY.set(drafts, draftsKey(doc));
+  DRAFTS_OF.set(draftsKey(doc), drafts);
   for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
@@ -216,7 +215,8 @@ function setDraft(key, value, drafts = DRAFTS) {
   if (value) drafts[key] = value;
   else delete drafts[key];
   try {
-    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
+    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC), now = latestDrafts(drafts);
+    if (!value && now !== drafts && JSON.stringify(now[key]) === mine) delete now[key]; // the plan was opened again since
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
@@ -1338,6 +1338,7 @@ const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? '
 // The words of a refused save return to their box, above what was typed there since.
 function giveBack(save, drafts) {
   if (!save.kept || !save.words) return;
+  drafts = latestDrafts(drafts);
   setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
   // The next redraw reads a box on screen back into its draft, so the box gets them as well. They go above what is in it:
   // counted from the end, the cursor stays where it was.
@@ -2405,6 +2406,7 @@ function questionKey(c) {
 function clearSayDraft(id, sent, drafts = DRAFTS) {
   if (!sent || (drafts['say:' + id] || '') !== sent) return;
   setDraft('say:' + id, '', drafts);
+  if (latestDrafts(drafts)['say:' + id]) return; // other words stand in the box since
   for (const doc of [document, frameDoc()]) {
     doc?.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = ''; syncSayHint(ta); });
   }
