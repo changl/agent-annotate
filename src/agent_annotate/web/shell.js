@@ -53,6 +53,8 @@ function docOf(c) {
   if (cat === 'plans' && PLAN_ID && c.doc === 'plan:' + PLAN_ID) return 'plans';
   return null;
 }
+// The same, whatever plan is selected, as the server names it (doc_of): 'review', 'plan:<id>'.
+const placeOf = c => commentCategory(c) === 'plans' ? c.doc : commentCategory(c);
 
 let STORE = { schema_version: 2, anchors: {}, archived: {} };
 let META = { current: null, history: [], content_stamps: {} };
@@ -166,6 +168,8 @@ let DRAFTS = {};
 // hnc: each drafts object keeps the key it was loaded from, so a plan switch
 // or a withdrawn plan (PLAN_ID changes) never files it under another plan.
 const DRAFTS_KEY = new WeakMap();
+const DRAFTS_OF = new Map(); // key → the object loaded last: a save or Send that waits may hold an older one
+const latestDrafts = drafts => DRAFTS_OF.get(DRAFTS_KEY.get(drafts)) || drafts;
 // The drafts the boxes on screen were filled from, so what the reviewer types
 // goes there even while another document is entered to load: the document's
 // own boxes (general feedback, composer) and the cards drawn in the rail.
@@ -177,6 +181,7 @@ const typedDoc = doc => doc === 'plans' ? 'plan:' + PLAN_ID : doc;
 function loadDrafts(doc) {
   const drafts = readDrafts(doc);
   DRAFTS_KEY.set(drafts, draftsKey(doc));
+  DRAFTS_OF.set(draftsKey(doc), drafts);
   for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
@@ -210,7 +215,8 @@ function setDraft(key, value, drafts = DRAFTS) {
   if (value) drafts[key] = value;
   else delete drafts[key];
   try {
-    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC);
+    const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC), now = latestDrafts(drafts);
+    if (!value && now !== drafts && JSON.stringify(now[key]) === mine) delete now[key]; // the plan was opened again since
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
     if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
@@ -460,7 +466,10 @@ let STORE_VIEW = 'page';
 // #40118: cards the short list left out that hold typed text here, or were settled elsewhere while open here (sentElsewhere).
 // Each read names them (`also`), so they come with it; ALSO_READ: those a read that named them has answered, there or not.
 const ALSO = new Set(), ALSO_READ = new Set();
+// Cards shown here with something unsent, or still open, that the last read neither had nor named (`readNamed`): the next one does.
+const WANTED = new Set();
 const RESUMED = new Set(); // cards of saves this device still held after a load: they join the page when they are read
+let readNamed = new Set();
 let alsoFailed = false; // a read for them failed since the last one that answered
 let linkWaits = null; // #40128: the id of a linked card that no read has brought yet
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
@@ -482,12 +491,16 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     // answers last would put the card back as it was before the save.
     if (asked < (whole ? storeNew : storeTaken)) return 'skipped'; // em5q: callers that need this read's data read again
     if (!whole && got.data?.partial && LIVE && !LIVE.partial) return 'skipped'; // the whole list landed since: never back to the short one
-    let data = got.data;
+    let data = tidyList(got.data);
     if (data?.changed_from) {
       data = takeChanged(SERVED, data);
       if (!data) return SERVED === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
     }
+    data = withHeld(data, also);
+    // One short list is kept for its 304: each set of named cards is an address of its own.
+    if (view === 'page') for (const url of Object.keys(pollLast)) if (url.includes('view=page') && pollLast[url].data !== got.data) delete pollLast[url];
     storeTaken = Math.max(storeTaken, asked);
+    readNamed = new Set(also);
     if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
     if (data !== LIVE) {
@@ -507,11 +520,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
       linkWaits = null;
       adoptCards([linked]);
       // Followed now, once: to the card, or without it to the version in the address.
-      if (VIEW_DOC && cardLinkId() === linked) {
-        if (!findCommentById(linked)) linkedAt = null;
-        takeCardLink();
-        window.AA.route();
-      }
+      if (VIEW_DOC && cardLinkId() === linked) { takeCardLink(); window.AA.route(); }
     }
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
@@ -521,9 +530,28 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...more, ...cleared.filter(Boolean)]);
     if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
+    else for (const at of [...OLD_LISTS.keys()]) if (at.startsWith('rest|')) OLD_LISTS.delete(at);
+    trimOld();
+    for (const list of OLD_LISTS.values()) if (list.kind === 'version' && list.failed && !olderServer) { list.failed = false; readOld(list, list.pages[0]); } // the line there that failed, once per poll
     held();
     return true;
   } catch { return readFailed(also); }
+}
+// An old card may hold text, a number or null where its replies or its answer should be. It is made whole here, where every list or saved card
+// comes in, so no reader stops at it. An odd reply becomes an empty one: the others keep their places. A name or words that are no
+// text become text, as the names of a Send's parts have them anyway.
+function tidyList(got) {
+  const row = x => !!x && typeof x === 'object' && !Array.isArray(x), rows = x => Array.isArray(x) ? x.every(row) ? x : x.map(r => row(r) ? r : {}) : [];
+  const words = (x, ...fields) => fields.forEach(f => { if (x[f] && typeof x[f] !== 'string') x[f] = String(x[f]); });
+  for (const area of ['anchors', 'archived']) for (const items of Object.values(got?.[area] || {})) for (const c of (Array.isArray(items) ? items : []).filter(row)) {
+    if (c.replies) c.replies = rows(c.replies);
+    if (c.reopened) c.reopened = rows(c.reopened);
+    if (c.decision && !row(c.decision)) c.decision = null;
+    words(c, 'author', 'edited_by');
+    if (c.replies) c.replies.forEach(r => words(r, 'author', 'edited_by', 'text'));
+    if (c.decision) words(c.decision, 'by', 'text');
+  }
+  return got;
 }
 // The whole list with what changed since (the server's _changed_since): each list it names is whole and in order;
 // `order`: an area's anchors, when they differ. Null when it was not made for this list or leaves an anchor without cards.
@@ -576,8 +604,10 @@ function sentElsewhere() {
   const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && (!inHisHands(c) || !!(sentSeen = null));
   const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
+  const ids = new Set(here.map(c => c.id));
+  WANTED.forEach(id => ids.has(id) || WANTED.delete(id));
   if (!here.length) return [];
-  const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
+  const numbers = new Set(here.map(liveNumber).filter(Boolean));
   const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [], take = [];
   let ask = false;
   for (const c of here) {
@@ -592,8 +622,9 @@ function sentElsewhere() {
     }
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
-    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ask = true; }
+    else if (!now && LIVE.partial && !readNamed.has(c.id)) { ALSO.add(c.id); WANTED.add(c.id); ask = true; }
   }
+  take.forEach(id => WANTED.delete(id));
   if (ask) pollStore();
   adoptCards(take);
   return [...take, ...out];
@@ -671,12 +702,12 @@ function drawCards(ids) {
   updateSendState();
 }
 // The first card in view stays where it is when one above it changes its height, also when it is drawn again itself.
-// When it leaves its section, the next one in view that is not drawn again stays instead.
+// When it leaves its section, the next one in view that is not drawn again stays instead. Without `ids`: a draw of the whole list.
 function drawInPlace(ids) {
   const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
   const place = el => ({ id: el.dataset.commentId, top: el.getBoundingClientRect().top, section: el.closest('[data-section]')?.dataset.section });
   const inView = [...body.querySelectorAll('[data-comment-id]')].filter(el => el.getBoundingClientRect().bottom > top);
-  const held = [inView[0], inView.find(el => !ids.includes(el.dataset.commentId))].filter(Boolean).map(place);
+  const held = [...inView.slice(0, 1), ...inView.filter(el => !ids?.includes(el.dataset.commentId))].map(place);
   renderDrawer(ids);
   for (const was of held) {
     const el = body.querySelector('[data-comment-id="' + cssEsc(was.id) + '"]'), now = el && place(el);
@@ -721,12 +752,16 @@ function boxesOf(key) {
   const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(key.slice(4)) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
   return [document, frameDoc()].flatMap(root => root ? [...root.querySelectorAll(box)] : []);
 }
-// The server's limit is 200: cards with typed text come first, then those no read has named yet.
+// The server's limit is 200: cards with typed text come first, then the wanted ones (at least 50 of them have a place in each
+// read, so all get their turn), then those no read has named yet, then those near the screen.
 function alsoNow() {
-  if (ALSO.size <= 200) return [...ALSO].sort();
+  const all = [...new Set([...ALSO, ...OLD_HELD])];
+  if (all.length <= 200) return all.sort();
   const typed = new Set(DOCS.flatMap(doc => withDoc(doc, draftCardIds)));
-  const rank = id => typed.has(id) ? 0 : ALSO_READ.has(id) ? 2 : 1;
-  return [...ALSO].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
+  const saving = [...cardSaves.keys()].filter(id => ALSO.has(id) || OLD_HELD.has(id));
+  const first = new Set([linkWaits, ...saving, ...WANTED].filter(Boolean).slice(0, Math.max(50, 200 - typed.size))); // linkWaits: the card of a link
+  const rank = id => first.has(id) ? -1 : typed.has(id) ? 0 : !ALSO.has(id) ? 3 : ALSO_READ.has(id) ? 2 : 1;
+  return all.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
 }
 const overLimit = id => !!STORE.partial && ALSO.size > 200 && !ALSO_READ.has(id) && !alsoNow().includes(id);
 const stillLoading = id => !!STORE.partial && !ALSO_READ.has(id) && !overLimit(id);
@@ -758,9 +793,19 @@ function applyLive() {
   NEWS.clear();
   STORE = mapCards(LIVE, ownCard);
   SHOWN = LIVE;
+  heldPages();
   // Posts still on their way stay on screen (v9o).
   for (const apply of pendingEdits.values()) apply();
   computeNumbers();
+}
+// The pages are read again when they are near the screen. Until then each shows those of its cards that are still here.
+function heldPages() {
+  if (!OLD_LISTS.size) return;
+  for (const list of OLD_LISTS.values()) for (const p of list.pages) {
+    if (!STORE.partial) p.held = true;
+    p.old = true;
+  }
+  if (!STORE.partial) OLD_HELD.clear();
 }
 // Read the store and show all of it: on load, refresh, Send and a version switch.
 async function loadStore() {
@@ -846,8 +891,12 @@ function wantFullStore(startup = false) {
 }
 function heldFromPageRead() {
   if (!STORE.partial || !LIVE) return null;
-  if (!STORE.store_mark || liveBaseMark !== STORE.store_mark || LIVE.snapshot_expired) return null;
-  return new Set(LIVE.changed_after);
+  if (!STORE.store_mark || liveBaseMark !== STORE.store_mark) return null;
+  if (!LIVE.snapshot_expired) return new Set(LIVE.changed_after);
+  if (!LIVE.partial) return null;
+  // The server was restarted and does not know this tab's mark: new is each card the tab neither has nor asked for.
+  const ids = store => [store.anchors, store.archived].flatMap(area => Object.values(area || {}).flat()).map(c => c.id), has = new Set([...ids(STORE), ...ALSO]);
+  return new Set(ids(LIVE).filter(id => !has.has(id)));
 }
 function adoptFull(held) {
   const snapshotVersion = STORE.current_version;
@@ -888,6 +937,7 @@ function adoptFull(held) {
   for (const { area, aid, c } of where.values()) if (!placed.has(c.id)) (out[area][aid] = out[area][aid] || []).push(c);
   waiting = null;
   STORE = out;
+  heldPages();
   for (const apply of pendingEdits.values()) apply();
   computeNumbers();
 }
@@ -907,14 +957,12 @@ function draftCardIds(keep = () => true) {
   return Object.keys(DRAFTS).filter(k => keep(k) && String(DRAFTS[k] || '').trim()).map(draftCard).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
-function needsFullStore() {
-  return !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion() && !linkedOnly() && !linkPending();
+function needsVersion() {
+  return olderShown() && !linkPending() && !oldList('version').pages[0]?.held;
 }
 // The card in the address is still being read: until then its version is not opened and nothing else is read for it.
 const linkPending = () => !!linkWaits && cardLinkId() === linkWaits;
-// #40128: the older version a card link opened. It shows that card; the version's other cards come by a press.
-let linkedAt = null;
-const linkedOnly = () => !!STORE.partial && linkedAt === DOC + '|' + CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
+const olderShown = () => !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
 // What the banner says is waiting in LIVE for the document on screen
 // (worked out once per store read: it writes out every comment).
 let waiting = null;
@@ -922,8 +970,8 @@ function waitingChanges() {
   // cards: new feedback; changed: a shown card edited or gone (#136: only new items turn the button red).
   const out = { questions: 0, cards: 0, changed: 0 };
   if (!LIVE || LIVE === SHOWN) return out;
-  if (waiting && waiting.live === LIVE && waiting.doc === DOC) return waiting.out;
-  waiting = { live: LIVE, doc: DOC, out };
+  if (waiting && waiting.live === LIVE && waiting.doc === typedDoc(DOC)) return waiting.out;
+  waiting = { live: LIVE, doc: typedDoc(DOC), out };
   const held = heldFromPageRead();
   if (STORE.partial && !held) return out;
   const all = (store) => { const s = STORE; STORE = store; try { return flattenStore(true).filter(c => docOf(c) === DOC); } finally { STORE = s; } };
@@ -999,7 +1047,7 @@ function computeNumbers() {
 // A document's versions: the page's own (current.meta.json) for Review,
 // the selected plan's revisions (./api/plans/<id>) for Plans.
 async function loadMeta() {
-  const doc = DOC;
+  const doc = DOC, of = typedDoc(doc);
   try {
     const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : './current.meta.json';
     const earlyMeta = takeEarly(url);
@@ -1016,7 +1064,7 @@ async function loadMeta() {
       }
     }
     const version = startupReview && STORE.current_version;
-    if ((!got.ok && !version) || doc !== DOC) return false;
+    if ((!got.ok && !version) || of !== typedDoc(DOC)) return false;
     if (got.same && got.data.current === META.current && (META.current || (META.history || []).length)) return true;
     let meta = got.data || {};
     // If another publish races the retry, install metadata for the store we will show.
@@ -1306,6 +1354,7 @@ const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? '
 // The words of a refused save return to their box, above what was typed there since.
 function giveBack(save, drafts) {
   if (!save.kept || !save.words) return;
+  drafts = latestDrafts(drafts);
   setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
   // The next redraw reads a box on screen back into its draft, so the box gets them as well. They go above what is in it:
   // counted from the end, the cursor stays where it was.
@@ -1318,7 +1367,7 @@ function giveBack(save, drafts) {
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
   for (const save of [...SAVES.values()].sort((a, b) => a.at - b.at)) {
-    const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : DRAFTS;
+    const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : loadDrafts(save.doc); // of a plan that is not selected
     const c = save.card && storedComment(save.card);
     if (save.card && !c) { ALSO.add(save.card); RESUMED.add(save.card); }
     if (drafts[save.key] === save.words) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
@@ -2081,7 +2130,6 @@ async function freshTap() {
 
 function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
-  linkedAt = null;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
   loadIframe(v);
@@ -2327,7 +2375,6 @@ function isNewerThanViewed(c) {
 // Archived at the bottom when there is any).
 // mme (Chang, card #78): Needs you comes first, Answer later under it.
 const SECTION_ORDER = ['needs', 'later', 'ready','waiting', 'done', 'earlier', 'archived'];
-const EARLIER_BLOCK = 25; // cards per lazily laid-out block in Earlier feedback
 const SECTION_LABEL = { later: 'Answer later', needs: 'Needs you', ready: 'Ready to send', waiting: 'Waiting on agent', done: 'Done', earlier: 'Earlier feedback', archived: 'Archived' };
 function sectionOpen(k) {
   return Object.prototype.hasOwnProperty.call(SECTION_OPEN, k) ? !!SECTION_OPEN[k] : !!SECTION_DEFAULT_OPEN[k];
@@ -2375,6 +2422,7 @@ function questionKey(c) {
 function clearSayDraft(id, sent, drafts = DRAFTS) {
   if (!sent || (drafts['say:' + id] || '') !== sent) return;
   setDraft('say:' + id, '', drafts);
+  if (latestDrafts(drafts)['say:' + id]) return; // other words stand in the box since
   for (const doc of [document, frameDoc()]) {
     doc?.querySelectorAll('[data-decision-say-ta="' + cssEsc(id) + '"]').forEach(ta => { ta.value = ''; syncSayHint(ta); });
   }
@@ -2521,7 +2569,7 @@ function renderDrawer(id, previousId) { return withIdIndex(() => renderDrawerNow
 function renderDrawerNow(id, previousId) {
   if (DOC !== VIEW_DOC) return;
   let ids = id ? [].concat(id) : null;
-  if (!drawerGroups || drawerGroups.doc !== DOC || drawerGroups.version !== CURRENT_VERSION) ids = null;
+  if (!drawerGroups || drawerGroups.doc !== typedDoc(DOC) || drawerGroups.version !== CURRENT_VERSION) ids = null;
   renderCounts();
   const listEl = document.getElementById('comment-list');
   const empty = document.getElementById('drawer-empty');
@@ -2569,20 +2617,19 @@ function renderDrawerNow(id, previousId) {
   }
 
   wantDraftCards();
-  const partly = needsFullStore();
-  if (partly) wantFullStore();
+  const partly = needsVersion(), version = partly && oldList('version');
+  if (partly && !version.failed) readOld(version, version.pages[0]);
   const lost = lostDrafts();
   // Lines above the list: typed text without its card, and an older version whose cards are still being read.
-  const stuck = (partly && fullFails > 0) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
-  const above = (stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
-    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>'
-    : linkedOnly() ? `<div class="vrail-empty">Only the linked card is loaded. <button type="button" class="btn btn-xs btn-ghost" data-load-version>Load all feedback of ${esc(CURRENT_VERSION)}</button></div>` : '')
+  const stuck = (partly && version.failed) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
+  const above = (partly && olderServer ? reloadLine('this version\'s feedback') : stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
+    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>' : '')
     + lost.map(([k, cid, text]) => `<div class="kept-draft"><div class="kept-draft-say">Kept on this device, not sent. ${keptWhy(cid)}</div><p>${esc(text)}</p>${stillLoading(cid) ? '' : `<button type="button" class="btn btn-xs btn-ghost" data-kept-delete="${escAttr(k)}">Delete this text</button>`}</div>`).join('');
   if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) ids = null; // drawn whole
   const sectionFor = c => inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
   const redrawn = new Set(ids ? [...ids, previousId] : []);
-  // An Earlier card not drawn yet has no place to patch, and the blocks count on the places of the others.
-  if (ids && unfilledEarlierBlocks().length && (drawerGroups.groups.earlier.some(c => redrawn.has(c.id))
+  // Earlier cards stand in their pages of 50, which only a draw of the whole list puts together.
+  if (ids && (drawerGroups.groups.earlier.some(c => redrawn.has(c.id))
     || ids.map(findCommentById).some(c => c && sectionFor(c) === 'earlier'))) ids = null;
   const groups = ids ? drawerGroups.groups : { later: [], needs: [], ready: [], waiting: [], done: [], earlier: [], archived: [] };
   // Feedback given on earlier versions stays listed, collapsed under
@@ -2606,10 +2653,12 @@ function renderDrawerNow(id, previousId) {
       }
     }
   }
-  drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups };
+  // Above the pages of Earlier feedback: a card with his words, and one he was taken to.
+  const pinned = ids ? drawerGroups.pinned : new Set(groups.earlier.filter(c => hasUnsentText(c) || OLD_PINNED.has(c.id)).map(c => c.id));
+  drawerGroups = { doc: typedDoc(DOC), version: CURRENT_VERSION, groups, pinned };
   SECTION_ORDER.forEach(k => { if (!ids || groups[k].some(c => redrawn.has(c.id))) groups[k].sort(byContentOrder); });
 
-  const count = k => groups[k].length + (k === 'earlier' && !linkedOnly() ? omitted().earlier : 0); // counted for the newest version
+  const count = k => k === 'earlier' ? earlierCount(groups.earlier.length) : groups[k].length;
   const anything = SECTION_ORDER.some(count) || above;
   if (!anything) {
     empty.style.display = 'flex';
@@ -2624,31 +2673,42 @@ function renderDrawerNow(id, previousId) {
     const open = sectionOpen(k) || groups[k].some(hasUnsentText);
     const bodyId = 'sec-body-' + k;
     const badgeCls = k === 'needs' ? 'badge-error' : k === 'later' ? 'badge-ghost' : k === 'ready' ? 'is-orange' : 'badge-ghost';
-    // Earlier feedback reads the older versions' comments when it is opened.
-    const left = k === 'earlier' && omitted().earlier > 0, loading = left && sectionOpen(k);
-    if (loading) wantFullStore();
     return `<section class="sec sec-${k}" data-section="${k}">
       <button type="button" class="sec-hdr" data-section-toggle="${k}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${bodyId}">${ico('chevDown')}<span>${SECTION_LABEL[k]}</span><span class="badge badge-sm ${badgeCls}">${count(k)}</span></button>
-      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !ids ? cardsHtml(k) + (left ? '<button type="button" class="btn btn-xs btn-ghost" data-section-toggle="earlier">Show all earlier feedback</button>' : '') : ''}</div>
+      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${open && !ids ? cardsHtml(k) : ''}</div>
     </section>`;
   };
-  // Earlier feedback goes in blocks, filled by fillEarlier().
+  // Earlier feedback goes in pages of 50, filled by fillEarlier() while they are near the screen. Open only because of his
+  // words on a card there, it shows that card and a press for the others.
+  const pages = !ids && sectionOpen('earlier') ? oldList('earlier') : null;
+  if (pages && pages.pages.length) { // a card that came to Earlier feedback without a Refresh: its page is read again, once
+    const known = pages.known || (pages.known = new Set()), listed = new Set(pages.pages.flatMap(p => p.ids));
+    const came = groups.earlier.filter(c => !listed.has(c.id) && !known.has(c.id));
+    came.forEach(c => known.add(c.id));
+    if (came.length) pages.pages.forEach(p => { p.old = true; });
+  }
   const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
-    : Array.from({ length: Math.ceil(groups[k].length / EARLIER_BLOCK) }, (_, b) => `<div class="earlier-block" data-block="${b}"></div>`).join('');
+    : (pages ? '<div class="earlier-top"></div>' : '') + groups[k].filter(c => pinned.has(c.id)).map(renderCItem).join('')
+      + (pages ? '<div class="earlier-tail" data-key="' + escAttr(pages.key) + '"></div>'
+        : '<button type="button" class="btn btn-xs btn-ghost" data-section-toggle="earlier">Show all earlier feedback</button>');
   if (!ids) {
     // The blocks themselves are kept, so each keeps its height to the fraction
     // of a pixel and the rail its place (a measured copy drifted on FLD).
-    const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
+    const kept = pages && listEl.querySelector('.earlier-tail')?.dataset.key === pages.key ? earlierBlocks() : [];
+    const searching = oldTop && oldTop.contains(document.activeElement);
     listEl.innerHTML = above + SECTION_ORDER.filter(count).map(sectionHtml).join('');
-    // A block's words never hold an open menu: the click that drew them may close it.
-    const menu = openMenuId;
-    openMenuId = null;
-    listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
-      if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
-      // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
-      b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
-    });
-    openMenuId = menu;
+    const tail = listEl.querySelector('.earlier-tail');
+    if (tail) {
+      listEl.querySelector('.earlier-top').replaceWith(earlierTop());
+      if (searching) oldTop.firstChild.focus({ preventScroll: true });
+      pages.pages.forEach((_, i) => {
+        const b = kept[i] || earlierBlock(i);
+        b.dataset.block = i;
+        b.replaceChildren();
+        tail.before(b);
+      });
+      sayOld(pages, tail);
+    }
   } else {
     const old = Array.from(listEl.querySelectorAll([...redrawn].filter(Boolean).map(i => '[data-comment-id="' + cssEsc(i) + '"]').join()));
     const sectionEl = key => Array.prototype.find.call(listEl.children, el => el.dataset.section === key);
@@ -2696,7 +2756,6 @@ function renderDrawerNow(id, previousId) {
   }
 
   if (!ids) wireRailCards(listEl);
-  listEl.querySelectorAll('[data-load-version]').forEach(b => { b.onclick = () => { linkedAt = null; renderDrawer(); }; });
   listEl.querySelectorAll('[data-kept-delete]').forEach(b => { b.onclick = () => {
     if (!confirm('Delete this text? It has not been sent.')) return;
     setDraft(b.dataset.keptDelete, '');
@@ -2713,47 +2772,283 @@ function renderDrawerNow(id, previousId) {
 
   listEl.querySelectorAll('[data-section-toggle]').forEach(btn => { btn.onclick = () => {
     setSectionOpen(btn.dataset.sectionToggle, !sectionOpen(btn.dataset.sectionToggle));
+    if (btn.dataset.sectionToggle === 'earlier' && !sectionOpen('earlier')) closeOld();
     renderDrawer();
   }; });
   if (drawerBodyEl) drawerBodyEl.scrollTop = savedScrollTop;
   if (!ids) {
-    // Earlier feedback: the blocks on screen now, the rest in the background.
-    const blocks = unfilledEarlierBlocks();
+    // Earlier feedback: the pages on screen now, the ones around it with the next frame.
+    const blocks = earlierBlocks();
     const view = drawerBodyEl && drawerBodyEl.getBoundingClientRect();
     const near = view && view.height ? blocks.filter(b => { const r = b.getBoundingClientRect(); return r.bottom > view.top - view.height && r.top < view.bottom + view.height; }) : [];
     fillEarlier(near);
     holdDrawn(near);
-    if (blocks.length) fillEarlierSoon();
+    tendOldSoon();
   }
 }
 
-// Earlier feedback can hold thousands of cards (FLD: 12k), too many to draw at
-// once (4-10 s). Its cards go in blocks: the ones on screen are drawn with the
-// list, the rest a few at a time in the background, so the page answers at once
-// and find-in-page, links and jumps still reach every card. The browser skips
-// laying out blocks off screen (content-visibility, shell.css); each keeps the
-// height measured when it was filled, so scrolling and jumps land as before.
-function unfilledEarlierBlocks() {
-  return [...document.getElementById('sec-body-earlier')?.children || []].filter(b => b.hasAttribute('data-block'));
+// ── Older feedback, 50 cards at a time (#40128) ──────────────────────
+// The short list leaves settled cards on older versions out. Earlier feedback ('earlier') and the Send window's Not in
+// this Send ('rest') read them from the server (view=old), newest first, as the reviewer scrolls, searches or asks for
+// more. A page of 50 is drawn while it is near the screen, and its cards are in the page's lists (OLD_HELD) no longer than
+// that; a card with his words, or one he acted on, always stays.
+const OLD_NEAR = 1500; // px above and below the rail's view
+const OLD_LISTS = new Map(); // 'earlier|review' → { at, key, kind, doc, v, q, pages: [{ ids, from, until, held, old }], next, total, busy, failed }
+const OLD_HELD = new Set();
+const OLD_PINNED = new Set(); // Earlier cards he was taken to stand above the pages
+let oldSearch = '';
+// A server from before view=old (a roll back) answers it with the whole list, 2.5 MB on FLD, and without this header:
+// the answer is not read, and nothing is asked again.
+let olderServer = false;
+function oldAnswer(r) {
+  if (!r.ok) return null;
+  if (r.headers.get('X-Annotate-View') === 'old') return r.json().then(tidyList);
+  olderServer = true;
+  r.body?.cancel();
+  return null;
+}
+const reloadLine = what => `<div class="vrail-empty" role="alert">The page was changed on the server. Reload it to see ${what}; what you typed is kept. <button type="button" class="btn btn-xs btn-ghost" data-reload-page>Reload</button></div>`;
+document.addEventListener('click', e => { if (e.target.closest?.('[data-reload-page]')) location.reload(); });
+function oldList(kind) {
+  const doc = DOC === 'plans' ? 'plan:' + PLAN_ID : 'review', at = kind + '|' + doc;
+  const v = kind === 'rest' ? projectedVersion() : CURRENT_VERSION, q = kind === 'earlier' ? oldSearch : '', key = v + '|' + q;
+  let list = OLD_LISTS.get(at);
+  if (!list || list.key !== key) OLD_LISTS.set(at, list = { at, key, kind, doc, v, q, pages: [], next: null, total: 0, busy: false, failed: olderServer });
+  return list;
+}
+// The next page of a list, or one read before, again: the cards between its two places (`from`, `until`), so none falls
+// between two pages when a card became old or was opened again meanwhile. `old`: the list changed since it was read.
+const OLD_END = ['', -1, ''];
+async function readOld(list, page = null) {
+  if (olderServer || list.busy || (!page && list.pages.length && !list.next)) return;
+  list.busy = true;
+  let moved = false;
+  const from = page ? page.from : list.next, ask = { view: 'old', list: list.kind, doc: list.doc, v: list.v || '', q: list.q, after: from ? JSON.stringify(from) : '', until: page && page.until ? JSON.stringify(page.until) : '' };
+  if (page) page.old = false;
+  const got = await fetch(apiUrl('./comments.json?' + Object.entries(ask).filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&')),
+    { cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(oldAnswer).catch(() => null);
+  list.busy = false;
+  if (olderServer) for (const other of OLD_LISTS.values()) other.failed = true;
+  if (OLD_LISTS.get(list.at) !== list) return; // another version or search meanwhile
+  list.failed = !got;
+  if (got) {
+    const seen = new Set(list.pages.flatMap(p => p === page ? [] : p.ids)), ids = got.ids.filter(id => !seen.has(id));
+    const here = page?.held && idsOf(STORE); // drawn already, maybe without a card that comes now
+    takeOld(got, new Set(ids));
+    moved = !!page && (ids.join() !== page.ids.join() || !!here && ids.some(id => !here.has(id)));
+    if (page) Object.assign(page, { ids, held: true });
+    else { list.pages.push({ ids, from, until: list.kind === 'version' ? null : got.next || OLD_END, held: true }); list.next = got.next; }
+    list.total = got.total;
+    list.earlier = got.earlier;
+  } else if (page) page.old = true;
+  if (list.kind === 'version') { if (got || VIEW_DOC) showStore(); }
+  else if (list.kind === 'rest') { if (isRoundConfirmOpen()) renderSummary(); }
+  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) { if (moved) drawInPlace(); else syncOld(); } });
+}
+// A short list with cards added or left out, counted in `omitted` as the server counts them.
+function withOld(store, add, drop = new Set()) {
+  if (!store || !store.partial || (!add.length && !drop.size)) return store;
+  const out = Object.assign({}, store, { numbers: Object.assign({}, store.numbers),
+    omitted: Object.fromEntries(Object.entries(store.omitted || {}).map(([doc, left]) => [doc, Object.assign({}, left)])) });
+  const tally = (area, c, n) => {
+    const left = out.omitted[placeOf(c)];
+    if (!left) return;
+    left.earlier += n;
+    if (area !== 'anchors' || !c.decision_request || ['archived', 'resolved_in_version'].includes(c.status)) return;
+    left.rest += n;
+    if (!(c.decision && c.decision.verdict)) left.rest_missing += n;
+  };
+  for (const area of ['anchors', 'archived']) {
+    out[area] = {};
+    for (const [aid, items] of Object.entries(store[area] || {})) {
+      const kept = items.filter(c => { if (drop.has(c.id)) tally(area, c, 1); return !drop.has(c.id); });
+      if (kept.length || !items.length) out[area][aid] = kept;
+    }
+  }
+  for (const { area, aid, c, number } of add) {
+    (out[area][aid] = out[area][aid] || []).push(c);
+    if (number != null) out.numbers[c.id] = number;
+    tally(area, c, -1);
+  }
+  return out;
+}
+const idsOf = store => new Set([store?.anchors, store?.archived].flatMap(area => Object.values(area || {}).flat()).map(c => c.id));
+function setOld(change) {
+  const same = SHOWN === LIVE;
+  STORE = change(STORE, ownCard);
+  LIVE = change(LIVE, c => c);
+  if (same) SHOWN = LIVE;
+  waiting = null;
+  for (const apply of pendingEdits.values()) apply(); // a save under way shows on a card that came just now
+  computeNumbers();
+}
+function takeOld(got, only) {
+  if (!STORE.partial) return; // the whole list is here: its pages say only which cards to draw
+  let cards = ['anchors', 'archived'].flatMap(area => Object.entries(got[area]).flatMap(([aid, items]) =>
+    items.filter(c => only.has(c.id)).map(c => ({ area, aid, c, number: got.numbers[c.id] }))));
+  const had = idsOf(STORE);
+  cards = cards.filter(({ c }) => !had.has(c.id) || OLD_HELD.has(c.id)); // one that is still shown open here waits for the Refresh
+  cards.forEach(({ c }) => OLD_HELD.add(c.id));
+  setOld((store, copy) => { const has = idsOf(store); return withOld(store, cards.filter(({ c }) => !has.has(c.id)).map(x => Object.assign({}, x, { c: copy(x.c) }))); });
+}
+// What the short list brings without being asked, by the server's rule (sync_server.py, _page_rules: hot): such a card is not
+// the page of 50's to take away, and when it is gone from the list, it changed there.
+function comesUnasked(c) {
+  c = Object.assign({}, c, { replies: (c.replies || []).filter(r => Object.keys(r).length) }); // not the empty ones of tidyList
+  const d = c.decision || {}, kind = commentCategory(c);
+  const newest = kind === 'review' ? LIVE?.current_version : kind === 'plans' ? PLANS.find(p => 'plan:' + p.id === c.doc)?.current : undefined;
+  return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || isUnresolvedDecision(c)
+    || (c.replies || []).some(r => 'sent_at' in r && !r.sent_at) || unsentParts(c).length > 0 || needsPush(c)
+    || (c.status !== 'archived' && ((ownEdited(c) && !isAgentAuthor(c.author)) // words of another person, too
+      || (c.replies || []).some(r => !isAgentAuthor(r.author) && !GENERATED_REPLY.test(r.text || '') && noteUnsent(c, r))));
+}
+// Cards of no page near the screen go, unless something of his is on them, or they stand in another section, here or after a Refresh.
+function trimOld() {
+  if (!STORE.partial) { OLD_HELD.clear(); return; }
+  for (const doc of DOCS) withDoc(doc, () => { if (!olderShown()) for (const [at, list] of OLD_LISTS) if (list.kind === 'version' && (doc === 'review') === (list.doc === 'review')) OLD_LISTS.delete(at); });
+  if (!OLD_HELD.size) return;
+  const keep = new Set([...OLD_LISTS.values()].flatMap(list => list.pages.filter(p => p.held).flatMap(p => p.ids)));
+  const now = new Map([LIVE?.anchors, LIVE?.archived].flatMap(area => Object.values(area || {}).flat()).filter(c => OLD_HELD.has(c.id)).map(c => [c.id, c]));
+  const drop = new Set([...OLD_HELD].filter(id => {
+    if (keep.has(id) || ALSO.has(id) || OLD_PINNED.has(id) || cardSaves.has(id)) return false;
+    const c = storedComment(id);
+    if ([c, now.get(id)].some(x => x && comesUnasked(x))) return false;
+    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c));
+  }));
+  if (!drop.size) return;
+  drop.forEach(id => OLD_HELD.delete(id));
+  setOld(store => withOld(store, [], drop));
+  if (drawerGroups) drawerGroups.groups.earlier = drawerGroups.groups.earlier.filter(c => !drop.has(c.id));
+}
+// Held since this read was asked, or over the number a read may name: they join its answer. Not one that the server sends
+// without a name: it changed there and is asked for (sentElsewhere).
+function withHeld(data, named) {
+  if (!data?.partial || !OLD_HELD.size || [...OLD_HELD].every(id => named.includes(id))) return data;
+  const has = idsOf(data), add = [];
+  for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(LIVE[area] || {})) for (const c of items) {
+    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id) && !comesUnasked(c)) add.push({ area, aid, c, number: NUM_MAP[c.id] });
+  }
+  return withOld(data, add);
+}
+// What Earlier feedback holds of the cards that are here now.
+function earlierCards() {
+  const drafted = new Set(draftCardIds());
+  const old = c => !inScope(c) && !isNewerThanViewed(c) && !drafted.has(c.id);
+  return [...flattenAll(false).filter(c => old(c) && !needsPush(c)),
+    ...Object.entries(STORE.archived || {}).flatMap(([aid, items]) => items.map(c => Object.assign({}, c, { anchor_id: aid }))).filter(c => docOf(c) === DOC && !inScope(c) && !isNewerThanViewed(c))];
+}
+const earlierBlocks = () => [...document.getElementById('sec-body-earlier')?.children || []].filter(b => b.classList.contains('earlier-block'));
+function earlierBlock(i) {
+  const b = document.createElement('div');
+  b.className = 'earlier-block';
+  b.dataset.block = i;
+  return b;
+}
+function blockCards(i) {
+  const page = oldList('earlier').pages[i], here = new Set(drawerGroups.groups.earlier.map(c => c.id));
+  return page ? page.ids.filter(id => here.has(id) && !drawerGroups.pinned.has(id)).map(findCommentById) : [];
+}
+// The search field stays the same element through every redraw, with its words and cursor.
+let oldTop = null;
+function earlierTop() {
+  if (!oldTop) {
+    oldTop = document.createElement('div');
+    oldTop.className = 'earlier-top';
+    oldTop.innerHTML = '<input type="search" class="input input-sm w-full" id="earlier-search" aria-label="Search earlier feedback" autocomplete="off"><div class="earlier-say" aria-live="polite"></div>';
+    let timer = 0;
+    const search = () => {
+      clearTimeout(timer);
+      const words = oldTop.firstChild.value.trim();
+      if (words === oldSearch || !VIEW_DOC) return;
+      oldSearch = words;
+      OLD_PINNED.clear();
+      withDoc(VIEW_DOC, renderDrawer);
+    };
+    oldTop.firstChild.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
+    oldTop.firstChild.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  }
+  return oldTop;
+}
+// The short list counts what it leaves out for the newest version; an older one's own answer counts for that.
+const earlierCount = here => olderShown() ? Math.max(here, oldList('version').earlier || 0) : here + omitted().earlier;
+// The words above and under the pages.
+function sayOld(list, tail) {
+  const total = earlierCount(drawerGroups.groups.earlier.length).toLocaleString('en-US'), found = list.total.toLocaleString('en-US');
+  const loading = !list.failed && (!list.pages.length || !!list.next);
+  const input = earlierTop().firstChild, say = oldTop.lastChild;
+  input.placeholder = 'Search all ' + total + ' older cards';
+  const text = !list.q ? 'Newest first' : !list.pages.length ? (list.failed ? '' : 'Searching…')
+    : list.total ? `${found} ${list.total === 1 ? 'card' : 'cards'} with “${list.q}”, newest first` : `No older card has “${list.q}”`;
+  if (say.textContent !== text) say.textContent = text;
+  const html = olderServer ? reloadLine('older cards') : list.failed ? '<div class="vrail-empty" role="alert">Older cards could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-old-again>Try again</button></div>'
+    : loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : '';
+  if (tail.innerHTML !== html) tail.innerHTML = html;
+  const again = tail.querySelector('[data-old-again]');
+  if (again) again.onclick = () => { list.failed = false; sayOld(list, tail); tendOldSoon(); };
+}
+// The rail as the list has it now, without drawing its other cards again.
+function syncOld() {
+  const tail = document.querySelector('#sec-body-earlier > .earlier-tail');
+  if (!tail || !drawerGroups) return;
+  const list = oldList('earlier');
+  drawerGroups.groups.earlier = earlierCards();
+  for (let i = earlierBlocks().length; i < list.pages.length; i++) tail.before(earlierBlock(i));
+  sayOld(list, tail);
+  tendOld();
+}
+// Draws the pages near the screen, empties the others, and reads what is missing or comes next.
+function tendOld() {
+  const tail = document.querySelector('#sec-body-earlier > .earlier-tail'), view = document.getElementById('drawer-body').getBoundingClientRect();
+  if (!tail || !view.height || !drawerGroups || drawerGroups.doc !== typedDoc(DOC) || tail.parentNode.hidden) return;
+  const list = oldList('earlier'), blocks = earlierBlocks();
+  const near = e => { const r = e.getBoundingClientRect(); return r.bottom > view.top - OLD_NEAR && r.top < view.bottom + OLD_NEAR; };
+  const close = blocks.map(near);
+  blocks.forEach((b, i) => { if (!close[i]) emptyBlock(b, i); });
+  fillEarlier(blocks.filter((b, i) => close[i]));
+  if (STORE.partial) list.pages.forEach((p, i) => { if (!close[i - 1] && !close[i] && !close[i + 1] && blocks[i] && 'block' in blocks[i].dataset) p.held = false; });
+  trimOld();
+  if (list.failed) return;
+  const gone = list.pages.find((p, i) => close[i] && (!p.held || p.old));
+  if (gone) readOld(list, gone);
+  else if (near(tail)) readOld(list);
+}
+let oldTending = 0;
+function tendOldSoon() {
+  if (!oldTending) oldTending = requestAnimationFrame(() => { oldTending = 0; if (VIEW_DOC) withDoc(VIEW_DOC, tendOld); });
+}
+// A page far from the screen keeps its height only. One with his cursor, his words, an open menu or the card he was taken to
+// ("Back to #N" in the document looks for it) stays drawn.
+function emptyBlock(b, i) {
+  if ('block' in b.dataset || b.contains(document.activeElement) || b.querySelector('.citem-menu:not([hidden])')) return;
+  if ([...b.querySelectorAll('.citem')].some(e => { const c = storedComment(e.dataset.commentId); return c && (c.id === highlightedCommentId || cardSaves.has(c.id) || inHisHands(c)); })) return;
+  b.style.containIntrinsicSize = `auto ${b.getBoundingClientRect().height}px`;
+  b.dataset.block = i;
+  b.replaceChildren();
+}
+function closeOld() {
+  oldSearch = '';
+  if (oldTop) oldTop.firstChild.value = '';
+  OLD_PINNED.clear();
+  for (const at of [...OLD_LISTS.keys()]) if (at.startsWith('earlier|')) OLD_LISTS.delete(at);
 }
 function fillEarlier(blocks) {
-  blocks = blocks.filter(b => 'block' in b.dataset);
+  const pages = oldList('earlier').pages;
+  blocks = blocks.filter(b => 'block' in b.dataset && pages[b.dataset.block]?.held);
   if (!blocks.length || !drawerGroups) return;
-  const cards = drawerGroups.groups.earlier;
   const draft = document.createElement('div');
   withIdIndex(() => {
     for (const b of blocks) {
-      const i = Number(b.dataset.block);
+      const cards = blockCards(Number(b.dataset.block));
       delete b.dataset.block;
       // Wired before it is in the page, so no layout per block: the clamps are measured once below.
-      draft.innerHTML = cards.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join('');
+      draft.innerHTML = cards.map(renderCItem).join('');
       wireRailCards(draft, document.getElementById('comment-list'));
       b.replaceChildren(...draft.childNodes);
     }
   });
   keepEarlierHeights(blocks);
   // Text laid out before a web font arrived (font-display: swap) is measured again.
-  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => keepEarlierHeights(blocks.filter(b => b.isConnected)));
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => keepEarlierHeights(blocks.filter(b => b.isConnected && !('block' in b.dataset))));
 }
 // Lay the blocks out once to measure their clamps and keep their heights.
 function keepEarlierHeights(blocks) {
@@ -2775,29 +3070,14 @@ function holdDrawn(blocks) {
   blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
   requestAnimationFrame(() => requestAnimationFrame(() => blocks.forEach(b => { b.style.contentVisibility = ''; })));
 }
-let earlierFillTimer = 0;
-function fillEarlierSoon() {
-  clearTimeout(earlierFillTimer);
-  earlierFillTimer = setTimeout(function step() {
-    const t = performance.now();
-    if (t - typedAt < 500) { earlierFillTimer = setTimeout(step, 250); return; } // his typing goes first
-    withIdIndex(() => {
-      for (const b of unfilledEarlierBlocks()) {
-        if (performance.now() - t > 10) { earlierFillTimer = setTimeout(step, 0); return; } // keep frames and input flowing
-        fillEarlier([b]);
-      }
-    });
-  }, 0);
-}
-// The card's element in the rail. An Earlier card draws its block first, and
-// every block above it is drawn and measured, so a scroll to it lands.
+// The card's element in the rail. The page of an Earlier card is drawn first, so a scroll to it lands.
 function railCardEl(commentId) {
-  const at = drawerGroups ? drawerGroups.groups.earlier.findIndex(c => c.id === commentId) : -1;
-  if (at !== -1) {
-    const above = Array.from(document.getElementById('comment-list').getElementsByClassName('earlier-block')).slice(0, Math.floor(at / EARLIER_BLOCK) + 1);
-    fillEarlier(above);
-    keepEarlierHeights(above.filter(b => !b.style.containIntrinsicSize)); // filled while the rail was hidden
-    holdDrawn(above.slice(-1));
+  const i = drawerGroups && !drawerGroups.pinned.has(commentId) ? oldList('earlier').pages.findIndex(p => p.ids.includes(commentId)) : -1;
+  const b = i !== -1 && earlierBlocks()[i];
+  if (b) {
+    fillEarlier([b]);
+    if (!b.style.containIntrinsicSize) keepEarlierHeights([b]); // filled while the rail was hidden
+    holdDrawn([b]);
   }
   return document.querySelector('#comment-list [data-comment-id="' + cssEsc(commentId) + '"]');
 }
@@ -3491,7 +3771,7 @@ function decisionNote(c) {
   }
   return d.text.trim();
 }
-const tsOf = s => new Date(s || 0).getTime();
+const tsOf = s => (typeof s === 'string' && new Date(s).getTime()) || 0; // the server's _iso_timestamp: 0 without a time
 // The server's _note_unsent: new notes carry sent_at; older ones go by the card's last send.
 function noteUnsent(c, r) {
   if (r.discarded_at) return false;
@@ -3883,45 +4163,6 @@ function renderCItem(c) {
     ${replyFormHtml}
   </div>`;
 }
-// The words cards' markup (renderCItem) shows, for an Earlier feedback block
-// not drawn yet, so find-in-page reaches its cards. Taken from the markup the
-// block will draw, it holds the words the drawn cards show and none they hide:
-// the tags go, and so does all an element marked hidden holds (a closed menu,
-// collapsed replies). Words in separate elements stay apart, except across
-// inline text markup.
-const VOID_TAG = new Set(['area', 'br', 'col', 'embed', 'hr', 'img', 'input', 'source', 'track', 'wbr']), SAME_TAG = {};
-// Parsing the words as HTML cost 20 ms on FLD; this decodes the few entities there
-// are (escaped text, and &rarr; and the like in the markup), each kind parsed once.
-const ENTITY = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-function entityText(entity) {
-  const name = entity.slice(1, -1);
-  if (!(name in ENTITY)) { const t = document.createElement('textarea'); t.innerHTML = entity; ENTITY[name] = t.value; }
-  return ENTITY[name];
-}
-function markupWords(html) {
-  let shown = '', from = 0;
-  for (let at = html.indexOf(' hidden'); at !== -1; at = html.indexOf(' hidden', Math.max(at + 7, from))) {
-    const open = html.lastIndexOf('<', at), close = html.indexOf('>', at);
-    if (open === -1 || close === -1 || html.lastIndexOf('>', at) > open) continue; // in words, not a tag
-    const head = html.slice(open, close + 1), tag = head.match(/^<([a-zA-Z][\w-]*)/);
-    if (!tag || !/\shidden(?=[\s=/>])/.test(head.replace(/"[^"]*"|'[^']*'/g, '""'))) continue; // in a value
-    const name = tag[1].toLowerCase();
-    let end = close + 1;
-    if (!VOID_TAG.has(name) && !head.endsWith('/>')) { // to its closing tag
-      const same = SAME_TAG[name] || (SAME_TAG[name] = new RegExp('<(/?)' + name + '[\\s/>]', 'gi'));
-      let depth = 1;
-      for (let m; depth && (same.lastIndex = end, m = same.exec(html));) {
-        depth += m[1] ? -1 : 1;
-        end = html.indexOf('>', m.index) + 1;
-      }
-      if (depth) end = html.length;
-    }
-    shown += html.slice(from, open);
-    from = end;
-  }
-  return (shown + html.slice(from)).replace(/<\/?(?:a|b|i|em|strong|code)\b[^>]*>/g, '').replace(/<[^>]*>/g, '\n')
-    .replace(/&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/gi, entityText);
-}
 // The card's own text is left out when it only repeats the question (the
 // body strip in adapter.js already does this).
 function sameText(a, b) {
@@ -3997,8 +4238,9 @@ function wireCardActions(root, scope = root) {
     if (highlightedCommentId === c.id) return;
     markRead([c]);
     sendCommentCountsToFrame();
-    // Keep the phone composer reachable; explicit Open in document still navigates.
-    if (isMobileLayout()) {
+    // Keep the phone composer reachable, and a box on a card of another version where he pressed (that version's list has
+    // the card in a closed section); explicit Open in document still navigates.
+    if (isMobileLayout() || gotoVersionFor(c) !== CURRENT_VERSION) {
       highlightedCommentId = c.id;
       markActiveCardInPlace(c.id);
     } else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id, { quiet: true });
@@ -4610,7 +4852,7 @@ const typedKey = (r, id) => ({ say: 'say:' + id, reply: id, edit: 'edit:' + id, 
 // One index of the document's cards for all of them (FLD: 26,000), made again when the store or version shown changes.
 let typedIndex = { made: 0 }, typedLive = {};
 function typedCards() {
-  if (typedIndex.store !== STORE || typedIndex.version !== CURRENT_VERSION || typedIndex.doc !== DOC || Date.now() - typedIndex.made > 5000) {
+  if (typedIndex.store !== STORE || typedIndex.version !== CURRENT_VERSION || typedIndex.doc !== typedDoc(DOC) || Date.now() - typedIndex.made > 5000) {
     const ids = new Set(), shown = new Map(), copies = new Map();
     for (const c of flattenStore(false)) {
       if (docOf(c) !== DOC) continue;
@@ -4619,7 +4861,7 @@ function typedCards() {
       if (c.version === CURRENT_VERSION) shown.set(n, c.id);
       if (copies.has(n)) copies.get(n).push(c.id); else copies.set(n, [c.id]);
     }
-    typedIndex = { store: STORE, version: CURRENT_VERSION, doc: DOC, ids, shown, copies, made: Date.now() };
+    typedIndex = { store: STORE, version: CURRENT_VERSION, doc: typedDoc(DOC), ids, shown, copies, made: Date.now() };
   }
   return typedIndex;
 }
@@ -4736,10 +4978,11 @@ const TYPED = {
 // True when the list as last read now holds the card as saved.
 function keepConfirmed(anchorId, comment, isNew = false) {
   let kept = false;
-  const c = Object.assign({}, comment);
+  const c = tidyList({ anchors: { saved: [Object.assign({}, comment)] } }).anchors.saved[0];
   delete c.carry_history;
   waiting = null;
   storeNew = storeTaken = ++storeAsked;
+  if (OLD_HELD.delete(c.id)) ALSO.add(c.id); // he acted on it: it stays
   // em5q C2: compared with the card as the server last sent it (no pending edit on top).
   let base = null;
   for (const area of ['anchors', 'archived']) for (const items of Object.values((LIVE && LIVE[area]) || {})) base = base || items.find(x => x.id === c.id);
@@ -4983,7 +5226,12 @@ function focusSidebarCard(commentId) {
   const fc = findCommentById(commentId);
   if (fc && !sectionOpen(sectionOf(fc))) SECTION_OPEN[sectionOf(fc)] = true; // for this visit only
   renderDrawer();
-  const el = railCardEl(commentId);
+  let el = railCardEl(commentId);
+  if (!el && sectionOpen('earlier') && drawerGroups?.groups.earlier.some(c => c.id === commentId)) { // on no page that is here
+    OLD_PINNED.add(commentId);
+    renderDrawer();
+    el = railCardEl(commentId);
+  }
   if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   sendCommentCountsToFrame(); // pin unread coloring may have changed via markRead
 }
@@ -5231,19 +5479,19 @@ function needsPush(c) {
   if (c.status === 'archived') return false;
   const edited = isMine(c.author) && ownEdited(c);
   if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
-  const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
-  let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
+  const flaggedAt = c.flagged_at ? tsOf(c.flagged_at) : 0;
+  let latest = !isAgentAuthor(c.author) && c.created_at ? tsOf(c.created_at) : 0;
   // The server's _only_moved: up to 2.43.6 a moved pin set the edit time. One opened again since is still handled for the agent.
   // Releases before November 2026 kept no agent_snapshot, but the time of a resolution and the agent's explanation.
-  const handled = c.agent_snapshot ? (c.agent_snapshot.status || 'open') !== 'open' : !!c.response_text || (!!c.resolved_at && new Date(c.resolved_at).getTime() >= flaggedAt);
+  const handled = c.agent_snapshot ? (c.agent_snapshot.status || 'open') !== 'open' : !!c.response_text || (!!c.resolved_at && tsOf(c.resolved_at) >= flaggedAt);
   const openedAgain = handled && c.status === 'open';
   const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && !openedAgain
-    && Math.abs(new Date(c.edited_at).getTime() - new Date(c.reanchor.ts).getTime()) <= 2000;
-  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
+    && Math.abs(tsOf(c.edited_at) - tsOf(c.reanchor.ts)) <= 2000;
+  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, tsOf(c.edited_at));
   for (const r of (c.replies || [])) {
-    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
+    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, tsOf(r.ts));
   }
-  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
+  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, tsOf(c.decision.ts));
   if (edited || (c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;
@@ -5429,12 +5677,26 @@ function renderSummaryInto(list, editable) {
     const missing = rest.filter(c => !decisionAnswer(c) && !hasSayDraft(c)).length + left.rest_missing;
     html += `<button type="button" class="sec-hdr sum-group sum-rest-hdr" data-sum-rest="${doc}" aria-expanded="${open ? 'true' : 'false'}">${ico('chevDown')}<span>Not in this Send</span><span class="badge badge-sm badge-ghost">${rest.length + left.rest}</span>${missing ? `<span class="sum-rest-missing">· ${missing} not answered</span>` : ''}</button>`;
     // Its older questions are read when it is opened.
-    if (left.rest && sumRestOpen.has(doc)) { wantFullStore(); html += '<div class="vrail-empty" role="status">Loading…</div>'; }
-    else if (open) html += rest.sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
+    if (open) {
+      const old = oldList('rest'), paged = new Set(old.pages.flatMap(p => p.ids)), all = STORE.partial && !left.rest && !old.pages.length;
+      // An older one stands here once its page of 50 is read; the others are always here.
+      const listed = c => all || paged.has(c.id) || c.id === sumEditing || c.version === old.v || followsViewer(c) || (old.pages.length > 0 && !old.next);
+      html += rest.filter(listed).sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
+      if (!all && sumRestOpen.has(doc)) {
+        if (!old.pages.length && !old.failed) readOld(old);
+        html += olderServer ? reloadLine('these questions') : old.failed ? '<div class="vrail-empty" role="alert">Older questions could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-sum-more>Try again</button></div>'
+          : old.busy ? '<div class="vrail-empty" role="status">Loading…</div>'
+            : old.next ? '<div class="vrail-empty"><button type="button" class="btn btn-xs btn-ghost" data-sum-more>Show 50 more</button></div>' : '';
+      }
+    }
   }
   list.innerHTML = html;
   list.querySelectorAll('[data-sum-rest]').forEach(btn => btn.addEventListener('click', () => {
     if (!sumRestOpen.delete(btn.dataset.sumRest)) sumRestOpen.add(btn.dataset.sumRest);
+    renderSummary();
+  }));
+  list.querySelectorAll('[data-sum-more]').forEach(btn => btn.addEventListener('click', () => {
+    withDoc(doc, () => { const old = oldList('rest'); old.failed = false; readOld(old); });
     renderSummary();
   }));
 
@@ -5511,7 +5773,7 @@ function sendItems() {
 function takeDrafts() {
   const carried = c => cardSaves.has(c.id) && cardSaves.get(c.id).typed === DRAFTS['say:' + c.id];
   return {
-    drafts: DRAFTS, version: CURRENT_VERSION, place: planFields(),
+    drafts: DRAFTS, doc: typedDoc(DOC), version: CURRENT_VERSION, place: planFields(),
     says: flattenAll(false).filter(c => (hasSayDraft(c) || strandedSay(c)) && !carried(c)).map(c => ({ c, text: DRAFTS['say:' + c.id], typed: typedOf('say:' + c.id, DRAFTS['say:' + c.id]) })),
     replies: flattenAll(false).filter(replyDraft).map(c => ({ c, text: DRAFTS[c.id], typed: typedOf(c.id, DRAFTS[c.id]) })),
     gf: gfDraft() ? DRAFTS.gf : '', gfTyped: typedOf('gf', gfDraft()),
@@ -5526,7 +5788,7 @@ async function prepareDocCore(taken, held) {
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
   const save = async (card, path, key, words, typed, fields, place) => {
-    const doc = DOC, answer = sure(newSave({ card, path, key, words, place, ofSend: true, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
+    const doc = DOC, answer = sure(newSave({ doc: taken.doc, card, path, key, words, place, ofSend: true, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
     enterDoc(VIEW_DOC || doc); // the page may be in use while this waits (app.js: free)
     try { return await answer; } finally { enterDoc(doc); }
   };
@@ -6152,9 +6414,10 @@ function onShellKey(e) {
 // ── E3: keyboard shortcuts ────────────────────────────────────────────
 // A previous / F next card · 1–9 pick an option on the active card ·
 // C comment on the active card · ⌘↵ send. Never while typing.
+// Their ids in order, with those of Earlier pages that are here and not drawn now.
 function visibleCards() {
-  fillEarlier(unfilledEarlierBlocks()); // A/F walk every card
-  return Array.from(document.querySelectorAll('#comment-list .citem'));
+  return [...document.querySelectorAll('#comment-list .citem, #comment-list .earlier-block[data-block]')]
+    .flatMap(e => e.dataset.commentId ? [e.dataset.commentId] : withIdIndex(() => blockCards(Number(e.dataset.block))).map(c => c.id));
 }
 function handleShortcut(e) {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -6169,9 +6432,9 @@ function handleShortcut(e) {
     const cards = visibleCards();
     if (!cards.length) return;
     e.preventDefault();
-    let i = cards.findIndex(el => el.dataset.commentId === highlightedCommentId);
+    let i = cards.indexOf(highlightedCommentId);
     i = i === -1 ? (k === 'f' ? 0 : cards.length - 1) : Math.max(0, Math.min(cards.length - 1, i + (k === 'f' ? 1 : -1)));
-    const c = findCommentById(cards[i].dataset.commentId);
+    const c = findCommentById(cards[i]);
     if (!c) return;
     markRead([c]);
     highlightedCommentId = c.id;
@@ -6484,7 +6747,6 @@ function takeCardLink() {
     const own = withDoc(doc, () => followsViewer(c) ? null : c.version);
     if (own) p.set('v', own); else p.delete('v');
   }
-  linkedAt = doc + '|' + p.get('v');
   history.replaceState(null, '', location.pathname + location.search + '#' + p.toString());
 }
 // A linked card the short list left out is read by its id. A read that fails is asked again by the page's next poll.
@@ -6552,11 +6814,12 @@ async function init() {
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
     btn.textContent = open ? 'Show less' : 'Show more';
   });
-  // An Earlier feedback block coming on screen is drawn now if the background
-  // has not reached it, and its "Show more" measured again (see fillEarlier).
+  document.getElementById('drawer-body').addEventListener('scroll', tendOldSoon, { passive: true });
+  new ResizeObserver(tendOldSoon).observe(document.getElementById('drawer-body')); // also when the rail is opened
+  // An Earlier feedback block coming on screen: its "Show more" is measured again (see fillEarlier).
   document.getElementById('comment-list').addEventListener('contentvisibilityautostatechange', (e) => {
     if (e.skipped) return;
-    if ('block' in e.target.dataset) fillEarlier([e.target]);
+    if ('block' in e.target.dataset) tendOldSoon();
     // Handled late (a busy page), the block may be off screen again: unmeasured,
     // a comment would show "Show more" for nothing; its next coming on screen measures it.
     else if (e.target.checkVisibility({ contentVisibilityAuto: true })) syncExcerptClamps(e.target, true);
@@ -6601,10 +6864,10 @@ async function init() {
   loadBoard();
   DRAFTS = loadDrafts(DOC);
   for (const doc of DOCS) await loadDocState(doc);
-  // An older version needs the whole store before the first screen; a link to an older card only that card.
+  // Before the first screen: a linked card the short list left out, and the cards of an older version.
   await wantLinkedCard();
   takeCardLink();
-  if (DOCS.some(doc => withDoc(doc, needsFullStore))) await wantFullStore(true);
+  await Promise.all(DOCS.map(doc => withDoc(doc, () => needsVersion() && readOld(oldList('version')))));
   wantDraftCards();
   DOCS_LOADED_resolve();
   resumeSaves();

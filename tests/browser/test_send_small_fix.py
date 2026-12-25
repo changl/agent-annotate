@@ -754,16 +754,16 @@ class Gate:
         route.fulfill(response=response)
 
 
-def test_p3_earlier_feedback_draws_when_two_saves_overtake_its_reads(tmp_path):
+def test_p3_the_whole_list_lands_when_two_saves_overtake_its_reads(tmp_path):
     from test_keep_drafts import _directory, _session
     from test_page_budget import _long_history
 
     directory = _directory(tmp_path)
-    _long_history(directory, 2)  # older cards the page view leaves out: Earlier feedback reads the whole store
+    _long_history(directory, 2)  # older cards the page view leaves out: History reads the whole store
     with _session(tmp_path, directory) as (page, _base, _):
         gate = Gate(page, re.compile(r"comments\.json\?view=poll"))
         gate.mode = "hold"
-        page.locator('#comment-list [data-section-toggle="earlier"]').click()
+        page.evaluate("() => { AA.rail.setTab('history'); AA.rail.setTab('feedback'); }")
         box = page.locator('#comment-list [data-decision-say-ta="question-11"]').first
         for i in range(2):  # an answer, then a note on it: two saves, each confirmed while a whole-store read is out
             gate.wait(page)
@@ -774,14 +774,12 @@ def test_p3_earlier_feedback_draws_when_two_saves_overtake_its_reads(tmp_path):
             page.locator('#comment-list [data-comment-id="question-11"] [data-note-action="add"]').click()
             page.wait_for_function("""t => (window.AnnotateDocs.comments().find(c => c.id === 'question-11').replies || [])
                 .some(r => (r.text || '').includes(t))""", arg=f"Earlier test words {i}")
-            gate.mode = "hold" if i == 0 else "pass"  # Earlier feedback's next read: held once more, then through
+            gate.mode = "hold" if i == 0 else "pass"  # the next whole read: held once more, then through
             gate.land()  # lands after the save: skipped
         page.wait_for_timeout(3000)
         # Its read three times: a save during a whole read asks for the short list (#40118).
         assert gate.log[:3] == ["hold", "hold", "pass"], gate.log
-        body = page.locator("#sec-body-earlier")
-        assert "Loading earlier feedback" not in body.inner_text()
-        assert body.locator("[data-comment-id]").count() > 0
+        assert page.evaluate("() => !AnnotateDocs.store().partial && !!AnnotateDocs.findComment('old-0')")
 
 
 # ── Repair 1 ───────────────────────────────────────────────────────────────

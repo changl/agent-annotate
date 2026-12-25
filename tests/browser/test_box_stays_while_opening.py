@@ -1,4 +1,4 @@
-"""#40118: he types while the page is still opening. What lands late, the document or the whole list, draws the cards
+"""#40118: he types while the page is still opening. What lands late, the document or the older cards, draws the cards
 again; the box with his words stays where it is on the screen."""
 
 import pytest
@@ -47,8 +47,8 @@ def test_a_slow_document_moves_nothing_in_the_list(tmp_path, monkeypatch, width,
 @LEFT
 @WIDTHS
 @pytest.mark.parametrize("place", ["list", "document", "window"])
-def test_a_slow_whole_list_moves_nothing(tmp_path, monkeypatch, place, width, left):
-    """The first list leaves the older cards out. Opening them asks for all, which can take many seconds."""
+def test_slow_older_cards_move_nothing(tmp_path, monkeypatch, place, width, left):
+    """The first list leaves the older cards out. Opening them asks for 50, which can take a while on a slow line."""
     def page_with_older_cards(tmp):
         directory = _page(tmp)
         _long_history(directory, 60)
@@ -58,13 +58,13 @@ def test_a_slow_whole_list_moves_nothing(tmp_path, monkeypatch, place, width, le
         _reviewer(base, "api/comments/question-10/decision", ANSWERED)
         page = computer()
         assert page.evaluate("() => window.AnnotateDocs.store().partial")
-        whole = Hold(page, "**/comments.json?view=poll*")
-        page.evaluate("""() => document.querySelector('#comment-list [data-section-toggle="earlier"]').click()""")
-        whole.wait()
+        older = Hold(page, "**/comments.json?view=old*")
+        page.evaluate("""() => { const e = document.querySelector('#comment-list [data-section-toggle="earlier"]'); e.scrollIntoView(); e.click(); }""")
+        older.wait()
         box = _place(page, place, "question-10", width)
         _type(page, box, left)
-        whole.release()
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+        older.release()
+        page.wait_for_function("() => document.querySelectorAll('#sec-body-earlier .earlier-block').length")
         page.wait_for_timeout(1000)
         assert _moves(page) == "ok"
         assert box.input_value().endswith("My own words")

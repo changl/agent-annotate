@@ -13,6 +13,11 @@ def answer_of(comment: dict) -> dict:
     return decision if isinstance(decision, dict) and not decision.get("discarded_at") else {}
 
 
+def _rows(value) -> list[dict]:
+    """The rows of a stored list; what is no list, and what is no row in it, is left out."""
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
 def draft_event(event: dict) -> bool:
     name = str(event.get("event") or "")
     return bool(event.get("deferred") or (human(event.get("author") or event.get("by"))
@@ -39,7 +44,7 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
                     snapshot[key] = copy(comment[key])
         replies = snapshot.get("replies") or []
         own = not shared  # a shared view's reply list is still the comment's own
-        for reply in comment.get("replies") or []:
+        for reply in _rows(comment.get("replies")):
             if isinstance(reply, dict) and not human(reply.get("author")) and reply not in replies:
                 if not own:
                     replies, own = replies[:], True  # copy before the first append; non-lists fail as on main
@@ -49,14 +54,14 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
     c = dict(comment) if shared else deepcopy(comment)
     decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
     pending = decision.get("round_pending") or decision.get("discarded")
-    history = [d for d in c.get("decision_history") or []
+    history = [d for d in _rows(c.get("decision_history"))
                if isinstance(d, dict) and not d.get("round_pending") and not d.get("discarded")]
     if pending:
         c["decision"] = history[-1] if history else None
         c["status"] = "user_confirmed" if (c["decision"] or {}).get("verdict") == "accept" else "open"
     if "decision_history" in c:
         c["decision_history"] = history
-    replies = [r for r in c.get("replies") or []
+    replies = [r for r in _rows(c.get("replies"))
                     if isinstance(r, dict) and (not human(r.get("author")) or (
                         (bool(r.get("sent_at")) if "sent_at" in r else r.get("ts", "") <= c.get("flagged_at", ""))
                         # Its message carries its own mark since `discarded_at`; a note saved in the same second is no part of it.
@@ -100,7 +105,7 @@ def commit(comment: dict, delivery_id: str) -> None:
     decision = comment.get("decision") if isinstance(comment.get("decision"), dict) else {}
     if decision.get("round_pending"):
         decision["delivery_id"] = delivery_id
-    for reply in comment.get("replies") or []:
+    for reply in _rows(comment.get("replies")):
         if isinstance(reply, dict) and human(reply.get("author")) and "sent_at" in reply and not reply["sent_at"] and not reply.get("discarded_at"):
             reply["delivery_id"] = delivery_id
     if comment.get("round_pending") and comment.get("reopened"):

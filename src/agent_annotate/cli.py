@@ -5440,7 +5440,8 @@ def _claimed_number(comment: dict) -> int:
     number = comment.get("number")
     if type(number) is int and number > 0:
         return number
-    prompt = str((comment.get("decision_request") or {}).get("prompt") or "")
+    ask = comment.get("decision_request")
+    prompt = str(ask.get("prompt") or "") if isinstance(ask, dict) else ""
     match = re.match(r"^Q(\d+)(?![0-9A-Za-z])", prompt, re.IGNORECASE)
     return int(match.group(1)) if match else 0
 

@@ -49,7 +49,7 @@ def _whole(reads):
 
 def _open(page):
     page.locator(EARLIER).click()
-    page.wait_for_function("() => !AnnotateDocs.store().partial && document.querySelectorAll('#sec-body-earlier .citem').length >= 59")
+    page.wait_for_function("() => document.querySelectorAll('#sec-body-earlier .citem').length >= 50")
 
 
 @WIDTHS
@@ -66,7 +66,7 @@ def test_a_visit_never_opens_the_old_cards_by_memory(visit, width):
 
     feedback(page)
     _open(page)  # one press
-    assert _whole(reads)
+    assert not _whole(reads), reads
     page.locator(NEEDS).click()
     assert json.loads(page.evaluate("() => localStorage.getItem('annotate:sections')")) == {"needs": True}
     del reads[:]
@@ -81,12 +81,9 @@ def test_a_link_to_an_old_card_reads_that_card(visit, width):
     page, reads = visit("#view=review&feedback=old-4")
     expect(page.locator('#comment-list [data-comment-id="old-4"].hl')).to_be_visible()
     expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")  # the version it stands on
-    assert page.locator('#comment-list [data-comment-id^="old-"]').count() == 1
-    assert [r for r in reads if "also=old-4" in r] and not _whole(reads), reads
-    page.locator("[data-load-version]").click()
-    expect(page.locator('#comment-list [data-comment-id="old-6"]')).to_have_count(1)
-    expect(page.locator("[data-load-version]")).to_have_count(0)
-    assert _whole(reads) and page.locator('#comment-list [data-comment-id="old-4"]').count() == 1
+    expect(page.locator('#comment-list [data-comment-id="old-6"]')).to_have_count(1)  # with that version's other cards
+    assert [r for r in reads if "also=old-4" in r] and [r for r in reads if "list=version" in r] and not _whole(reads), reads
+    assert page.locator('#comment-list [data-comment-id="old-4"]').count() == 1
 
 
 @WIDTHS
@@ -99,7 +96,7 @@ def test_a_link_opens_its_card_in_an_open_tab_and_in_a_new_one(visit, width, tab
     expect(page.locator('#comment-list [data-comment-id="old-8"].hl')).to_be_visible()
     expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
     rows._polls(page, 2)
-    assert page.locator('#comment-list [data-comment-id^="old-"]').count() == 1 and page.locator("[data-load-version]").count() == 1
+    assert page.locator('#comment-list [data-comment-id="old-8"]').count() == 1 and page.evaluate("() => !!AnnotateDocs.findComment('old-6')")
     assert not _whole(reads), reads
 
 
@@ -114,7 +111,7 @@ def test_a_link_to_a_card_that_does_not_exist_follows_the_address(visit, width, 
         expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
         page.wait_for_function("() => AnnotateDocs.findComment('old-6')")
     rows._polls(page, 2)
-    assert page.locator("#comment-list .hl").count() == 0 and page.locator("[data-load-version]").count() == 0
+    assert page.locator("#comment-list .hl").count() == 0
     if not version:
         expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")
         assert not _whole(reads), reads
@@ -135,7 +132,7 @@ def test_a_link_followed_in_an_open_page_waits_for_its_card(visit, width, versio
     assert not _whole(reads), reads
 
 
-ALL = "() => !AnnotateDocs.store().partial && document.querySelectorAll('#sec-body-earlier .citem').length >= 58"
+ALL = "() => document.querySelectorAll('#sec-body-earlier .citem').length >= 49"
 
 
 @WIDTHS

@@ -27,7 +27,7 @@ BYTES = """(since) => performance.getEntriesByType('resource').slice(since)
 def _long_history(directory, n=1500):
     path = directory / "comments.json"
     store = json.loads(path.read_text())
-    done = {"verdict": "accept", "by": "reviewer@example.com", "at": "2026-09-01T10:00:00Z"}
+    done = {"verdict": "accept", "by": "reviewer@example.com", "ts": "2026-09-01T10:00:00Z"}
     for i in range(n):
         aid = f"s:old{i}"
         area = "archived" if i % 2 else "anchors"
@@ -36,12 +36,20 @@ def _long_history(directory, n=1500):
             "status": "archived" if i % 2 else "addressed_by_agent", "created_at": "2026-09-01T09:00:00Z",
             "text": "Settled long ago. " * 20, "decision": done,
             "decision_request": {"prompt": f"Old question {i}?", "options": [{"id": "accept", "label": "Yes"}]},
-            "replies": [{"author": "reviewer@example.com", "text": "Answered. " * 15, "sent_at": "2026-09-01T10:00:00Z"}]}]
+            "replies": [{"author": "reviewer@example.com", "text": "Answered. " * 15, "ts": "2026-09-01T10:00:00Z", "sent_at": "2026-09-01T10:00:00Z"}]}]
     path.write_text(json.dumps(store))
     meta_path = directory / "current.meta.json"
     meta = json.loads(meta_path.read_text())
     meta["history"] = [{"version": "v0"}] + meta.get("history", [])  # an older published version
     meta_path.write_text(json.dumps(meta))
+
+
+def _whole_list(page):
+    """Reads every card: only History does, not Earlier feedback (#40128). Then the list again, with Earlier open."""
+    page.locator("#tab-history").click()
+    page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+    page.locator("#tab-feedback").click()
+    page.locator('#comment-list [data-section-toggle="earlier"]').click()
 
 
 def test_first_load_and_send_stay_under_a_tenth_of_the_store(tmp_path):
@@ -154,7 +162,7 @@ def test_opening_earlier_feedback_keeps_new_questions_behind_refresh(tmp_path):
         assert old_question.count() == 0
 
         def add_question(route):
-            # The first full read sees a question the last partial poll could not see.
+            # The read of the old cards comes after a question the last poll could not see.
             path = directory / "comments.json"
             store = json.loads(path.read_text())
             store["anchors"].setdefault("s:checks", []).append({
@@ -165,9 +173,11 @@ def test_opening_earlier_feedback_keeps_new_questions_behind_refresh(tmp_path):
             path.write_text(json.dumps(store))
             route.continue_()
 
-        page.route("**/comments.json?view=poll", add_question, times=1)
+        page.route("**/comments.json?view=old*", add_question, times=1)
         rail.locator('[data-section-toggle="earlier"]').click()
         old_question.wait_for()
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # the next poll
+        page.wait_for_timeout(700)
         assert new_question.count() == 0
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_have_text("1")
 
@@ -207,8 +217,9 @@ def test_opening_earlier_feedback_holds_an_answer_edited_in_another_tab_for_refr
 
         page.locator('#comment-list [data-section-toggle="earlier"]').click()
         playwright.expect(page.locator('#comment-list [data-comment-id="old-1"]')).to_be_visible()
-        playwright.expect(page.locator(old_selector)).to_have_count(0)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # the next poll
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_have_text("1")
+        playwright.expect(page.locator(old_selector)).to_have_count(0)
         page.locator("#aa-fresh").click()
         playwright.expect(page.locator(old_selector)).to_be_visible()
 
@@ -239,7 +250,7 @@ def test_cold_link_restores_draft_when_its_omitted_answer_changed(tmp_path):
         playwright.expect(editor).to_have_value("Unfinished answer edit")
 
 
-def test_expired_startup_full_read_holds_new_review_version_for_refresh(tmp_path):
+def test_a_version_published_while_an_older_one_is_read_waits_for_refresh(tmp_path):
     directory = _directory(tmp_path)
     _long_history(directory, 2)
     _stage_review(tmp_path, directory, "v2")
@@ -260,20 +271,19 @@ def test_expired_startup_full_read_holds_new_review_version_for_refresh(tmp_path
             restart()
             route.continue_()
 
-        page.route("**/comments.json?view=poll", publish_during_full_read, times=1)
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
+        page.route("**/comments.json?view=old&list=version*", publish_during_full_read, times=1)
+        with page.expect_response(lambda r: "view=old&list=version" in r.url) as loaded:
             page.goto(base + "#view=review&v=v0", wait_until="networkidle")
-        full = loaded.value.json()
-        assert full["snapshot_expired"] and full["current_version"] == "v2"
-        assert full["anchors"]["d:q31"][0]["id"] == "reissued-v2"
+        assert "old-0" in loaded.value.json()["ids"]
 
         frame = page.locator("#content-frame")
         question = page.locator('#comment-list [data-comment-id="reissued-v2"]')
         playwright.expect(frame).to_have_attribute("data-version", "v0")  # the version in the address
         assert page.evaluate("window.AnnotateDocs.store().current_version") == "v1"
         assert page.evaluate("!!window.AnnotateDocs.findComment('old-0')")
-        playwright.expect(question).to_have_count(0)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # the next poll
         playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v2")
+        playwright.expect(question).to_have_count(0)
         page.locator("#aa-fresh").click()
         playwright.expect(frame).to_have_attribute("data-version", "v2")
         playwright.expect(question).to_be_visible()
@@ -309,8 +319,9 @@ def test_a_version_published_while_typed_texts_cards_are_read_waits_for_refresh(
         question = page.locator('#comment-list [data-comment-id="reissued-v2"]')
         playwright.expect(page.locator('#comment-list [data-decision-say-ta="old-0"], #comment-list [data-reply-for="old-0"]').first).to_be_attached()
         playwright.expect(frame).to_have_attribute("data-version", "v1")
-        playwright.expect(question).to_have_count(0)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # the next poll
         playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v2")
+        playwright.expect(question).to_have_count(0)
         page.locator("#aa-fresh").click()
         playwright.expect(frame).to_have_attribute("data-version", "v2")
         playwright.expect(question).to_be_visible()
@@ -343,7 +354,7 @@ def test_refresh_excludes_questions_withdrawn_during_earlier_load(tmp_path):
 
         page.route("**/comments.json?view=poll", update, times=1)
         rail = page.locator("#comment-list")
-        rail.locator('[data-section-toggle="earlier"]').click()
+        _whole_list(page)
         playwright.expect(rail.locator('[data-comment-id="old-0"]')).to_be_visible()
         fresh = page.locator("#aa-fresh")
         playwright.expect(fresh.locator(".aa-fresh-n")).to_have_text("1")
@@ -384,7 +395,7 @@ def test_opening_earlier_feedback_keeps_plan_history_after_a_new_revision(tmp_pa
             route.continue_()
 
         page.route("**/comments.json?view=poll", publish_revision, times=1)
-        rail.locator('[data-section-toggle="earlier"]').click()
+        _whole_list(page)
         playwright.expect(rail.locator('[data-comment-id="plan-legacy"]')).to_be_visible()
         assert page.evaluate("!window.AnnotateDocs.findComment('plan-v1')")
         playwright.expect(current).to_have_count(0)
@@ -465,9 +476,8 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
 
         held = []
         page.route("**/" + full_url, lambda route: held.append((route, route.fetch())), times=1)
-        page.locator('#comment-list [data-section-toggle="earlier"]').click()
-        page.wait_for_function("() => document.querySelector('#sec-body-earlier')?.textContent.includes('Loading earlier feedback')")
-        # The handler appends only after its own fetch returns, which can trail the loading text under load.
+        page.locator("#tab-history").click()
+        # The handler appends only after its own fetch returns.
         for _ in range(100):
             if held:
                 break
@@ -481,6 +491,7 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         with page.expect_response(lambda r: r.url.endswith(full_url) and r.headers["etag"] != initial.headers["etag"]) as again:
             route.fulfill(response=initial)  # older than what the page has seen: read again
         assert again.value.ok
+        _whole_list(page)
         playwright.expect(page.locator('#comment-list [data-comment-id="old-0"]')).to_be_visible()
         badge = page.locator("#aa-fresh .aa-fresh-n")
         playwright.expect(badge).to_have_text("1")
@@ -521,6 +532,36 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         refresh()
         page.wait_for_function("() => !!window.AnnotateDocs.findComment('later')")
         assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
+
+
+def test_a_tab_open_during_a_restart_still_says_that_something_new_came(tmp_path):
+    """Every release restarts the server, which then does not know what this tab has seen."""
+    directory = _directory(tmp_path)
+    _long_history(directory, 2)
+    with _session(tmp_path, directory) as (page, base, restart):
+        def ask(n):
+            _agent(base, "api/comments/batch", {"items": [{
+                "id": f"new-{n}", "anchor_id": "s:checks", "version": "v1", "text": "New?",
+                "decision_request": {"prompt": f"New {n}?", "options": [{"id": "yes", "label": "Yes"}]},
+            }]})
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+        count = page.locator("#aa-fresh .aa-fresh-n")
+        page.request.post(base + "api/comments/old-0/reply", data={"text": "From another computer"})  # an old card comes into the list
+        restart()
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(700)
+        before = count.text_content()
+        ask(1)
+        playwright.expect(count).to_have_text(str(int(before or 0) + 1))
+        ask(2)
+        playwright.expect(count).to_have_text(str(int(before or 0) + 2))
+        assert page.locator('#comment-list [data-comment-id^="new-"]').count() == 0  # nothing moves under him
+        page.locator("#aa-fresh").click()
+        playwright.expect(page.locator('#comment-list [data-comment-id="new-2"]')).to_be_visible()
+        playwright.expect(count).to_be_hidden()
+        ask(3)
+        playwright.expect(count).to_have_text("1")
 
 
 def test_unchanged_multi_plan_full_store_revalidates_after_restart(tmp_path, monkeypatch):
@@ -573,11 +614,10 @@ def test_earlier_feedback_keeps_history_when_a_restart_expires_its_mark(tmp_path
             assert page.request.delete(note_url + "/restart-note").ok
 
         rail = page.locator("#comment-list")
-        earlier = rail.locator('[data-section-toggle="earlier"]')
         archived = rail.locator('[data-comment-id="old-1"]')
         note = rail.locator('[data-comment-id="restart-note"]')
         with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            earlier.click()
+            _whole_list(page)
         playwright.expect(archived).to_be_visible()
         _expect_full_adoption(page, loaded.value)
         if not archived_only:
@@ -626,7 +666,7 @@ def test_expired_mark_adopts_notes_on_both_plan_revisions(tmp_path, backend):
         page.route("**/comments.json?view=poll", publish_during_read, times=1)
         rail = page.locator("#comment-list")
         with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            rail.locator('[data-section-toggle="earlier"]').click()
+            _whole_list(page)
         _expect_full_adoption(page, loaded.value)
         assert page.evaluate("['late-v1-note', 'late-v2-note'].every(id => window.AnnotateDocs.findComment(id))")
         playwright.expect(rail.locator('[data-comment-id="plan-history"]')).to_be_visible()
@@ -659,7 +699,7 @@ def test_expired_mark_keeps_an_older_answer_when_its_prompt_is_repeated(tmp_path
         }]})
         rail = page.locator("#comment-list")
         with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            rail.locator('[data-section-toggle="earlier"]').click()
+            _whole_list(page)
         playwright.expect(rail.locator('[data-section="earlier"] [data-comment-id="old-answer"]')).to_be_visible()
         playwright.expect(rail.locator('[data-comment-id="repeated-question"]')).to_be_visible()
         _expect_full_adoption(page, loaded.value)

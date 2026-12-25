@@ -127,7 +127,7 @@ from .hooks.decision_state import is_live_card as _is_live_card
 from .hooks.decision_state import is_set_aside as _is_set_aside
 from .page_names import page_name
 from .paths import BUS_ROOT, MONITOR_OFFSET_ROOT, MONITOR_ROOT, PROJECTS_TOML, STATE_DIR, WEB_DIR
-from .submitted import answer_of, comment_view, commit, copy_view, human, remember, store_view
+from .submitted import _rows, answer_of, comment_view, commit, copy_view, human, remember, store_view
 from .updates import runtime_manifest
 
 RUNTIME_MANIFEST = runtime_manifest()
@@ -569,7 +569,7 @@ def _own_words(comment: dict, authors: set[str] | None = None) -> str:
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
-    for r in comment.get("replies") or []:
+    for r in _rows(comment.get("replies")):
         if (isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and not r.get("discarded_at")
                 and (authors is None or r.get("author") in authors)):
             r["sent_at"] = now
@@ -581,11 +581,6 @@ def _held_ids(payload: dict) -> set | None:
     if not isinstance(held, list) or len(held) > 1000 or not all(isinstance(i, str) and len(i) <= 200 for i in held):
         return None
     return set(held)
-
-
-def _rows(value) -> list[dict]:
-    """The rows of a stored list; what is no list, and what is no row in it, is left out."""
-    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
 def _written_after(payload: dict):
@@ -1162,7 +1157,8 @@ _LEADING_NUMBER = re.compile(r"^\s*(?:Q|#)\s*\d+[\s:.\-—–]*", re.IGNORECASE)
 
 def _prompt_keys(comment: dict) -> set[str]:
     """shell.js promptKey, with and without a leading Q<n> (displayPrompt drops it when it matches the label)."""
-    prompt = str((comment.get("decision_request") or {}).get("prompt") or "")
+    ask = comment.get("decision_request")
+    prompt = str(ask.get("prompt") or "") if isinstance(ask, dict) else ""
     norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()  # noqa: E731  (shell.js normText)
     doc = str(comment.get("doc") or "") + "\n"
     return {doc + norm(p) for p in (prompt, _LEADING_NUMBER.sub("", prompt, count=1)) if norm(p)}
@@ -1413,7 +1409,7 @@ def _count_omitted(omitted: dict, rules, area: str, c: dict, n: int = 1) -> None
     left["earlier"] += n
     if area == "anchors" and c.get("decision_request") and c.get("status") not in ("archived", "resolved_in_version"):
         left["rest"] += n
-        left["rest_missing"] += 0 if (c.get("decision") or {}).get("verdict") else n
+        left["rest_missing"] += 0 if isinstance(c.get("decision"), dict) and c["decision"].get("verdict") else n
 
 
 def _page_store(store: dict, numbers: dict, docs: dict, cold_rows=()) -> dict:
@@ -1824,7 +1820,7 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 SLOW_REQUEST_SECONDS = 1.0
 SLOW_REQUEST_LINES = 1000  # per server process (~100 B each): a server stuck slow cannot fill the disk
 _SLOW_LOG_LOCK = threading.Lock()
-_STORE_VIEWS = ("page", "poll")  # the only query value a slow line names
+_STORE_VIEWS = ("page", "poll", "old")  # the only query value a slow line names
 # Slow-line route labels. A path is named only when it is one of these routes; dynamic routes by their
 # prefix; anything else is "other". Never a value from the path (preview tokens, card ids, file names).
 _LOG_ROUTES = frozenset({
@@ -3083,6 +3079,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             found[area].setdefault(aid, []).append(hot.index.lists[area][aid][i])
         found = visible_store(self.artifact_dir, found, meta)
         rules, _ = _rules_for(self._cold_docs(hot, meta))
+        numbers = self._whole_numbers(meta)
         out = {**store, "omitted": {doc: dict(left) for doc, left in store["omitted"].items()}, "numbers": dict(store["numbers"])}
         for area in AREAS:
             out[area] = dict(store[area])
@@ -3090,9 +3087,50 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 out[area][aid] = [*out[area].get(aid, ()), *({k: v for k, v in c.items() if k != "carry_history"} for c in items)]
                 for c in items:
                     _count_omitted(out["omitted"], rules, area, c, -1)
-                    if type(c.get("number")) is int:
-                        out["numbers"].setdefault(c["id"], c["number"])
+                    if c["id"] in numbers:
+                        out["numbers"].setdefault(c["id"], numbers[c["id"]])
         return out
+
+    _old_numbers = (None, {})  # see _whole_numbers
+
+    def _whole_store(self, meta) -> dict:
+        """The cards the reviewer gets in the whole list: no card of an unpublished version. Read only, not to be kept."""
+        from .review_versions import visible_store
+        return visible_store(self.artifact_dir, self._v2_load(read_only=True, merged=True), meta)
+
+    def _whole_numbers(self, meta) -> dict:
+        """{id: label} as the whole list gives them (a reissued #12 reads 12·2), worked out once per state of the page."""
+        from .cli import _item_numbers
+        versions = tuple(h.get("version") for h in meta.get("history") or [] if isinstance(h, dict))
+        drafts = None if versions or meta.get("current") else sorted(p.name for p in (self.artifact_dir / ".review-drafts").glob("v*.json"))
+        state, cls = (self._store_signature(), meta.get("current"), versions, drafts), type(self)
+        if cls._old_numbers[0] != state:
+            cls._old_numbers = state, _item_numbers(self._whole_store(meta), meta.get("current"))
+        return cls._old_numbers[1]
+
+    def _get_old_cards(self, query: dict) -> None:
+        """view=old: the next 50 older cards of a document, newest first (old_cards.py)."""
+        from .old_cards import LISTS, old_cards
+        doc, version, listing, search, *places = ((query.get(k) or [""])[0] for k in ("doc", "v", "list", "q", "after", "until"))
+        try:
+            places = [json.loads(p) if p else None for p in places]
+            after, until = ((str(p[0]), int(p[1]), str(p[2])) if p else None for p in places)
+        except (ValueError, TypeError, IndexError, KeyError):
+            return self._respond(400, b'{"error":"after or until is not a place in the list"}')
+        with _locked_store(self.artifact_dir, write=False):
+            hot, meta = self._v2_load(read_only=True), self._read_meta()
+        if hot.index is not None:
+            hot.index.lists  # noqa: B018  parsed once, before the lock (see _v2_get_store)
+        with _locked_store(self.artifact_dir, write=False):
+            hot, meta = self._v2_load(read_only=True), self._read_meta()
+            docs = self._cold_docs(hot, meta)
+            if doc not in docs or listing not in LISTS:
+                return self._respond(404, b'{"error":"no such list"}')
+            answer = old_cards(self._whole_store(meta), docs, _rules_for(docs)[0], doc, version, listing, search[:200], after, until=until)
+            numbers = self._whole_numbers(meta)
+            answer["numbers"] = {cid: numbers[cid] for cid in answer["ids"] if cid in numbers}
+            body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
+        self._respond(200, body, conditional=True, extra_headers={"X-Annotate-View": "old"})
 
     @contextmanager
     def _store_response(self):
@@ -3113,6 +3151,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         view = (urllib.parse.parse_qs(parsed.query).get("view") or [None])[0] if parsed else None
         poll = view in ("poll", "page", "changed")
         agent = self._agent_reader()
+        if view == "old" and not agent:
+            return self._get_old_cards(urllib.parse.parse_qs(parsed.query))
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         named = (urllib.parse.parse_qs(parsed.query).get("also") or [""])[0] if view == "page" and not agent else ""
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])

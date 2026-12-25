@@ -432,6 +432,8 @@ ODD_SHAPES = {
     "target-string": {"anchor_id": "copy:yyy", "status": "open", "target": "legacy", "replies": []},
     "decision-string": {"status": "open", "decision": "accept", "replies": []},
     "reply-string": {"status": "open", "replies": ["hi"]},
+    "replies-number": {"status": "open", "replies": 7},
+    "question-string": {"status": "open", "decision_request": "Which?", "replies": []},
 }
 
 
@@ -446,6 +448,8 @@ def test_be11_odd_comment_shapes_answer_every_route(server, shape):
                          ("POST", "/api/rounds/submit"), ("POST", "/api/push-session")):
         status, _ = _call(httpd, method, path, {} if method == "POST" else None, author="chang@example.com")
         assert status == 200, (method, path)
+    status, read = _call(httpd, "GET", "/api/comments", author="agent:test")
+    assert status == 200 and shape in json.dumps(read)  # it went, and the agent can read it
 
 
 def test_be11_plans_folder_without_meta_is_not_a_plan(server):

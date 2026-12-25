@@ -14,8 +14,9 @@ pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is no
 
 # Every section open from the start: opening one draws the whole list again and would hide a card drawn wrong.
 SECTIONS = json.dumps(dict.fromkeys(["needs", "later", "ready", "waiting", "done", "earlier", "archived"], True))
-LOADED = """() => !AnnotateDocs.store().partial && !document.querySelector('#comment-list .earlier-block[data-block], #comment-list [role=status]')
-  && document.querySelector('#sec-body-earlier .citem')"""
+# The older cards are drawn when they are near the screen (#40128).
+LOADED = """() => { document.getElementById('sec-body-earlier')?.scrollIntoView();
+  return !document.querySelector('#comment-list .earlier-block[data-block], #comment-list .earlier-tail [role=status]') && document.querySelector('#sec-body-earlier .citem'); }"""
 # Its text, also off screen, without the key hints of the card he is on.
 WORDS = """e => { const c = e.cloneNode(true); c.querySelectorAll('kbd').forEach(k => k.remove()); return c.textContent.replace(/\\s+/g, ' ').trim(); }"""
 LIST = """() => { const words = """ + WORDS + """;
@@ -47,7 +48,11 @@ def _card(page, card):
 def test_a_page_drawn_step_by_step_is_like_one_opened_fresh(tmp_path, monkeypatch, width):
     def with_history(path):
         directory = _page(path)
-        _long_history(directory, 60)
+        _long_history(directory, 40)  # one page of Earlier feedback
+        store = json.loads((directory / "comments.json").read_text())
+        for i in range(40):
+            store["archived" if i % 2 else "anchors"][f"s:old{i}"][0]["number"] = 1000 + i
+        (directory / "comments.json").write_text(json.dumps(store))
         return directory
     monkeypatch.setattr(rows, "_page", with_history)
     with rows._computers(tmp_path, monkeypatch, width) as (computer, _directory, base, _sends):
