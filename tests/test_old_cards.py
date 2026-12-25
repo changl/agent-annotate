@@ -81,9 +81,9 @@ def test_one_version_comes_whole_with_the_count_of_what_was_before_it():
 
 @pytest.mark.parametrize("n", [60, 400], ids=["one file", "split"])
 def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
+    from browser.test_card_layout import _serve
     from browser.test_keep_drafts import _directory
     from browser.test_page_budget import _long_history
-    from browser.test_card_layout import _serve
     directory = _directory(tmp_path)
     _long_history(directory, n)
     path = directory / "comments.json"
