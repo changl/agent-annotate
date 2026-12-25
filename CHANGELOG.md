@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.43.10
 
 - "Earlier feedback" comes from the server 50 cards at a time, newest first, with the next 50 when the reviewer scrolls near the end. Pages far from the screen leave the page again; a card with the reviewer's words or cursor never does. A search box above the cards looks through all of them on the server: words, a card's number, the reviewer's own answers (#40128). The browser's own search (Cmd+F) finds only the cards that are on screen or near it.
 - "Not in this Send" in the Send window lists 50 cards at a time.
