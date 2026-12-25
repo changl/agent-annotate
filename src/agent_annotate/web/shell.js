@@ -4151,7 +4151,8 @@ async function carryAnswer(root, save, drafts) {
   pendingEdits.delete(optimistic);
   if (!result) {
     if (holder && holder.decision === optimistic) holder.decision = prior;
-    if (!overtaken) {
+    if (overtaken) cardExpanded[id] = true; // folded, the card would not show the line about the refused choice
+    else {
       if (was.changing) decisionChanging[id] = true;
       if (was.docChanging) DOC_CARD.changing[id] = true;
       if (was.expanded) cardExpanded[id] = true;

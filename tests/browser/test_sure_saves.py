@@ -569,3 +569,15 @@ def test_nothing_is_repeated_to_an_older_server(tmp_path, monkeypatch, release_2
             assert not mine and _box(page, 2).input_value() == f"2. {WORDS}"
         else:
             assert not mine and page.locator("#pop-ta").input_value() == WORDS
+            line.how = "good"
+            page.locator("#pop-save").click()
+            page.wait_for_function("words => window.AnnotateDocs.comments().some(c => c.text === words && !c.pending)", arg=WORDS)
+        # The page works on with that server: one press, one round, everything in it once.
+        line.how = "good"
+        if what != "send":
+            _open_send(page, width)
+        if (what, how) != ("send", "lost"):
+            page.locator("#round-submit-btn").click()
+            _sent(page)
+        (sent,) = _rounds(directory)
+        assert str(sent["answers"]).count(WORDS) == 1 and len(sent["answers"]) == 1, sent["answers"]
