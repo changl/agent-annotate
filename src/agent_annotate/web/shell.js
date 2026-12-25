@@ -53,6 +53,8 @@ function docOf(c) {
   if (cat === 'plans' && PLAN_ID && c.doc === 'plan:' + PLAN_ID) return 'plans';
   return null;
 }
+// The same, whatever plan is selected, as the server names it (doc_of): 'review', 'plan:<id>'.
+const placeOf = c => commentCategory(c) === 'plans' ? c.doc : commentCategory(c);
 
 let STORE = { schema_version: 2, anchors: {}, archived: {} };
 let META = { current: null, history: [], content_stamps: {} };
@@ -166,6 +168,7 @@ let DRAFTS = {};
 // hnc: each drafts object keeps the key it was loaded from, so a plan switch
 // or a withdrawn plan (PLAN_ID changes) never files it under another plan.
 const DRAFTS_KEY = new WeakMap();
+const DRAFTS_OF = new Map(); // its key → that object, the same one however often the plan is opened
 // The drafts the boxes on screen were filled from, so what the reviewer types
 // goes there even while another document is entered to load: the document's
 // own boxes (general feedback, composer) and the cards drawn in the rail.
@@ -175,8 +178,11 @@ function draftsKey(doc) {
 }
 const typedDoc = doc => doc === 'plans' ? 'plan:' + PLAN_ID : doc;
 function loadDrafts(doc) {
-  const drafts = readDrafts(doc);
-  DRAFTS_KEY.set(drafts, draftsKey(doc));
+  const at = draftsKey(doc), now = readDrafts(doc), drafts = DRAFTS_OF.get(at) || {};
+  for (const key of Object.keys(drafts)) delete drafts[key];
+  Object.assign(drafts, now);
+  DRAFTS_OF.set(at, drafts);
+  DRAFTS_KEY.set(drafts, at);
   for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
@@ -948,8 +954,8 @@ function waitingChanges() {
   // cards: new feedback; changed: a shown card edited or gone (#136: only new items turn the button red).
   const out = { questions: 0, cards: 0, changed: 0 };
   if (!LIVE || LIVE === SHOWN) return out;
-  if (waiting && waiting.live === LIVE && waiting.doc === DOC) return waiting.out;
-  waiting = { live: LIVE, doc: DOC, out };
+  if (waiting && waiting.live === LIVE && waiting.doc === typedDoc(DOC)) return waiting.out;
+  waiting = { live: LIVE, doc: typedDoc(DOC), out };
   const held = heldFromPageRead();
   if (STORE.partial && !held) return out;
   const all = (store) => { const s = STORE; STORE = store; try { return flattenStore(true).filter(c => docOf(c) === DOC); } finally { STORE = s; } };
@@ -1025,7 +1031,7 @@ function computeNumbers() {
 // A document's versions: the page's own (current.meta.json) for Review,
 // the selected plan's revisions (./api/plans/<id>) for Plans.
 async function loadMeta() {
-  const doc = DOC;
+  const doc = DOC, of = typedDoc(doc);
   try {
     const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : './current.meta.json';
     const earlyMeta = takeEarly(url);
@@ -1042,7 +1048,7 @@ async function loadMeta() {
       }
     }
     const version = startupReview && STORE.current_version;
-    if ((!got.ok && !version) || doc !== DOC) return false;
+    if ((!got.ok && !version) || of !== typedDoc(DOC)) return false;
     if (got.same && got.data.current === META.current && (META.current || (META.history || []).length)) return true;
     let meta = got.data || {};
     // If another publish races the retry, install metadata for the store we will show.
@@ -1344,7 +1350,7 @@ function giveBack(save, drafts) {
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
   for (const save of [...SAVES.values()].sort((a, b) => a.at - b.at)) {
-    const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : DRAFTS;
+    const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : loadDrafts(save.doc); // of a plan that is not selected
     const c = save.card && storedComment(save.card);
     if (save.card && !c) { ALSO.add(save.card); RESUMED.add(save.card); }
     if (drafts[save.key] === save.words) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
@@ -2545,7 +2551,7 @@ function renderDrawer(id, previousId) { return withIdIndex(() => renderDrawerNow
 function renderDrawerNow(id, previousId) {
   if (DOC !== VIEW_DOC) return;
   let ids = id ? [].concat(id) : null;
-  if (!drawerGroups || drawerGroups.doc !== DOC || drawerGroups.version !== CURRENT_VERSION) ids = null;
+  if (!drawerGroups || drawerGroups.doc !== typedDoc(DOC) || drawerGroups.version !== CURRENT_VERSION) ids = null;
   renderCounts();
   const listEl = document.getElementById('comment-list');
   const empty = document.getElementById('drawer-empty');
@@ -2631,7 +2637,7 @@ function renderDrawerNow(id, previousId) {
   }
   // Above the pages of Earlier feedback: a card with his words, and one he was taken to.
   const pinned = ids ? drawerGroups.pinned : new Set(groups.earlier.filter(c => hasUnsentText(c) || OLD_PINNED.has(c.id)).map(c => c.id));
-  drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups, pinned };
+  drawerGroups = { doc: typedDoc(DOC), version: CURRENT_VERSION, groups, pinned };
   SECTION_ORDER.forEach(k => { if (!ids || groups[k].some(c => redrawn.has(c.id))) groups[k].sort(byContentOrder); });
 
   const count = k => k === 'earlier' ? earlierCount(groups.earlier.length) : groups[k].length;
@@ -2827,7 +2833,7 @@ function withOld(store, add, drop = new Set()) {
   const out = Object.assign({}, store, { numbers: Object.assign({}, store.numbers),
     omitted: Object.fromEntries(Object.entries(store.omitted || {}).map(([doc, left]) => [doc, Object.assign({}, left)])) });
   const tally = (area, c, n) => {
-    const left = out.omitted[docOf(c) === 'plans' ? c.doc : 'review'];
+    const left = out.omitted[placeOf(c)];
     if (!left) return;
     left.earlier += n;
     if (area !== 'anchors' || !c.decision_request || ['archived', 'resolved_in_version'].includes(c.status)) return;
@@ -2962,7 +2968,7 @@ function syncOld() {
 // Draws the pages near the screen, empties the others, and reads what is missing or comes next.
 function tendOld() {
   const tail = document.querySelector('#sec-body-earlier > .earlier-tail'), view = document.getElementById('drawer-body').getBoundingClientRect();
-  if (!tail || !view.height || !drawerGroups || drawerGroups.doc !== DOC || tail.parentNode.hidden) return;
+  if (!tail || !view.height || !drawerGroups || drawerGroups.doc !== typedDoc(DOC) || tail.parentNode.hidden) return;
   const list = oldList('earlier'), blocks = earlierBlocks();
   const near = e => { const r = e.getBoundingClientRect(); return r.bottom > view.top - OLD_NEAR && r.top < view.bottom + OLD_NEAR; };
   const close = blocks.map(near);
@@ -4815,7 +4821,7 @@ const typedKey = (r, id) => ({ say: 'say:' + id, reply: id, edit: 'edit:' + id, 
 // One index of the document's cards for all of them (FLD: 26,000), made again when the store or version shown changes.
 let typedIndex = { made: 0 }, typedLive = {};
 function typedCards() {
-  if (typedIndex.store !== STORE || typedIndex.version !== CURRENT_VERSION || typedIndex.doc !== DOC || Date.now() - typedIndex.made > 5000) {
+  if (typedIndex.store !== STORE || typedIndex.version !== CURRENT_VERSION || typedIndex.doc !== typedDoc(DOC) || Date.now() - typedIndex.made > 5000) {
     const ids = new Set(), shown = new Map(), copies = new Map();
     for (const c of flattenStore(false)) {
       if (docOf(c) !== DOC) continue;
@@ -4824,7 +4830,7 @@ function typedCards() {
       if (c.version === CURRENT_VERSION) shown.set(n, c.id);
       if (copies.has(n)) copies.get(n).push(c.id); else copies.set(n, [c.id]);
     }
-    typedIndex = { store: STORE, version: CURRENT_VERSION, doc: DOC, ids, shown, copies, made: Date.now() };
+    typedIndex = { store: STORE, version: CURRENT_VERSION, doc: typedDoc(DOC), ids, shown, copies, made: Date.now() };
   }
   return typedIndex;
 }
@@ -5736,7 +5742,7 @@ function sendItems() {
 function takeDrafts() {
   const carried = c => cardSaves.has(c.id) && cardSaves.get(c.id).typed === DRAFTS['say:' + c.id];
   return {
-    drafts: DRAFTS, version: CURRENT_VERSION, place: planFields(),
+    drafts: DRAFTS, doc: typedDoc(DOC), version: CURRENT_VERSION, place: planFields(),
     says: flattenAll(false).filter(c => (hasSayDraft(c) || strandedSay(c)) && !carried(c)).map(c => ({ c, text: DRAFTS['say:' + c.id], typed: typedOf('say:' + c.id, DRAFTS['say:' + c.id]) })),
     replies: flattenAll(false).filter(replyDraft).map(c => ({ c, text: DRAFTS[c.id], typed: typedOf(c.id, DRAFTS[c.id]) })),
     gf: gfDraft() ? DRAFTS.gf : '', gfTyped: typedOf('gf', gfDraft()),
@@ -5751,7 +5757,7 @@ async function prepareDocCore(taken, held) {
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
   const save = async (card, path, key, words, typed, fields, place) => {
-    const doc = DOC, answer = sure(newSave({ card, path, key, words, place, ofSend: true, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
+    const doc = DOC, answer = sure(newSave({ doc: taken.doc, card, path, key, words, place, ofSend: true, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
     enterDoc(VIEW_DOC || doc); // the page may be in use while this waits (app.js: free)
     try { return await answer; } finally { enterDoc(doc); }
   };
