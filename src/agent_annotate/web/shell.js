@@ -491,7 +491,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     // answers last would put the card back as it was before the save.
     if (asked < (whole ? storeNew : storeTaken)) return 'skipped'; // em5q: callers that need this read's data read again
     if (!whole && got.data?.partial && LIVE && !LIVE.partial) return 'skipped'; // the whole list landed since: never back to the short one
-    let data = got.data;
+    let data = tidyList(got.data);
     if (data?.changed_from) {
       data = takeChanged(SERVED, data);
       if (!data) return SERVED === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
@@ -536,6 +536,17 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     held();
     return true;
   } catch { return readFailed(also); }
+}
+// An old card may hold text, a number or null where its replies or its answer should be. It is made whole here, where every list or saved card
+// comes in, so no reader stops at it. An odd reply becomes an empty one: the others keep their places.
+function tidyList(got) {
+  const row = x => !!x && typeof x === 'object' && !Array.isArray(x), rows = x => Array.isArray(x) ? x.every(row) ? x : x.map(r => row(r) ? r : {}) : [];
+  for (const area of ['anchors', 'archived']) for (const items of Object.values(got?.[area] || {})) for (const c of (Array.isArray(items) ? items : []).filter(row)) {
+    if (c.replies) c.replies = rows(c.replies);
+    if (c.reopened) c.reopened = rows(c.reopened);
+    if (c.decision && !row(c.decision)) c.decision = null;
+  }
+  return got;
 }
 // The whole list with what changed since (the server's _changed_since): each list it names is whole and in order;
 // `order`: an area's anchors, when they differ. Null when it was not made for this list or leaves an anchor without cards.
@@ -2786,7 +2797,7 @@ let oldSearch = '';
 let olderServer = false;
 function oldAnswer(r) {
   if (!r.ok) return null;
-  if (r.headers.get('X-Annotate-View') === 'old') return r.json();
+  if (r.headers.get('X-Annotate-View') === 'old') return r.json().then(tidyList);
   olderServer = true;
   r.body?.cancel();
   return null;
@@ -2878,6 +2889,7 @@ function takeOld(got, only) {
 // What the short list brings without being asked, by the server's rule (sync_server.py, _page_rules: hot): such a card is not
 // the page of 50's to take away, and when it is gone from the list, it changed there.
 function comesUnasked(c) {
+  c = Object.assign({}, c, { replies: (c.replies || []).filter(r => r.ts) }); // not the empty ones of tidyList
   const d = c.decision || {}, kind = commentCategory(c);
   const newest = kind === 'review' ? LIVE?.current_version : kind === 'plans' ? PLANS.find(p => 'plan:' + p.id === c.doc)?.current : undefined;
   return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || isUnresolvedDecision(c)
@@ -4961,7 +4973,7 @@ const TYPED = {
 // True when the list as last read now holds the card as saved.
 function keepConfirmed(anchorId, comment, isNew = false) {
   let kept = false;
-  const c = Object.assign({}, comment);
+  const c = tidyList({ anchors: { saved: [Object.assign({}, comment)] } }).anchors.saved[0];
   delete c.carry_history;
   waiting = null;
   storeNew = storeTaken = ++storeAsked;
