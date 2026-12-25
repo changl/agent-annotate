@@ -44,7 +44,7 @@ def visit(tmp_path, monkeypatch, request):
 
 
 def _whole(reads):
-    return [r for r in reads if "view=page" not in r]
+    return [r for r in reads if "view=poll" in r or "view=changed" in r]
 
 
 def _open(page):
@@ -90,12 +90,45 @@ def test_a_link_to_an_old_card_reads_that_card(visit, width):
 
 
 @WIDTHS
-def test_a_link_followed_in_an_open_page_waits_for_its_card(visit, width):
+@pytest.mark.parametrize("tab", ["open", "new"])
+@pytest.mark.parametrize("address", ["feedback=old-8", "feedback=old-8&v=v0"], ids=["alone", "with-version"])
+def test_a_link_opens_its_card_in_an_open_tab_and_in_a_new_one(visit, width, tab, address):
+    page, reads = visit("" if tab == "open" else "#view=review&" + address)
+    if tab == "open":
+        page.evaluate("a => { location.hash = a; }", "#view=review&" + address)
+    expect(page.locator('#comment-list [data-comment-id="old-8"].hl')).to_be_visible()
+    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
+    rows._polls(page, 2)
+    assert page.locator('#comment-list [data-comment-id^="old-"]').count() == 1 and page.locator("[data-load-version]").count() == 1
+    assert not _whole(reads), reads
+
+
+@WIDTHS
+@pytest.mark.parametrize("tab", ["open", "new"])
+@pytest.mark.parametrize("version", ["", "&v=v0"], ids=["alone", "with-version"])
+def test_a_link_to_a_card_that_does_not_exist_follows_the_address(visit, width, tab, version):
+    page, reads = visit("" if tab == "open" else "#view=review&feedback=nowhere" + version)
+    if tab == "open":
+        page.evaluate("a => { location.hash = a; }", "#view=review&feedback=nowhere" + version)
+    if version:  # the version in the address, with its cards, as without a link
+        expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
+        page.wait_for_function("() => AnnotateDocs.findComment('old-6')")
+    rows._polls(page, 2)
+    assert page.locator("#comment-list .hl").count() == 0 and page.locator("[data-load-version]").count() == 0
+    if not version:
+        expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")
+        assert not _whole(reads), reads
+
+
+@WIDTHS
+@pytest.mark.parametrize("version", ["", "&v=v0"], ids=["alone", "with-version"])
+def test_a_link_followed_in_an_open_page_waits_for_its_card(visit, width, version):
     page, reads = visit()
     page.route("**/comments.json?view=page&also=*", lambda route: route.abort(), times=1)
-    page.evaluate("() => { location.hash = '#view=review&feedback=old-8'; }")
+    page.evaluate("() => { location.hash = '#view=review&feedback=old-8" + version + "'; }")
     page.wait_for_timeout(500)
     assert page.locator('#comment-list [data-comment-id="old-8"]').count() == 0
+    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")  # nothing moves until it is there
     rows._polls(page, 1)  # the next poll asks again
     expect(page.locator('#comment-list [data-comment-id="old-8"].hl')).to_be_visible()
     expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
