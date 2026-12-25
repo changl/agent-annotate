@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.43.7
 
 - A comment the reviewer edited after it went out reaches the agent as "Edited comment: …", together with a reply on it. Before, only the reply went out, and an edit was never sent when the agent marked the comment as handled before the next Send (agent-annotate-9tm9).
 - A reply that answers a question is one text with that answer: edited, the new words go out; deleted, nothing of it goes out (agent-annotate-5wxh).
