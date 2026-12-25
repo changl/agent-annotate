@@ -198,6 +198,20 @@ def test_a_mail_of_the_same_second_answers_only_when_it_came_after_the_question(
     assert found(before=False, after=True) == []
 
 
+WORKERS = [{"dispatchId": "ctx_w", "runId": "run_x", "agentTerminalHandle": "term_w", "dispatchStatus": "dispatched"},
+           {"dispatchId": "ctx_old", "runId": "run_x", "agentTerminalHandle": "term_old", "dispatchStatus": "completed"}]
+
+
+def test_a_broken_worker_among_the_retained_ones_is_named(tmp_path, monkeypatch):
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("q1", 61, dispatch="ctx_w")], retained=[None, *WORKERS])
+    assert sorted(got) == ["orca:mail-unreadable", "question:q1"] and "1 workers" in got["orca:mail-unreadable"]
+
+
+def test_a_worker_whose_terminal_orca_calls_retained_still_gets_its_answer(tmp_path, monkeypatch):
+    got, sent = orca_reads(tmp_path, monkeypatch, [q("q1", 61, dispatch="ctx_w"), q("q2", 61, dispatch="ctx_old")], retained=WORKERS)
+    assert list(got) == ["question:q1"] and len(sent) == 1
+
+
 def flagged_worker(dispatch="ctx_a", why="input"):
     return {"dispatchId": dispatch, "runId": "run_x", "taskId": "task_a",
             "projection": {"attention": {"requiresAction": True, "categories": [why]}}}

@@ -633,7 +633,7 @@ def collect(now, save: bool = True) -> dict:
 def _workers(end: float, state: str, now):
     """Each page of Orca's workers whose terminal is in that state, with how many of its records cannot be read."""
     cursor = []
-    for _ in range(10):  # Orca pages at 100; follow nextCursor
+    for _ in range(50):  # Orca pages at 100; follow nextCursor
         page = _orca(end, "worker-list", "--terminal-state", state, "--limit", "100", *cursor)
         yield sound(page["workers"], lambda w: read_worker(w, now))
         following = (page.get("page") or {}).get("nextCursor")
@@ -670,12 +670,17 @@ def queues(now, end: float, save: bool = False) -> dict:
         if save:  # only with the complete list, so a worker on an unread page keeps its clock
             remind_flagged(workers, now, send, FLAGGED)
         unread = "orca:mail-unreadable"  # from here every worker was read, so only mail and questions can be missing
+        # Orca calls the terminal of most running workers "retained", not "active": they ask too, and wait for an answer.
+        retained = list(_workers(end, "retained", now))
+        workers += [w for page, _ in retained for w in page if w.get("dispatchStatus") == "dispatched"]
         active = {w["dispatchId"]: w.get("runId") for w in workers}
-        # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
-        mail, broken = sound(_orca(end, "inbox", "--limit", "500")["messages"], read_mail)
+        # shortcut: the newest 2000 messages reach back about 5 h on a busy day (2026-12-25); mail older than that is not seen.
+        mail, broken = sound(_orca(end, "inbox", "--limit", "2000")["messages"], read_mail)
         problems |= orca_mail(mail, active, objectives, now)
+        if lost := sum(n for _, n in retained):
+            broken = f"{broken} mails and {lost} workers"
         if broken:
-            problems[unread] = f"The host check could not read {broken} of Orca's mails"
+            problems[unread] = f"The host check could not read {broken} of Orca's records"
         if save:
             remind_coordinators(mail, active, now, send, REMINDED)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError
