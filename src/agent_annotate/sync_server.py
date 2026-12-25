@@ -569,7 +569,7 @@ def _own_words(comment: dict, authors: set[str] | None = None) -> str:
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
-    for r in _rows(comment, "replies"):
+    for r in _rows(comment.get("replies")):
         if (isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and not r.get("discarded_at")
                 and (authors is None or r.get("author") in authors)):
             r["sent_at"] = now
@@ -598,23 +598,27 @@ def _written_after(payload: dict):
 def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
     """The cards with such a part. A part's name counts on any card: a new version takes parts along to its own copy."""
     late = _written_after(payload)
+    def mine(who):
+        return isinstance(who, str) and who in authors
     def parts(c):
         def name(*bits):
             return "|".join(str(b or "") for b in bits)
-        d, reopen = c.get("decision") or {}, (c.get("reopened") or [{}])[-1]
-        edited = c.get("edited_at") if (c.get("edited_by") or c.get("author")) in authors else None  # also a card of the agent he opened again
-        if edited or c.get("author") in authors:
+        d = c.get("decision") if isinstance(c.get("decision"), dict) else {}
+        reopen = (_rows(c.get("reopened")) or [{}])[-1]
+        edited = c.get("edited_at") if mine(c.get("edited_by") or c.get("author")) else None  # also a card of the agent he opened again
+        if edited or mine(c.get("author")):
             yield name("comment", c["id"], edited), edited or c.get("created_at")
-        if c.get("restored_by") in authors:
+        if mine(c.get("restored_by")):
             yield name("restored", c["id"], c.get("restored_at")), c.get("restored_at")
-        if d.get("round_pending") and d.get("by") in authors:
+        if d.get("round_pending") and mine(d.get("by")):
             yield name("answer", d.get("id"), d["by"], d.get("ts"), d.get("verdict")), d.get("ts")
-        if c.get("round_pending") and reopen.get("by") in authors:
+        if c.get("round_pending") and mine(reopen.get("by")):
             yield name("reopen", c["id"], reopen.get("ts")), reopen.get("ts")
-        for r in c.get("replies") or []:
-            if r.get("author") in authors and _note_unsent(c, r):
+        for r in _rows(c.get("replies")):
+            if mine(r.get("author")) and _note_unsent(c, r):
                 yield name(r["author"], r.get("ts"), r.get("edited_at"), r.get("text")), r.get("edited_at") or r.get("ts")
-    return {c["id"] for items in store["anchors"].values() for c in items if any(late(name, ts) for name, ts in parts(c))}
+    return {c["id"] for items in store["anchors"].values() for c in items
+            if isinstance(c.get("id"), str) and any(late(name, ts) for name, ts in parts(c))}
 
 
 def _places(store: dict, ids: set) -> dict:
@@ -652,13 +656,17 @@ def _typed(payload: dict, author: str) -> list[dict]:
 
 def _texts(c: dict):
     """The card's own text, its answers and its notes."""
-    lists = [c.get(key) for key in ("decision_history", "replies")]
-    yield from (x for x in [c, c.get("decision"), *(x for some in lists if isinstance(some, list) for x in some)] if isinstance(x, dict))
+    yield from (x for x in [c, c.get("decision"), *_rows(c.get("decision_history")), *_rows(c.get("replies"))] if isinstance(x, dict))
+
+
+def _ids_of(text: dict) -> list[dict]:
+    """The typed texts and saves this stored text came with (_typed)."""
+    return [t for t in _rows(text.get("typed")) if isinstance(t.get("id"), str) and isinstance(t.get("mark"), str)]
 
 
 def _holds(text: dict, typed: list[dict], author: str) -> bool:
     """This text of `author` came with this very save (mark "save"), or with these very words: it is a second try."""
-    have, words = text.get("typed") or [], [t for t in typed if t["mark"] != "save"]
+    have, words = _ids_of(text), [t for t in typed if t["mark"] != "save"]
     return ((text.get("by") or text.get("author")) == author
             and (any(t in have for t in typed if t["mark"] == "save") or bool(words) and all(t in have for t in words)))
 
@@ -670,14 +678,14 @@ def _answer_names(d) -> set[str]:
         return {""}
     name = str(d.get("id") or d.get("ts"))
     return {name + "!"} if d.get("discarded") or d.get("discarded_at") else {
-        name, *(t["id"] for t in d.get("typed") or [] if t["mark"] == "save")}
+        name, *(t["id"] for t in _ids_of(d) if t["mark"] == "save")}
 
 
-def _overtaken(payload: dict, *now: set[str]) -> bool:
+def _overtaken(payload: dict, *now) -> bool:
     """The page got no answer to this save and asks `again`, and what stood there at the press (`over`) has been replaced
     since, by hand on another screen: the repeat is refused. A first try is the last press and goes, as ever."""
     over = payload.get("over")
-    return payload.get("again") is True and isinstance(over, list) and any(not names & {o for o in over if isinstance(o, str)} for names in now)
+    return payload.get("again") is True and isinstance(over, list) and any(not any(o in names for o in over if isinstance(o, str)) for names in now)
 
 
 def _finished(c: dict) -> str:
@@ -713,12 +721,14 @@ def _newer_answers(store: dict, card: dict, order: dict) -> list[set[str]]:
 
 def _bury(where: dict, text: dict) -> None:
     """A deleted text's saves: one that is asked again does not bring it back."""
-    if ids := [t["id"] for t in text.get("typed") or [] if t["mark"] == "save"]:
-        where["deleted_saves"] = [*(where.get("deleted_saves") or []), *ids][-200:]
+    if ids := [t["id"] for t in _ids_of(text) if t["mark"] == "save"]:
+        gone = where.get("deleted_saves")
+        where["deleted_saves"] = [*(gone if isinstance(gone, list) else []), *ids][-200:]
 
 
 def _buried(where: dict, typed: list[dict]) -> bool:
-    return any(t["mark"] == "save" and t["id"] in (where.get("deleted_saves") or []) for t in typed)
+    gone = where.get("deleted_saves")
+    return isinstance(gone, list) and any(t["mark"] == "save" and t["id"] in gone for t in typed)
 
 
 def _same_unsent_answer(c: dict, author: str, chosen: tuple, text: str | None, old_page: bool) -> bool:
@@ -2608,7 +2618,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             typed = _typed(payload, author)
             if _holds(reply, typed, author):
                 return self._respond(200, json.dumps({**c, "ok": True}, ensure_ascii=False).encode())
-            if _overtaken(payload, {reply.get("text")}):
+            if _overtaken(payload, [reply.get("text")]):
                 return self._respond(409, json.dumps({"error": "the note was changed somewhere else", "card": c}, ensure_ascii=False).encode())
             if why := _finished_since(payload, store, c, self._version_order()):
                 return self._respond(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
@@ -2623,7 +2633,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["sent_at"] = None  # the edit goes with the next Send
                 reply.pop("discarded_at", None)  # also words he takes up again
                 if typed:
-                    reply["typed"] = [*(reply.get("typed") or []), *typed]
+                    reply["typed"] = [*_ids_of(reply), *typed]
                 if answers:
                     c["decision"]["text"] = text
             else:
@@ -3062,7 +3072,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         for area in AREAS:
             for aid, items in (hot.get(area) or {}).items():
                 for c in items:
-                    if c.get("id") in want or typed and c.get("id") not in shown and any(t["id"] in typed for x in _texts(c) for t in x.get("typed") or ()):
+                    if c.get("id") in want or typed and c.get("id") not in shown and any(t["id"] in typed for x in _texts(c) for t in _ids_of(x)):
                         want.discard(c["id"])
                         found[area].setdefault(aid, []).append(c)
         for area, aid, i in filter(None, (live_id(hot, cid) for cid in sorted(want))):
@@ -4323,12 +4333,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             typed = _typed(payload, author) if "text" in payload else []
             if _holds(c, typed, author):
                 return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
-            if human(author) and _overtaken(payload, {c.get("text") if "text" in payload else c.get("status", "open")}):
+            if human(author) and _overtaken(payload, [c.get("text") if "text" in payload else c.get("status", "open")]):
                 return self._respond(409, json.dumps({"error": "it was changed somewhere else", "card": c}, ensure_ascii=False).encode())
             if human(author) and (why := _finished_since(payload, store, c, self._version_order())):
                 return self._respond(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
             if typed:
-                c["typed"] = [*(c.get("typed") or []), *typed]
+                c["typed"] = [*_ids_of(c), *typed]
             if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
                     and str(payload["text"] or "").strip() == c.get("text")):
                 if typed:
@@ -5076,14 +5086,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             chosen = (verdict, payload.get("option_id") if isinstance(payload.get("option_id"), str) else None)
             again = _same_unsent_answer(c, author, chosen, text, not typed)
             if again and typed and not _holds(c["decision"], typed, author):  # from another tab: its words are here too
-                c["decision"]["typed"] = [*(c["decision"].get("typed") or []), *typed]
+                c["decision"]["typed"] = [*_ids_of(c["decision"]), *typed]
                 self._v2_save(store)
             if again or any(_holds(t, typed, author) and (t.get("verdict", "comment"), t.get("option_id")) == chosen for t in _texts(c)):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
             if _buried(c, typed):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
-            if _overtaken(payload, *_newer_answers(store, c, self._version_order())):
-                gone = (c.get("decision") or {}).get("discarded")
+            if payload.get("again") is True and _overtaken(payload, *_newer_answers(store, c, self._version_order())):
+                gone = isinstance(c.get("decision"), dict) and c["decision"].get("discarded")
                 return defer(409, json.dumps({"error": "the answer was discarded somewhere else" if gone else "it was answered somewhere else since",
                                               "card": c}, ensure_ascii=False).encode())
             if why := _finished_since(payload, store, c, self._version_order()):

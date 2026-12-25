@@ -518,7 +518,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     }
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
-    const more = isRoundConfirmOpen() && !window.AA.send.locked() ? changedCards() : [];
+    const more = window.AA?.send?.locked() ? [] : isRoundConfirmOpen() ? changedCards() : replacedElsewhere();
     if (more.length) adoptCards(more);
     const cleared = clearSentDrafts();
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
@@ -608,8 +608,19 @@ function sentElsewhere() {
   return [...take, ...out];
 }
 // Words of his on this card, typed anywhere on this page or saved and not sent, or a box of it in use, empty or not.
-const inHisHands = c => typingOn(c.id) || unsentMine(c) || !!window.AnnotateTyped?.unsaved(c.id)
+const inHisHands = c => unsentMine(c) || inUse(c);
+const inUse = c => typingOn(c.id) || !!window.AnnotateTyped?.unsaved(c.id)
   || DOCS.some(doc => withDoc(doc, () => draftCardIds().includes(c.id)));
+// Cards whose unsent answer or notes here are others on the server by now: shown as they are there, so card and Send window
+// say the same. Not one with words, an open box, open choices or a save of this tab on it.
+function replacedElsewhere() {
+  const there = new Map(unsentThere().map(c => [c.id, c]));
+  return !there.size ? [] : flattenStore(false).filter(c => {
+    const now = there.get(c.id);
+    return now && unsentMine(c) && !cardSaves.has(c.id) && !decisionChanging[c.id] && !DOC_CARD.changing[c.id] && now.version === c.version
+      && questionKey(now) === questionKey(c) && partsOf(now) !== partsOf(c) && !inUse(c);
+  }).map(c => c.id);
+}
 // The answers and notes on this card that the server has as sent.
 const sentParts = c => new Set([...(c.replies || []).filter(r => r.sent_at).map(noteKey),
   ...[c.decision, ...(c.decision_history || [])].filter(d => d && !d.round_pending && !d.discarded).map(answerKey)]);
@@ -662,11 +673,21 @@ function drawCards(ids) {
   withDoc(VIEW_DOC, () => withIdIndex(() => {
     const cards = now.map(findCommentById), here = cards.filter(c => c && docOf(c) === DOC);
     if (cards.includes(null)) renderDrawer(); // no card here: its text had a line above the list
-    else if (here.length) renderDrawer(here.map(c => c.id));
+    else if (here.length) drawInPlace(here.map(c => c.id));
     here.forEach(c => sendCommentCountsToFrame(c.anchor_id, c.id, false, true));
   }));
   document.dispatchEvent(new CustomEvent('annotate:store'));
   updateSendState();
+}
+// The first card in view stays where it is when one above it gets another height. A redrawn one in view changes below its top.
+function drawInPlace(ids) {
+  const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
+  const card = [...body.querySelectorAll('[data-comment-id]')].find(el => el.getBoundingClientRect().bottom > top);
+  const was = card?.getBoundingClientRect().top;
+  renderDrawer(ids);
+  if (!card || ids.includes(card.dataset.commentId)) return;
+  const by = (body.querySelector('[data-comment-id="' + cssEsc(card.dataset.commentId) + '"]')?.getBoundingClientRect().top ?? was) - was;
+  if (Math.abs(by) >= 1) body.scrollBy({ top: by, behavior: 'instant' });
 }
 function typingOn(id) {
   if (editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id) || editingComment[id]) return true;
@@ -1328,7 +1349,7 @@ function resumeSaves() {
     else if (/\/decision$/.test(save.path)) carryAnswer(document, save, drafts);
     else carryNote(save, drafts);
   }
-  if (RESUMED.size) pollStore();
+  if (RESUMED.size) pollStore(); // the page's own poll waits while a save is under way
 }
 
 async function apiAccept(id) {
