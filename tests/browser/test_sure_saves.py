@@ -426,39 +426,77 @@ def test_a_late_reply_never_brings_back_words_edited_or_deleted_elsewhere(tmp_pa
             assert page.locator("#send-count").text_content() == count
 
 
-@pytest.mark.parametrize("how", ["desk", "ipad"])
-def test_nothing_in_view_moves_when_a_card_above_it_is_taken_over(tmp_path, how):
+@pytest.mark.parametrize("how", ["desk", "phone", "ipad"])
+@pytest.mark.parametrize("first", ["stays-as-it-is", "is-drawn-again", "is-drawn-again-with-a-box", "goes-away"])
+def test_nothing_in_view_moves_when_a_card_above_it_is_taken_over(tmp_path, first, how):
+    """One slow poll changes a card above the view, and in the other cases also the first one in view. He scrolls meanwhile."""
     directory = _page(tmp_path)
     with _session(tmp_path, directory, ipad=how == "ipad") as (page, base, _restart):
         for n in range(1, 13):
+            if n == 2 and first == "goes-away":  # answered by a reply: without it the question is open again, in another section
+                _reviewer(base, "api/comments/question-2/reply", {"text": "Brief"})
+                continue
             _reviewer(base, f"api/comments/question-{n}/decision", {"verdict": "comment", "text": "In words. " * 9, "defer_push": True})
-        page.set_viewport_size({"width": page.viewport_size["width"], "height": 520})
+        page.set_viewport_size({"width": 390 if how == "phone" else page.viewport_size["width"], "height": 900 if first.endswith("a-box") else 620})  # the box is in view
         _reviewer(base, "api/comments/question-1/reply", {"text": "Short"})
+        if first.startswith("is-drawn-again"):
+            _reviewer(base, "api/comments/question-2/reply", {"text": "Brief"})
         page.reload(wait_until="networkidle")
         ready(page)
         feedback(page)
-        card = _card(page, 1)
-        if card.locator('[data-action="open-card"]').count():
-            card.locator('[data-action="open-card"]').click()
-        tops = """() => { const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
-            const rail = [...body.querySelectorAll('[data-comment-id]')].find(e => e.getBoundingClientRect().top > top + 40);
+        for n in (1, 2):
+            card = _card(page, n)
+            if card.locator('[data-action="open-card"]').count():
+                card.locator('[data-action="open-card"]').click()
+        if first == "is-drawn-again-with-a-box":  # the box in view is held as well: together they correct once
+            _card(page, 3).locator('[data-action="open-card"]').click()
+            _card(page, 3).locator("[data-decision-say-ta]").fill(WORDS)
+        held = "question-2" if first.startswith("is-drawn-again") else "question-3"
+        tops = """id => { const body = document.getElementById('drawer-body');
             const doc = document.getElementById('content-frame').contentDocument, view = doc.scrollingElement;
-            const block = [...doc.querySelectorAll('p, h2, h3, li, button, textarea')].find(e => e.getClientRects().length && e.getBoundingClientRect().top > 60 && !e.closest('[data-strip-item="question-1"], [data-comment-id="question-1"]'));
-            window.seen = window.seen || { rail, block };
-            return { rail: Math.round(seen.rail.getBoundingClientRect().top), block: Math.round(seen.block.getBoundingClientRect().top),
-                scrolled: [Math.round(body.scrollTop), Math.round(view.scrollTop)] }; }"""
-        page.evaluate("""() => { const card = document.querySelector('#comment-list [data-comment-id="question-1"]'), body = document.getElementById('drawer-body');
-            body.scrollTop += card.getBoundingClientRect().bottom - body.getBoundingClientRect().top + 60;
+            window.seen = window.seen || [...doc.querySelectorAll('p, h2, h3, li, button, textarea')].find(e => e.getClientRects().length && e.getBoundingClientRect().top > 60
+                && !e.closest('[data-strip-item="question-1"], [data-comment-id="question-1"], [data-strip-item="question-2"], [data-comment-id="question-2"]'));
+            return { rail: Math.round(body.querySelector('[data-comment-id="' + id + '"]').getBoundingClientRect().top - body.getBoundingClientRect().top), block: Math.round(seen.getBoundingClientRect().top),
+                scrolled: Math.round(body.scrollTop) }; }"""
+        page.evaluate("""() => { const card = document.querySelector('#comment-list [data-comment-id="question-2"]'), body = document.getElementById('drawer-body');
+            body.scrollTop += card.getBoundingClientRect().top - body.getBoundingClientRect().top + 30;
             const view = document.getElementById('content-frame').contentDocument.scrollingElement; view.scrollTop = view.scrollHeight; }""")
-        page.evaluate("() => document.activeElement.blur()")  # opening the card put the cursor in its box
+        if first != "is-drawn-again-with-a-box":
+            page.evaluate("() => document.activeElement.blur()")  # opening the card put the cursor in its box
         page.wait_for_timeout(400)
-        before = page.evaluate(tops)
-        assert before["scrolled"][0] > 0, before
-        _change(base, directory, "question-1", "Short", "A much longer note than before. " * 30)
+        if first == "is-drawn-again-with-a-box":
+            held = "question-3"
+        reads, start = [], page.evaluate(tops, held)["scrolled"]
+        slow = [True]
+        page.route("**/comments.json*", lambda route: reads.append(route) if slow[0] else route.continue_())
+        long = "A much longer note than before. " * 30
+        _change(base, directory, "question-1", "Short", long)
+        if first != "stays-as-it-is":
+            _change(base, directory, "question-2", "Brief", None if first == "goes-away" else long)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        while not reads:
+            page.wait_for_timeout(50)
+        if how == "ipad":  # no wheel there
+            page.evaluate("() => document.getElementById('drawer-body').scrollBy({ top: 24, behavior: 'instant' })")
+        else:
+            page.locator("#drawer-body").hover(position={"x": 40, "y": 200})
+            page.mouse.wheel(0, 24)
+        page.wait_for_timeout(500)
+        before = page.evaluate(tops, held)
+        assert abs(before["scrolled"] - start - 24) < 2, (start, before)
+        assert "much longer" not in _card(page, 1).text_content()
+        slow[0] = False
+        for route in reads:
+            route.continue_()
         _polls(page)
-        assert "much longer" in card.text_content()
-        after = page.evaluate(tops)
-        assert abs(after["rail"] - before["rail"]) < 2 and abs(after["block"] - before["block"]) < 2, (before, after)
+        assert "much longer" in _card(page, 1).text_content()
+        assert ("much longer" in _card(page, 2).text_content()) == first.startswith("is-drawn-again")
+        if first == "goes-away":
+            assert page.evaluate("() => !AnnotateDocs.findComment('question-2').decision")
+        after = page.evaluate(tops, held)
+        assert abs(after["rail"] - before["rail"]) < 2, (before, after)
+        # In the document a question that is open again needs more room for its choices: nothing holds the place there yet.
+        assert first == "goes-away" or abs(after["block"] - before["block"]) < 2, (before, after)
 
 
 @pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
