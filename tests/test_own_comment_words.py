@@ -282,3 +282,17 @@ def test_a_comment_that_went_out_is_never_deleted(page):
     page.send()
     page.edit("New words")
     assert page.delete() == 409
+
+
+@pytest.mark.parametrize("edited_at, seen, goes", [
+    ("2020-01-03T00:00:00Z", "open", False), ("2020-01-03T00:00:01Z", "open", False), ("2020-01-03T00:05:00Z", "open", True),
+    ("2020-01-03T00:00:00Z", "addressed_by_agent", True), ("2020-01-03T00:00:00Z", "resolved_in_version", True)],
+    ids=["move", "saved-a-second-later", "opened-again-later", "handled-then-opened-again-and-moved", "resolved-then-opened-again-and-moved"])
+def test_a_re_open_from_before_this_version_goes_whatever_was_moved(page, edited_at, seen, goes):
+    """Review 27. A move hides only the edit time it wrote itself, and nothing on a comment that was opened again."""
+    page.send()
+    page.went_out_before()
+    page.on_disk(reanchor={**MOVE["reanchor"], "ts": "2020-01-03T00:00:00.400Z"}, edited_at=edited_at, edited_by=ME,
+                 agent_snapshot={**page.agent_reads(), "status": seen})
+    assert page.send() == ("First words" if goes else None)
+    assert page.send() is None

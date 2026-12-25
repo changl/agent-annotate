@@ -111,6 +111,28 @@ def test_a_save_from_before_this_version_shows_as_it_did(tmp_path, monkeypatch, 
 
 
 @WIDTHS
+@pytest.mark.parametrize("edited_at, seen, count", [("2020-01-03T00:00:00Z", "open", "0"), ("2020-01-03T00:05:00Z", "open", "1"),
+                                                    ("2020-01-03T00:00:00Z", "addressed_by_agent", "1")],
+                         ids=["move", "move-reopen", "reopen-move"])
+def test_a_move_and_a_re_open_from_before_this_version_count_as_they_did(tmp_path, monkeypatch, capsys, width, edited_at, seen, count):
+    """Review 27: a move hides only its own edit time, never a Re-open."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        comment = Comment(base, directory, width, capsys)
+        path = directory / "comments.json"
+        whole = json.loads(path.read_text())
+        card = next(c for items in whole["anchors"].values() for c in items if c["id"] == comment.id)
+        card.update(created_at="2020-01-01T00:00:00Z", flagged_at="2020-01-02T00:00:00Z", edited_at=edited_at, edited_by=card["author"],
+                    reanchor={"strategy": "manual-repin", "ts": "2020-01-03T00:00:00.400Z"}, agent_snapshot={**card, "status": seen})
+        path.write_text(json.dumps(whole))
+        page = computer()
+        rows._polls(page)
+        rows._shows(page, count)
+        if count == "1":
+            assert comment.send(page)[:3] == ("First words",) * 3
+            rows._shows(page, "0")
+
+
+@WIDTHS
 def test_an_edit_on_one_computer_goes_with_the_send_of_another(tmp_path, monkeypatch, capsys, width):
     with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
         comment = Comment(base, directory, width, capsys)

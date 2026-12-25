@@ -898,11 +898,13 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
     return answers
 
 
-def _moved_since(comment: dict, flagged_at: float) -> bool:
-    """The reviewer moved the pin of their own comment after it last went out. Up to 2.43.6 a move set the edit time, which
-    then sent the old words again."""
-    move = comment.get("reanchor")
-    return human(comment.get("author")) and isinstance(move, dict) and move.get("strategy") == "manual-repin" and _iso_timestamp(move.get("ts")) > flagged_at
+def _only_moved(comment: dict) -> bool:
+    """The edit time of the reviewer's own comment is that of a moved pin: up to 2.43.6 a move set it, which then sent the
+    old words again. Not when they opened the comment again since it went out: the agent still sees it as handled."""
+    move, seen = comment.get("reanchor"), comment.get("agent_snapshot")
+    return (human(comment.get("author")) and isinstance(move, dict) and move.get("strategy") == "manual-repin"
+            and abs(_iso_timestamp(comment.get("edited_at")) - _iso_timestamp(move.get("ts"))) <= 2
+            and not (isinstance(seen, dict) and seen.get("status", "open") != "open" == comment.get("status")))
 
 
 def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
@@ -925,7 +927,7 @@ def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
     latest = 0.0
     if not str(comment.get("author") or "").startswith("agent:") and (authors is None or comment.get("author") in authors):
         latest = _iso_timestamp(comment.get("created_at"))
-    if not _moved_since(comment, flagged_at) and not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
+    if not _only_moved(comment) and not str(comment.get("edited_by") or comment.get("author") or "").startswith("agent:") and (authors is None or (comment.get("edited_by") or comment.get("author")) in authors):
         latest = max(latest, _iso_timestamp(comment.get("edited_at")))
     for reply in comment.get("replies") if isinstance(comment.get("replies"), list) else []:
         if (isinstance(reply, dict) and not reply.get("discarded_at") and not str(reply.get("author") or "").startswith("agent:")
