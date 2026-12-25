@@ -670,11 +670,14 @@ function clearSentDrafts() {
     delete DRAFTS[key];
     window.AnnotateTyped.shows({ key, doc: typedDoc(doc), text: '' });
     hit.push(id);
-    const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(id) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
     if (key === 'gf' && doc !== VIEW_DOC) return; // the box on screen is another document's
-    for (const root of [document, frameDoc()]) root?.querySelectorAll(box).forEach(ta => { if (ta.value === text) ta.value = ''; });
+    boxesOf(key).forEach(ta => { if (ta.value === text) ta.value = ''; });
   });
   return hit;
+}
+function boxesOf(key) {
+  const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(key.slice(4)) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
+  return [document, frameDoc()].flatMap(root => root ? [...root.querySelectorAll(box)] : []);
 }
 // The server's limit is 200: cards with typed text come first, then those no read has named yet.
 function alsoNow() {
@@ -1252,7 +1255,10 @@ const savingText = save => save && save.slow ? 'Still saving, the line is slow' 
 const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? ' Your text is still here.' : '');
 // The words of a refused save return to their box, above what was typed there since.
 function giveBack(save, drafts) {
-  if (save.kept && save.words) setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
+  if (!save.kept || !save.words) return;
+  setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
+  // The next redraw reads a box on screen back into its draft, so the box gets them as well.
+  if (save.key !== 'pop' && drafts === typedDrafts(save.key)) boxesOf(save.key).forEach(ta => { ta.value = drafts[save.key]; });
 }
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
@@ -5596,7 +5602,6 @@ async function submitPageNow(alsoPending, receipt, say) {
   });
   let unsure = 0; // saves tried in a document where one was refused, had no answer or is on a card the list does not have
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // a document's turn to save its boxes comes within 15 s
-  const slow = setTimeout(() => say('Still saving, the line is slow. The Send follows by itself.'), SLOW_AFTER);
   try {
     for (const doc of Object.keys(taken)) {
       // em5q L2: a document whose turn has not come by the limit (a load ahead of it) is held, and its job, when it runs, does nothing.
@@ -5608,7 +5613,7 @@ async function submitPageNow(alsoPending, receipt, say) {
       says.concat(replies).forEach(({ c }) => { held.add(c.id).add(withDoc(doc, () => feedbackTarget(c).id)); failedIds.add(doc + '|' + c.id); });
       if (gf.trim()) failedIds.add(doc + '|gf:' + doc);
     }
-  } finally { by.over = true; clearTimeout(slow); }
+  } finally { by.over = true; }
   const failed = lines.filter(it => it.id && (failedIds.has(it.cat + '|' + it.id) || held.has(it.id)));
   // A change that did not save on a card with no line here (an edit of a sent note) is named too.
   unsaved.filter(id => !lines.some(it => it.id === id)).forEach(id => failed.push({ label: '#' + (NUM_MAP[id] || '') + ' · your edit', id }));
@@ -5647,9 +5652,7 @@ async function submitPageNow(alsoPending, receipt, say) {
   const pressed = { since: new Date(Math.floor((sendingNow.at + serverAhead) / 1000) * 1000).toISOString(), what: Object.fromEntries(sendingNow.parts) };
   const send = async (path, its, fields) => {
     keepSend({ id: sendId, left: true });
-    const slow = setTimeout(() => say('Still sending, the line is slow. You need not press again.'), SLOW_AFTER);
     const r = await askUntil(sendId, path, 'POST', Object.assign(receiptPayload(its, sendId), pressed, fields, keep));
-    clearTimeout(slow);
     unknown = !!r.old;
     return r.data || false;
   };

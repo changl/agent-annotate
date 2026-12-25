@@ -1146,7 +1146,7 @@ def test_r1b_a_draft_whose_save_gets_no_answer_goes_with_the_rest(tmp_path, monk
             _box(page, n).fill(_words(n))
         Hold(page, re.compile(r"/api/comments/question-3/decision"), count=1)  # a stalled connection: no answer at all
         _send_click(page)
-        page.wait_for_function("() => /Still saving, the line is slow/.test(document.getElementById('round-confirm-sub').textContent)")
+        page.wait_for_function("() => /Still sending, you can go on/.test(document.getElementById('round-confirm-sub').textContent)")
         assert _send_done(page) is None  # one press
         wait_sends(sends, 1)
         assert sorted(_round_answers(directory)) == [(1, _words(1)), (2, _expected(2)), (3, _words(3)), (4, _words(4))]
