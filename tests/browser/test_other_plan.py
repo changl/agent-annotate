@@ -312,34 +312,41 @@ def test_words_a_send_saves_keep_their_plan_when_he_goes_to_another(plans, width
 
 
 @pytest.mark.parametrize("width", [1440], ids=["desk"])
-@pytest.mark.parametrize("pressed", ["alpha", "review", "alpha-then-beta"])
+@pytest.mark.parametrize("pressed", ["alpha", "review", "review-then-beta"])
 def test_refresh_is_for_the_document_it_was_pressed_in(plans, tmp_path, width, pressed):
-    """agent-annotate-gtuk: he presses it during a check and goes to Beta before the check ends."""
+    """agent-annotate-gtuk: he presses it during a check and goes to Beta before the check ends. The press waits for
+    the check in the Review, whose button names a version the page does not have yet; in Alpha it does not."""
     page, directory = plans
+    review = pressed.startswith("review")
     frame, fresh, newer = page.locator("#content-frame"), page.locator("#aa-fresh"), page.locator("#aa-fresh .aa-fresh-v")
 
     def revise(plan):
         publish_plan_revision(directory, plan, f"<h1>{plan} 3</h1><p>Plan.</p>", title=plan.title())
 
-    if pressed == "review":
+    if review:
         _publish_v2(tmp_path, directory)
     else:
         _go(page, "plans", "alpha")
         revise("alpha")
-    kept, let_go = _hold(page, "**/current.meta.json*" if pressed == "review" else "**/api/plans/alpha*")
+    kept, let_go = _hold(page, "**/current.meta.json*" if review else "**/api/plans/alpha*")
     page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
     _wait_for(page, kept)
+    if review:
+        page.wait_for_function("""() => { AnnotateDocs.renderHistoryInto('review');  // the store is read, the versions are not
+            return document.querySelector('#aa-fresh .aa-fresh-v').textContent === 'v2'; }""")
     fresh.click()
+    expect(page.locator("#aa-fresh.is-checking")).to_have_count(1 if review else 0)
     _go(page, "plans", "beta")
     expect(frame).to_have_attribute("data-version", "v2")
     revise("beta")
-    if pressed == "alpha-then-beta":
+    if pressed == "review-then-beta":
         fresh.click()  # this one is for Beta
     let_go()
     expect(page.locator("#aa-fresh.is-checking")).to_have_count(0)
-    if pressed == "alpha-then-beta":
+    if pressed == "review-then-beta":
         expect(frame).to_have_attribute("data-version", "v3")
         return
+    rows._polls(page, 1)
     expect(newer).to_have_text("v3")
     page.wait_for_timeout(500)
     assert frame.get_attribute("data-plan") == "beta" and frame.get_attribute("data-version") == "v2"

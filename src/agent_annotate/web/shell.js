@@ -2189,7 +2189,8 @@ async function freshTap() {
   const btn = document.getElementById('aa-fresh');
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
-  try { await pollNow(); } finally { btn.classList.remove('is-checking'); }
+  const named = btn.querySelector('.aa-fresh-v').textContent; // a version the page may not have yet
+  try { await pollNow(named && VIEW_DOC && named !== withDoc(VIEW_DOC, latestVersion)); } finally { btn.classList.remove('is-checking'); }
   if (typedDoc(VIEW_DOC) !== freshFor) return;
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
@@ -7008,8 +7009,8 @@ async function init() {
     nextAt = Date.now() + ms;
     refreshTimer = setTimeout(refresh, ms);
   }
-  // A check on its way may have read the versions before the one the button names: so wait for it, then check.
-  pollNow = async () => { idlePolls = 0; await refreshing; return refresh(); };
+  // A check on its way may have read the versions before the one the button names: only then wait for it, and check again.
+  pollNow = async (behind) => { idlePolls = 0; if (behind) await refreshing; return refresh(); };
   async function refresh() {
     clearTimeout(refreshTimer);
     if (document.hidden) return;
