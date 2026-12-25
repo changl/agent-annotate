@@ -100,6 +100,44 @@ def test_one_version_comes_whole_with_the_count_of_what_was_before_it():
 
 
 @pytest.mark.parametrize("n", [60, 400], ids=["one file", "split"])
+def test_an_oddly_stored_card_stops_no_read_of_older_cards(tmp_path, n):
+    """With a question or an answer stored as text, 2.43.8 gave no reply to the first read of the page. Here each card is listed, found and named like any other."""
+    from browser.test_card_layout import _serve
+    from browser.test_keep_drafts import _directory
+    from browser.test_page_budget import _long_history
+    directory = _directory(tmp_path)
+    _long_history(directory, n)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    odd = {"answer-text": {"decision": "accept"}, "note-text": {"replies": ["hi"]}, "nothing": {"decision": None, "replies": None, "decision_request": None},
+           "question-text": {"decision_request": "Which?"}, "number-text": {"number": "77"}, "no-time": {"created_at": None, "text": None},
+           "target-text": {"target": "legacy", "response_text": 5}}
+    for name, fields in odd.items():
+        store["anchors"][f"s:{name}"] = [{**store["anchors"]["s:old8"][0], "id": f"odd-{name}", "anchor_id": f"s:{name}", "text": "Oddly zebra", **fields}]
+    path.write_text(json.dumps(store))
+    process, base = _serve(tmp_path, directory)
+
+    def get(**query):
+        with urllib.request.urlopen(base + "comments.json?" + urllib.parse.urlencode(query)) as r:
+            return json.load(r)
+    try:
+        shown = {c["id"] for area in ("anchors", "archived") for cs in get(view="poll")[area].values() for c in cs}
+        short = {c["id"] for area in ("anchors", "archived") for cs in get(view="page")[area].values() for c in cs}
+        seen, after = [], ""
+        while after is not None:
+            page = get(view="old", doc="review", list="earlier", after=json.dumps(after) if after else "")
+            seen, after = seen + page["ids"], page["next"]
+        assert len(seen) == len(set(seen)) and shown == short | set(seen) and {f"odd-{name}" for name in odd} <= shown
+        assert get(view="old", doc="review", list="earlier", q="zebra")["total"] >= len(odd) - 2  # one has no text, one is open
+        assert {f"odd-{name}" for name in odd} <= set(get(view="old", doc="review", list="version", v="v0")["ids"])
+        assert get(view="old", doc="review", list="rest")["total"] > 0
+        assert "omitted" in get(view="page", also=",".join(f"odd-{name}" for name in odd))
+    finally:
+        process.terminate()
+        process.wait(10)
+
+
+@pytest.mark.parametrize("n", [60, 400], ids=["one file", "split"])
 def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
     from browser.test_card_layout import _serve
     from browser.test_keep_drafts import _directory

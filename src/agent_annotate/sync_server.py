@@ -1147,7 +1147,8 @@ _LEADING_NUMBER = re.compile(r"^\s*(?:Q|#)\s*\d+[\s:.\-—–]*", re.IGNORECASE)
 
 def _prompt_keys(comment: dict) -> set[str]:
     """shell.js promptKey, with and without a leading Q<n> (displayPrompt drops it when it matches the label)."""
-    prompt = str((comment.get("decision_request") or {}).get("prompt") or "")
+    ask = comment.get("decision_request")
+    prompt = str(ask.get("prompt") or "") if isinstance(ask, dict) else ""
     norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()  # noqa: E731  (shell.js normText)
     doc = str(comment.get("doc") or "") + "\n"
     return {doc + norm(p) for p in (prompt, _LEADING_NUMBER.sub("", prompt, count=1)) if norm(p)}
@@ -1398,7 +1399,7 @@ def _count_omitted(omitted: dict, rules, area: str, c: dict, n: int = 1) -> None
     left["earlier"] += n
     if area == "anchors" and c.get("decision_request") and c.get("status") not in ("archived", "resolved_in_version"):
         left["rest"] += n
-        left["rest_missing"] += 0 if (c.get("decision") or {}).get("verdict") else n
+        left["rest_missing"] += 0 if isinstance(c.get("decision"), dict) and c["decision"].get("verdict") else n
 
 
 def _page_store(store: dict, numbers: dict, docs: dict, cold_rows=()) -> dict:
