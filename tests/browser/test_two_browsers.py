@@ -81,6 +81,11 @@ def test_one_press_sends_everything_once_and_both_browsers_show_it(tmp_path, mon
         other_browser.close()
 
 
+def _ask_for_all(page):
+    """History asks for the whole list, and the read goes on after he left it (#40128: Earlier feedback does not ask)."""
+    page.evaluate("() => { AA.rail.setTab('history'); AA.rail.setTab('feedback'); }")
+
+
 def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monkeypatch):
     """12 s for the whole list, longer than the 10 s of every other read."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
@@ -90,7 +95,7 @@ def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monk
         page = _open(page, base, 1440)
         asked = []
         page.on("response", lambda r: asked.append(r.url) if "comments.json" in r.url else None)
-        page.locator('[data-section-toggle="earlier"]').click()
+        _ask_for_all(page)
         page.wait_for_timeout(500)
         new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
         box = page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]')
@@ -103,7 +108,6 @@ def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monk
         wait_sends(sends, 1)
         assert any("view=page" in url for url in asked)  # the short list went on
         page.wait_for_function("() => !window.AnnotateDocs.store().partial", timeout=45000)
-        assert page.locator('#comment-list [data-section="earlier"] .citem').count()
         assert page.locator("#send-count").text_content() == "0"
 
 
@@ -115,7 +119,7 @@ def test_a_tab_that_has_the_whole_list_saves_and_sends_without_waiting_for_it(tm
         page.reload(wait_until="networkidle")
         ready(page)
         feedback(page)
-        page.locator('[data-section-toggle="earlier"]').click()
+        _ask_for_all(page)
         page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         page.evaluate(SLOW)  # from here on
         new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
@@ -140,7 +144,7 @@ def test_a_send_reads_the_whole_list_once_before_and_once_after_the_round(tmp_pa
         base = page.url.split("#")[0]
         _publish(tmp_path, directory, base, "v2")
         page = _open(page, base, 1440)
-        page.locator('[data-section-toggle="earlier"]').click()
+        _ask_for_all(page)
         page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
         _type(page, page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]'), "Go now")
@@ -266,7 +270,7 @@ def test_a_tab_with_the_whole_list_asks_only_for_what_changed(tmp_path, monkeypa
         base = page.url.split("#")[0]
         _publish(tmp_path, directory, base, "v2")
         page = _open(page, base, 1440)
-        page.locator('[data-section-toggle="earlier"]').click()
+        _ask_for_all(page)
         page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
         asked = []
@@ -369,7 +373,7 @@ def test_the_tabs_own_change_never_hides_another_one_of_the_same_card(tmp_path, 
         if own == "note":
             server("POST", f"api/comments/{new[1]}/decision", {"verdict": "comment", "text": "Before"})
         page.evaluate("() => window.AnnotateDocs.reload()")
-        page.locator('[data-section-toggle="earlier"]').click()
+        _ask_for_all(page)
         page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         feedback(page)
         before = file.read_text()
