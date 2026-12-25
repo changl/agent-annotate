@@ -1,6 +1,7 @@
 """agent-annotate-5wxh: a reply on an open question is its answer. The two are one text: what the reviewer edits or deletes
 is what goes out, and the receipt says the same."""
 import json
+import uuid
 
 import pytest
 from test_comment_carryover import _call, server  # noqa: F401
@@ -20,7 +21,7 @@ def _reply(httpd, cid, text):
 def _send(httpd, directory, cid):
     """(the answers of the round, the line its receipt has for the card)."""
     before = len(_rounds(directory))
-    code, out = _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1", "answer": "as the tab had it", "id": cid}]}, author=ME)
+    code, out = _call(httpd, "POST", "/api/rounds/submit", {"send_id": "send-" + uuid.uuid4().hex, "receipt": [{"cat": "review", "label": "#1", "answer": "as the tab had it", "id": cid}]}, author=ME)
     assert code == 200, out
     return ([a["text"] for a in _rounds(directory)[-1]["answers"]], [x["answer"] for x in _rounds(directory)[-1]["receipt"]]) if len(_rounds(directory)) > before else ([], [])
 

@@ -112,17 +112,21 @@ def test_a_save_from_before_this_version_shows_as_it_did(tmp_path, monkeypatch, 
 
 @WIDTHS
 @pytest.mark.parametrize("edited_at, seen, count", [("2020-01-03T00:00:00Z", "open", "0"), ("2020-01-03T00:05:00Z", "open", "1"),
-                                                    ("2020-01-03T00:00:00Z", "addressed_by_agent", "1")],
-                         ids=["move", "move-reopen", "reopen-move"])
+                                                    ("2020-01-03T00:00:00Z", "addressed_by_agent", "1"),
+                                                    ("2020-01-03T00:00:00Z", {"response_text": "Done."}, "1"),
+                                                    ("2020-01-03T00:00:00Z", {"resolved_at": "2020-01-02T12:00:00Z"}, "1"),
+                                                    ("2020-01-03T00:00:00Z", {"resolved_at": "2020-01-01T12:00:00Z"}, "0")],
+                         ids=["move", "move-reopen", "reopen-move", "addressed-before-november", "resolved-before-november", "resolved-earlier"])
 def test_a_move_and_a_re_open_from_before_this_version_count_as_they_did(tmp_path, monkeypatch, capsys, width, edited_at, seen, count):
-    """Review 27: a move hides only its own edit time, never a Re-open."""
+    """Review 27: a move hides only its own edit time, never a Re-open. Before November no agent_snapshot was kept."""
     with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
         comment = Comment(base, directory, width, capsys)
         path = directory / "comments.json"
         whole = json.loads(path.read_text())
         card = next(c for items in whole["anchors"].values() for c in items if c["id"] == comment.id)
         card.update(created_at="2020-01-01T00:00:00Z", flagged_at="2020-01-02T00:00:00Z", edited_at=edited_at, edited_by=card["author"],
-                    reanchor={"strategy": "manual-repin", "ts": "2020-01-03T00:00:00.400Z"}, agent_snapshot={**card, "status": seen})
+                    reanchor={"strategy": "manual-repin", "ts": "2020-01-03T00:00:00.400Z"},
+                    **({"agent_snapshot": {**card, "status": seen}} if isinstance(seen, str) else seen))
         path.write_text(json.dumps(whole))
         page = computer()
         rows._polls(page)

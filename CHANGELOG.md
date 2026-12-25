@@ -8,6 +8,17 @@
 - What was sent on another computer shows as sent here also when the page has read more than 200 older cards, or when more than 200 old cards have typed words. Before, such a card could stay in the Send window as not sent. A link to an old card opens in that case too.
 - A page that was open while its server restarted says again that something new came. Before, the button at the top counted nothing until it was pressed.
 - The pencil on an answered old card opens the box where it was pressed. Before, on a wide screen, the page went to the card's version, where the box was inside a closed section.
+
+## 2.43.9
+
+- On a slow line a save is never called "Failed to send" only because the reply is late. The card stays answered and says "Saving…", and the same save is asked again by its id until the server answers, also after a reload. Only a real refusal gives the card and the words back (agent-annotate-fx60).
+- The server takes the same save twice as one: no second note and no second answer.
+- Send waits for saves that are still under way and says so. A Send whose reply was lost is asked again by its id: one press, one round.
+- Nothing written after the press on Send goes with that Send. It waits for the next one.
+- A saved reply or note draws only its own card.
+
+## 2.43.8
+
 - A visit no longer opens "Earlier feedback" because it was open the last time. The old cards are read and drawn after a press, in that visit only. On a page with 27,000 cards that is 2.5 MB over the line and about 830 MB of the tab's memory saved per visit (#40128).
 - A link to an old card reads that card, not the whole list, and shows it on its own version, with a button for the version's other feedback. Followed in a page that is already open, the link works for old cards too.
 - Words typed on an old card bring that card alone.

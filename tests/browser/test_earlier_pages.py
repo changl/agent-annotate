@@ -375,13 +375,13 @@ def test_a_page_that_failed_to_load_says_so_and_comes_with_try_again(visit, widt
     expect(again).to_have_count(0)
 
 
-@pytest.fixture(scope="module")
-def before_view_old(tmp_path_factory):
-    """The code of 2.43.8, the last release whose server does not know view=old."""
-    root = tmp_path_factory.mktemp("v2438")
-    got = subprocess.run(["git", "archive", "-o", str(root / "src.tar"), "v2.43.8", "src"], cwd=Path(__file__).parents[2], capture_output=True)
+@pytest.fixture(scope="module", params=["v2.43.8", "8b465f82"], ids=["2.43.8", "2.43.9"])
+def before_view_old(tmp_path_factory, request):
+    """The code of the last two releases whose servers do not know view=old; the second one takes repeated saves."""
+    root = tmp_path_factory.mktemp("before")
+    got = subprocess.run(["git", "archive", "-o", str(root / "src.tar"), request.param, "src"], cwd=Path(__file__).parents[2], capture_output=True)
     if got.returncode:
-        pytest.skip("the tag v2.43.8 is not in this clone")
+        pytest.skip(f"{request.param} is not in this clone")
     subprocess.run(["tar", "-xf", str(root / "src.tar"), "-C", str(root)], check=True)
     return str(root / "src")
 

@@ -27,7 +27,7 @@ BYTES = """(since) => performance.getEntriesByType('resource').slice(since)
 def _long_history(directory, n=1500):
     path = directory / "comments.json"
     store = json.loads(path.read_text())
-    done = {"verdict": "accept", "by": "reviewer@example.com", "at": "2026-09-01T10:00:00Z"}
+    done = {"verdict": "accept", "by": "reviewer@example.com", "ts": "2026-09-01T10:00:00Z"}
     for i in range(n):
         aid = f"s:old{i}"
         area = "archived" if i % 2 else "anchors"
@@ -36,7 +36,7 @@ def _long_history(directory, n=1500):
             "status": "archived" if i % 2 else "addressed_by_agent", "created_at": "2026-09-01T09:00:00Z",
             "text": "Settled long ago. " * 20, "decision": done,
             "decision_request": {"prompt": f"Old question {i}?", "options": [{"id": "accept", "label": "Yes"}]},
-            "replies": [{"author": "reviewer@example.com", "text": "Answered. " * 15, "sent_at": "2026-09-01T10:00:00Z"}]}]
+            "replies": [{"author": "reviewer@example.com", "text": "Answered. " * 15, "ts": "2026-09-01T10:00:00Z", "sent_at": "2026-09-01T10:00:00Z"}]}]
     path.write_text(json.dumps(store))
     meta_path = directory / "current.meta.json"
     meta = json.loads(meta_path.read_text())

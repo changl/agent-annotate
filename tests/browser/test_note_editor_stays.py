@@ -57,8 +57,15 @@ def _answer(page, card, place, text):
     card.locator('[data-decision-action="comment"]' if place == "document" else '[data-note-action="add"]').click()
 
 
+def _unfold(card):
+    for opener in ('[data-action="open-card"]', '[data-decision-action="unfold"]'):
+        if card.locator(opener).count():
+            card.locator(opener).click()
+
+
 def _type_on(page, card):
     """The pencil on the answer just given, then MORE at five keys a second."""
+    _unfold(card)
     card.locator('[data-note-action="edit"][data-key="decision"]').click()
     editor = card.locator("[data-note-edit]")
     editor.click()
@@ -112,14 +119,15 @@ def test_an_opened_card_keeps_the_cursor_too(tmp_path, monkeypatch, place, width
 
 
 @PLACES
-def test_a_save_confirmed_too_late_never_takes_the_editor(tmp_path, monkeypatch, place, width):
-    """#40117: the server has S1, but the page gave up on its answer after 15 s, in the middle of a word."""
+def test_a_save_asked_again_never_takes_the_editor(tmp_path, monkeypatch, place, width):
+    """#40117: the server has S1, but its answer is late: after 15 s, in the middle of a word, the page asks again."""
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         card = _open(page, place, width)
         _slow(page, read=3000, save=17000)
         _answer(page, card, place, S1)
         editor = _type_on(page, card)
-        page.wait_for_function("id => !window.AnnotateDocs.comments().find(c => c.id === id).decision", arg=ID)  # given up
+        with page.expect_request("**/decision*"):
+            pass
         page.keyboard.type(" The rest too.", delay=200)
         assert editor.input_value() == S1 + MORE + " The rest too."
         assert _answer_now(directory) == S1
@@ -130,11 +138,12 @@ def test_a_save_confirmed_too_late_never_takes_the_editor(tmp_path, monkeypatch,
 def test_a_failed_choice_with_a_note_goes_again_with_its_choice(tmp_path, monkeypatch, place, width):
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         card = _open(page, place, width)
-        page.route("**/decision*", lambda route: (page.wait_for_timeout(1500), route.abort("failed")), times=1)
+        page.route("**/decision*", lambda route: (page.wait_for_timeout(2500), route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')), times=1)
         box = card.locator(f'[data-decision-say-ta="{ID}"]')
         box.click()
         page.keyboard.type("with care", delay=20)
         card.locator('[data-decision-action="custom"][data-option-id="now"]').click()
+        _unfold(card)
         card.locator('[data-note-action="edit"][data-key="decision"]').click()
         editor = card.locator("[data-note-edit]")
         editor.click()
@@ -152,9 +161,7 @@ def test_a_note_saved_during_a_slow_save_is_not_put_back_in_its_box(tmp_path, mo
         card = _open(page, place, width)
         _answer(page, card, place, S1)
         page.wait_for_timeout(1500)
-        for opener in ('[data-action="open-card"]', '[data-decision-action="unfold"]'):
-            if card.locator(opener).count():
-                card.locator(opener).click()
+        _unfold(card)
         box = card.locator(f'[data-decision-say-ta="{ID}"]')
         box.click()
         page.keyboard.type(S2, delay=20)
@@ -180,11 +187,10 @@ def test_a_replaced_answers_editor_stays_open_with_its_words(tmp_path, monkeypat
     """#40117: S1 was being edited when S2 was given instead. Only the reviewer closes that editor."""
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, directory, _, _):
         card = _open(page, place, width)
-        _slow(page, save=17000)
+        page.route("**/decision*", lambda route: (page.wait_for_timeout(9000), route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')), times=1)
         _answer(page, card, place, S1)
         _type_on(page, card)
         page.wait_for_function("id => !window.AnnotateDocs.comments().find(c => c.id === id).decision", arg=ID)
-        _slow(page)
         _answer(page, card, place, S2)
         page.wait_for_timeout(1500)
         if reload:
@@ -193,9 +199,7 @@ def test_a_replaced_answers_editor_stays_open_with_its_words(tmp_path, monkeypat
             if place == "list":
                 feedback(page)
             page.wait_for_timeout(1000)
-        for opener in ('[data-action="open-card"]', '[data-decision-action="unfold"]'):
-            if card.locator(opener).count():
-                card.locator(opener).click()
+        _unfold(card)
         assert _answer_now(directory) == S2
         if place == "document" and reload:  # that editor lives in memory only: its words are offered
             playwright.expect(card.locator("[data-typed-lost]")).to_contain_text(S1 + MORE)

@@ -806,6 +806,7 @@
   AA.provider('library', {
     pending: () => (DATA ? pendingItems() : []),
     check: () => checkCopy(true), // the Send window opens
+    revisions: () => ITEMS.flatMap(it => myPendingRevs(it).map(r => 'revision|' + r.id)), // as the server names them (_written_after)
     roundPending: () => ITEMS.some(it => myPendingRevs(it).length),
     async afterSend() { await loadCopy(); if (shown) renderAll(); },
     async show(h) { await ready(); shown = true; applyHash(h); },

@@ -163,7 +163,7 @@ def test_a_reply_on_its_way_says_saving_and_a_failed_one_is_kept(typed, width):
     page.wait_for_timeout(500)
     playwright.expect(page.locator(LOST)).to_have_count(0)
     for route, _ in hold.held:
-        route.abort("failed")
+        route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')
     hold.held, hold.open = [], False
     page.wait_for_timeout(1000)
     assert SECOND in _all_words(page)
