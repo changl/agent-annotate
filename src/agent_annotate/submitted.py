@@ -45,7 +45,7 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
                     replies, own = replies[:], True  # copy before the first append; non-lists fail as on main
                 replies.append(copy(reply))
                 snapshot["replies"] = replies
-        return snapshot
+        return _without_ids(snapshot)
     c = dict(comment) if shared else deepcopy(comment)
     decision = c.get("decision") if isinstance(c.get("decision"), dict) else {}
     pending = decision.get("round_pending") or decision.get("discarded")
@@ -74,7 +74,18 @@ def comment_view(comment: dict, shared: bool = False) -> dict | None:
     # Old stores have no snapshot; fail closed for unsent reviewer comments.
     if human(c.get("author")) and not c.get("flagged_for_session"):
         return None
-    return c
+    return _without_ids(c)
+
+
+def _without_ids(view: dict) -> dict:
+    """The ids of the reviewer's typed texts are the page's own. `view`'s nested values may be the card's: none is changed."""
+    view.pop("typed", None)
+    if isinstance(view.get("decision"), dict) and "typed" in view["decision"]:
+        view["decision"] = {k: v for k, v in view["decision"].items() if k != "typed"}
+    for key in ("replies", "decision_history"):
+        if isinstance(view.get(key), list) and any(isinstance(x, dict) and "typed" in x for x in view[key]):
+            view[key] = [{k: v for k, v in x.items() if k != "typed"} if isinstance(x, dict) else x for x in view[key]]
+    return view
 
 
 def remember(comment: dict, author: str) -> None:

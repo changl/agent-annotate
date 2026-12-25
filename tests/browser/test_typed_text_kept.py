@@ -302,7 +302,7 @@ def test_the_other_tab_keeps_a_text_until_the_server_has_it(tmp_path, monkeypatc
         _poll(other)
         assert _box(other, "old-1").input_value() == TEXTS[0]
         # The save of the second text is refused: it stays in both tabs.
-        page.route("**/api/comments/old-2/**", lambda route: route.fulfill(status=500, body="{}"))
+        page.route("**/api/comments/old-2/**", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
         assert "Failed" in (_press_send(page, 1440) or "")
         other.wait_for_timeout(600)
         _poll(other)

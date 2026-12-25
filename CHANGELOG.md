@@ -1,5 +1,13 @@
 # agent-annotate — changelog
 
+## 2.43.9
+
+- On a slow line a save is never called "Failed to send" only because the reply is late. The card stays answered and says "Saving…", and the same save is asked again by its id until the server answers, also after a reload. Only a real refusal gives the card and the words back (agent-annotate-fx60).
+- The server takes the same save twice as one: no second note and no second answer.
+- Send waits for saves that are still under way and says so. A Send whose reply was lost is asked again by its id: one press, one round.
+- Nothing written after the press on Send goes with that Send. It waits for the next one.
+- A saved reply or note draws only its own card.
+
 ## 2.43.8
 
 - A visit no longer opens "Earlier feedback" because it was open the last time. The old cards are read and drawn after a press, in that visit only. On a page with 27,000 cards that is 2.5 MB over the line and about 830 MB of the tab's memory saved per visit (#40128).

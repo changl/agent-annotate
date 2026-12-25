@@ -9,13 +9,13 @@
 (function () {
 'use strict';
 const PAGE = 'annotate:typed:' + location.pathname + ':';
-const DAY = 864e5, CUT = 20, SAVING = 20000;
+const DAY = 864e5, CUT = 20;
 const TAB = Math.random().toString(36).slice(2, 8);
 const records = new Map(); // id → record, as stored; a refused one is only here
 const proofs = new Map();  // id → what became of that text (tell)
 const refused = new Set(); // ids the device's storage did not take
 const live = new Map();    // box → { id, text, peak, gone, cut }: the record this tab is typing in
-const saving = new Map();  // id → since when its save is on its way
+const saving = new Map();  // id → since when its save is on its way; the page asks until it is answered
 let blocked = false, made = 0, isOpen = false, seen = null, timer = 0;
 let look = true; // the store may have changed since settle() last read it
 
@@ -117,6 +117,28 @@ const keyOf = b => [b.kind, b.card || b.doc, b.part || ''].join('|');
 const same = (a, b) => a.kind === b.kind && (a.part || '') === (b.part || '')
   && (a.card ? a.card === b.card || (!!a.n && a.n === b.n) : a.doc === b.doc);
 
+// ── The id of a text ──
+// The first key in an empty box makes an id, and the text keeps it in every tab whose box was filled with it. A save
+// carries it with a mark of the very words, so the server knows a second try. An id stands for one state of the words
+// only: typed on after a save was tried, the text has a new one. A box whose text has no known id saves without one.
+const pins = new Map(); // box → { id, text, tried }: the text in it
+const newId = () => TAB + '-' + (++made) + '-' + Date.now().toString(36);
+const idOf = r => r.typed || r.id;
+const markOf = t => { let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 0x01000193); return t.length + ':' + (h >>> 0).toString(36); };
+// The box a draft key names.
+function boxFor({ key, doc }) {
+  const [, kind, rest] = /^(say|edit|note):(.*)$/s.exec(key) || [null, /^(gf|pop)$/.test(key) ? key : 'reply', key], at = kind === 'note' ? rest.indexOf('|') : -1;
+  return /^(gf|pop)$/.test(kind) ? { kind, doc } : { kind, card: at < 0 ? rest : rest.slice(0, at), part: at < 0 ? undefined : rest.slice(at + 1), doc };
+}
+// After a key: the box read `was` before it (null: not known) and reads `now`.
+function typedOn(key, was, now) {
+  const p = pins.get(key), from = words(was), text = words(now);
+  if (!text) { pins.delete(key); return; }
+  const goesOn = p && from && p.text === from && (text === from || !(p.tried || [...records.values()].some(r => r.saved && idOf(r) === p.id)));
+  pins.set(key, goesOn ? Object.assign(p, { text }) : { id: newId(), text });
+  return pins.get(key).id;
+}
+
 let before = null; // the box as it was just before the key
 function onBefore(e) { if (boxOf(e.target)) before = { ta: e.target, value: e.target.value }; }
 function onInput(e) { // after the page's own handlers: the draft comes first, the record takes what room is left
@@ -157,7 +179,8 @@ function onInput(e) { // after the page's own handlers: the draft comes first, t
     if (!c.cut && (c.gone > CUT || !v.trim())) { keepCut(c.peak); c.cut = true; }
   }
   c.text = v;
-  if (v.trim()) write(Object.assign(r, { text: v, at: Math.max(now, r.at + 1), had: undefined })); // `at` names these very words
+  const typed = typedOn(key, was, v);
+  if (v.trim()) write(Object.assign(r, { text: v, typed, at: Math.max(now, r.at + 1), had: undefined })); // `at` names these very words
   else { remove(r.id); live.delete(key); }
   if (made % 20 === 0) prune();
   soon();
@@ -288,7 +311,7 @@ function inBox(r, doc) {
 // The reviewer went on from it: a later record of the same box holds it, or started from it.
 const wentOn = r => [...records.values()].some(o => o !== r && o.at >= r.at && o.start > r.start && same(o, r)
   && (within(o.text, words(r.text)) ||(o.base && words(o.base) === words(r.text))));
-const onItsWay = r => saving.has(r.id) && Date.now() - saving.get(r.id) < SAVING;
+const onItsWay = r => saving.has(r.id) || !!shell() && shell().onWay(r);
 const isLost = (r, root) => !r.saved && !r.cut && !!words(r.text) && !r.kind.startsWith('f-') && !onItsWay(r) && !inBox(r, root) && !wentOn(r);
 const clock = ms => {
   const d = new Date(ms), t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
@@ -417,13 +440,28 @@ window.AnnotateTyped = {
   room,
   hold,
   holdAll,
+  // The page filled the box `key` with `text`, a draft or one put back: it goes on under its record's id. With no such
+  // record, or two texts of the same words, the id is not known.
+  shows({ key, doc, text }) {
+    const box = boxFor({ key, doc }), of = words(text);
+    const found = new Set([...records.values()].filter(r => !r.saved && !r.cut && same(r, box) && words(r.text) === of).map(idOf));
+    if (of && found.size === 1) pins.set(keyOf(box), { id: [...found][0], text: of }); else pins.delete(keyOf(box));
+  },
+  // The id and mark a save of this box's text takes along, as [{ id, mark }].
+  typed({ key, doc, text }) {
+    const p = pins.get(keyOf(boxFor({ key, doc })));
+    if (!p || p.text !== words(text)) return undefined;
+    p.tried = true;
+    return [{ id: p.id, mark: markOf(p.text) }];
+  },
   // A save with this text leaves now; the function returned is called when the server has it.
-  going({ kind, card, doc, text }) {
+  going({ kind, card, doc, text, typed = [] }) {
     if (!shell() || !words(text)) return () => {};
     const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
     for (const r of mine) tell(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) });
     const as = mine.map(r => r.at);
     return () => {
+      for (const [key, p] of pins) if (typed.some(t => t.id === p.id)) pins.delete(key); // its id is closed
       // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
       mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.at === as[i]) tell(r, { saved: Date.now() }); });
       look = true;

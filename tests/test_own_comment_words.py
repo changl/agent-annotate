@@ -1,5 +1,6 @@
 """What goes out of the reviewer's own comment: its words the first time and when edited, together with the replies."""
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -71,7 +72,7 @@ def page(server):  # noqa: F811
         def send(self, route="/api/push-session", author=ME, held=()):
             """The words that went out, the same in the round and in the receipt; None: nothing went."""
             before = len(_rounds(directory))
-            code, out = _call(httpd, "POST", route, {"send_id": "send-0001", "held": list(held), "receipt": [
+            code, out = _call(httpd, "POST", route, {"send_id": "send-" + uuid.uuid4().hex, "held": list(held), "receipt": [
                 {"cat": "review", "label": "#1", "answer": "as the tab had it", "id": self.id}]}, author=author)
             assert code == 200, out
             if len(_rounds(directory)) == before:
@@ -294,5 +295,19 @@ def test_a_re_open_from_before_this_version_goes_whatever_was_moved(page, edited
     page.went_out_before()
     page.on_disk(reanchor={**MOVE["reanchor"], "ts": "2020-01-03T00:00:00.400Z"}, edited_at=edited_at, edited_by=ME,
                  agent_snapshot={**page.agent_reads(), "status": seen})
+    assert page.send() == ("First words" if goes else None)
+    assert page.send() is None
+
+
+@pytest.mark.parametrize("handled, goes", [
+    ({"response_text": "Done."}, True), ({"resolved_at": "2020-01-02T12:00:00Z"}, True), ({"resolved_at": "2020-01-01T12:00:00Z"}, False),
+    ({"resolved_at": "2020-01-02T12:00:00Z", "status": "resolved_in_version"}, False), ({}, False)],
+    ids=["addressed", "resolved", "resolved-before-it-went-out-again", "resolved-and-not-opened-again", "never-handled"])
+def test_a_re_open_from_before_november_goes_whatever_was_moved(page, handled, goes):
+    """Review 27. 2.28.0 kept no agent_snapshot. Re-open and move, in either order and within a second, left these fields."""
+    page.send()
+    page.went_out_before()
+    page.on_disk(reanchor={**MOVE["reanchor"], "ts": "2020-01-03T00:00:00.400Z"}, edited_at="2020-01-03T00:00:00Z", edited_by=ME, **handled)
+    assert "agent_snapshot" not in page.stored()[1]
     assert page.send() == ("First words" if goes else None)
     assert page.send() is None
