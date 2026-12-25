@@ -1,6 +1,6 @@
 # agent-annotate — changelog
 
-## Unreleased
+## 2.43.8
 
 - A visit no longer opens "Earlier feedback" because it was open the last time. The old cards are read and drawn after a press, in that visit only. On a page with 27,000 cards that is 2.5 MB over the line and about 830 MB of the tab's memory saved per visit (#40128).
 - A link to an old card reads that card, not the whole list, and shows it on its own version, with a button for the version's other feedback. Followed in a page that is already open, the link works for old cards too.
