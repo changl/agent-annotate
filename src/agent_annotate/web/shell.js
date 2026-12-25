@@ -806,8 +806,12 @@ function wantFullStore(startup = false) {
 }
 function heldFromPageRead() {
   if (!STORE.partial || !LIVE) return null;
-  if (!STORE.store_mark || liveBaseMark !== STORE.store_mark || LIVE.snapshot_expired) return null;
-  return new Set(LIVE.changed_after);
+  if (!STORE.store_mark || liveBaseMark !== STORE.store_mark) return null;
+  if (!LIVE.snapshot_expired) return new Set(LIVE.changed_after);
+  if (!LIVE.partial) return null;
+  // The server was restarted and does not know this tab's mark: new is each card the tab neither has nor asked for.
+  const ids = store => [store.anchors, store.archived].flatMap(area => Object.values(area || {}).flat()).map(c => c.id), has = new Set([...ids(STORE), ...ALSO]);
+  return new Set(ids(LIVE).filter(id => !has.has(id)));
 }
 function adoptFull(held) {
   const snapshotVersion = STORE.current_version;

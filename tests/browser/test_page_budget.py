@@ -534,6 +534,36 @@ def test_late_full_response_keeps_the_newer_etag(tmp_path):
         assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
 
 
+def test_a_tab_open_during_a_restart_still_says_that_something_new_came(tmp_path):
+    """Every release restarts the server, which then does not know what this tab has seen."""
+    directory = _directory(tmp_path)
+    _long_history(directory, 2)
+    with _session(tmp_path, directory) as (page, base, restart):
+        def ask(n):
+            _agent(base, "api/comments/batch", {"items": [{
+                "id": f"new-{n}", "anchor_id": "s:checks", "version": "v1", "text": "New?",
+                "decision_request": {"prompt": f"New {n}?", "options": [{"id": "yes", "label": "Yes"}]},
+            }]})
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+        count = page.locator("#aa-fresh .aa-fresh-n")
+        page.request.post(base + "api/comments/old-0/reply", data={"text": "From another computer"})  # an old card comes into the list
+        restart()
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(700)
+        before = count.text_content()
+        ask(1)
+        playwright.expect(count).to_have_text(str(int(before or 0) + 1))
+        ask(2)
+        playwright.expect(count).to_have_text(str(int(before or 0) + 2))
+        assert page.locator('#comment-list [data-comment-id^="new-"]').count() == 0  # nothing moves under him
+        page.locator("#aa-fresh").click()
+        playwright.expect(page.locator('#comment-list [data-comment-id="new-2"]')).to_be_visible()
+        playwright.expect(count).to_be_hidden()
+        ask(3)
+        playwright.expect(count).to_have_text("1")
+
+
 def test_unchanged_multi_plan_full_store_revalidates_after_restart(tmp_path, monkeypatch):
     directory = _directory(tmp_path)
     for n in range(8):
