@@ -8,8 +8,10 @@ import json
 
 import pytest
 from review_fixtures import complete
+from test_card_layout import _page, _serve
 from test_keep_drafts import _directory, _session
 
+from agent_annotate.categories import publish_plan_revision
 from agent_annotate.pagegen import generate
 
 playwright = pytest.importorskip("playwright.sync_api")
@@ -88,7 +90,11 @@ def _answer(page):
 
 
 def _waiting(frame):
-    return set(frame.evaluate("() => [...document.querySelectorAll('.aa img')].filter(i => i.src.startsWith('data:')).map(i => i.alt)"))
+    return set(frame.evaluate("() => [...document.querySelectorAll('.aa img[srcset]')].map(i => i.alt)"))
+
+
+def _addresses(frame):
+    return frame.evaluate("() => [...document.querySelectorAll('.aa img')].map(i => [i.alt, i.src, i.getAttribute('src')])")
 
 
 @pytest.mark.parametrize("ends, ipad", [("saved", False), ("refused", False), ("never answered", False), ("saved", True)])
@@ -99,6 +105,7 @@ def test_pictures_out_of_view_wait_for_a_slow_save_and_come_back(tmp_path, ends,
         line, frame = _open(page)
         assert "pic0" in line.asked and 1 < len(set(line.asked)), line.asked  # some out of view are on their way as well
         frame.evaluate(fold.format("none"))  # as a section that folds when its last question is answered
+        addresses = _addresses(frame)
         _answer(page)
         page.wait_for_timeout(500)
         room = pytest.approx(frame.evaluate(ROOM), abs=1)
@@ -106,6 +113,7 @@ def test_pictures_out_of_view_wait_for_a_slow_save_and_come_back(tmp_path, ends,
         page.wait_for_timeout(900)
         assert line.saves and _waiting(frame) == set(NAMES[1:])  # the one in view goes on
         assert frame.evaluate(ROOM) == room, "something moved"
+        assert _addresses(frame) == addresses  # whoever reads a held picture's address gets its own
         # He goes on through the page: nothing more is asked for, and each picture's room stays.
         line.asked.clear()
         _look(page, frame, "pic5")
@@ -116,17 +124,28 @@ def test_pictures_out_of_view_wait_for_a_slow_save_and_come_back(tmp_path, ends,
         page.wait_for_timeout(300)
         assert set(line.asked) == {"pic5"}, line.asked
         frame.locator(".aa-viewer-close").click()
+        # One with a preview, whose blank one has the original's size: the original opens. Pressed by script, the viewer
+        # reads the picture before the browser has let go of the blank one.
+        frame.evaluate(f"() => {{ const i = {PICTURE.format('pic6')}; i.dataset.full = i.getAttribute('src') + '?original'; }}")
+        for scale in ("25", "50", "100"):
+            frame.locator(".aa-img-bar").nth(NAMES.index("pic6")).locator(f'[data-aa-scale="{scale}"]').evaluate("b => b.click()")
+            assert frame.locator(".aa-viewer-frame img").get_attribute("src").endswith("pic6.png?original")
+            frame.locator(".aa-viewer-close").click()
+        # The browser's own menu asks for the one it is opened on, a copy or a print for all.
+        assert "pic3" in _waiting(frame)
+        frame.evaluate(f"() => {PICTURE.format('pic3')}.dispatchEvent(new MouseEvent('contextmenu', {{bubbles: true}}))")
+        assert _waiting(frame) == set(NAMES[1:]) - {"pic3", "pic5", "pic6"}
         line.good()
         if ends == "saved":
             line.saves[0].continue_()
         elif ends == "refused":
             line.saves[0].fulfill(status=409, content_type="application/json", body='{"error":"not now"}')
-        frame.wait_for_function(f"() => {PICTURE.format('pic6')}.src.startsWith('http')", timeout=6000)
-        assert not _waiting(frame) and not frame.locator(".aa img[style*=width]").count()
+        frame.wait_for_function("() => !document.querySelector('.aa img[srcset]')", timeout=6000)
+        assert _addresses(frame) == addresses and not frame.locator(".aa img[style*=width]").count()
         frame.evaluate(fold.format(""))
         for name in NAMES:
             _look(page, frame, name)
-            frame.wait_for_function(f"() => {PICTURE.format(name)}.naturalWidth === {390 if NAMES.index(name) % 2 else 900}")
+            frame.wait_for_function(f"() => {{ const i = {PICTURE.format(name)}; return i.currentSrc === i.src && i.naturalWidth === {390 if NAMES.index(name) % 2 else 900}; }}")
 
 
 def test_a_quick_save_leaves_the_pictures_alone(tmp_path):
@@ -137,3 +156,49 @@ def test_a_quick_save_leaves_the_pictures_alone(tmp_path):
         for _ in range(8):
             page.wait_for_timeout(200)
             assert not _waiting(frame)
+
+
+@pytest.mark.parametrize("event", ["copy", "beforeprint"])
+def test_a_copy_or_a_print_brings_the_pictures_back(tmp_path, event):
+    with _session(tmp_path, _pictures(tmp_path)) as (page, _, _):
+        _, frame = _open(page)
+        _answer(page)
+        page.wait_for_timeout(1400)
+        assert _waiting(frame) == set(NAMES[1:])
+        frame.evaluate("event => (event === 'copy' ? document : window).dispatchEvent(new Event(event))", event)
+        assert not _waiting(frame)
+
+
+def test_a_picture_in_a_changed_line_of_a_plan_comes_back(tmp_path):
+    """The line is shown with its changed words marked, and put back: with the picture itself, not with a copy of a held one."""
+    page_dir = _page(tmp_path)
+    write(page_dir / "assets" / "0123456789ab-pic0.png", png(900, 600, (20, 90, 200)))
+    line = '<h1>Alpha</h1><section data-anchor-id="s:one"><h2>One</h2>{}<p>The {} words. <img src="assets/0123456789ab-pic0.png"' \
+           ' alt="pic0" loading="lazy" width="900" height="600"></p></section>'
+    for word in ("first", "second"):
+        publish_plan_revision(page_dir, "alpha", line.format("<p>The same line.</p>" * 200, word), title="Alpha")
+    process, base = _serve(tmp_path, page_dir)
+    try:
+        with playwright.sync_playwright() as runner:
+            page = runner.chromium.launch(executable_path=str(CHROME), headless=True).new_page()
+            page.set_default_timeout(8000)
+            page.add_init_script("localStorage.setItem('annotate:plan-changes', 'off')")
+            held, previous = [], []
+            page.route("**/assets/*-pic0.png", held.append)
+            page.route("**/plans/alpha/v1.html", previous.append)
+            page.goto(base + "#view=plans&plan=alpha", wait_until="domcontentloaded")
+            frame = page.locator("#content-frame").element_handle().content_frame()
+            frame.wait_for_selector("#sp-rev-toggle")
+            page.evaluate("holdPictures()")
+            assert _waiting(frame) == {"pic0"}
+            previous[0].continue_()  # the earlier version comes while the picture waits
+            toggle = frame.locator("#sp-rev-toggle")
+            frame.wait_for_function("() => document.querySelector('.sp-changed')")
+            toggle.click()
+            assert frame.locator("ins.sp-ins").text_content() == "second" and not frame.locator(".aa img").count()
+            page.evaluate("freePictures()")
+            toggle.click()
+            assert frame.locator(".aa img").count() == 1 and not _waiting(frame)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)

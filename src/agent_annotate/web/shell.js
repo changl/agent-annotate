@@ -855,25 +855,27 @@ function giveWay() {
 // #40128: on a slow line the saves and the Send waited behind the document's pictures, 26 seconds of 29. When one takes
 // over a second, pictures out of view (or folded away) that are not there yet wait, a clear one in the very room
 // they have, until no save or Send does; 60 seconds after the last one began at the latest. One in view is never broken off;
-// one he presses is asked for at once.
+// one he presses is asked for at once. A blank `srcset` holds it back: `src` stays its own address for whoever reads it.
 // shortcut: a document opened meanwhile asks for its pictures as ever, until the next save.
 let holdTimer = 0, freeTimer = 0;
-const heldPictures = new Map(), pressedPictures = new WeakSet(); // held: picture -> its address and style
+const heldPictures = new Map(), pressedPictures = new WeakSet(); // held: picture -> its style
 function holdPictures() {
   holdTimer = 0;
   const doc = frameDoc(), win = doc && doc.defaultView;
   if (!win) return;
-  const away = [...doc.querySelectorAll('img[loading="lazy"][src][width][height]')].filter(img => {
-    if (img.complete || heldPictures.has(img) || pressedPictures.has(img)) return false;
+  const away = [...doc.querySelectorAll('img[loading="lazy"][src][width][height]:not([srcset])')].filter(img => {
+    if (img.complete || pressedPictures.has(img)) return false;
     const at = img.getBoundingClientRect();
     return at.bottom <= 0 || at.top >= win.innerHeight;
   }).map(img => { const { width, height } = win.getComputedStyle(img); return [img, { width, height }]; });
   for (const [img, room] of away) {
-    heldPictures.set(img, [img.getAttribute('src'), img.style.cssText]);
+    heldPictures.set(img, img.style.cssText);
     Object.assign(img.style, room); // an upright one has no height before it is there: its own size would push the page down
-    img.src = `data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="${+img.getAttribute('width')}" height="${+img.getAttribute('height')}"/>`;
+    img.srcset = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${+img.getAttribute('width')}" height="${+img.getAttribute('height')}"/>`);
   }
-  win.addEventListener('click', pressPicture, true); // the same listener again is no second one
+  // The same listener again is no second one. The browser's own menu, a copy and a print take what is shown.
+  for (const type of ['click', 'contextmenu']) win.addEventListener(type, pressPicture, true);
+  for (const type of ['copy', 'beforeprint']) win.addEventListener(type, freePictures, true);
 }
 function pressPicture(e) {
   const img = e.target.closest?.('.aa-img-bar')?.previousElementSibling || e.target;
@@ -882,10 +884,9 @@ function pressPicture(e) {
 }
 function freePicture(img) {
   if (!heldPictures.has(img)) return;
-  const [src, style] = heldPictures.get(img);
+  img.style.cssText = heldPictures.get(img);
   heldPictures.delete(img);
-  img.style.cssText = style;
-  img.setAttribute('src', src);
+  img.removeAttribute('srcset');
 }
 function freePictures() {
   clearTimeout(holdTimer);
