@@ -5,7 +5,7 @@ import pytest
 import test_send_window_rows as rows
 from single_page import CHROME, feedback, ready
 from test_earlier_pages import EARLIER, WIDTHS
-from test_keep_drafts import _directory, _session
+from test_keep_drafts import _directory, _publish_v2, _session
 from test_page_budget import _long_history
 from test_send_small_fix import _open_send
 from test_sure_saves import POSTS, Line
@@ -309,3 +309,47 @@ def test_words_a_send_saves_keep_their_plan_when_he_goes_to_another(plans, width
         page.wait_for_timeout(50)
     docs = page.evaluate("() => Object.entries(localStorage).filter(([k]) => k.startsWith('annotate:saves:')).map(([, v]) => JSON.parse(v)).filter(s => s.card === 'beta-open-2').map(s => s.doc)")
     assert docs == ["plan:beta"]
+
+
+@pytest.mark.parametrize("width", [1440], ids=["desk"])
+@pytest.mark.parametrize("pressed", ["alpha", "review", "alpha-then-beta"])
+def test_refresh_is_for_the_document_it_was_pressed_in(plans, tmp_path, width, pressed):
+    """agent-annotate-gtuk: he presses it during a check and goes to Beta before the check ends."""
+    page, directory = plans
+    frame, fresh, newer = page.locator("#content-frame"), page.locator("#aa-fresh"), page.locator("#aa-fresh .aa-fresh-v")
+
+    def revise(plan):
+        publish_plan_revision(directory, plan, f"<h1>{plan} 3</h1><p>Plan.</p>", title=plan.title())
+
+    if pressed == "review":
+        _publish_v2(tmp_path, directory)
+    else:
+        _go(page, "plans", "alpha")
+        revise("alpha")
+    kept, let_go = _hold(page, "**/current.meta.json*" if pressed == "review" else "**/api/plans/alpha*")
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+    _wait_for(page, kept)
+    fresh.click()
+    _go(page, "plans", "beta")
+    expect(frame).to_have_attribute("data-version", "v2")
+    revise("beta")
+    if pressed == "alpha-then-beta":
+        fresh.click()  # this one is for Beta
+    let_go()
+    expect(page.locator("#aa-fresh.is-checking")).to_have_count(0)
+    if pressed == "alpha-then-beta":
+        expect(frame).to_have_attribute("data-version", "v3")
+        return
+    expect(newer).to_have_text("v3")
+    page.wait_for_timeout(500)
+    assert frame.get_attribute("data-plan") == "beta" and frame.get_attribute("data-version") == "v2"
+    if pressed == "alpha":  # a plan opens on its latest revision: nothing newer to name
+        _go(page, "plans", "alpha")
+        expect(frame).to_have_attribute("data-version", "v3")
+        expect(newer).to_be_hidden()
+    else:
+        _go(page, "review")
+        expect(frame).to_have_attribute("data-version", "v1")
+        expect(newer).to_have_text("v2")
+        fresh.click()
+        expect(frame).to_have_attribute("data-version", "v2")

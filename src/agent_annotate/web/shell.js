@@ -2182,11 +2182,14 @@ function renderVersionBanner() {
 // One tap: check now, then show what waits: the latest version, the new
 // cards, or this version again. Typed text is kept (v9o drafts).
 let pollNow = async () => {};
+let freshFor = null; // the document of the last tap: one opened during the check is left alone
 async function freshTap() {
+  freshFor = typedDoc(VIEW_DOC);
   const btn = document.getElementById('aa-fresh');
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
   try { await pollNow(); } finally { btn.classList.remove('is-checking'); }
+  if (typedDoc(VIEW_DOC) !== freshFor) return;
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
     const latest = latestVersion();
