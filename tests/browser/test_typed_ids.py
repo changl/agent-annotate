@@ -34,7 +34,7 @@ def _plan(tmp_path, monkeypatch, width):
     directory = _old_page(tmp_path)
     for n in (1, 2, 3):
         publish_plan_revision(directory, "alpha", f"<h1>Alpha {n}</h1><p>Plan.</p>", title="Alpha")
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=directory) as (page, directory, _, sends):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 4, directory=directory) as (page, directory, _, sends):
         page.set_viewport_size({"width": width, "height": 960})
 
         def show(tab, version):
@@ -65,6 +65,12 @@ def _saved(tab):
     """How many texts with these words this device knows as saved."""
     return tab.evaluate("""text => Object.keys(localStorage).filter(k => k.startsWith('annotate:typed:') && !k.endsWith('~') && JSON.parse(localStorage[k]).text === text
         && (JSON.parse(localStorage[k + '~'] || '{}')).saved).length""", GENERAL)
+
+
+def _goes(tab, text):
+    """How many cards on the server have these words."""
+    return tab.evaluate("""async text => Object.values((await (await fetch('./comments.json?view=poll')).json()).anchors).flat()
+        .filter(c => c.text === text).length""", text)
 
 
 def _forgets(tab):
@@ -243,16 +249,21 @@ def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width
         show(box, "v3")
         assert box.locator("#gf-ta").input_value() == GENERAL
         page.evaluate("() => localStorage.removeItem('annotate:drafts:/:plan:alpha')")
-        box.reload(wait_until="networkidle")
-        show(box, "v3")
         other = _two(page, width)
         show(other, "v2")
+        assert other.locator("#gf-ta").input_value() == ""
         other.locator("#gf-ta").fill(GENERAL)
+        page.locator("#gf-ta").press("End")  # typed on in the older one: neither is a later state of the other
+        page.locator("#gf-ta").press("!")
+        page.locator("#gf-ta").press("Backspace")
+        page.evaluate("() => localStorage.removeItem('annotate:drafts:/:plan:alpha')")
+        box.reload(wait_until="networkidle")
+        show(box, "v3")
         assert box.locator("#gf-ta").input_value() == ""
         box.locator("#typed-here > .gf-row").click()
-        rows = box.locator("#typed-here .typed-item")  # the newest first
+        rows = box.locator("#typed-here .typed-item")  # the one typed in last first: the older
         playwright.expect(rows).to_have_count(2)
-        rows.nth(0 if picked == "newer" else 1).get_by_role("button", name="Put it back").click()
+        rows.nth(1 if picked == "newer" else 0).get_by_role("button", name="Put it back").click()
         if again:
             box.reload(wait_until="networkidle")
             show(box, "v3")
@@ -266,21 +277,61 @@ def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width
 
 
 @WIDTHS
-def test_a_draft_of_an_older_release_stays_with_a_line(tmp_path, monkeypatch, width):
-    """Nothing says which text it is: the words stay, also when the only text with these words was sent."""
-    with _plan(tmp_path, monkeypatch, width) as (page, show, send, _sent):
+@pytest.mark.parametrize("note", ["none", "of other words"])
+@pytest.mark.parametrize("second", ["sends at once", "waits"])
+def test_a_draft_of_an_older_release_goes_once(tmp_path, monkeypatch, width, second, note):
+    """Review 31. Two tabs open one draft that has no note, or the note of what stood there before a tab of the older release
+    typed on: it is the only open text with these words, so the second Send brings no second card."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
         show(page, "v1")
         page.locator("#gf-ta").fill(GENERAL)
         _forgets(page)
-        other = page.context.new_page()
-        other.set_viewport_size({"width": width, "height": 960})
-        other.goto(page.url, wait_until="networkidle")
-        ready(other)
-        show(other, "v2")
-        other.locator("#gf-ta").blur()
+        if note != "none":
+            page.evaluate("() => localStorage.setItem('annotate:typed-box:/:gf|plan:alpha|', JSON.stringify({ id: 'before', mark: '3:abc' }))")
+        page.context.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation(), true)")  # neither hears of the other
+        other = _two(page, width)
+        page.reload(wait_until="networkidle")
+        for tab in (page, other):
+            show(tab, "v1")
+            assert tab.locator("#gf-ta").input_value() == GENERAL
         send(page, 1)
-        _keeps(other, GENERAL)
-        assert other.evaluate(LINE).startswith("The same words were sent at ")
+        if second == "sends at once":
+            _press_send(other, width)
+            other.keyboard.press("Escape")
+        else:
+            other.locator("#gf-ta").blur()
+        _hears(other)
+        assert sent() == ["v1"] and other.locator("#gf-ta").input_value() == ""
+
+
+@WIDTHS
+@pytest.mark.parametrize("words", ["sent before", "joined"])
+def test_a_draft_that_is_no_known_text_goes_once_from_two_tabs(tmp_path, monkeypatch, width, words):
+    """Its words were sent before, or it was joined from two texts: it stays, it goes from the first tab that sends it, and
+    from no other. A later draft with the same words goes again."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        text = GENERAL if words == "sent before" else GENERAL + "\n\n" + GENERAL
+        show(page, "v1")
+        page.locator("#gf-ta").fill(GENERAL)
+        send(page, 1)
+        page.context.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation(), true)")
+        other, n = _two(page, width), 1
+        for _ in range(2):
+            page.evaluate("text => localStorage.setItem('annotate:drafts:/:plan:alpha', JSON.stringify({ gf: text }))", text)
+            for tab in (page, other):
+                tab.reload(wait_until="networkidle")
+                show(tab, "v1")
+                tab.locator("#gf-ta").blur()
+                _keeps(tab, text)
+            if words == "sent before":
+                assert page.evaluate(LINE).startswith("The same words were sent at ")
+            n += 1
+            send(page, n)
+            _press_send(other, width)
+            other.keyboard.press("Escape")
+            _hears(other)
+            assert other.locator("#gf-ta").input_value() == ""
+            assert _goes(page, text) == (n if words == "sent before" else n - 1), n
 
 
 @WIDTHS
