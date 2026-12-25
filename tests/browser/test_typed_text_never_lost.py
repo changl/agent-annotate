@@ -578,7 +578,7 @@ def test_the_same_words_posted_elsewhere_do_not_prove_general_feedback(typed, pl
     publish_plan_revision(page.directory, "alpha", "<h1>Alpha</h1><p>First plan.</p>", title="Alpha")
     page.locator("#general-feedback-toggle").click()
     _type(page, page.locator("#gf-ta"), FIRST)
-    page.wait_for_timeout(3500)  # past any doubt about the clocks
+    page.wait_for_timeout(4200)  # past any doubt about the clocks
     assert page.evaluate("""body => fetch('./api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(
         body) }).then(r => r.status)""", {"anchor_label": "Elsewhere", "text": FIRST, "version": "v1", **place}) == 201
     _poll(page)
@@ -633,7 +633,7 @@ def test_an_earlier_note_with_the_same_words_does_not_prove_a_new_one(typed):
     page.wait_for_function("id => { const d = window.AnnotateDocs.comments().find(c => c.id === id).decision; return d && !d.pending; }", arg="question-1")
     _card(page, 1).locator('[data-action="open-card"]').click()
     _type(page, _box(page, 1), words)  # within the three seconds the clocks may differ
-    page.wait_for_timeout(3500)
+    page.wait_for_timeout(4200)
     states = _states(page)
     assert "Not saved" in states[0] and "Saved" in states[1], states
     _card(page, 1).locator('[data-note-action="add"]').click()
