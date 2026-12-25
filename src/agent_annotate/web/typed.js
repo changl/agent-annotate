@@ -156,7 +156,7 @@ function isIt(r, typed) {
 }
 const markOf = t => { let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 0x01000193); return t.length + ':' + (h >>> 0).toString(36); };
 // Which text a stored draft with these words is, now in `box`: the one this tab had there while that is open, else the one noted
-// beside the draft, else (a tab of an older release notes nothing) the only open text with these words. In every other case
+// beside the draft, else (none is, or that one went) the only open text with these words. In every other case
 // it is a text of its own, never one that was sent. Its id is worked out from what all tabs of this device read: the box, the
 // words, the id noted last (`from`), and the texts typed there that these words are or were joined from; their ids are of
 // this device only. So two tabs have one id without waiting for each other, and once it went, it is the one noted last:
@@ -167,8 +167,9 @@ function draftOf(box, text) {
   const all = [...records.values()].filter(r => same(r, box) && words(r.text) && holds(text, words(r.text))), only = list => [...new Set(list.map(idOf))].sort();
   const open = only(all.filter(r => !r.saved && !r.cut && words(r.text) === text));
   if (mine.mark === mark && open.includes(mine.id)) return { id: mine.id };
-  if (its.mark === mark && open.every(id => id === its.id) && !all.some(r => r.saved && idOf(r) === its.id)) return { id: its.id };
-  if (its.mark !== mark && open.length === 1) return { id: open[0] };
+  const went = all.some(r => r.saved && idOf(r) === its.id); // sent by a tab of an older release, which leaves the note as it is
+  if (its.mark === mark && !went && open.every(id => id === its.id)) return { id: its.id };
+  if ((its.mark !== mark || went) && open.length === 1) return { id: open[0] };
   return { id: 'draft-' + markOf(JSON.stringify([key, text, its.id, only(all)])).replace(':', '-'), from: its.id, own: true };
 }
 // The box a draft key names.

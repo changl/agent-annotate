@@ -20,8 +20,8 @@ BEFORE = ("v2.43.7", "8e2b273f")
 OLD_FILES = ("shell.js", "typed.js", "app.js", "library.js")  # a tab of that release has all its files from it
 
 
-def _file_before(name):
-    for release in BEFORE:
+def _file_before(name, releases=BEFORE):
+    for release in releases:
         out = subprocess.run(["git", "show", f"{release}:src/agent_annotate/web/{name}"], capture_output=True, cwd=Path(__file__).parent)
         if out.returncode == 0:
             return out.stdout.decode()
@@ -367,6 +367,32 @@ def test_a_draft_that_is_no_known_text_goes_once_from_two_tabs(tmp_path, monkeyp
             _hears(other)
             assert other.locator("#gf-ta").input_value() == ""
             assert _goes(page, text) == (n if words == "sent before" else n - 1), n
+
+
+@WIDTHS
+def test_a_text_typed_anew_in_a_tab_of_an_older_release_goes_once(tmp_path, monkeypatch, width):
+    """Review 31: that tab sends the text a new one had noted, and leaves the note as it is. The same words typed there again
+    are another text, and the only open one: a tab opened then has that one in its box, not a third."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        old = _two(page, width)
+        for name in OLD_FILES:  # 2.43.9 sends ids and notes none beside the box, like 2.43.10
+            old.route(f"**/{name}*", lambda route, _request, body=_file_before(name, ("v2.43.9",)): route.fulfill(body=body, content_type="text/javascript"))
+        show(page, "v1")
+        page.locator("#gf-ta").fill(GENERAL)
+        page.goto("about:blank")
+        old.reload(wait_until="networkidle")
+        show(old, "v1")
+        assert old.locator("#gf-ta").input_value() == GENERAL
+        send(old, 1)
+        assert old.locator("#gf-ta").input_value() == ""
+        old.locator("#gf-ta").fill(GENERAL)
+        fresh = _two(old, width)
+        show(fresh, "v1")
+        assert fresh.locator("#gf-ta").input_value() == GENERAL
+        fresh.locator("#gf-ta").blur()
+        _both_send(lambda: send(old, 2), fresh, width)
+        _hears(fresh)
+        assert sent() == ["v1", "v1"] and fresh.locator("#gf-ta").input_value() == ""
 
 
 @WIDTHS
