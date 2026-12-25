@@ -604,6 +604,29 @@ def _hold_copies(store: dict, held: set) -> set:
                    if (aid, c.get("doc"), c.get("number")) in keys}
 
 
+_TYPED_ID, _TYPED_MARK = re.compile(r"[A-Za-z0-9-]{1,64}"), re.compile(r"[a-z0-9:]{1,40}")
+
+
+def _typed(payload: dict, author: str) -> list[dict]:
+    """The typed texts a save carries, each with the id the page gave it and a mark of its exact words. Stored with the
+    text, they tell every tab that this very text is here. A malformed one is left out: the words are saved all the same."""
+    raw = payload.get("typed")
+    return [{"id": t["id"], "mark": t["mark"]} for t in (raw[:20] if isinstance(raw, list) and human(author) else [])
+            if isinstance(t, dict) and isinstance(t.get("id"), str) and _TYPED_ID.fullmatch(t["id"])
+            and isinstance(t.get("mark"), str) and _TYPED_MARK.fullmatch(t["mark"])]
+
+
+def _texts(c: dict):
+    """The card's own text, its answers and its notes."""
+    lists = [c.get(key) for key in ("decision_history", "replies")]
+    yield from (x for x in [c, c.get("decision"), *(x for some in lists if isinstance(some, list) for x in some)] if isinstance(x, dict))
+
+
+def _holds(text: dict, typed: list[dict], author: str) -> bool:
+    """This text of `author` came with these very words: the save is a second try."""
+    return bool(typed) and (text.get("by") or text.get("author")) == author and all(t in (text.get("typed") or []) for t in typed)
+
+
 def _same_unsent_note(c: dict, author: str, text: str) -> dict | None:
     """em5q: the same words by the same author, still unsent, are that note again (a save whose
     answer was lost, posted by the next Send): nothing new is stored. Reply and decision routes."""
@@ -2456,6 +2479,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             reply = replies[index]
             if reply.get("author") != author:
                 return self._respond(403, b'{"error":"only your own notes can be changed"}')
+            typed = _typed(payload, author)
+            if _holds(reply, typed, author):
+                return self._respond(200, json.dumps({"ok": True}).encode())
             remember(c, author)
             answers = reply is _answering_reply(c)
             if method == "PUT":
@@ -2466,6 +2492,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 reply["edited_at"] = _now_iso()
                 reply["sent_at"] = None  # the edit goes with the next Send
                 reply.pop("discarded_at", None)  # also words he takes up again
+                if typed:
+                    reply["typed"] = [*(reply.get("typed") or []), *typed]
                 if answers:
                     c["decision"]["text"] = text
             else:
@@ -2892,16 +2920,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         return (packed, compressed) if len(packed) < len(body) else (body, False)
 
     def _with_cards(self, store: dict, also: tuple, meta: dict) -> dict:
-        """#40118: the page view plus the cards `also` names, which it left out: the reviewer's typed text sits on them."""
+        """#40118: the page view plus the cards `also` names, which it left out: the reviewer's typed text sits on them.
+        "t:<id>" names the card that has the typed text with that id."""
         from .cold import AREAS, live_id
         from .review_versions import visible_store
         hot = self._v2_load(read_only=True)
-        want = set(also) - {c.get("id") for area in AREAS for items in store[area].values() for c in items}
+        shown = {c.get("id") for area in AREAS for items in store[area].values() for c in items}
+        want, typed = set(also) - shown, {name[2:] for name in also if name.startswith("t:")}
         found = {area: {} for area in AREAS}
         for area in AREAS:
             for aid, items in (hot.get(area) or {}).items():
                 for c in items:
-                    if c.get("id") in want:
+                    if c.get("id") in want or typed and c.get("id") not in shown and any(t["id"] in typed for x in _texts(c) for t in x.get("typed") or ()):
                         want.discard(c["id"])
                         found[area].setdefault(aid, []).append(c)
         for area, aid, i in filter(None, (live_id(hot, cid) for cid in sorted(want))):
@@ -3616,10 +3646,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 meta = self._read_meta()
                 store = self._v2_load()
                 comment = self._new_comment_from_payload(payload, identity, meta, store)
-                # em5q: the same general feedback, still unsent, is that comment again (see _v2_post_reply).
-                same = next((c for c in store["anchors"].get(anchor_id, []) if str(anchor_id).startswith("general:")
-                             and all(c.get(k) == comment.get(k) for k in ("author", "doc", "version", "text"))
-                             and c.get("status") == "open" and not c.get("flagged_for_session")), None)
+                typed = _typed(payload, author)
+                if typed:
+                    comment["typed"] = typed
+                    same = next((c for area in ("anchors", "archived") for items in store[area].values() for c in items if _holds(c, typed, author)), None)
+                else:  # em5q: the same general feedback, still unsent, is that comment again (see _v2_post_reply).
+                    same = next((c for c in store["anchors"].get(anchor_id, []) if str(anchor_id).startswith("general:")
+                                 and all(c.get(k) == comment.get(k) for k in ("author", "doc", "version", "text"))
+                                 and c.get("status") == "open" and not c.get("flagged_for_session")), None)
                 if same:
                     return self._respond(201, json.dumps(same, ensure_ascii=False).encode(), "application/json")
                 _assign_item_number(store, comment, comment.get("number"))
@@ -4108,9 +4142,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                                     resolution_anchor, "resolution"))
                     return
             # What the reviewer changes here: a pin's place alone is no edit, and a Save without a change is nothing at all.
-            changes = payload.keys() - {"author", "author_name", "author_email"} if human(author) else set()
+            changes = payload.keys() - {"author", "author_name", "author_email", "typed"} if human(author) else set()
+            typed = _typed(payload, author) if "text" in payload else []
+            if _holds(c, typed, author):
+                return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
+            if typed:
+                c["typed"] = [*(c.get("typed") or []), *typed]
             if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
                     and str(payload["text"] or "").strip() == c.get("text")):
+                if typed:
+                    self._v2_save(store)
                 return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
             only_moved = bool(changes) and changes <= {"anchor_id", "anchor_label", "target", "reanchor"}
             try:
@@ -4292,6 +4333,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "ts": _now_iso(),
             **({} if author.startswith("agent:") else {"sent_at": None}),
         }
+        typed = _typed(payload, author)
+        if typed:
+            reply["typed"] = typed
 
         with _locked_store(self.artifact_dir):
             store = self._v2_load()
@@ -4303,7 +4347,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
-                        same = _same_unsent_note(c, author, text)
+                        same = any(_holds(t, typed, author) for t in _texts(c)) if typed else _same_unsent_note(c, author, text)
                         if same:
                             found = (anchor_id, c)
                             break
@@ -4825,14 +4869,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             anchor_id, c = found
             now = _now_iso()
             old_status = c.get("status")
+            typed = _typed(payload, author)
+            chosen = (verdict, payload.get("option_id") if isinstance(payload.get("option_id"), str) else None)
+            if any(_holds(t, typed, author) and (t.get("verdict", "comment"), t.get("option_id")) == chosen for t in _texts(c)):
+                return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
 
             remember(c, author)
             # em5q: words on a withdrawn question are a note; #40100: unless they replace its unsent answer
             if (c.get("withdrawn") and verdict == "comment" and human(author)
                     and not (c.get("decision") or {}).get("round_pending")):
-                if not _same_unsent_note(c, author, text):
+                if typed or not _same_unsent_note(c, author, text):
                     c.setdefault("replies", []).append({"author": author, "author_email": identity["email"], "text": text,
-                                                        "author_name": identity["name"], "ts": now, "sent_at": None})
+                                                        "author_name": identity["name"], "ts": now, "sent_at": None, **({"typed": typed} if typed else {})})
                     self._v2_save(store)
                 return defer(200, json.dumps({**c, "delivery": "deferred", "monitor_count": 0, "monitor_owner": None,
                                               "delivery_id": None}).encode())
@@ -4862,7 +4910,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
             latency_s = _decision_latency_s(c, now)
             c.pop("answer_later", None)
-            c["decision"] = {"id": uuid.uuid4().hex, "verdict": verdict, "text": text, "ts": now, "by": author}
+            c["decision"] = {"id": uuid.uuid4().hex, "verdict": verdict, "text": text, "ts": now, "by": author,
+                             **({"typed": typed} if typed else {})}
             c["decision"]["catalog_eligible"] = identity["authenticated"]
             c["decision"]["evidence"] = evidence
             if (identity["authenticated"] and verdict in {"accept", "select"}
