@@ -8,7 +8,8 @@ f/ops/host_backlog as {"at": ISO, "problems": {key: text}, ...}, and f/ops/backl
 - a question from a still-running worker with no mail to it since: its coordinator is reminded at 30 min, and
   the question is reported at 60 min
 - an active Orca worker whose record asks for action and that is not working and has not answered for 30 min: its
-  coordinator is reminded 30 min later, and it is reported 60 min later
+  coordinator is reminded 30 min later, and it is reported 60 min later; of a running worker that Orca does not call
+  active, only a permission prompt
 - a Mac over 80% busy (CPU or memory) or at wm-test's load per core limit for 30 min, sampled by
   mac-admit, with what uses its CPU and memory
 - a Windmill job waiting over 5 min or running over 60 min, or a schedule whose last 3 runs failed
@@ -667,20 +668,25 @@ def queues(now, end: float, save: bool = False) -> dict:
             problems |= orca_workers(page, objectives, now, flagged)  # per page: a later timeout keeps it
             if broken:
                 problems[unread] = f"The host check could not read {broken} of Orca's workers"
+        # Orca calls the terminal of most running workers "retained", not "active": they ask too, and wait for an answer. Of
+        # their flags only a permission prompt counts: Orca flags many of them only because it cannot verify them.
+        others, prompts = [], []
+        for page, broken in _workers(end, "retained", now):
+            others += [w for w in page if w.get("dispatchStatus") == "dispatched"]
+            prompts = [w for w in others if "permission" in (_flag(w, now) or "")]
+            problems |= orca_workers(prompts, objectives, now, flagged)
+            if broken:
+                problems[unread] = f"The host check could not read {broken} of Orca's workers"
         if save:  # only with the complete list, so a worker on an unread page keeps its clock
-            remind_flagged(workers, now, send, FLAGGED)
+            remind_flagged(workers + prompts, now, send, FLAGGED)
         unread = "orca:mail-unreadable"  # from here every worker was read, so only mail and questions can be missing
-        # Orca calls the terminal of most running workers "retained", not "active": they ask too, and wait for an answer.
-        retained = list(_workers(end, "retained", now))
-        workers += [w for page, _ in retained for w in page if w.get("dispatchStatus") == "dispatched"]
+        workers += others
         active = {w["dispatchId"]: w.get("runId") for w in workers}
         # shortcut: the newest 2000 messages reach back about 5 h on a busy day (2026-12-25); mail older than that is not seen.
         mail, broken = sound(_orca(end, "inbox", "--limit", "2000")["messages"], read_mail)
         problems |= orca_mail(mail, active, objectives, now)
-        if lost := sum(n for _, n in retained):
-            broken = f"{broken} mails and {lost} workers"
         if broken:
-            problems[unread] = f"The host check could not read {broken} of Orca's records"
+            problems[unread] = f"The host check could not read {broken} of Orca's mails"
         if save:
             remind_coordinators(mail, active, now, send, REMINDED)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError

@@ -132,7 +132,7 @@ def test_workers_flag_only_those_asking_for_action():
         "permission:ctx_a": 'An Orca worker in "Demo" is stuck: permission for 61 min (its coordinator was reminded at 30 min)'}
 
 
-def orca_reads(tmp_path, monkeypatch, mail=(), workers=(), retained=(), runs=(), sends=()):
+def orca_reads(tmp_path, monkeypatch, mail=(), workers=(), retained=(), runs=(), sends=(), now=NOW):
     """What queues() reads, given as records. Returns the problems it finds and the reminders it sends."""
     for name in ("REMINDED", "FLAGGED"):
         monkeypatch.setattr(hb, name, tmp_path / f"{name}.json")
@@ -148,7 +148,7 @@ def orca_reads(tmp_path, monkeypatch, mail=(), workers=(), retained=(), runs=(),
         lists = {"active": workers, "retained": retained}
         return {"runs": list(runs), "messages": list(mail), "workers": list(lists[rest[rest.index("--terminal-state") + 1]]) if command == "worker-list" else []}
     monkeypatch.setattr(hb, "_orca", orca)
-    return hb.queues(NOW, 0, save=True), sent
+    return hb.queues(now, 0, save=True), sent
 
 
 @pytest.mark.parametrize("bad", [
@@ -204,7 +204,35 @@ WORKERS = [{"dispatchId": "ctx_w", "runId": "run_x", "agentTerminalHandle": "ter
 
 def test_a_broken_worker_among_the_retained_ones_is_named(tmp_path, monkeypatch):
     got, _ = orca_reads(tmp_path, monkeypatch, [q("q1", 61, dispatch="ctx_w")], retained=[None, *WORKERS])
-    assert sorted(got) == ["orca:mail-unreadable", "question:q1"] and "1 workers" in got["orca:mail-unreadable"]
+    assert sorted(got) == ["orca:unreadable", "question:q1"] and "1 of Orca's workers" in got["orca:unreadable"]
+
+
+def prompted(tmp_path, monkeypatch, minutes, **worker):
+    """One check every 10 min; the worker's flag in minute m is minutes(m). Returns (minutes reported, reminders)."""
+    reported, reminders = [], []
+    for minute in range(0, 121, 10):
+        attention = {"requiresAction": bool(minutes(minute)), "categories": minutes(minute)}
+        one = {"dispatchId": "ctx_w", "runId": "run_x", "agentTerminalHandle": "term_w", "dispatchStatus": "dispatched", "projection": {"attention": attention}, **worker}
+        got, sent = orca_reads(tmp_path, monkeypatch, retained=[one], now=NOW + datetime.timedelta(minutes=minute))
+        assert set(got) <= {"permission:ctx_w"}
+        reported += [minute] * len(got)
+        reminders += [minute] * len(sent)
+    return reported, reminders
+
+
+def test_a_permission_prompt_of_a_worker_orca_calls_retained_is_reported_under_one_key(tmp_path, monkeypatch):
+    # one key for as long as it stands: backlog_watch mails a key once
+    assert prompted(tmp_path, monkeypatch, lambda m: ["permission", "stale"]) == ([60, 70, 80, 90, 100, 110, 120], [30])
+
+
+def test_a_prompt_that_is_gone_at_the_next_check_sends_nothing_and_the_next_one_has_its_own_clock(tmp_path, monkeypatch):
+    assert prompted(tmp_path, monkeypatch, lambda m: ["permission"] if m % 20 == 0 else []) == ([], [])
+    assert prompted(tmp_path, monkeypatch, lambda m: [] if m == 50 else ["permission"]) == ([120], [30, 90])
+
+
+@pytest.mark.parametrize("flag, worker", [(["input", "stale"], {}), (["unverifiable"], {}), (["failure"], {}), (["permission"], {"dispatchStatus": "completed"})])
+def test_of_such_a_worker_nothing_else_is_reported(tmp_path, monkeypatch, flag, worker):
+    assert prompted(tmp_path, monkeypatch, lambda m: flag, **worker) == ([], [])
 
 
 def test_a_worker_whose_terminal_orca_calls_retained_still_gets_its_answer(tmp_path, monkeypatch):
