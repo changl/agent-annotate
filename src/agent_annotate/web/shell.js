@@ -2854,10 +2854,11 @@ let oldTending = 0;
 function tendOldSoon() {
   if (!oldTending) oldTending = requestAnimationFrame(() => { oldTending = 0; if (VIEW_DOC) withDoc(VIEW_DOC, tendOld); });
 }
-// A page far from the screen keeps its height only. One with his cursor, his words or an open menu stays drawn.
+// A page far from the screen keeps its height only. One with his cursor, his words, an open menu or the card he was taken to
+// ("Back to #N" in the document looks for it) stays drawn.
 function emptyBlock(b, i) {
   if ('block' in b.dataset || b.contains(document.activeElement) || b.querySelector('.citem-menu:not([hidden])')) return;
-  if ([...b.querySelectorAll('.citem')].some(e => { const c = storedComment(e.dataset.commentId); return c && (cardSaves.has(c.id) || inHisHands(c)); })) return;
+  if ([...b.querySelectorAll('.citem')].some(e => { const c = storedComment(e.dataset.commentId); return c && (c.id === highlightedCommentId || cardSaves.has(c.id) || inHisHands(c)); })) return;
   b.style.containIntrinsicSize = `auto ${b.getBoundingClientRect().height}px`;
   b.dataset.block = i;
   b.replaceChildren();
@@ -4037,8 +4038,9 @@ function wireCardActions(root, scope = root) {
     if (highlightedCommentId === c.id) return;
     markRead([c]);
     sendCommentCountsToFrame();
-    // Keep the phone composer reachable; explicit Open in document still navigates.
-    if (isMobileLayout()) {
+    // Keep the phone composer reachable, and a box on a card of another version where he pressed (that version's list has
+    // the card in a closed section); explicit Open in document still navigates.
+    if (isMobileLayout() || gotoVersionFor(c) !== CURRENT_VERSION) {
       highlightedCommentId = c.id;
       markActiveCardInPlace(c.id);
     } else goToCommentLocation(c.anchor_id, gotoVersionFor(c), c.id, { quiet: true });

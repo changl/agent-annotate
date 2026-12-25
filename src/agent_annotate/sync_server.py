@@ -2921,8 +2921,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         out["numbers"].setdefault(c["id"], c["number"])
         return out
 
+    _old_numbers = (None, {})  # the labels of the whole list, for one state of it
+
     def _get_old_cards(self, query: dict) -> None:
         """view=old: the next 50 older cards of a document, newest first (old_cards.py)."""
+        from .cli import _item_numbers
+        from .cold import Hot, live
         from .old_cards import LISTS, old_cards
         doc, version, listing, search, after = ((query.get(k) or [""])[0] for k in ("doc", "v", "list", "q", "after"))
         try:
@@ -2940,6 +2944,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if doc not in docs or listing not in LISTS:
                 return self._respond(404, b'{"error":"no such list"}')
             answer = old_cards(hot, docs, _rules_for(docs)[0], doc, version, listing, search[:200], after)
+            state, cls = (self._store_signature(), meta.get("current")), type(self)
+            if cls._old_numbers[0] != state:
+                cls._old_numbers = state, _item_numbers(hot, state[1], [c for *_, c in live(hot)] if isinstance(hot, Hot) else ())
+            answer["numbers"] = {cid: n for cid in answer["ids"] if (n := cls._old_numbers[1].get(cid))}
             body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
         self._respond(200, body, conditional=True)
 

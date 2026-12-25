@@ -11,13 +11,14 @@ CARD = "question-11"
 # How often the page goes through all its cards from now on (each time it reads the store's anchors).
 PASSES = """() => { const store = AnnotateDocs.store(), anchors = store.anchors; window.__passes = 0;
   Object.defineProperty(store, 'anchors', { configurable: true, enumerable: true, get() { window.__passes++; return anchors; } }); }"""
-LEFT = "() => document.querySelectorAll('#sec-body-earlier > .earlier-block[data-block]').length"
 
 
 def _whole_list(page):
     page.locator('#comment-list [data-section-toggle="earlier"]').click()
+    page.locator("#sec-body-earlier .citem").first.wait_for()
+    page.locator("#tab-history").click()  # History still reads every card
     page.wait_for_function("() => !AnnotateDocs.store().partial")
-    page.wait_for_function(f"() => document.querySelector('#sec-body-earlier .citem') && ({LEFT})() === 0")
+    page.locator("#tab-feedback").click()
 
 
 def _row(page):
@@ -64,9 +65,9 @@ def test_a_row_takes_its_place_when_a_key_leaves_it(tmp_path):
         playwright.expect(page.locator("#round-confirm-sub")).to_have_text("Nothing to send yet.")
 
 
-def test_earlier_feedback_is_not_drawn_while_he_types(tmp_path):
+def test_opening_earlier_feedback_while_he_types_draws_only_what_is_near(tmp_path):
     directory = _directory(tmp_path)
-    _long_history(directory, 1500)  # 60 blocks
+    _long_history(directory, 1500)  # 30 pages of 50
     with _session(tmp_path, directory) as (page, _base, _):
         box = page.locator(f'#comment-list [data-decision-say-ta="{CARD}"]')
         box.click()
@@ -79,13 +80,12 @@ def test_earlier_feedback_is_not_drawn_while_he_types(tmp_path):
         page.evaluate("() => document.querySelector('[data-section-toggle=\"earlier\"]').click()")
         for _ in range(12):
             page.keyboard.type("b", delay=100)
-        page.wait_for_function("() => !AnnotateDocs.store().partial")
+        page.locator("#sec-body-earlier .citem").first.wait_for(state="attached")
         for _ in range(12):
             page.keyboard.type("c", delay=100)
-        left = page.evaluate(LEFT)
+        cards = page.locator("#sec-body-earlier .citem").count()
         drawn = page.evaluate("() => window.__drawn")
-        assert left > 40 and drawn <= 6, (left, drawn)  # only what is near the screen is drawn at once
-        page.wait_for_function(f"() => ({LEFT})() === 0")  # and the rest once the keys rest
+        assert 50 <= cards <= 150 and drawn <= 6 and page.evaluate("() => AnnotateDocs.store().partial"), (cards, drawn)
         assert box.input_value() == "a" + "b" * 12 + "c" * 12
 
 

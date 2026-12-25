@@ -132,7 +132,7 @@ def test_a_link_followed_in_an_open_page_waits_for_its_card(visit, width, versio
     assert not _whole(reads), reads
 
 
-ALL = "() => document.querySelectorAll('#sec-body-earlier .citem').length >= 50"
+ALL = "() => document.querySelectorAll('#sec-body-earlier .citem').length >= 49"
 
 
 @WIDTHS

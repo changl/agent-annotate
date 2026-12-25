@@ -8,6 +8,7 @@ import urllib.request
 import pytest
 from test_page_store import PLAN, REVIEW, _kept, _q, _store
 
+from agent_annotate.cli import _item_numbers
 from agent_annotate.old_cards import old_cards
 from agent_annotate.sync_server import _page_rules, _page_store
 
@@ -44,7 +45,7 @@ def test_pages_follow_each_other_newest_first_without_a_gap():
     while True:
         page = _ask(store, after=after)
         assert page["total"] == 130 and len(page["ids"]) <= 50
-        assert {c["id"] for area in ("anchors", "archived") for cs in page[area].values() for c in cs} == set(page["ids"]) == set(page["numbers"])
+        assert {c["id"] for area in ("anchors", "archived") for cs in page[area].values() for c in cs} == set(page["ids"])
         assert "carry_history" not in json.dumps(page)
         seen += page["ids"]
         if page["next"] is None:
@@ -85,6 +86,11 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
     from browser.test_card_layout import _serve
     directory = _directory(tmp_path)
     _long_history(directory, n)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    for i in (2, 4, 6):  # one question on three versions: #77, #77·2, #77·3
+        store["anchors"][f"s:old{i}"][0]["number"] = 77
+    path.write_text(json.dumps(store))
     process, base = _serve(tmp_path, directory)
 
     def get(**query):
@@ -93,10 +99,14 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
     try:
         with urllib.request.urlopen(base + "comments.json?view=page") as r:
             short = json.load(r)
-        seen, after = [], ""
+        seen, after, numbers = [], "", {}
         while after is not None:
             page = get(after=json.dumps(after) if after else "")
             seen, after = seen + page["ids"], page["next"]
+            numbers.update(page["numbers"])
+        with urllib.request.urlopen(base + "comments.json?view=poll") as r:
+            whole = _item_numbers(json.load(r))
+        assert numbers == {cid: whole[cid] for cid in seen} and {numbers[f"old-{i}"] for i in (2, 4, 6)} == {77, "77·2", "77·3"}
         assert len(seen) == len(set(seen)) and {f"old-{i}" for i in range(n)} <= set(seen)
         assert len(set(seen) - _kept(short)) == short["omitted"]["review"]["earlier"]
         assert get(q="question 7?")["total"] >= 1

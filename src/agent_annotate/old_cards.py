@@ -74,12 +74,10 @@ def old_cards(hot: dict, docs: dict, rules, doc: str, version: str | None, listi
     found.sort(key=lambda row: row[0], reverse=True)
     rest = [row for row in found if row[0] < after] if after else found
     page = rest if listing == "version" else rest[:size]
-    out = {"ids": [c.get("id") for *_, c in page], "anchors": {}, "archived": {}, "numbers": {}, "total": len(found),
+    out = {"ids": [c.get("id") for *_, c in page], "anchors": {}, "archived": {}, "total": len(found),
            "next": list(page[-1][0]) if len(rest) > len(page) else None}
     if listing == "version":
         out["earlier"] = before
     for _, area, aid, c in page:
         out[area].setdefault(aid, []).append({k: v for k, v in c.items() if k != "carry_history"})
-        if type(c.get("number")) is int:
-            out["numbers"][c["id"]] = c["number"]
     return out

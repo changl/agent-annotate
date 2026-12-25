@@ -155,10 +155,8 @@ def test_answers_from_elsewhere_touch_only_their_own_cards_in_a_long_list(tmp_pa
         meta["history"] = [{"version": "v0"}, *meta.get("history", [])]
         (directory / "current.meta.json").write_text(json.dumps(meta))
         b = computer()
-        # The older cards further down are still to be drawn, as they are for a while after opening.
-        b.evaluate("() => { const later = window.setTimeout; window.setTimeout = (f, ...rest) => f.name === 'step' ? 0 : later(f, ...rest); }")
         b.locator('#comment-list [data-section-toggle="earlier"]').click()
-        b.wait_for_function("() => !window.AnnotateDocs.store().partial && document.querySelector('#comment-list .earlier-block[data-block]')")
+        b.locator("#sec-body-earlier .citem").first.wait_for()
         b.wait_for_timeout(500)
         b.evaluate(WATCH)
         for n in range(1, 11):

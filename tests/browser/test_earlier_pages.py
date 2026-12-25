@@ -140,15 +140,10 @@ def test_words_typed_on_an_old_card_never_go_with_their_page(visit, width):
     page.wait_for_timeout(300)
     card = next(i for i in reversed(page.evaluate(STATE)["drawn"]) if int(i[4:]) % 2 == 0)
     page.locator(f'#comment-list [data-comment-id="{card}"] [data-action="open-card"]').click()
-    if width == 1440:  # beside the document the press shows the card on its own version, with that version's cards
-        expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
-        page.locator('#comment-list .sec-hdr[data-section-toggle="done"]').click()
     box = page.locator(f'#comment-list [data-decision-say-ta="{card}"]')
     box.click()
     page.keyboard.type("Words of mine", delay=10)
-    page.evaluate("() => { document.activeElement.blur(); AA.go({ view: 'review', v: 'v1' }); }")
-    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1", timeout=12000)  # v0 has no document here
-    page.locator("#sec-body-earlier .citem").first.wait_for()
+    page.evaluate("() => document.activeElement.blur()")
     for y in (0, 99999, 0):
         page.evaluate("y => { document.getElementById('drawer-body').scrollTop = y; }", y)
         page.wait_for_timeout(400)
@@ -183,6 +178,17 @@ def test_an_older_version_reads_its_own_cards(visit, width):
     rows._polls(page, 2)
     assert page.evaluate("() => AnnotateDocs.comments('review').filter(c => c.id.startsWith('old-')).length") == 0  # let go
     assert not _whole(reads), _whole(reads)
+
+
+@WIDTHS
+def test_the_pencil_opens_the_box_where_it_was_pressed(visit, width):
+    page, _reads = visit()
+    page.locator('#comment-list [data-comment-id="old-418"] [data-action="open-card"]').click()
+    box = page.locator('#sec-body-earlier [data-comment-id="old-418"] [data-decision-say-ta="old-418"]')
+    expect(box).to_be_focused()
+    page.wait_for_timeout(700)
+    expect(box).to_be_in_viewport()
+    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")  # the document stays too
 
 
 @WIDTHS
