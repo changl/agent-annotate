@@ -88,7 +88,7 @@ def test_ui2_the_round_carries_the_comment_so_a_send_wakes_the_owner_once(tmp_pa
     _review_note(workspace)
     with browser_page(tmp_path, workspace) as (page, _):
         _answer_and_open_send(page)
-        page.route("**/api/push-session*", lambda route: route.abort())  # never needed with a round
+        page.route("**/api/push-session*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))  # never needed with a round
         page.locator("#round-submit-btn").click()
         page.locator("#round-confirm-backdrop").wait_for(state="hidden")
         playwright.expect(page.locator("#send-count")).to_have_text("0")
@@ -108,9 +108,9 @@ def test_ui2_push_failure_keeps_the_comment_pending_and_a_retry_sends_it(tmp_pat
     with browser_page(tmp_path, workspace) as (page, _):
         playwright.expect(page.locator("#send-count")).to_have_text("1")
         page.locator("#send-btn").click()
-        page.route("**/api/push-session*", lambda route: route.abort())
+        page.route("**/api/push-session*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Not confirmed: the server did not answer")  # em5q T1: no answer is not a refusal
+        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Failed to submit")
         playwright.expect(page.locator("#send-count")).to_have_text("1")
         assert not _comment(workspace, "note-1").get("flagged_for_session")
         assert _rounds(workspace) == []
@@ -126,9 +126,9 @@ def test_ui2_round_failure_keeps_the_verdict_and_the_comment_pending(tmp_path, w
     _review_note(workspace)
     with browser_page(tmp_path, workspace) as (page, _):
         _answer_and_open_send(page)
-        page.route("**/api/rounds/submit*", lambda route: route.abort())
+        page.route("**/api/rounds/submit*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Not confirmed: the server did not answer")  # em5q T1: no answer is not a refusal
+        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Failed to submit")
         playwright.expect(page.locator("#send-count")).to_have_text("2")
         assert _comment(workspace, "question-11")["decision"]["round_pending"] is True
         assert not _comment(workspace, "note-1").get("flagged_for_session")
@@ -139,10 +139,10 @@ def test_ui2_nothing_sent_says_failed_and_records_nothing(tmp_path, workspace): 
     _review_note(workspace)
     with browser_page(tmp_path, workspace) as (page, _):
         _answer_and_open_send(page)
-        page.route("**/api/rounds/submit*", lambda route: route.abort())
-        page.route("**/api/push-session*", lambda route: route.abort())
+        page.route("**/api/rounds/submit*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
+        page.route("**/api/push-session*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
         page.locator("#round-submit-btn").click()
-        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Not confirmed: the server did not answer")  # em5q T1: no answer is not a refusal
+        playwright.expect(page.locator("#round-confirm-sub")).to_contain_text("Failed to submit")
         playwright.expect(page.locator("#send-count")).to_have_text("2")
         assert page.locator("#round-submit-btn").is_enabled()
         assert _rounds(workspace) == []

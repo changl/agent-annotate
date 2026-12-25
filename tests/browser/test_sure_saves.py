@@ -5,7 +5,7 @@ import re
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
-from test_send_small_fix import _agent, _card, _open_send, _page, _rounds, _store
+from test_send_small_fix import _agent, _box, _card, _open_send, _page, _publish, _rounds, _store
 
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 WORDS = "Only if QA passes, and tell me first"
@@ -98,7 +98,7 @@ def test_five_answers_and_one_send_without_an_answer_from_the_server(tmp_path, m
             _is_answered(page, n)
         _open_send(page, width)
         page.locator("#round-submit-btn").click()
-        page.wait_for_function("() => /still under way/.test(document.getElementById('round-confirm-sub').textContent)")
+        page.wait_for_function("() => /The Send follows by itself/.test(document.getElementById('round-confirm-sub').textContent)")
         assert not _rounds(directory)
         line.how = "good"
         page.wait_for_function("() => window.AnnotateDocs.comments().every(c => !c.decision || !c.decision.pending)", timeout=30000)
@@ -123,13 +123,24 @@ def test_the_send_itself_gets_no_answer(tmp_path, monkeypatch, how):
         line.how = how
         _open_send(page, 1440)
         page.locator("#round-submit-btn").click()
-        page.wait_for_function("() => /Not known yet whether this Send arrived/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
-        assert page.locator("#round-submit-btn").is_disabled() and len(line.asked) > 1
+        page.wait_for_function("() => /Still sending, you can go on/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
+        assert page.locator("#round-submit-btn").is_disabled() and len(line.asked) >= 1
+        assert page.evaluate("() => !document.body.children[0].inert")  # the page is free again
+        page.locator("#round-cancel-btn").click()
+        assert "Still sending, you can go on." in page.locator("#send-note").text_content()
+        _press(page, 3, "words")  # after the press: another card, and words on one that is being sent
+        _saved(page, 3)
         line.how = "good"
-        _sent(page)
+        page.wait_for_function("() => /Sent to session|Waiting for the agent/.test(document.getElementById('send-note').textContent)", timeout=30000)
         wait_sends(sends, 1)
         (sent,) = _rounds(directory)
-        assert len(sent["answers"]) == 2 and len(sent["receipt"]) == 2
+        assert [a["comment_id"] for a in sent["answers"]] == ["question-1", "question-2"] and len(sent["receipt"]) == 2
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '1'")
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        _sent(page)
+        wait_sends(sends, 2)
+        assert [a["comment_id"] for a in _rounds(directory)[1]["answers"]] == ["question-3"]
 
 
 @pytest.mark.parametrize("how", ["lost", "dead"])
@@ -157,13 +168,22 @@ def test_the_tab_is_loaded_again_before_the_answer(tmp_path, monkeypatch, cut, h
             feedback(page)
             for n, _ in SERIES[1:3]:
                 _is_answered(page, n)
+        elif cut == "send":
+            page.wait_for_function("how => how === 'lost' ? /Your Send arrived \\(2\\)/.test(document.getElementById('send-note').textContent)"
+                                   " : /The Send did not go out/.test(document.getElementById('round-confirm-sub').textContent)", arg=how, timeout=20000)
         else:
-            page.wait_for_function("() => document.querySelector('#round-confirm-backdrop.vis')")
+            page.wait_for_function("() => /The Send did not go out. Press Send again/.test(document.getElementById('round-confirm-sub').textContent)")
+        asked = len([p for p in line.asked if p.startswith("rounds")])
         line.how = "good"
         if cut == "save":
             _saved(page, 2, 3)
             assert not _rounds(directory)
         else:
+            page.wait_for_timeout(1500)
+            assert len(_rounds(directory)) == (cut == "send" and how == "lost")  # never by itself
+            assert len([p for p in line.asked if p.startswith("rounds")]) == asked
+            if (cut, how) != ("send", "lost"):
+                page.locator("#round-submit-btn").click()
             _sent(page)
             wait_sends(sends, 1)
             (sent,) = _rounds(directory)
@@ -228,6 +248,53 @@ def test_two_tabs_ask_for_the_same_save(tmp_path, monkeypatch):
         assert len(_rounds(directory)) == 1 and len(_rounds(directory)[0]["answers"]) == 1
 
 
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("since", ["answered", "discarded", "withdrawn", "published"])
+@pytest.mark.parametrize("how", ["lost", "dead"])
+def test_a_save_asked_again_in_the_open_tab_never_undoes_what_was_done_since(tmp_path, monkeypatch, width, since, how):
+    """Review 29A. "lost": the server had the save before the other screen acted; "dead": it had not."""
+    if (width == 390 and since not in ("answered", "discarded")) or (how, since) == ("lost", "withdrawn"):
+        pytest.skip("the same on both; an answered question is not withdrawn")
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base, line = page.url.split("#")[0], Line(page.context)
+        _open(page, width)
+        line.how = how
+        _press(page, 2, "both")
+        _is_answered(page, 2)
+        line.wait(page, 1)
+        other = page.context.browser.new_context().new_page()
+        other.goto(base)
+        _open(other, 1440)
+        if since in ("answered", "discarded"):
+            if how == "lost":
+                _box(other, 2)  # opens the answered card
+                _card(other, 2).locator('[data-decision-action="change"]').first.click()
+            _card(other, 2).locator('[data-decision-action="custom"][data-option-id="later"]').first.click()
+            _saved(other, 2)
+        if since == "discarded":
+            other.wait_for_timeout(500)
+            assert other.evaluate("() => window.AnnotateDocs.discardPage()")["count"] == 1
+        if since == "withdrawn":
+            _agent(base, "api/comments/question-2", {"decision_request": None, "withdraw_reason": "settled"}, "PUT")
+        if since == "published":
+            _publish(tmp_path, directory, base, "v2")
+        before = [c for c in _store(directory) if c["number"] == 2]
+        line.how = "good"
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=20000)
+        page.wait_for_timeout(1000)
+        after = [c for c in _store(directory) if c["number"] == 2]
+        if since in ("answered", "discarded") or how == "lost":
+            assert after == before  # not a byte changed
+        if since in ("answered", "discarded"):
+            assert (after[0]["decision"]["option_id"], bool(after[0]["decision"].get("discarded"))) == ("later", since == "discarded")
+        else:
+            assert sum(f"2. {WORDS}" in str((c.get("decision") or {}).get("text")) for c in after) == 1  # the answer is there, once
+        if how == "dead" and since in ("answered", "discarded"):
+            text = _card(page, 2).inner_text()
+            assert ("discarded" if since == "discarded" else "answered somewhere else since") in text and "Not saved" in text, text
+            assert page.evaluate("() => JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')['say:question-2']") == f"2. {WORDS}"
+
+
 def test_an_older_answer_kept_here_never_goes_over_a_newer_one(tmp_path, monkeypatch):
     """The tab was closed before the answer arrived; meanwhile the card was answered on another computer."""
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
@@ -249,3 +316,91 @@ def test_an_older_answer_kept_here_never_goes_over_a_newer_one(tmp_path, monkeyp
         card = next(c for c in _store(directory) if c["id"] == "question-2")
         assert card["decision"]["text"] == "Ship later" and not card.get("decision_history")
         assert f"2. {WORDS}" in str(page.evaluate("() => Object.values(localStorage)"))
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+def test_another_tab_never_goes_on_with_a_send(tmp_path, monkeypatch, width):
+    """Review 29A: words typed in a second tab after the press went out when a third one was opened."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (first, directory, _, sends):
+        base, device = first.url.split("#")[0], first.context.browser.new_context()
+        line, page, other = Line(device), device.new_page(), device.new_page()
+        for tab in (page, other):
+            tab.goto(base)
+            _open(tab, width)
+        line.how = "dead"
+        _press(page, 1, "choice")
+        _open_send(page, width)
+        page.locator("#round-submit-btn").click()
+        _box(other, 3).fill("Typed after the press")
+        other.wait_for_timeout(500)
+        third = device.new_page()
+        third.goto(base)
+        _open(third, width)
+        third.wait_for_timeout(1500)
+        assert third.locator("#round-confirm-backdrop.vis").count() == 0
+        assert not [p for p in line.asked if p.startswith("rounds")]
+        line.how = "good"
+        _sent(page)
+        wait_sends(sends, 1)
+        third.wait_for_timeout(1500)
+        (sent,) = _rounds(directory)
+        assert [(a["comment_id"], a["text"]) for a in sent["answers"]] == [("question-1", "Ship now")]
+        assert _box(other, 3).input_value() == "Typed after the press"
+
+
+def test_what_is_answered_elsewhere_after_the_press_waits_for_the_next_send(tmp_path, monkeypatch):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        base, line = page.url.split("#")[0], Line(page.context)
+        _open(page, 1440)
+        line.how = "dead"
+        _press(page, 1, "both")
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_timeout(1500)
+        other = page.context.browser.new_context().new_page()
+        other.goto(base)
+        _open(other, 1440)
+        _press(other, 2, "words")
+        _saved(other, 2)
+        line.how = "good"
+        _sent(page)
+        wait_sends(sends, 1)
+        (sent,) = _rounds(directory)
+        assert [a["comment_id"] for a in sent["answers"]] == ["question-1"]
+        assert next(c for c in _store(directory) if c["id"] == "question-2")["decision"]["round_pending"]
+
+
+@pytest.mark.parametrize("how", ["lost", "dead"])
+@pytest.mark.parametrize("what", ["answer", "comment", "send"])
+def test_nothing_is_repeated_to_an_older_server(tmp_path, monkeypatch, what, how):
+    """Review 29A: put back to a release without ids while the tab is open, a repeat made a second comment."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=_page(tmp_path)) as (page, directory, _, sends):
+        line = Line(page.context, re.compile(r"/api/rounds/submit") if what == "send" else POSTS)
+        _open(page, 1440)
+        page.route("**/api/saved*", lambda route: route.fulfill(status=404, content_type="application/json", body='{"error":"Not found"}'))
+        if what == "send":
+            _press(page, 2, "both")
+            _saved(page, 2)
+        line.how = how
+        if what == "answer":
+            _press(page, 2, "both")
+        elif what == "comment":
+            page.frame_locator("#content-frame").locator('[data-anchor-id="s:checks"] h2').click(position={"x": 10, "y": 5})
+            page.locator("#pop-ta").fill(WORDS)
+            page.locator("#pop-save").click()
+        else:
+            _open_send(page, 1440)
+            page.locator("#round-submit-btn").click()
+            page.wait_for_function("() => /Not known whether this Send arrived/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=20000)
+        page.wait_for_timeout(1000)
+        assert len(line.asked) == 1, line.asked
+        mine = str(_store(directory)).count(WORDS)
+        if what == "send":
+            assert len(_rounds(directory)) == (how == "lost")
+        elif how == "lost":
+            assert mine and "Not saved" not in page.locator("body").inner_text()
+        elif what == "answer":
+            assert not mine and _box(page, 2).input_value() == f"2. {WORDS}"
+        else:
+            assert not mine and page.locator("#pop-ta").input_value() == WORDS

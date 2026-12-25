@@ -110,9 +110,9 @@ def test_a_save_carries_the_id_of_its_text(tmp_path, monkeypatch, width):
     """A second try has the same id, also after a reload and from another tab; a text typed on or typed anew has its own."""
     with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
         def fails(tab):
-            """What a save that never reaches the server carries."""
+            """What a save the server refuses carries, beside the save's own id."""
             carried = []
-            tab.route("**/api/comments*", lambda route: (carried.append(route.request.post_data_json["typed"]), route.abort("failed")), times=1)
+            tab.route("**/api/comments*", lambda route: (carried.append([t for t in route.request.post_data_json["typed"] if t["mark"] != "save"]), route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')), times=1)
             assert _press_send(tab, width)
             tab.keyboard.press("Escape")
             (typed,), = carried

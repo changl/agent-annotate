@@ -753,7 +753,7 @@ function takeLive(ids) {
 // The whole store, read once when something needs it (see STORE_VIEW). It
 // joins the page as shown when we can compare the two snapshots.
 // It gives way to a save and to a Send: one that runs is dropped, and it is asked again when they are done.
-let bigRead = null, sendingNow = false;
+let bigRead = null, sendingNow = null;
 function giveWay() { if (bigRead) { bigRead.dropped = true; bigRead.abort(); } }
 function bigSignal() {
   const read = bigRead = new AbortController();
@@ -1137,17 +1137,18 @@ const SAVE_LIMIT = 15000;
 // #40118: tells typed.js which texts this save carries, then that the server has them.
 const going = post => window.AnnotateTyped ? window.AnnotateTyped.going(post) : () => {};
 // An edit's words stay in its box until the server has them, so nothing of it is kept apart (newSave).
-const apiPutComment = (id, patch) => sure({ id: newSendId(), card: id, method: 'PUT', path: 'comments/' + encodeURIComponent(id), body: Object.assign(whoAmI(), patch) });
+const apiPutComment = (id, patch, at = Date.now()) => sure({ id: newSendId(), at, card: id, method: 'PUT', path: 'comments/' + encodeURIComponent(id), body: Object.assign(whoAmI(), { over: [(c => c && (patch.text === undefined ? c.status || 'open' : c.text))(storedComment(id))] }, patch) });
 
 // ── A save until the server has answered it ──
 // No answer is not a refusal: on a slow line the server often has the save already. So the page never calls it failed. It
 // keeps the save on this device, shows it as being saved and asks again, with the same id (the server takes it once),
 // until there is an answer; also after a reload. Only a refusal gives the words back, with the server's reason.
 // { id, at, card, path, body, key: its box's draft key, words: the text of that box, doc: its drafts, place }
+// body.over: what stood there at the press. Asked `again`, the server refuses a save when something newer stands there.
 const OUT = 'annotate:saves:' + location.pathname + ':', SLOW_AFTER = 10000;
 const SAVES = new Map(); // every tab's, by id
 const underWay = new Set(); // those this tab asks for
-let refusedWhy = ''; // the server's reason, read right after a save came back as refused
+let refusedWhy = '', overtaken = false; // the server's reason, and whether something newer stands there: read right after a save came back as refused
 function readSave(id, json) { try { SAVES.set(id, JSON.parse(json)); } catch { /* not one */ } }
 try { for (const k of Object.keys(localStorage)) if (k.startsWith(OUT)) readSave(k.slice(OUT.length), localStorage.getItem(k)); } catch {}
 window.addEventListener('storage', e => {
@@ -1156,40 +1157,74 @@ window.addEventListener('storage', e => {
   if (e.newValue) readSave(id, e.newValue); else if (!underWay.has(id)) SAVES.delete(id);
 });
 const whoAmI = () => ({ author: AUTHOR, author_name: IDENTITY && IDENTITY.name, author_email: IDENTITY && IDENTITY.email });
-const isAnswer = save => /\/decision$/.test(save.path);
-const answerId = d => d.id || d.ts;
+// The server's _answer_names. This device's own saves for the card, still on their way, may go under a later one.
+const answerId = d => !d || !d.verdict ? '' : (d.id || d.ts) + (d.discarded || d.discarded_at ? '!' : '');
+function overOf(id) {
+  const names = [id, ...(typedCards().copies.get(NUM_MAP[id]) || [])].map(storedComment).map((c, i) => c && (!i || c.decision) ? answerId(covered.has(c.decision) ? covered.get(c.decision) : c.decision) : null);
+  return [...new Set([...names, ...[...SAVES.values()].filter(s => s.card === id).map(s => s.id)])].filter(x => x !== null);
+}
 function newSave(fields) {
   // `kept`: it is on the device, so its words can leave their box. Not with a full device: then the box keeps them.
   const save = Object.assign({ id: newSendId(), at: Date.now(), doc: typedDoc(DOC), kept: true }, fields);
-  if (isAnswer(save)) { // `over`: the answers it may replace, what stands on the card now and this device's own on their way
-    const d = storedComment(save.card)?.decision, under = covered.has(d) ? covered.get(d) : d;
-    save.over = [under && answerId(under), ...[...SAVES.values()].filter(s => s.card === save.card).map(s => s.id)];
-  }
+  if (save.card) save.body.over = overOf(save.card);
   SAVES.set(save.id, save);
   try { localStorage.setItem(OUT + save.id, JSON.stringify(save)); } catch { save.kept = false; }
   return save;
 }
 // { data }: done; { error }: refused, with the server's reason. No answer, or the tunnel's own 502 to 504, is neither: asked again.
-async function askUntil(path, method, body, win = window) {
+// { old }: a server that does not take repeats, put back while this page was open: it would do the same thing twice.
+async function askUntil(id, path, method, ask, again, win = window) {
   for (let n = 1; ; n++) {
+    if (again || n > 1) {
+      const server = await askSaved(id);
+      if (server && server.old) return server;
+      if (!server) { await pause(n); continue; }
+    }
+    const body = JSON.stringify(again || n > 1 ? Object.assign({ again: true }, ask) : ask);
     const limit = Math.min(SAVE_LIMIT * n, 60000);
     const asked = win.fetch(apiUrl('./api/' + path + authorQuery()), { method, headers: { 'Content-Type': 'application/json' }, body, signal: win.AbortSignal.timeout(limit) })
-      .then(async r => { const data = await r.json(); return r.ok ? { data } : r.status <= 500 && data.error ? { error: data.error } : null; }).catch(() => null);
+      .then(async r => { const data = await r.json(); return r.ok ? { data } : r.status <= 500 && data.error ? { error: data.error, card: data.card } : null; }).catch(() => null);
     const r = await Promise.race([asked, new Promise(go => setTimeout(go, limit + 1000))]); // a document that was left never answers
     if (r) return r;
-    await new Promise(go => setTimeout(go, Math.min(500 * 2 ** n, 5000)));
+    await pause(n);
     win = window;
   }
 }
+const pause = n => new Promise(go => setTimeout(go, Math.min(500 * 2 ** n, 5000)));
+// Does the server take repeats, and what became of the Send `id`? { sent }, { old }, or null: no answer.
+async function askSaved(id) {
+  try {
+    const q = authorQuery(), r = await fetch(apiUrl('./api/saved' + q + (q ? '&' : '?') + 'id=' + encodeURIComponent(id || '')), { cache: 'no-store', signal: AbortSignal.timeout(SAVE_LIMIT) });
+    const data = await r.json();
+    return r.ok && data.repeats ? data : r.status === 404 && data.error ? { old: true } : null;
+  } catch { return null; }
+}
+// An older server cannot be asked again: its list says whether it has the save.
+async function oldHas(save) {
+  for (let n = 1; !await pollStore(); n++) await pause(n);
+  const { text, verdict, anchor_id } = save.body, all = Object.values(LIVE.anchors || {}).concat(Object.values(LIVE.archived || {})).flat();
+  const same = x => isMine(x.by || x.author) && String(x.text || '') === String(text || '');
+  if (save.path === 'comments') return (LIVE.anchors[anchor_id] || []).find(same) || null;
+  const c = all.find(c => c.id === save.card);
+  return c && (/\/decision$/.test(save.path) ? [c.decision, ...(c.decision_history || [])].some(d => d && d.verdict === verdict && same(d))
+    : save.method ? c.text === text || (c.replies || []).some(same) : (c.replies || []).some(same)) ? c : null;
+}
 async function sure(save, win) {
   const has = going({ card: save.card, kind: save.key, doc: save.doc, text: save.body.text || save.words, typed: save.body.typed });
-  const body = JSON.stringify(Object.assign({}, save.body, { typed: [...(save.body.typed || []), { id: save.id, mark: 'save' }] }));
+  const body = Object.assign({}, save.body, { typed: [...(save.body.typed || []), { id: save.id, mark: 'save' }] });
   const slow = setTimeout(() => { save.slow = true; drawSaves(); }, SLOW_AFTER);
   underWay.add(save.id);
   try {
-    const r = await askUntil(save.path, save.method || 'POST', body, win);
-    if (r.data) { has(); return r.data; }
-    refusedWhy = r.error;
+    const r = await askUntil(save.id, save.path, save.method || 'POST', body, save.again, win);
+    const data = r.data || (r.old && await oldHas(save));
+    if (data) {
+      has();
+      if (sendingNow && (save.ofSend || save.at <= sendingNow.at)) named(data); // this Send waited for it
+      return data;
+    }
+    refusedWhy = r.error || 'the server was changed meanwhile and does not have it';
+    overtaken = !!r.card;
+    if (r.card && storedComment(r.card.id)) keepSaved(r.card); // the card shows what is newer
     return false;
   } finally {
     clearTimeout(slow);
@@ -1206,7 +1241,7 @@ function drawSaves() {
   updateSendState();
 }
 const savingText = save => save && save.slow ? 'Still saving, the line is slow' : 'Saving…';
-const notSaved = () => 'Not saved: ' + refusedWhy + '. Your text is still here.';
+const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? ' Your text is still here.' : '');
 // The words of a refused save return to their box, above what was typed there since.
 function giveBack(save, drafts) {
   if (save.kept && save.words) setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
@@ -1218,14 +1253,9 @@ function resumeSaves() {
     const c = save.card && storedComment(save.card);
     if (save.card && !c) ALSO.add(save.card);
     if (drafts[save.key] === save.words) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
-    // Answered since on another computer: the older answer never goes over it; its words are in the box.
-    if (isAnswer(save) && c && c.decision && ![answerId(c.decision), ...(c.decision.typed || []).map(t => t.id)].some(id => id === save.id || save.over.includes(id))) {
-      forget(save);
-      giveBack(save, drafts);
-      continue;
-    }
+    save.again = true;
     if (save.key === 'pop' || save.key === 'gf') carryComment(save, drafts);
-    else if (isAnswer(save)) carryAnswer(document, save, drafts);
+    else if (/\/decision$/.test(save.path)) carryAnswer(document, save, drafts);
     else carryNote(document, save, drafts);
   }
 }
@@ -3465,9 +3495,9 @@ function answerBlockHtml(c) {
       ${c.decision?.catalog_conflict && !S.doc ? '<p>A newer decision is current in Plans; this vote is preserved in history.</p>' : ''}
     </div>`;
 }
-async function apiReplyNote(id, idx, ts, text, typed) {
+async function apiReplyNote(id, idx, ts, text, typed, at) {
   const path = 'comments/' + encodeURIComponent(id) + '/replies/' + idx;
-  if (text != null) return sure({ id: newSendId(), card: id, method: 'PUT', path, body: { ts, text, typed } });
+  if (text != null) return sure({ id: newSendId(), at, card: id, method: 'PUT', path, body: { ts, text, typed, over: [storedComment(id)?.replies?.[idx]?.text] } });
   try {
     const url = apiUrl('./api/' + path + authorQuery());
     return (await fetch(url + (url.includes('?') ? '&' : '?') + 'ts=' + encodeURIComponent(ts), { method: 'DELETE', signal: AbortSignal.timeout(SAVE_LIMIT) })).ok;
@@ -3536,7 +3566,7 @@ async function saveNote(root, id, key, text) {
     return !!(await submitDecision(root, id, verdict, body, d.option_id, null, ids));
   }
   const n = cardNotes(c).find(n => n.key === key);
-  const ok = n && await saveInTurn(id, null, () => apiReplyNote(id, n.idx, n.ts, text, ids));
+  const ok = n && await saveInTurn(id, null, at => apiReplyNote(id, n.idx, n.ts, text, ids, at));
   if (ok) { await refreshStore(id); markReadAfterAction(id); }
   return !!ok;
 }
@@ -3580,7 +3610,7 @@ function wireNoteActions(root, scope = root) {
         setDraft('note:' + k, text);
         editingNote[k] = true;
         renderDrawer();
-        setDecisionFeedback(document, id, 'Could not save the note. Your text is still here; try again.', true);
+        setDecisionFeedback(document, id, notSaved(), true);
       }
     }
   }));
@@ -3612,7 +3642,7 @@ async function docNoteAction(btn, scope, id, key, action) {
     btn.disabled = true;
     if (!(await saveNote(scope, id, key, text))) {
       btn.disabled = false;
-      setDecisionFeedback(scope, id, 'Could not save the note. Your text is still here; try again.', true);
+      setDecisionFeedback(scope, id, notSaved(), true);
       return;
     }
     // Words typed on while the save was on its way stay in the editor.
@@ -3987,14 +4017,14 @@ function wireCardActions(root, scope = root) {
     btn.disabled = true;
     // Saved text goes to the agent with the next Send; a closed comment re-opens.
     const patch = { text, typed: typedOf('edit:' + id, text), ...(c.status === 'open' ? {} : { status: 'open' }) };
-    if (await saveInTurn(id, null, () => apiPutComment(id, patch))) { // em5q: a Send waits for it and holds the card if it fails
+    if (await saveInTurn(id, null, at => apiPutComment(id, patch, at))) { // em5q: a Send waits for it and holds the card if it fails
       delete editingComment[id];
       setDraft('edit:' + id, '');
       await refreshStore(id);
       markReadAfterAction(id);
     } else {
       btn.disabled = false;
-      replyError[id] = 'Could not save the edit. Your text is still here; try again.';
+      replyError[id] = notSaved();
       renderDrawer();
     }
   }));
@@ -4042,7 +4072,8 @@ function decisionCommentText(root, id) {
 const cardSaves = new Map(); // card id → { post, typed }
 const covered = new WeakMap(); // an answer on its way → the saved one under it, which a failure puts back
 async function saveInTurn(id, typed, send) {
-  const save = { typed, post: Promise.resolve(cardSaves.get(id)?.post).then(send) };
+  const at = Date.now(); // the press, also when it waits for its turn
+  const save = { typed, post: Promise.resolve(cardSaves.get(id)?.post).then(() => send(at)) };
   cardSaves.set(id, save);
   try { return await settlePending(save.post); } finally { if (cardSaves.get(id) === save) cardSaves.delete(id); }
 }
@@ -4077,12 +4108,14 @@ async function carryAnswer(root, save, drafts) {
   pendingEdits.delete(optimistic);
   if (!result) {
     if (holder && holder.decision === optimistic) holder.decision = prior;
-    if (was.changing) decisionChanging[id] = true;
-    if (was.docChanging) DOC_CARD.changing[id] = true;
-    if (was.expanded) cardExpanded[id] = true;
-    failedAnswer[id] = optimistic;
+    if (!overtaken) {
+      if (was.changing) decisionChanging[id] = true;
+      if (was.docChanging) DOC_CARD.changing[id] = true;
+      if (was.expanded) cardExpanded[id] = true;
+      failedAnswer[id] = optimistic;
+    }
     // Kept as state: the document redraws its card after this returns.
-    decisionHint[id] = { msg: notSaved(), error: true };
+    decisionHint[id] = { msg: notSaved(!!save.words), error: true };
     giveBack(save, drafts);
     drawSaves();
     setDecisionFeedback(root, id, decisionHint[id].msg, true);
@@ -5411,7 +5444,11 @@ async function prepareDocCore(taken, held) {
   const failed = [];
   // The question as it was at the press picks the card; the read before Send, how to write to it.
   const targetOf = shown => findCommentById(feedbackTarget(shown).id) || shown;
-  const save = (card, path, key, words, typed, fields, place) => sure(newSave({ card, path, key, words, place, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
+  const save = async (card, path, key, words, typed, fields, place) => {
+    const doc = DOC, answer = sure(newSave({ card, path, key, words, place, ofSend: true, body: Object.assign({ text: words.trim(), typed }, whoAmI(), fields) }));
+    enterDoc(VIEW_DOC || doc); // the page may be in use while this waits (app.js: free)
+    try { return await answer; } finally { enterDoc(doc); }
+  };
   const here = (key, text) => (taken.drafts[key] || '') === text; // not here: another tab sent it since the press
   for (const { c: shown, text, typed } of taken.says) {
     if (!here('say:' + shown.id, text)) continue;
@@ -5475,45 +5512,30 @@ function discardable() {
 // failed call leaves its lines out of History. Returns the lines actually
 // sent and the lines that were not (they stay pending, as their drafts,
 // verdicts and comments are untouched).
-// `say`: shows a line in the Send window while it waits. `again`: the id of a Send that a reload cut short before it left.
-// No answer is not a failure: the page asks again under the same id, which the server takes once, until it knows.
+// A Send belongs to the tab and the press: what is written after it, here or elsewhere, waits for the next one. No answer is
+// not a failure: the tab asks again under the same id, which the server takes once. No other tab goes on with it, and the
+// same tab after a reload only asks what became of it (`left`: its request was on its way).
 const SENDING = 'annotate:send:' + location.pathname;
-function keepSend(rec) { try { if (rec) localStorage.setItem(SENDING, JSON.stringify(rec)); else localStorage.removeItem(SENDING); } catch {} }
-// A Send a reload cut short: one that left (`path`) is asked about at any age, one still waiting for its saves for ten minutes.
+function keepSend(rec) { try { if (rec) sessionStorage.setItem(SENDING, JSON.stringify(rec)); else sessionStorage.removeItem(SENDING); } catch {} }
 function cutSend() {
-  let rec = null;
-  try { rec = JSON.parse(localStorage.getItem(SENDING) || 'null'); } catch {}
-  return rec && rec.id && (rec.path || Date.now() - rec.at < 600000) ? rec : (keepSend(null), null);
+  try { return JSON.parse(sessionStorage.getItem(SENDING) || 'null'); } catch { return null; } finally { keepSend(null); }
 }
-async function askSend(rec, say) {
-  keepSend(rec);
-  const slow = setTimeout(() => say('Not known yet whether this Send arrived: the line is slow. The page finds out by itself. Do not press again; nothing goes twice.'), SLOW_AFTER);
-  try { return (await askUntil(rec.path, 'POST', JSON.stringify(rec.body))).data || false; } finally { clearTimeout(slow); }
+// The parts of a card that are not sent yet, by the server's names (_after_press), as this Send takes them.
+const partNames = c => [...unsentParts(c), ...(isMine(c.author) ? ['comment|' + c.id + '|' + (c.edited_at || '')] : [])];
+function named(c) {
+  if (c.id && (unsentParts(c).length || needsPush(c))) sendingNow.parts.set(c.id, [...(sendingNow.parts.get(c.id) || []), ...partNames(c)]);
 }
-async function whileSending(run) {
-  sendingNow = true;
+// `say`: shows a line in the Send window while it waits.
+async function submitPage(alsoPending, receipt, say) {
+  sendingNow = { at: Date.now(), parts: new Map() };
   giveWay();
-  try { return await run(); } finally { sendingNow = false; keepSend(null); }
+  try { return await submitPageNow(alsoPending, receipt, say); } finally { sendingNow = null; keepSend(null); }
 }
-const submitPage = (alsoPending, receipt, say, again) => whileSending(() => submitPageNow(alsoPending, receipt, say, again));
-// After a reload: what became of the Send that had left, as the window would have said it.
-const resumeSend = (rec, say) => whileSending(async () => {
-  const left = leaving(), out = { sent: [], failed: [], already: [] }, j = await askSend(rec, say);
-  shareLines(j, rec.lines, out);
-  if (j && j.delivery !== 'noop') markSent(j.comment_ids, j.delivery_id, left);
-  historyDirty = true;
-  return { ...out, ok: !out.failed.length, any: !!j, send_id: rec.id, delivery_id: j ? j.delivery_id : undefined, delivered: false, readBack: readBack() };
-});
-// em5q T1: a reply with nothing pending sends nothing (it had already gone); the lines the server held back did not go.
-function shareLines(j, its, { sent, failed, already }) {
-  if (!j) { failed.push(...its); return; }
-  const kept = new Set(j.held_ids || []), gone = new Set(j.gone_ids || []); // gone: sent or discarded in another tab
-  const unlisted = new Set(j.unlisted_ids || []); // another copy of the question went, without these words: nothing is said of them
-  its.filter(it => !unlisted.has(it.id)).forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
-}
-async function submitPageNow(alsoPending, receipt, say, again) {
-  let sentCount = 0, delivered = false, last = null;
-  const lines = Array.isArray(receipt) ? receipt : [];
+async function submitPageNow(alsoPending, receipt, say) {
+  let sentCount = 0, delivered = false, last = null, unknown = false;
+  const lines = Array.isArray(receipt) ? receipt : [], sendId = lines.length ? newSendId() : null;
+  flattenStore(false).forEach(named);
+  keepSend({ id: sendId });
   // em5q: what was on screen at the press: the documents, each one's drafts,
   // plan and version, and the Review version, which the round records (a newer
   // version never stops it). The page takes no input until the result shows (app.js).
@@ -5521,11 +5543,9 @@ async function submitPageNow(alsoPending, receipt, say, again) {
   const version = withDoc('review', () => CURRENT_VERSION);
   // #40118: texts whose card is not loaded at the press. They go with this Send if it arrives in time; else the result names them.
   const waiting = Object.fromEntries(DOCS.map(doc => [doc, withDoc(doc, () => new Map(lostDrafts().map(([key]) => [key, DRAFTS[key]])))]));
-  const sendId = lines.length ? again || newSendId() : null;
-  if (sendId) keepSend({ id: sendId, at: Date.now() });
   // Saves on their way finish first, however long that takes; a refused one holds its card back.
   const held = new Set(cardSaves.keys()), waits = posting.size;
-  if (waits) say('Waiting for ' + waits + (waits === 1 ? ' save that is' : ' saves that are') + ' still under way. The Send goes by itself after that; you need not press again.');
+  if (waits) say('Saving ' + waits + (waits === 1 ? ' change' : ' changes') + ' first. The Send follows by itself.');
   const saving = cardSaves.size + posting.size > 0;
   const saves = [...cardSaves].map(([id, s]) => s.post.then(r => { if (r) held.delete(id); }));
   await Promise.all([...posting, ...saves]);
@@ -5538,12 +5558,14 @@ async function submitPageNow(alsoPending, receipt, say, again) {
   const opened = Date.now() - summaryRead.at < 2000 && !saving && summaryRead.done;
   if (!(opened && await inTime(opened)) && Date.now() < readBy) await inTime(pollStore());
   const failedIds = new Set();
+  // What was saved elsewhere after the press belongs to the next Send.
+  const before = c => tsOf(stamp(c)) < sendingNow.at + serverAhead && (named(c), true);
   for (const doc of Object.keys(taken)) withDoc(doc, () => { // #40118: saved in another tab since the summary was drawn
-    const late = new Set(savedElsewhere().map(c => c.id));
+    const late = new Set(savedElsewhere().filter(before).map(c => c.id));
     if (late.size) { adoptCards([...late]); lines.push(...sendItems().filter(it => late.has(it.id)).map(it => ({ cat: doc, ...it }))); }
   });
   for (const tab of TABS) {
-    const late = new Set(tabElsewhere(tab).map(c => c.id));
+    const late = new Set(tabElsewhere(tab).filter(before).map(c => c.id));
     if (!late.size) continue;
     adoptCards([...late]);
     const its = window.AA.providers[tab]?.pending() || [];
@@ -5561,7 +5583,7 @@ async function submitPageNow(alsoPending, receipt, say, again) {
   });
   let unsure = 0; // saves tried in a document where one was refused, had no answer or is on a card the list does not have
   const by = { at: Date.now() + SAVE_LIMIT, over: false }; // a document's turn to save its boxes comes within 15 s
-  const slow = setTimeout(() => say('Still saving your text, the line is slow. The Send goes by itself after that; you need not press again.'), SLOW_AFTER);
+  const slow = setTimeout(() => say('Still saving, the line is slow. The Send follows by itself.'), SLOW_AFTER);
   try {
     for (const doc of Object.keys(taken)) {
       // em5q L2: a document whose turn has not come by the limit (a load ahead of it) is held, and its job, when it runs, does nothing.
@@ -5601,11 +5623,23 @@ async function submitPageNow(alsoPending, receipt, say, again) {
   const stopped = held.size && !(CAPS && CAPS.held);
   if (stopped) { failed.push(...roundLines, ...pushLines); doRound = doPush = false; }
   const already = [];
+  // em5q T1: a reply with nothing pending sends nothing (it had already gone); the lines the server held back did not go.
   const account = (j, its) => {
-    if (j) { last = j; delivered = delivered || j.delivery === 'active_monitor'; }
-    shareLines(j, its, { sent, failed, already });
+    if (!j) { failed.push(...its); return; }
+    last = j; delivered = delivered || j.delivery === 'active_monitor';
+    const kept = new Set(j.held_ids || []), gone = new Set(j.gone_ids || []); // gone: sent or discarded in another tab
+    const unlisted = new Set(j.unlisted_ids || []); // another copy of the question went, without these words: nothing is said of them
+    its.filter(it => !unlisted.has(it.id)).forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
   };
-  const send = (path, its, fields) => askSend({ id: sendId, at: Date.now(), path, lines: its, body: Object.assign(receiptPayload(its, sendId), fields, keep) }, say);
+  const pressed = { since: new Date(Math.floor((sendingNow.at + serverAhead) / 1000) * 1000).toISOString(), what: Object.fromEntries(sendingNow.parts) };
+  const send = async (path, its, fields) => {
+    keepSend({ id: sendId, left: true });
+    const slow = setTimeout(() => say('Still sending, the line is slow. You need not press again.'), SLOW_AFTER);
+    const r = await askUntil(sendId, path, 'POST', Object.assign(receiptPayload(its, sendId), pressed, fields, keep));
+    clearTimeout(slow);
+    unknown = !!r.old;
+    return r.data || false;
+  };
   if (doRound) {
     // The version is passed in: the round needs nothing from the document on screen, so no document job waits for it.
     const j = await send('rounds/submit', roundLines, { version });
@@ -5645,7 +5679,7 @@ async function submitPageNow(alsoPending, receipt, say, again) {
   // Its card arrived too late: neither sent nor failed, and no longer among the texts without a card.
   const late = Object.keys(taken).flatMap(doc => withDoc(doc, () => { const lost = new Set(lostDrafts().map(([key]) => key));
     return [...waiting[doc]].filter(([key, text]) => DRAFTS[key] === text && !lost.has(key) && !failedIds.has(doc + '|' + draftCard(key))); })).length;
-  return { ok: !failed.length, late, sent, failed, already, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  return { ok: !failed.length, late, sent, failed, already, unknown, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
 }
 // em5q: the activity each card showed when a Send's request left (`leaving`):
 // on the answer, the cards it names show that activity as sent at once; anything
@@ -6487,7 +6521,7 @@ async function init() {
   if (window.AA) window.AA.changed();
   loadHistory();
   const cut = cutSend();
-  if (cut && window.AA) window.AA.send.resume(cut);
+  if (cut && window.AA) window.AA.send.afterReload(cut);
 
   // #40118: what another tab on this page sent is not offered here again (clearSentDrafts).
   window.addEventListener('storage', (e) => {
@@ -6597,7 +6631,8 @@ window.AnnotateDocs = {
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
   isArchivePlan,
   submitPage,
-  resumeSend,
+  askSaved,
+  pause,
   readUnsent,
   lostDrafts: (doc) => withDoc(doc, () => lostDrafts().map(([, id, text]) => ({ text, loading: stillLoading(id), over: overLimit(id), why: keptWhy(id) }))),
   cardsStuck: () => alsoFailed && DOCS.some(doc => withDoc(doc, lostDrafts).some(([, id]) => stillLoading(id))),
@@ -6641,9 +6676,9 @@ window.AnnotateDocs = {
   ticketsHTML,
   authorLabel,
   whoName,
-  createComment: (anchorId, anchorLabel, text, version, target, extra) => sure({ id: newSendId(), key: 'pop', path: 'comments', doc: 'review',
+  createComment: (anchorId, anchorLabel, text, version, target, extra) => sure({ id: newSendId(), at: Date.now(), key: 'pop', path: 'comments', doc: 'review',
     body: Object.assign({ anchor_id: anchorId, anchor_label: anchorLabel, text, version, target: target || null }, whoAmI(), extra) }),
-  decide: (id, verdict, text) => sure({ id: newSendId(), card: id, path: 'comments/' + encodeURIComponent(id) + '/decision', body: Object.assign({ verdict, text, defer_push: true }, whoAmI()) }),
+  decide: (id, verdict, text) => sure({ id: newSendId(), at: Date.now(), card: id, path: 'comments/' + encodeURIComponent(id) + '/decision', body: Object.assign({ verdict, text, defer_push: true, over: overOf(id) }, whoAmI()) }),
   refreshStore: reloadPage,
   ico,
   typed: TYPED,

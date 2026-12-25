@@ -327,7 +327,7 @@ def test_posts_show_at_once_and_a_failed_post_gives_the_text_back(tmp_path):
         assert shown_ms < 100
         page.wait_for_function("() => !document.querySelector('#comment-list .citem.is-pending')")
 
-        page.route("**/api/comments/reply-card/reply*", lambda route: route.abort())
+        page.route("**/api/comments/reply-card/reply*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'))
         _reply(page).fill(REPLY)
         reply_ms = page.evaluate("""() => new Promise(done => {
             const t0 = performance.now();
@@ -339,9 +339,9 @@ def test_posts_show_at_once_and_a_failed_post_gives_the_text_back(tmp_path):
         assert reply_ms < 100
         page.wait_for_function("() => !document.querySelector('#comment-list .thread-reply.is-pending')")
         assert _reply(page).input_value() == REPLY
-        assert "Reply not sent" in page.locator('#comment-list [data-comment-id="reply-card"]').inner_text()
+        assert "Not saved: refused" in page.locator('#comment-list [data-comment-id="reply-card"]').inner_text()
 
-        page.route("**/api/comments?*", lambda route: route.abort() if route.request.method == "POST" else route.continue_())
+        page.route("**/api/comments?*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}') if route.request.method == "POST" else route.continue_())
         frame.locator('[data-anchor-id="s:checks:p1"]').first.click(position={"x": 10, "y": 5})
         page.locator("#pop-ta").fill(POP + " again")
         page.locator("#pop-save").click()
@@ -360,9 +360,9 @@ SLOW_POSTS = """([pattern, ms, mode]) => {
     window.fetch = async (url, opts) => {
         if (!(opts && opts.method && opts.method !== 'GET' && re.test(String(url)))) return real(url, opts);
         await new Promise(r => setTimeout(r, ms));
-        if (mode === 'fail') throw new TypeError('network down');
+        if (mode === 'fail') return new Response('{"error":"refused"}', { status: 409 });
         const answer = await real(url, opts);
-        if (mode === 'lose') throw new TypeError('answer lost');
+        if (mode === 'lose') { mode = 'ok'; throw new TypeError('answer lost'); }  // once: the page asks again
         return answer;
     };
 }"""
@@ -453,7 +453,7 @@ def test_a_failed_post_gives_back_its_text_ahead_of_newer_typing(tmp_path):
         page.locator('[data-action="reply"][data-id="reply-card"]').click()
         page.locator("#comment-list .thread-reply.is-pending").wait_for()
         _reply(page).press_sequentially("Next")
-        page.locator('#comment-list [data-comment-id="reply-card"]', has_text="Reply not sent").wait_for()
+        page.locator('#comment-list [data-comment-id="reply-card"]', has_text="Not saved: refused").wait_for()
         assert _reply(page).input_value() == REPLY + "\n\nNext"
         assert _drafts(page)["reply-card"] == REPLY + "\n\nNext"
 
@@ -490,14 +490,14 @@ def test_an_answer_lost_on_the_way_back_is_not_posted_twice(tmp_path):
         page.locator('[data-action="reply"][data-id="reply-card"]').click()
         page.wait_for_function("() => !document.querySelector('#comment-list .thread-reply.is-pending')")
         page.wait_for_timeout(300)
-        assert "Reply not sent" not in page.locator('#comment-list [data-comment-id="reply-card"]').inner_text()
+        assert "Not saved" not in page.locator('#comment-list [data-comment-id="reply-card"]').inner_text()
         assert _reply(page).input_value() == ""
         assert [r["text"] for r in _store(directory)["anchors"]["s:checks:p1"][0]["replies"]].count(REPLY) == 1
         assert not [k for k in _drafts(page) if k.startswith("sending:")]
 
 
 @pytest.mark.parametrize("surface", ["rail", "body", "send"])
-def test_lost_decision_response_never_retries_as_reply_put_push(tmp_path, surface):
+def test_a_lost_decision_answer_is_asked_again_and_never_as_reply_put_push(tmp_path, surface):
     directory = _directory(tmp_path)
     with _session(tmp_path, directory) as (page, base, restart):
         writes = []
@@ -508,21 +508,20 @@ def test_lost_decision_response_never_retries_as_reply_put_push(tmp_path, surfac
             frame.locator('textarea[data-strip-say="question-11"]').fill(SAY)
             page.frames[1].evaluate(SLOW_POSTS, [r"/api/comments/question-11/decision", 200, "lose"])
             frame.locator('[data-strip-item="question-11"] .annotate-decision-btns button').first.click()
-            frame.locator('[data-strip-item="question-11"] .annotate-decision-feedback.is-error').wait_for()
         else:
             _slow(page, r"/api/comments/question-11/decision", 200, "lose")
             page.locator('[data-decision-say-ta="question-11"]').fill(SAY)
             if surface == "rail":
                 page.locator('#comment-list [data-comment-id="question-11"] .decision-btn').first.click()
-                page.locator('#comment-list [data-comment-id="question-11"] .decision-feedback.is-error').wait_for()
             else:
-                page.evaluate("() => window.AnnotateDocs.submitPage(false, [])")
+                page.evaluate("() => window.AnnotateDocs.submitPage(false, [], () => {})")
+        page.wait_for_function("() => { const d = window.AnnotateDocs.comments().find(c => c.id === 'question-11').decision; return d && !d.pending; }")
         card = _store(directory)["anchors"]["d:q11"][0]
         assert SAY in card["decision"]["text"]
         assert len(card["replies"]) == 1
         assert [url.split("?")[0] for url in writes if "question-11" in url] == [
-            "comments/question-11/decision"]
-        assert _drafts(page)["say:question-11"] == SAY
+            "comments/question-11/decision"] * 2
+        assert "say:question-11" not in _drafts(page)
 
 
 def test_a_reload_mid_post_gives_back_only_what_the_server_lacks(tmp_path):

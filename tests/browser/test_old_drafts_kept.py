@@ -75,7 +75,7 @@ def test_an_old_editor_text_is_kept_after_a_refused_save_and_a_new_answer(tmp_pa
         base = page.url.split("#")[0]
         _say(base, S1)
         _load(page, base, width, {f"note:{ID}|decision": LEFT})
-        page.route("**/decision*", lambda route: route.abort("failed"), times=1)
+        page.route("**/decision*", lambda route: route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}'), times=1)
         _open_card(page).locator('[data-note-action="save"]').click()
         page.wait_for_timeout(1000)
         page.evaluate("() => document.activeElement && document.activeElement.blur()")

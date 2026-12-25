@@ -583,6 +583,30 @@ def _held_ids(payload: dict) -> set | None:
     return set(held)
 
 
+def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
+    """Cards on which something of the reviewer's was written after the press of this Send, here or on another screen: they
+    wait for the next one. `since`: the press, in this server's time; `what`: the parts each card had then, or got from the
+    saves this Send waited for (shell.js: partNames)."""
+    what, since = payload.get("what"), _iso_timestamp(payload.get("since"))
+    if not isinstance(what, dict) or not since:
+        return set()
+    def parts(c):
+        def name(*bits):
+            return "|".join(str(b or "") for b in bits)
+        d, reopen = c.get("decision") or {}, (c.get("reopened") or [{}])[-1]
+        if c.get("author") in authors:
+            yield name("comment", c["id"], c.get("edited_at")), c.get("edited_at") or c.get("created_at")
+        if d.get("round_pending") and d.get("by") in authors:
+            yield name("answer", d.get("id"), d["by"], d.get("ts"), d.get("verdict")), d.get("ts")
+        if c.get("round_pending") and reopen.get("by") in authors:
+            yield name("reopen", c["id"], reopen.get("ts")), reopen.get("ts")
+        for r in c.get("replies") or []:
+            if "sent_at" in r and not r["sent_at"] and not r.get("discarded_at") and r.get("author") in authors:
+                yield name(r["author"], r.get("ts"), r.get("edited_at"), r.get("text")), r.get("edited_at") or r.get("ts")
+    return {c["id"] for items in store["anchors"].values() for c in items
+            if any(_iso_timestamp(ts) >= since and name not in (what.get(c["id"]) or ()) for name, ts in parts(c))}
+
+
 def _places(store: dict, ids: set) -> dict:
     """Card id -> (anchor, document, number), for those of `ids` this page has, archived ones too."""
     found = {c.get("id"): (aid, c.get("doc"), c.get("number")) for area in ("anchors", "archived")
@@ -627,6 +651,44 @@ def _holds(text: dict, typed: list[dict], author: str) -> bool:
     have, words = text.get("typed") or [], [t for t in typed if t["mark"] != "save"]
     return ((text.get("by") or text.get("author")) == author
             and (any(t in have for t in typed if t["mark"] == "save") or bool(words) and all(t in have for t in words)))
+
+
+def _answer_names(d) -> set[str]:
+    """What a page can call the answer on a card: its id, the ids of the saves that gave it, "" for none. A discarded one
+    is another state (shell.js: answerId)."""
+    if not (isinstance(d, dict) and d.get("verdict")):
+        return {""}
+    name = str(d.get("id") or d.get("ts"))
+    return {name + "!"} if d.get("discarded") or d.get("discarded_at") else {
+        name, *(t["id"] for t in d.get("typed") or [] if t["mark"] == "save")}
+
+
+def _overtaken(payload: dict, *now: set[str]) -> bool:
+    """The page got no answer to this save and asks `again`, and what stood there at the press (`over`) has been replaced
+    since, by hand on another screen: the repeat is refused. A first try is the last press and goes, as ever."""
+    over = payload.get("over")
+    return payload.get("again") is True and isinstance(over, list) and any(not names & {o for o in over if isinstance(o, str)} for names in now)
+
+
+def _newer_answers(store: dict, card: dict, order: dict) -> list[set[str]]:
+    """The answer on this card now, and on other copies of its question those that wait for a Send or came with a later version."""
+    from .cold import anchor_items
+    def tells(c):
+        d = c.get("decision")
+        return (c is not card and c.get("status") != "archived" and isinstance(d, dict) and bool(d.get("verdict")) and not d.get("inherited")
+                and type(c.get("number")) is int and c["number"] == card.get("number") and c.get("doc") == card.get("doc")
+                and (bool(d.get("round_pending")) or _published_after(c, card, order)) and _same_question(c, card))
+    return [_answer_names(card.get("decision")), *(_answer_names(c["decision"]) for c in anchor_items(store, card.get("anchor_id"), tells))]
+
+
+def _bury(where: dict, text: dict) -> None:
+    """A deleted text's saves: one that is asked again does not bring it back."""
+    if ids := [t["id"] for t in text.get("typed") or [] if t["mark"] == "save"]:
+        where["deleted_saves"] = [*(where.get("deleted_saves") or []), *ids][-200:]
+
+
+def _buried(where: dict, typed: list[dict]) -> bool:
+    return any(t["mark"] == "save" and t["id"] in (where.get("deleted_saves") or []) for t in typed)
 
 
 def _same_unsent_answer(c: dict, author: str, chosen: tuple, text: str | None, old_page: bool) -> bool:
@@ -2346,6 +2408,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return
         if route_path == "/api/comments":
             return self._v2_get_comments(parsed)
+        if route_path == "/api/saved":  # asked before a save or a Send is repeated: an older release answers 404, and nothing is repeated
+            send = {"send_id": urllib.parse.parse_qs(parsed.query).get("id", [""])[0]}
+            authors = self._reviewer_authors(self._author(parsed))
+            return self._respond(200, json.dumps({"repeats": True, "sent": self._sent_already(send, authors, False) or self._sent_already(send, authors, True)}).encode(), cache_control="no-store")
         if route_path == "/api/seen":
             return self._v2_get_seen(parsed)
         if route_path == "/api/identity":
@@ -2506,7 +2572,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 return self._respond(403, b'{"error":"only your own notes can be changed"}')
             typed = _typed(payload, author)
             if _holds(reply, typed, author):
-                return self._respond(200, json.dumps({"ok": True}).encode())
+                return self._respond(200, json.dumps({**c, "ok": True}, ensure_ascii=False).encode())
+            if _overtaken(payload, {reply.get("text")}):
+                return self._respond(409, json.dumps({"error": "the note was changed somewhere else", "card": c}, ensure_ascii=False).encode())
             remember(c, author)
             answers = reply is _answering_reply(c)
             if method == "PUT":
@@ -2524,13 +2592,13 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             else:
                 if not _note_unsent(c, reply):
                     return self._respond(409, b'{"error":"a sent note is edited, not deleted"}')
-                replies.pop(index)
+                _bury(c, replies.pop(index))
                 if answers:
                     _take_answer_back(c)
             self._v2_save(store)
         _bus_append(self.bus_dir, self.slug, {"event": "comment_reply_edited" if method == "PUT" else "comment_reply_deleted",
                                               "comment_id": cid, "reply_ts": ts, "author": author, **self._session_fields()})
-        self._respond(200, json.dumps({"ok": True}).encode())
+        self._respond(200, json.dumps({**c, "ok": True}, ensure_ascii=False).encode())
 
     def _v2_delete_comment(self, comment_id: str):
         """A reviewer deletes their own comment before it is sent. Anything the
@@ -2552,6 +2620,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             store["anchors"][anchor_id].remove(c)
             if not store["anchors"][anchor_id]:
                 del store["anchors"][anchor_id]
+            _bury(store, c)
             self._v2_save(store)
         _bus_append(self.bus_dir, self.slug, {"event": "comment_deleted", "comment_id": comment_id,
                                               "anchor_id": anchor_id, "author": author, **self._session_fields()})
@@ -3679,6 +3748,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     same = next((c for c in store["anchors"].get(anchor_id, []) if str(anchor_id).startswith("general:")
                                  and all(c.get(k) == comment.get(k) for k in ("author", "doc", "version", "text"))
                                  and c.get("status") == "open" and not c.get("flagged_for_session")), None)
+                if not same and _buried(store, typed):
+                    return self._respond(409, b'{"error":"it was deleted somewhere else"}')
                 if same:
                     return self._respond(201, json.dumps(same, ensure_ascii=False).encode(), "application/json")
                 _assign_item_number(store, comment, comment.get("number"))
@@ -4167,10 +4238,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                                     resolution_anchor, "resolution"))
                     return
             # What the reviewer changes here: a pin's place alone is no edit, and a Save without a change is nothing at all.
-            changes = payload.keys() - {"author", "author_name", "author_email", "typed"} if human(author) else set()
+            changes = payload.keys() - {"author", "author_name", "author_email", "typed", "over", "again"} if human(author) else set()
             typed = _typed(payload, author) if "text" in payload else []
             if _holds(c, typed, author):
                 return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
+            if human(author) and _overtaken(payload, {c.get("text") if "text" in payload else c.get("status", "open")}):
+                return self._respond(409, json.dumps({"error": "it was changed somewhere else", "card": c}, ensure_ascii=False).encode())
             if typed:
                 c["typed"] = [*(c.get("typed") or []), *typed]
             if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
@@ -4372,7 +4445,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
-                        same = (any(_holds(t, typed, author) for t in _texts(c)) if typed
+                        same = (_buried(c, typed) or any(_holds(t, typed, author) for t in _texts(c)) if typed
                                 else _same_unsent_note(c, author, text) or _same_unsent_answer(c, author, ("comment", None), text, True))
                         if same:
                             found = (anchor_id, c)
@@ -4400,7 +4473,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         # so every readout agrees the ball is with the agent.
                         if (c.get("decision_request") and not author.startswith("agent:")
                                 and c.get("status") not in ("archived", "resolved_in_version")
-                                and not self._is_answered(c.get("decision"))):
+                                and not self._is_answered(c.get("decision"))
+                                and not _overtaken(payload, _answer_names(c.get("decision")))):  # its answer was taken back since: a note
                             prior = c.get("decision")
                             if prior is not None:
                                 c.setdefault("decision_history", []).append(prior)
@@ -4663,6 +4737,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 return
             store = self._v2_load()
             held = _hold_copies(store, held)
+            held |= _after_press(payload, store, self._reviewer_authors(author))
             if again := self._sent_already(send, self._reviewer_authors(author), True):
                 return self._respond(200, json.dumps({**again, "held_ids": sorted(held)}).encode())
             flagged_count = 0
@@ -4917,6 +4992,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 self._v2_save(store)
             if again or any(_holds(t, typed, author) and (t.get("verdict", "comment"), t.get("option_id")) == chosen for t in _texts(c)):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
+            if _buried(c, typed):
+                return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
+            if _overtaken(payload, *_newer_answers(store, c, self._version_order())):
+                gone = (c.get("decision") or {}).get("discarded")
+                return defer(409, json.dumps({"error": "the answer was discarded somewhere else" if gone else "it was answered somewhere else since",
+                                              "card": c}, ensure_ascii=False).encode())
 
             remember(c, author)
             # em5q: words on a withdrawn question are a note; #40100: unless they replace its unsent answer
@@ -5132,6 +5213,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
+            later = _after_press(payload, store, reviewer_authors)
+            held |= later
             if again := self._sent_already(send, reviewer_authors, False):
                 return defer(200, json.dumps({**again, "held_ids": sorted(held), **skipped}).encode())
             pending = []
@@ -5165,7 +5248,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         pending.append(c)
                         if decision.get("verdict") in verdict_counts:
                             verdict_counts[decision["verdict"]] += 1
-                    if c.get("round_pending") and c.get("reopened") and c["reopened"][-1].get("by") in reviewer_authors:
+                    if c.get("round_pending") and c.get("reopened") and c["reopened"][-1].get("by") in reviewer_authors and c["id"] not in later:
                         reopens.append(c)
             comment_ids = list(dict.fromkeys(c["id"] for c in pending + reopens))
             # An answer sent on an older copy also answers its newer copy (below).

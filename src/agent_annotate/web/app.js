@@ -798,9 +798,9 @@
     if (kept.length) list.insertAdjacentHTML('afterbegin', '<section class="kept-drafts"><div class="sp-sum-cat">Not in this Send, kept on this device</div>'
       + kept.map(k => `<div class="kept-draft"><div class="kept-draft-say">${esc(k.why)}</div><p>${esc(k.text)}</p></div>`).join('') + '</section>');
     list.querySelectorAll('[data-sum-open]').forEach(a => a.addEventListener('click', () => close()));
-    $('#round-confirm-sub').textContent = shownFor ? shownSay : phrases.length
+    $('#round-confirm-sub').textContent = waitLine || (shownFor ? shownSay : phrases.length
       ? 'Going to the agent: ' + (phrases.length === 1 ? phrases[0][1] : phrases.map(([l, s]) => l + ', ' + s).join('; ')) + '.'
-      : 'Nothing to send yet.';
+      : 'Nothing to send yet.');
     held(); // before the scroll: it sets the height of the list
     list.scrollTop = scroll;
     back();
@@ -861,10 +861,38 @@
     });
   }
   window.addEventListener('keydown', (e) => { if (locked) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
-  // `cut`: a Send that a reload cut short (cutSend).
-  async function submit(cut) {
-    const left = cut && cut.path, p = plan();
-    if ((p.total === 0 && !left) || sending) return;
+  // Ten seconds without a result: the page is free again, the Send goes on by itself, and a line says so. What is written
+  // from now on belongs to the next Send (_after_press).
+  const FREE_AFTER = 10000, GO_ON = 'Still sending, you can go on.';
+  let waitLine = ''; // what the open summary says while this Send waits
+  function free() {
+    waitLine = GO_ON;
+    lock(false);
+    $('#round-cancel-btn').disabled = false;
+    setNote(GO_ON, 'is-queued', 3600000);
+    if (open) render();
+  }
+  // The same tab after a reload in the middle of a Send (cutSend): it only asks what became of it.
+  async function afterReload(cut) {
+    const docs = window.AnnotateDocs;
+    let got = null;
+    if (cut.left) {
+      setNote('Asking whether your Send arrived…', 'is-queued', 3600000);
+      for (let n = 1; !(got = await docs.askSaved(cut.id)); n++) await docs.pause(n);
+    }
+    const sent = got && got.sent, n = sent ? sent.comment_count + sent.edit_count : 0;
+    if (sent) { setNote('✅ Your Send arrived (' + n + ')', 'is-success', 20000); return; }
+    const line = got && got.old ? 'Not known whether your Send arrived. What still waits here has not gone: press Send again.' : 'The Send did not go out. Press Send again.';
+    setNote(line, 'is-queued', 20000);
+    if (sending || !plan().total) return;
+    openSummary();
+    shownFor = cut;
+    shownSay = line;
+    render();
+  }
+  async function submit() {
+    const p = plan();
+    if (p.total === 0 || sending) return;
     sending = true;
     shownFor = null;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
@@ -873,25 +901,28 @@
     const submitHtml = submitBtn.innerHTML;
     submitBtn.textContent = 'Sending…';
     const docs = window.AnnotateDocs;
-    const items = left ? cut.lines : [];
-    const say = line => { shownFor = say; shownSay = line; $('#round-confirm-sub').textContent = line; $('#send-live').textContent = line; };
+    const items = [];
+    const say = line => { if (!locked) return; waitLine = line; $('#round-confirm-sub').textContent = line; $('#send-live').textContent = line; };
+    const freeing = setTimeout(free, FREE_AFTER);
     let r = null;
     try { // em5q L1: everything from the lock on is inside the try, so the page always unlocks
       lock(true);
       // The lines this Send carries, tagged with their tabs, for the receipt.
       p.tabs.forEach(t => {
-        if (!t.n || left) return;
+        if (!t.n) return;
         const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
         // `kind` and `id` (UI-2) tell the shell which call carries a line.
         lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
       });
       const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
-      r = await (left ? docs.resumeSend(cut, say) : docs.submitPage(libraryPending, items, say, cut && cut.id));
+      r = await docs.submitPage(libraryPending, items, say);
     } catch (e) { console.error('[annotate] send', e); } finally {
+      clearTimeout(freeing);
+      waitLine = '';
       submitBtn.innerHTML = submitHtml;
       sending = false;
       btns.forEach(b => { b.disabled = false; });
-      lock(false);
+      if (locked) lock(false);
     }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
     const sent = r ? (r.sent || []).map(it => ({ cat: it.cat, label: it.label, answer: it.answer || '', doc: it.doc })) : [];
@@ -905,7 +936,7 @@
     // em5q T1, V1: a call with no answer, a reply with nothing new, and an older server each say what happened.
     const already = r ? r.already.map(nameOf) : [];
     const failedSay = [
-      r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
+      r && r.unknown ? 'Not known whether this Send arrived: the server was changed meanwhile. What still waits here has not gone; press Send again.' : r && r.stopped ? 'Nothing was sent: this page’s server cannot hold back a card whose save did not go through. Your saved answers stay; press Send again.' : failed ? failedText : '',
       // How many went first; "Nothing new" only when that is the whole result.
       already.length ? (sent.length ? sent.length + ' sent. ' : failed ? '' : 'Nothing new to send: ')
         + already.join(', ') + ' had already been sent, discarded or deleted.' : '',
@@ -916,6 +947,7 @@
       shownFor = r;
       shownSay = failedSay || failedText;
       $('#round-confirm-sub').textContent = shownSay;
+      if (!open) setNote(shownSay, 'is-queued', 20000); // freed and closed meanwhile
       if (r) afterSend(r);
       return;
     }
@@ -994,7 +1026,7 @@
 
   AA.onChange(refresh);
   AA.send = {
-    open: openSummary, close, isOpen: () => open, submit: () => submit(), resume: cut => { openSummary(); submit(cut); }, render, takeUp, note: setNote, receipts, refresh, plan, delivery,
+    open: openSummary, close, isOpen: () => open, submit: () => submit(), afterReload, render, takeUp, note: setNote, receipts, refresh, plan, delivery,
     justSent: () => !!(lastSend && lastSend.fresh),
     locked: () => locked, holdNav: () => { if (locked) heldNav = true; return locked; },
   };

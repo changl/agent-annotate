@@ -96,6 +96,100 @@ def test_a_comment_and_a_note_are_there_once(page):  # noqa: F811
     assert len(page.cards()) == 1 and len(page.card(first["id"])["replies"]) == 1
 
 
+# ── Asked again after something newer was done on another screen (review 29A) ──
+B = {"verdict": "select", "option_id": "b", "text": "B"}
+
+
+def _again(page, cid, over, code, *typed, **answer):  # noqa: F811
+    return page.call("POST", f"/api/comments/{cid}/decision", {**A, "text": "A", "defer_push": True, "typed": list(typed or [SAVE]), "over": over, "again": True, **answer}, code=code)
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["open", "answered"])
+def test_a_repeat_never_replaces_a_newer_answer(page, before):  # noqa: F811
+    cid = page.ask()
+    over = [page.answer(cid, text="First")["decision"]["id"] if before else ""]
+    page.answer(cid, OTHER_SAVE, **B)  # another computer
+    kept = _state(page, cid)
+    said = _again(page, cid, over, 409)
+    assert said["error"] == "it was answered somewhere else since" and said["card"]["decision"]["option_id"] == "b"
+    assert _state(page, cid) == kept
+    page.answer(cid, SAVE, **A, text="A", over=over)  # a first try is the last press
+    assert page.card(cid)["decision"]["option_id"] == "a"
+
+
+def test_a_repeat_goes_where_nothing_changed_and_over_this_devices_own(page):  # noqa: F811
+    cid = page.ask()
+    assert _again(page, cid, [""], 200)["decision"]["option_id"] == "a"
+    third = {"id": "tab1-10-abc", "mark": "save"}
+    assert _again(page, cid, ["", SAVE["id"]], 200, third, **B)["decision"]["option_id"] == "b"  # pressed while the first was on its way
+    assert _again(page, cid, [""], 200)["decision"]["option_id"] == "b"  # the first once more: it is known
+
+
+def test_a_repeat_after_a_discard_is_refused_and_a_known_one_changes_nothing(page):  # noqa: F811
+    cid = page.ask()
+    first = page.answer(cid, OTHER_SAVE, **B)["decision"]["id"]
+    page.call("POST", "/api/rounds/discard", {})
+    kept = _state(page, cid)
+    assert "discarded" in _again(page, cid, [first], 409)["error"]
+    assert "discarded" in _again(page, cid, [""], 409)["error"]
+    _again(page, cid, [first], 200, OTHER_SAVE, **B)  # lost on the way back, then discarded
+    assert _state(page, cid) == kept
+
+
+def test_a_repeat_after_a_send_and_on_a_withdrawn_question(page):  # noqa: F811
+    cid = page.ask()
+    page.answer(cid, OTHER_SAVE, **B)
+    page.call("POST", "/api/rounds/submit", {})
+    _again(page, cid, [""], 409)
+    gone = page.ask()
+    page.call("PUT", f"/api/comments/{gone}", {"decision_request": None}, author="agent:test")
+    _again(page, gone, [""], 200, verdict="comment", option_id=None, text="Words")  # his words are kept, the question stays withdrawn
+    card = page.card(gone)
+    assert card.get("withdrawn") and [r["text"] for r in card["replies"]] == ["Words"]
+
+
+def test_a_repeat_never_goes_over_the_answer_on_a_newer_copy(page, server):  # noqa: F811
+    old = page.ask()
+    new = page.ask(version="v2")
+    _, directory, _ = server
+    store = json.loads((directory / "comments.json").read_text())
+    for items in store["anchors"].values():
+        for c in items:
+            c["number"] = 7
+            if c["id"] == new:
+                c["origin_id"] = old
+    (directory / "comments.json").write_text(json.dumps(store))
+    page.answer(new, OTHER_SAVE, **B)
+    _again(page, old, [""], 409)
+    assert page.card(new)["decision"]["option_id"] == "b" and "decision" not in page.card(old)
+
+
+def test_a_repeated_edit_never_undoes_a_newer_one(page):  # noqa: F811
+    cid = page.feedback(text="Old")["id"]
+    edit = {"text": "Mine", "typed": [SAVE], "over": ["Old"]}
+    page.call("PUT", f"/api/comments/{cid}", {"text": "Newer"})
+    assert page.call("PUT", f"/api/comments/{cid}", {**edit, "again": True}, code=409)["card"]["text"] == "Newer"
+    page.call("PUT", f"/api/comments/{cid}", edit)
+    page.call("PUT", f"/api/comments/{cid}", {"text": "Newer"})
+    page.call("PUT", f"/api/comments/{cid}", {**edit, "again": True})  # it had arrived
+    assert page.card(cid)["text"] == "Newer"
+    note = page.reply(cid, text="Old note")["replies"][0]
+    at = f"/api/comments/{cid}/replies/0"
+    page.call("PUT", at, {"ts": note["ts"], "text": "Newer note"})
+    page.call("PUT", at, {"ts": note["ts"], "text": "My note", "typed": [SAVE], "over": ["Old note"], "again": True}, code=409)
+    assert page.card(cid)["replies"][0]["text"] == "Newer note"
+
+
+def test_a_repeat_never_brings_back_what_was_deleted(page):  # noqa: F811
+    cid = page.feedback(SAVE)["id"]
+    note = page.reply(cid, OTHER_SAVE, text="A note")["replies"][0]
+    page.call("DELETE", f"/api/comments/{cid}/replies/0?ts=" + note["ts"].replace("+", "%2B"))
+    assert not page.reply(cid, OTHER_SAVE, text="A note").get("replies")
+    page.call("DELETE", f"/api/comments/{cid}")
+    page.call("POST", "/api/comments", {"anchor_id": "general:v1", "text": "OK", "version": "v1", "typed": [SAVE], "again": True}, code=409)
+    assert page.cards() == []
+
+
 SEND = {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1", "answer": "A"}]}
 
 
@@ -133,3 +227,56 @@ def test_another_reviewer_answers_for_himself(page):  # noqa: F811
     page.answer(cid, SAVE, text="Yes")
     page.call("POST", f"/api/comments/{cid}/decision", {"verdict": "comment", "text": "Yes", "defer_push": True}, author=OTHER, code=403)
     assert page.card(cid)["decision"]["by"] == ME
+
+
+# ── What a page asks before it repeats, and what belongs to a press (review 29A) ──
+
+def test_the_question_before_a_repeat(page):  # noqa: F811
+    cid = page.ask()
+    page.answer(cid, SAVE, **A, text="A")
+    assert page.call("GET", "/api/saved?id=send-0001") == {"repeats": True, "sent": None}
+    first = page.call("POST", "/api/rounds/submit", SEND)
+    got = page.call("GET", "/api/saved?id=send-0001")["sent"]
+    assert (got["delivery_id"], got["comment_ids"], got["comment_count"], got["edit_count"]) == (first["delivery_id"], [cid], 1, 0)
+    assert page.call("GET", "/api/saved?id=")["sent"] is None
+
+
+def _parts(page, cid):  # noqa: F811
+    """The names the page gives them (shell.js: partNames)."""
+    c = page.card(cid)
+    d = c["decision"]
+    return ["|".join(["answer", d["id"], d["by"], d["ts"], d["verdict"]]), *("|".join([r["author"], r["ts"], r.get("edited_at") or "", r["text"]]) for r in c["replies"])]
+
+
+@pytest.mark.parametrize("after", ["answer", "changed", "note", "comment", "edit"])
+def test_what_is_written_after_the_press_waits_for_the_next_send(page, server, after):  # noqa: F811
+    _, directory, _ = server
+    mine, own = page.ask(), page.feedback(text="Own words")["id"]
+    page.answer(mine, SAVE, **A, text="A")
+    what = {mine: _parts(page, mine), own: [f"comment|{own}|"]}
+    press = {"since": page.card(mine)["decision"]["ts"], "what": what}  # the same second is after it, unless it is named
+    if after == "answer":
+        late = page.ask()
+        page.answer(late, OTHER_SAVE, text="Later")
+    elif after == "changed":
+        page.answer(mine, OTHER_SAVE, **B)
+        late = mine
+    elif after == "note":
+        page.reply(mine, OTHER_SAVE, text="One more")
+        late = mine
+    elif after == "comment":
+        late = page.feedback(OTHER_SAVE, text="Another")["id"]
+    else:
+        page.call("PUT", f"/api/comments/{own}", {"text": "Own words, changed"})
+        late = own
+    sent = page.call("POST", "/api/rounds/submit", {**SEND, **press})
+    assert late not in sent["comment_ids"] and late in sent["held_ids"]
+    assert set(sent["comment_ids"]) == {mine, own} - {late}
+    left = page.call("POST", "/api/rounds/submit", {**SEND, "send_id": "send-0002"})
+    assert left["comment_ids"] == [late]
+
+
+def test_what_was_there_before_the_press_goes_also_unnamed(page):  # noqa: F811
+    cid = page.ask()
+    page.answer(cid, SAVE, **A, text="A")
+    assert page.call("POST", "/api/rounds/submit", {**SEND, "since": "2999-01-01T00:00:00Z", "what": {}})["comment_ids"] == [cid]
