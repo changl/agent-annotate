@@ -846,7 +846,54 @@ function takeLive(ids) {
 // joins the page as shown when we can compare the two snapshots.
 // It gives way to a save and to a Send: one that runs is dropped, and it is asked again when they are done.
 let bigRead = null, sendingNow = null;
-function giveWay() { if (bigRead) { bigRead.dropped = true; bigRead.abort(); } }
+function giveWay() {
+  if (bigRead) { bigRead.dropped = true; bigRead.abort(); }
+  holdTimer = holdTimer || setTimeout(holdPictures, 1000);
+  clearTimeout(freeTimer);
+  freeTimer = setTimeout(freePictures, 60000);
+}
+// #40128: on a slow line the saves and the Send waited behind the document's pictures, 26 seconds of 29. When one takes
+// over a second, pictures out of view (or folded away) that are not there yet wait, a clear one in the very room
+// they have, until no save or Send does; 60 seconds after the last one began at the latest. One in view is never broken off;
+// one he presses is asked for at once.
+// shortcut: a document opened meanwhile asks for its pictures as ever, until the next save.
+let holdTimer = 0, freeTimer = 0;
+const heldPictures = new Map(), pressedPictures = new WeakSet(); // held: picture -> its address and style
+function holdPictures() {
+  holdTimer = 0;
+  const doc = frameDoc(), win = doc && doc.defaultView;
+  if (!win) return;
+  const away = [...doc.querySelectorAll('img[loading="lazy"][src][width][height]')].filter(img => {
+    if (img.complete || heldPictures.has(img) || pressedPictures.has(img)) return false;
+    const at = img.getBoundingClientRect();
+    return at.bottom <= 0 || at.top >= win.innerHeight;
+  }).map(img => { const { width, height } = win.getComputedStyle(img); return [img, { width, height }]; });
+  for (const [img, room] of away) {
+    heldPictures.set(img, [img.getAttribute('src'), img.style.cssText]);
+    Object.assign(img.style, room); // an upright one has no height before it is there: its own size would push the page down
+    img.src = `data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="${+img.getAttribute('width')}" height="${+img.getAttribute('height')}"/>`;
+  }
+  win.addEventListener('click', pressPicture, true); // the same listener again is no second one
+}
+function pressPicture(e) {
+  const img = e.target.closest?.('.aa-img-bar')?.previousElementSibling || e.target;
+  pressedPictures.add(img);
+  freePicture(img);
+}
+function freePicture(img) {
+  if (!heldPictures.has(img)) return;
+  const [src, style] = heldPictures.get(img);
+  heldPictures.delete(img);
+  img.style.cssText = style;
+  img.setAttribute('src', src);
+}
+function freePictures() {
+  clearTimeout(holdTimer);
+  clearTimeout(freeTimer);
+  holdTimer = 0;
+  [...heldPictures.keys()].forEach(freePicture);
+}
+const picturesMayGo = () => { if (!pendingPosts && !sendingNow) freePictures(); };
 function bigSignal() {
   const read = bigRead = new AbortController();
   setTimeout(() => read.abort(), 60000); // FLD: 12 s on a good line
@@ -4803,7 +4850,7 @@ async function settlePending(promise) {
   if (!pendingPosts++) postsSince = Date.now();
   giveWay();
   posting.add(promise);
-  try { return await promise; } finally { pendingPosts--; posting.delete(promise); }
+  try { return await promise; } finally { pendingPosts--; posting.delete(promise); picturesMayGo(); }
 }
 // The comment as the store holds it (findCommentById gives a copy).
 function storedComment(id) {
@@ -5875,7 +5922,7 @@ function named(c) {
 async function submitPage(alsoPending, receipt, say) {
   sendingNow = { at: Date.now(), parts: new Map() };
   giveWay();
-  try { return await submitPageNow(alsoPending, receipt, say); } finally { sendingNow = null; keepSend(null); }
+  try { return await submitPageNow(alsoPending, receipt, say); } finally { sendingNow = null; keepSend(null); picturesMayGo(); }
 }
 async function submitPageNow(alsoPending, receipt, say) {
   let sentCount = 0, delivered = false, last = null, unknown = false;
