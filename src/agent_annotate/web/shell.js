@@ -514,7 +514,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
     else for (const at of [...OLD_LISTS.keys()]) if (at.startsWith('rest|')) OLD_LISTS.delete(at);
     trimOld();
-    for (const list of OLD_LISTS.values()) if (list.kind === 'version' && list.failed) { list.failed = false; readOld(list, list.pages[0]); } // the line there that failed, once per poll
+    for (const list of OLD_LISTS.values()) if (list.kind === 'version' && list.failed && !olderServer) { list.failed = false; readOld(list, list.pages[0]); } // the line there that failed, once per poll
     held();
     return true;
   } catch { return readFailed(also); }
@@ -2507,7 +2507,7 @@ function renderDrawerNow(id, previousId) {
   const lost = lostDrafts();
   // Lines above the list: typed text without its card, and an older version whose cards are still being read.
   const stuck = (partly && version.failed) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
-  const above = (stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
+  const above = (partly && olderServer ? reloadLine('this version\'s feedback') : stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
     : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>' : '')
     + lost.map(([k, cid, text]) => `<div class="kept-draft"><div class="kept-draft-say">Kept on this device, not sent. ${keptWhy(cid)}</div><p>${esc(text)}</p>${stillLoading(cid) ? '' : `<button type="button" class="btn btn-xs btn-ghost" data-kept-delete="${escAttr(k)}">Delete this text</button>`}</div>`).join('');
   if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) ids = null; // drawn whole
@@ -2676,21 +2676,34 @@ const OLD_LISTS = new Map(); // 'earlier|review' → { at, key, kind, doc, v, q,
 const OLD_HELD = new Set();
 const OLD_PINNED = new Set(); // Earlier cards he was taken to stand above the pages
 let oldSearch = '';
+// A server from before view=old (a roll back) answers it with the whole list, 2.5 MB on FLD, and without this header:
+// the answer is not read, and nothing is asked again.
+let olderServer = false;
+function oldAnswer(r) {
+  if (!r.ok) return null;
+  if (r.headers.get('X-Annotate-View') === 'old') return r.json();
+  olderServer = true;
+  r.body?.cancel();
+  return null;
+}
+const reloadLine = what => `<div class="vrail-empty" role="alert">The page was changed on the server. Reload it to see ${what}; what you typed is kept. <button type="button" class="btn btn-xs btn-ghost" data-reload-page>Reload</button></div>`;
+document.addEventListener('click', e => { if (e.target.closest?.('[data-reload-page]')) location.reload(); });
 function oldList(kind) {
   const doc = DOC === 'plans' ? 'plan:' + PLAN_ID : 'review', at = kind + '|' + doc;
   const v = kind === 'rest' ? projectedVersion() : CURRENT_VERSION, q = kind === 'earlier' ? oldSearch : '', key = v + '|' + q;
   let list = OLD_LISTS.get(at);
-  if (!list || list.key !== key) OLD_LISTS.set(at, list = { at, key, kind, doc, v, q, pages: [], next: null, total: 0, busy: false, failed: false });
+  if (!list || list.key !== key) OLD_LISTS.set(at, list = { at, key, kind, doc, v, q, pages: [], next: null, total: 0, busy: false, failed: olderServer });
   return list;
 }
 // The next page of a list, or one that was let go, again.
 async function readOld(list, page = null) {
-  if (list.busy || (!page && list.pages.length && !list.next)) return;
+  if (olderServer || list.busy || (!page && list.pages.length && !list.next)) return;
   list.busy = true;
   const from = page ? page.from : list.next, ask = { view: 'old', list: list.kind, doc: list.doc, v: list.v || '', q: list.q, after: from ? JSON.stringify(from) : '' };
   const got = await fetch(apiUrl('./comments.json?' + Object.entries(ask).filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&')),
-    { cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(r => r.ok ? r.json() : null).catch(() => null);
+    { cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(oldAnswer).catch(() => null);
   list.busy = false;
+  if (olderServer) for (const other of OLD_LISTS.values()) other.failed = true;
   if (OLD_LISTS.get(list.at) !== list) return; // another version or search meanwhile
   list.failed = !got;
   if (got) {
@@ -2822,7 +2835,7 @@ function sayOld(list, tail) {
   const text = !list.q ? 'Newest first' : !list.pages.length ? (list.failed ? '' : 'Searching…')
     : list.total ? `${found} ${list.total === 1 ? 'card' : 'cards'} with “${list.q}”, newest first` : `No older card has “${list.q}”`;
   if (say.textContent !== text) say.textContent = text;
-  const html = list.failed ? '<div class="vrail-empty" role="alert">Older cards could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-old-again>Try again</button></div>'
+  const html = olderServer ? reloadLine('older cards') : list.failed ? '<div class="vrail-empty" role="alert">Older cards could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-old-again>Try again</button></div>'
     : loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : '';
   if (tail.innerHTML !== html) tail.innerHTML = html;
   const again = tail.querySelector('[data-old-again]');
@@ -5505,7 +5518,7 @@ function renderSummaryInto(list, editable) {
       html += rest.filter(listed).sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
       if (!all && sumRestOpen.has(doc)) {
         if (!old.pages.length && !old.failed) readOld(old);
-        html += old.failed ? '<div class="vrail-empty" role="alert">Older questions could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-sum-more>Try again</button></div>'
+        html += olderServer ? reloadLine('these questions') : old.failed ? '<div class="vrail-empty" role="alert">Older questions could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-sum-more>Try again</button></div>'
           : old.busy ? '<div class="vrail-empty" role="status">Loading…</div>'
             : old.next ? '<div class="vrail-empty"><button type="button" class="btn btn-xs btn-ghost" data-sum-more>Show 50 more</button></div>' : '';
       }

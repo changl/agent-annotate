@@ -2955,7 +2955,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             numbers = self._whole_numbers(hot, meta)
             answer["numbers"] = {cid: numbers[cid] for cid in answer["ids"] if cid in numbers}
             body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
-        self._respond(200, body, conditional=True)
+        self._respond(200, body, conditional=True, extra_headers={"X-Annotate-View": "old"})
 
     @contextmanager
     def _store_response(self):

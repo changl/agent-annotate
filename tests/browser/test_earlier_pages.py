@@ -4,10 +4,13 @@ No step here reads the whole list. Only the cards near the screen are drawn or h
 is taken away."""
 
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 import test_send_window_rows as rows
 from single_page import CHROME, feedback, ready
+from test_keep_drafts import _directory, _session
 from test_page_budget import _long_history
 from test_send_small_fix import _page
 
@@ -237,3 +240,55 @@ def test_a_page_that_failed_to_load_says_so_and_comes_with_try_again(visit, widt
     again.click()
     page.wait_for_function("() => document.querySelectorAll('.earlier-block').length >= 2")
     expect(again).to_have_count(0)
+
+
+@pytest.fixture(scope="module")
+def before_view_old(tmp_path_factory):
+    """The code of 2.43.8, the last release whose server does not know view=old."""
+    root = tmp_path_factory.mktemp("v2438")
+    got = subprocess.run(["git", "archive", "-o", str(root / "src.tar"), "69a58742", "src"], cwd=Path(__file__).parents[2], capture_output=True)
+    if got.returncode:
+        pytest.skip("the commit of 2.43.8 is not in this clone")
+    subprocess.run(["tar", "-xf", str(root / "src.tar"), "-C", str(root)], check=True)
+    return str(root / "src")
+
+
+@pytest.mark.parametrize("at", ["earlier", "search", "version", "rest"])
+def test_after_a_roll_back_the_open_page_asks_to_be_reloaded(tmp_path, monkeypatch, before_view_old, at):
+    directory = _directory(tmp_path)
+    _long_history(directory, 120)
+    with _session(tmp_path, directory) as (page, base, restart):
+        rail = page.locator("#comment-list")
+        page.locator('#comment-list [data-reply-for="reply-card"]').fill("Typed before the reload")
+        if at == "search":
+            page.locator(EARLIER).click()
+            page.locator("#sec-body-earlier .citem").first.wait_for()
+        errors, bodies = [], []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("response", lambda r: "view=old" in r.url and bodies.append(r.url))
+        monkeypatch.setenv("PYTHONPATH", before_view_old)
+        restart()
+        whole = page.request.get(base + "comments.json?view=old&list=earlier&doc=review").json()
+        assert "ids" not in whole and whole["anchors"]  # it is the older server: the whole list, no page of 50
+        where = rail
+        if at == "earlier":
+            page.locator(EARLIER).click()
+        elif at == "search":
+            page.locator("#earlier-search").fill("question")
+        elif at == "version":
+            page.evaluate("() => AA.go({ view: 'review', v: 'v0' })")
+        else:
+            page.evaluate("() => AA.send.open()")
+            page.locator("[data-sum-rest]").first.click()
+            where = page.locator("#sum-list")
+        button = where.locator("[data-reload-page]")
+        button.wait_for(timeout=20000)
+        assert "Reload it to see" in where.inner_text()
+        for _ in range(3):
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_timeout(400)
+        assert not errors and len(bodies) == 1, (errors, bodies)  # it is asked once per tab
+        assert button.is_visible()
+        button.click()
+        page.wait_for_function("() => !document.querySelector('[data-reload-page]') && document.querySelector('#comment-list [data-reply-for=\"reply-card\"]')")
+        expect(page.locator('#comment-list [data-reply-for="reply-card"]')).to_have_value("Typed before the reload")
