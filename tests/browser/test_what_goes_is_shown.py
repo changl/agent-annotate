@@ -8,6 +8,7 @@ from urllib.parse import quote
 import pytest
 import test_send_window_rows as rows
 from single_page import CHROME
+from test_box_with_words_stays import WATCH, _moves
 from test_send_small_fix import _agent, _reviewer, _rounds, _store
 
 playwright = pytest.importorskip("playwright.sync_api")
@@ -167,6 +168,19 @@ def test_words_being_typed_stay_when_the_card_changes_elsewhere(tmp_path, monkey
         assert "New note" in _row(page, "question-1") and "Old note" not in _row(page, "question-1")
 
 
+def _box_of_a_sent_answer(page, width):
+    """The cursor in the empty box of question-1, which stands under "Not in this Send"."""
+    rows._open(page, width)
+    rest = page.locator('#sum-list .sum-rest-hdr[aria-expanded="false"]')
+    if rest.count():
+        rest.click()
+    page.locator('#sum-list [data-sum-edit="question-1"]').click()
+    box = page.locator('#sum-list [data-decision-say-ta="question-1"]')
+    box.click()
+    page.wait_for_timeout(600)
+    return box
+
+
 @WIDTHS
 @pytest.mark.parametrize("then", ["leaves-the-box", "presses-send"])
 def test_an_empty_box_stays_when_a_note_arrives_elsewhere(tmp_path, monkeypatch, width, then):
@@ -175,24 +189,71 @@ def test_an_empty_box_stays_when_a_note_arrives_elsewhere(tmp_path, monkeypatch,
         _sent_before(base, "question-1")
         _answer(base, "question-2", "Waits")
         page = computer()
-        rows._open(page, width)
-        rest = page.locator('#sum-list .sum-rest-hdr[aria-expanded="false"]')
-        if rest.count():
-            rest.click()
-        page.locator('#sum-list [data-sum-edit="question-1"]').click()
-        box = page.locator('#sum-list [data-decision-say-ta="question-1"]')
-        box.click()
+        box = _box_of_a_sent_answer(page, width)
         _note(base, "question-1", "Noted there")
         rows._polls(page)
-        assert box.evaluate("b => b === document.activeElement")
+        assert box.evaluate("b => b === document.activeElement") and "Noted there" in _row(page, "question-1")
         rows._shows(page, "2", "#sum-send-n")
+        assert rows._window(page)[2] == ["question-2", "question-1"]
         if then == "leaves-the-box":
-            box.evaluate("b => b.blur()")
-            rows._polls(page)
-            assert "Noted there" in _row(page, "question-1")
+            page.locator('#sum-list [data-sum-edit="question-1"]').click()
+            assert not box.count() and "Noted there" in _row(page, "question-1")
         _press(page)
         words, lines = _went(directory)
         assert words == {"question-1": "Noted there", "question-2": "Waits"} and sorted(lines) == ["Noted there", "Waits"]
+
+
+@WIDTHS
+@pytest.mark.parametrize("order", [(0, 1, 2, 3, 4), (1, 3, 0, 4, 2), (3, 2, 1, 0, 4)], ids=["note-first", "other-card-first", "answer-first"])
+def test_an_empty_box_stays_through_a_series_of_changes_elsewhere(tmp_path, monkeypatch, width, order):
+    """Review 26: the first change kept the box, the second took it away."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _sent_before(base, "question-1")
+        _sent_before(base, "question-4")
+        _answer(base, "question-2", "Waits")
+        _note(base, "question-2", "Old note")
+        page = computer()
+        box = _box_of_a_sent_answer(page, width)
+        box.evaluate(WATCH)
+        changes = [("a note on this card", lambda: _note(base, "question-1", "Noted there")),
+                   ("the waiting note of another card edited", lambda: _change(base, directory, "question-2", "Old note", "New note")),
+                   ("a note on another card", lambda: _note(base, "question-4", "Another note")),
+                   ("an answer on this card", lambda: _answer(base, "question-1", "Ship later", "later")),
+                   ("a Send from there", lambda: _reviewer(base, "api/rounds/submit", {}))]
+        for name, change in [changes[i] for i in order]:
+            change()
+            rows._polls(page)
+            assert _moves(page) == "ok", name
+            assert box.evaluate("b => b === document.activeElement") and box.input_value() == "", name
+        page.keyboard.type("My own words", delay=5)
+        assert box.input_value() == "My own words"
+        page.keyboard.press("ControlOrMeta+a")
+        page.keyboard.press("Delete")
+        _note(base, "question-1", "The last note")
+        rows._polls(page)
+        assert box.evaluate("b => b === document.activeElement")
+        _moves(page, stop=True)
+        page.locator('#sum-list [data-sum-edit="question-1"]').click()  # he closes it
+        left = _going(directory)
+        assert "question-1" in left and set(rows._window(page)[2]) == set(left)
+        rows._shows(page, str(len(left)), "#sum-send-n")
+        assert not box.count() and all(text in _row(page, card) for card, texts in left.items() for text in texts)
+        _press(page)
+        words, lines = _went(directory)
+        assert words == {card: "\n\n".join(texts) for card, texts in left.items()} and sorted(lines) == sorted(words.values())
+
+
+def _going(directory):
+    """{card: its unsent answer and notes}, read from what is stored."""
+    out = {}
+    for c in _store(directory):
+        d = c.get("decision") or {}
+        notes = [r["text"] + (" (edited)" if r.get("edited_at") else "") for r in c.get("replies") or [] if "sent_at" in r and not r["sent_at"]
+                 and not (d.get("round_pending") and r["ts"] == d["ts"] and d["text"] in r["text"])]
+        texts = ([d["text"]] if d.get("round_pending") else []) + notes
+        if texts:
+            out[c["id"]] = texts
+    return out
 
 
 SHELVES = pytest.mark.parametrize("view", ["findings", "library"])
