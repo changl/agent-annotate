@@ -4663,6 +4663,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 return
             store = self._v2_load()
             held = _hold_copies(store, held)
+            if again := self._sent_already(send, self._reviewer_authors(author), True):
+                return self._respond(200, json.dumps({**again, "held_ids": sorted(held)}).encode())
             flagged_count = 0
             flagged_ids = []
             feedback = []
@@ -4683,7 +4685,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # round by send_id and lists the Send summary's lines.
                 mine = self._reviewer_authors(author)
                 lines, left_out = _sent_lines(send, held, _round_words(_push_answers(feedback, mine), feedback, mine), store, feedback)
-                self._queue_feedback_delivery(delivery, feedback, author, send=lines)
+                self._queue_feedback_delivery(delivery, feedback, author, send={**lines, **({"left_out": left_out} if any(left_out.values()) else {})})
                 for items in store["anchors"].values():
                     for c in items:
                         if c.get("id") in flagged_ids:
@@ -4753,6 +4755,18 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         }, ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 
+    def _sent_already(self, send: dict, authors: set[str], pushed: bool) -> dict | None:
+        """What an earlier try of this very Send (its send_id) did: a page that got no answer asks again, and one Send goes
+        once. `pushed`: older pages send a round and a push under one id, so each looks for its own."""
+        sent = next((r for r in reversed(_receipts(self.artifact_dir / "rounds.ndjson")) if send.get("send_id")
+                     and r.get("send_id") == send["send_id"] and r.get("by") in authors and bool(r.get("pushed")) == pushed), None)
+        if not sent:
+            return None
+        ids = list(dict.fromkeys(a["comment_id"] for a in sent.get("answers") or []))
+        return {"ok": True, **self._compute_delivery(), "delivery": sent.get("delivery"), "delivery_id": sent["id"],
+                "comment_ids": ids, "comment_count": len(ids), "flagged_count": len(ids), "edit_count": len(sent.get("edits") or []),
+                "gone_ids": [], "unlisted_ids": [], **(sent.get("left_out") or {})}
+
     def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
         """Explicit Send feedback uses the same durable owner outbox as Finish review."""
         from .consolidate import refuse_if_moved
@@ -4779,7 +4793,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": _now_iso(), "by": author,
                                       "version": self._read_meta().get("current"), "note": None,
                                       "answers": _push_answers(comments, self._reviewer_authors(author)), "edits": [], "snapshot": True,
-                                      "delivery": delivery["delivery"], **(send or {})})
+                                      "delivery": delivery["delivery"], "pushed": True, **(send or {})})
 
     def _wake_feedback_owner(self):
         def wake():
@@ -5118,6 +5132,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
+            if again := self._sent_already(send, reviewer_authors, False):
+                return defer(200, json.dumps({**again, "held_ids": sorted(held), **skipped}).encode())
             pending = []
             reopens = []
             # status: "approved" is the reviewer's approval of base_revision as
@@ -5227,7 +5243,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             from .review_history import save_round
             save_round(self.artifact_dir, {"id": delivery["delivery_id"], "ts": now, "by": author,
                                           "version": version, "note": note, "answers": answers, "edits": edits, "snapshot": True,
-                                          "delivery": delivery["delivery"], **lines})
+                                          "delivery": delivery["delivery"], **lines, **({"left_out": left_out} if any(left_out.values()) else {})})
             for c in pending + reopens + pushed:
                 commit(c, delivery["delivery_id"])
             for c in pending:

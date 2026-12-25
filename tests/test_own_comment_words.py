@@ -1,5 +1,6 @@
 """What goes out of the reviewer's own comment: its words the first time and when edited, together with the replies."""
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -71,7 +72,7 @@ def page(server):  # noqa: F811
         def send(self, route="/api/push-session", author=ME, held=()):
             """The words that went out, the same in the round and in the receipt; None: nothing went."""
             before = len(_rounds(directory))
-            code, out = _call(httpd, "POST", route, {"send_id": "send-0001", "held": list(held), "receipt": [
+            code, out = _call(httpd, "POST", route, {"send_id": "send-" + uuid.uuid4().hex, "held": list(held), "receipt": [
                 {"cat": "review", "label": "#1", "answer": "as the tab had it", "id": self.id}]}, author=author)
             assert code == 200, out
             if len(_rounds(directory)) == before:

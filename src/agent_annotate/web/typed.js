@@ -9,13 +9,13 @@
 (function () {
 'use strict';
 const PAGE = 'annotate:typed:' + location.pathname + ':';
-const DAY = 864e5, CUT = 20, SAVING = 20000;
+const DAY = 864e5, CUT = 20;
 const TAB = Math.random().toString(36).slice(2, 8);
 const records = new Map(); // id → record, as stored; a refused one is only here
 const proofs = new Map();  // id → what became of that text (tell)
 const refused = new Set(); // ids the device's storage did not take
 const live = new Map();    // box → { id, text, peak, gone, cut }: the record this tab is typing in
-const saving = new Map();  // id → since when its save is on its way
+const saving = new Map();  // id → since when its save is on its way; the page asks until it is answered
 let blocked = false, made = 0, isOpen = false, seen = null, timer = 0;
 let look = true; // the store may have changed since settle() last read it
 
@@ -311,7 +311,7 @@ function inBox(r, doc) {
 // The reviewer went on from it: a later record of the same box holds it, or started from it.
 const wentOn = r => [...records.values()].some(o => o !== r && o.at >= r.at && o.start > r.start && same(o, r)
   && (within(o.text, words(r.text)) ||(o.base && words(o.base) === words(r.text))));
-const onItsWay = r => saving.has(r.id) && Date.now() - saving.get(r.id) < SAVING;
+const onItsWay = r => saving.has(r.id) || !!shell() && shell().onWay(r);
 const isLost = (r, root) => !r.saved && !r.cut && !!words(r.text) && !r.kind.startsWith('f-') && !onItsWay(r) && !inBox(r, root) && !wentOn(r);
 const clock = ms => {
   const d = new Date(ms), t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');

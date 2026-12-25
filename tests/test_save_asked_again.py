@@ -96,6 +96,38 @@ def test_a_comment_and_a_note_are_there_once(page):  # noqa: F811
     assert len(page.cards()) == 1 and len(page.card(first["id"])["replies"]) == 1
 
 
+SEND = {"send_id": "send-0001", "receipt": [{"cat": "review", "label": "#1", "answer": "A"}]}
+
+
+@pytest.mark.parametrize("path", ["/api/rounds/submit", "/api/push-session"])
+def test_a_send_asked_again_goes_once(page, server, path):  # noqa: F811
+    """No answer arrived: the page asks under the same id. What was written meanwhile waits for the next Send."""
+    _, directory, _ = server
+    push = path.endswith("session")
+    cid = page.feedback(SAVE)["id"] if push else page.ask()
+    if not push:
+        page.answer(cid, SAVE, **A, text="A")
+    first = page.call("POST", path, SEND)
+    page.reply(cid, OTHER_SAVE, text="And one thing more")
+    events = page.events()
+    again = page.call("POST", path, SEND)
+    for key in ("delivery", "delivery_id", "comment_ids", "held_ids", *(["flagged_count"] if push else ["comment_count", "edit_count"])):
+        assert again[key] == first[key], key
+    rounds = (directory / "rounds.ndjson").read_text().splitlines()
+    assert len(rounds) == 1 and page.events() == events
+    assert page.card(cid)["replies"][-1]["sent_at"] is None
+    assert page.call("POST", path, {**SEND, "send_id": "send-0002"})["comment_ids"] == [cid]
+
+
+def test_a_push_under_the_id_of_its_round_still_goes(page):  # noqa: F811
+    """Pages of older releases send both under one id."""
+    cid = page.ask()
+    page.answer(cid, SAVE, **A, text="A")
+    page.call("POST", "/api/rounds/submit", SEND)
+    note = page.feedback(OTHER_SAVE)["id"]
+    assert page.call("POST", "/api/push-session", SEND)["comment_ids"] == [note]
+
+
 def test_another_reviewer_answers_for_himself(page):  # noqa: F811
     cid = page.ask()
     page.answer(cid, SAVE, text="Yes")
