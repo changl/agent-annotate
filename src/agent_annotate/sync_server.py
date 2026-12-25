@@ -127,7 +127,7 @@ from .hooks.decision_state import is_live_card as _is_live_card
 from .hooks.decision_state import is_set_aside as _is_set_aside
 from .page_names import page_name
 from .paths import BUS_ROOT, MONITOR_OFFSET_ROOT, MONITOR_ROOT, PROJECTS_TOML, STATE_DIR, WEB_DIR
-from .submitted import answer_of, comment_view, commit, copy_view, human, remember, store_view
+from .submitted import _rows, answer_of, comment_view, commit, copy_view, human, remember, store_view
 from .updates import runtime_manifest
 
 RUNTIME_MANIFEST = runtime_manifest()
@@ -569,7 +569,7 @@ def _own_words(comment: dict, authors: set[str] | None = None) -> str:
 
 def _mark_notes_sent(comment: dict, now: str, authors: set[str] | None = None) -> None:
     # Only notes that track it; older replies keep going by the card's send time.
-    for r in comment.get("replies") or []:
+    for r in _rows(comment, "replies"):
         if (isinstance(r, dict) and human(r.get("author")) and "sent_at" in r and not r["sent_at"] and not r.get("discarded_at")
                 and (authors is None or r.get("author") in authors)):
             r["sent_at"] = now

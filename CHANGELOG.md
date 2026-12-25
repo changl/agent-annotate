@@ -8,7 +8,7 @@
 - What was sent on another computer shows as sent here also when the page has read more than 200 older cards, or when more than 200 old cards have typed words. Before, such a card could stay in the Send window as not sent. A link to an old card opens in that case too.
 - A page that was open while its server restarted says again that something new came. Before, the button at the top counted nothing until it was pressed.
 - The pencil on an answered old card opens the box where it was pressed. Before, on a wide screen, the page went to the card's version, where the box was inside a closed section.
-- One card whose question or answer is stored as plain text no longer stops the page from loading.
+- One card whose question or answer is stored as plain text no longer stops the page from loading, and one whose replies are stored as a number no longer stops a Send or the agent's read.
 
 ## 2.43.9
 
