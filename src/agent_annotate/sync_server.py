@@ -2910,7 +2910,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             found[area].setdefault(aid, []).append(hot.index.lists[area][aid][i])
         found = visible_store(self.artifact_dir, found, meta)
         rules, _ = _rules_for(self._cold_docs(hot, meta))
-        numbers = self._whole_numbers(hot, meta)
+        numbers = self._whole_numbers(meta)
         out = {**store, "omitted": {doc: dict(left) for doc, left in store["omitted"].items()}, "numbers": dict(store["numbers"])}
         for area in AREAS:
             out[area] = dict(store[area])
@@ -2924,13 +2924,19 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     _old_numbers = (None, {})  # see _whole_numbers
 
-    def _whole_numbers(self, hot, meta) -> dict:
-        """{id: label} as the whole list gives them (a reissued #12 reads 12·2), worked out once per state of the store."""
+    def _whole_store(self, meta) -> dict:
+        """The cards the reviewer gets in the whole list: no card of an unpublished version. Read only, not to be kept."""
+        from .review_versions import visible_store
+        return visible_store(self.artifact_dir, self._v2_load(read_only=True, merged=True), meta)
+
+    def _whole_numbers(self, meta) -> dict:
+        """{id: label} as the whole list gives them (a reissued #12 reads 12·2), worked out once per state of the page."""
         from .cli import _item_numbers
-        from .cold import Hot, live
-        state, cls = (self._store_signature(), meta.get("current")), type(self)
+        versions = tuple(h.get("version") for h in meta.get("history") or [] if isinstance(h, dict))
+        drafts = None if versions or meta.get("current") else sorted(p.name for p in (self.artifact_dir / ".review-drafts").glob("v*.json"))
+        state, cls = (self._store_signature(), meta.get("current"), versions, drafts), type(self)
         if cls._old_numbers[0] != state:
-            cls._old_numbers = state, _item_numbers(hot, state[1], [c for *_, c in live(hot)] if isinstance(hot, Hot) else ())
+            cls._old_numbers = state, _item_numbers(self._whole_store(meta), meta.get("current"))
         return cls._old_numbers[1]
 
     def _get_old_cards(self, query: dict) -> None:
@@ -2951,8 +2957,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             docs = self._cold_docs(hot, meta)
             if doc not in docs or listing not in LISTS:
                 return self._respond(404, b'{"error":"no such list"}')
-            answer = old_cards(hot, docs, _rules_for(docs)[0], doc, version, listing, search[:200], after)
-            numbers = self._whole_numbers(hot, meta)
+            answer = old_cards(self._whole_store(meta), docs, _rules_for(docs)[0], doc, version, listing, search[:200], after)
+            numbers = self._whole_numbers(meta)
             answer["numbers"] = {cid: numbers[cid] for cid in answer["ids"] if cid in numbers}
             body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
         self._respond(200, body, conditional=True, extra_headers={"X-Annotate-View": "old"})

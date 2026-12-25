@@ -90,6 +90,12 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
     store = json.loads(path.read_text())
     for i in (2, 4, 6):  # one question on three versions: #77, #77·2, #77·3
         store["anchors"][f"s:old{i}"][0]["number"] = 77
+    # The agent prepares v9: the reviewer gets nothing of it, and it changes no label, count or hit (review 30).
+    store["anchors"]["s:old8"].append({**store["anchors"]["s:old8"][0], "id": "hidden", "version": "v9", "number": 77, "text": "Hidden zebra", "status": "addressed_by_agent"})
+    store["archived"]["s:old9"].append({**store["archived"]["s:old9"][0], "id": "hidden-too", "version": "v9", "number": 77})
+    now = next(c for items in store["anchors"].values() for c in items if c.get("version") == "v1")
+    now["number"] = 500
+    store["anchors"]["s:hidden"] = [{**store["anchors"]["s:old8"][0], "id": "hidden-now", "anchor_id": "s:hidden", "version": "v9", "number": 500}]
     path.write_text(json.dumps(store))
     process, base = _serve(tmp_path, directory)
 
@@ -105,7 +111,12 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
             seen, after = seen + page["ids"], page["next"]
             numbers.update(page["numbers"])
         with urllib.request.urlopen(base + "comments.json?view=poll") as r:
-            whole = _item_numbers(json.load(r))
+            shown = json.load(r)
+        whole = _item_numbers(shown)
+        ids = {c["id"] for area in ("anchors", "archived") for cs in shown[area].values() for c in cs}
+        assert "hidden" not in ids and "hidden-too" not in ids and set(seen) <= ids and page["total"] == len(seen)
+        assert get(q="zebra")["total"] == 0 and get(q="#77")["total"] == 3 and not {"hidden", "hidden-too"} & set(get(list="version", v="v0")["ids"])
+        assert short["numbers"] == {cid: whole[cid] for cid in short["numbers"]}
         with urllib.request.urlopen(base + "comments.json?view=page&also=old-2,old-4,old-6") as r:
             named = json.load(r)["numbers"]  # a poll brings them by id: the labels stay
         assert {i: named[i] for i in ("old-2", "old-4", "old-6")} == {i: whole[i] for i in ("old-2", "old-4", "old-6")}
