@@ -2875,29 +2875,41 @@ function takeOld(got, only) {
   cards.forEach(({ c }) => OLD_HELD.add(c.id));
   setOld((store, copy) => { const has = idsOf(store); return withOld(store, cards.filter(({ c }) => !has.has(c.id)).map(x => Object.assign({}, x, { c: copy(x.c) }))); });
 }
-// Cards of no page near the screen go, unless something of his is on them.
+// What the short list brings without being asked, by the server's rule (sync_server.py, _page_rules: hot): such a card is not
+// the page of 50's to take away, and when it is gone from the list, it changed there.
+function comesUnasked(c) {
+  const d = c.decision || {}, kind = commentCategory(c);
+  const newest = kind === 'review' ? LIVE?.current_version : kind === 'plans' ? PLANS.find(p => 'plan:' + p.id === c.doc)?.current : undefined;
+  return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || isUnresolvedDecision(c)
+    || (c.replies || []).some(r => 'sent_at' in r && !r.sent_at) || unsentParts(c).length > 0 || needsPush(c)
+    || (c.status !== 'archived' && ((ownEdited(c) && !isAgentAuthor(c.author)) // words of another person, too
+      || (c.replies || []).some(r => !isAgentAuthor(r.author) && !GENERATED_REPLY.test(r.text || '') && noteUnsent(c, r))));
+}
+// Cards of no page near the screen go, unless something of his is on them, or they stand in another section, here or after a Refresh.
 function trimOld() {
   if (!STORE.partial) { OLD_HELD.clear(); return; }
   for (const doc of DOCS) withDoc(doc, () => { if (!olderShown()) for (const [at, list] of OLD_LISTS) if (list.kind === 'version' && (doc === 'review') === (list.doc === 'review')) OLD_LISTS.delete(at); });
   if (!OLD_HELD.size) return;
   const keep = new Set([...OLD_LISTS.values()].flatMap(list => list.pages.filter(p => p.held).flatMap(p => p.ids)));
+  const now = new Map([LIVE?.anchors, LIVE?.archived].flatMap(area => Object.values(area || {}).flat()).filter(c => OLD_HELD.has(c.id)).map(c => [c.id, c]));
   const drop = new Set([...OLD_HELD].filter(id => {
     if (keep.has(id) || ALSO.has(id) || OLD_PINNED.has(id) || cardSaves.has(id)) return false;
     const c = storedComment(id);
-    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c) || isUnresolvedDecision(c)); // opened again: the short list has it
+    if ([c, now.get(id)].some(x => x && comesUnasked(x))) return false;
+    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c));
   }));
   if (!drop.size) return;
   drop.forEach(id => OLD_HELD.delete(id));
   setOld(store => withOld(store, [], drop));
   if (drawerGroups) drawerGroups.groups.earlier = drawerGroups.groups.earlier.filter(c => !drop.has(c.id));
 }
-// Held since this read was asked, or over the number a read may name: they join its answer. Not one that is open or has
-// something unsent here: the server sends those without a name, so it changed there and is asked for (sentElsewhere).
+// Held since this read was asked, or over the number a read may name: they join its answer. Not one that the server sends
+// without a name: it changed there and is asked for (sentElsewhere).
 function withHeld(data, named) {
   if (!data?.partial || !OLD_HELD.size || [...OLD_HELD].every(id => named.includes(id))) return data;
   const has = idsOf(data), add = [];
   for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(LIVE[area] || {})) for (const c of items) {
-    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id) && !isUnresolvedDecision(c) && !unsentParts(c).length && !needsPush(c)) add.push({ area, aid, c, number: NUM_MAP[c.id] });
+    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id) && !comesUnasked(c)) add.push({ area, aid, c, number: NUM_MAP[c.id] });
   }
   return withOld(data, add);
 }

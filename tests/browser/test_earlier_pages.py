@@ -114,6 +114,67 @@ def test_cards_come_by_fifty_and_only_those_near_the_screen_stay(visit, width):
     assert not _whole(reads), _whole(reads)
 
 
+@WIDTHS
+@pytest.mark.parametrize("what", ["question", "edit"])
+def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, width, what):
+    """Its page of 50 is read again without it: a question the agent opened again, words of the reviewer changed in another tab."""
+    path, cid = visit.directory / "comments.json", "mine"
+
+    def change(**fields):
+        store = json.loads(path.read_text())
+        store["anchors"]["s:mine"] = [{**(store["anchors"].get("s:mine") or [{}])[0], **fields}]
+        path.write_text(json.dumps(store))
+    when = "2026-08-30T00:00:00Z"  # newest of the old ones: on the first page
+    change(id=cid, anchor_id="s:mine", version="v0", status="addressed_by_agent", created_at=when, replies=[], text="Written long ago.", flagged_at=when,
+           **({"author": "agent:old", "decision_request": {"prompt": "Which one?", "options": [{"id": "a", "label": "A"}]}, "decision": {"verdict": "accept", "by": "reviewer@example.com", "ts": when}}
+              if what == "question" else {"author": "reviewer@example.com"}))
+    page, reads = visit()
+    section, number = ("needs", "#tab-feedback-n") if what == "question" else ("ready", "#send-count")
+    card = page.locator(f'#comment-list [data-comment-id="{cid}"]')
+    here = page.locator(f'#comment-list [data-section="{section}"] [data-comment-id="{cid}"]')
+    expect(page.locator(f'#sec-body-earlier [data-comment-id="{cid}"]')).to_have_count(1)
+    before = int(page.locator(number).text_content() or 0)
+    if what == "question":
+        change(status="open", decision=None)
+    else:
+        other, _ = visit(earlier=False)
+        assert other.request.put(f"{visit.base}api/comments/{cid}", data={"text": "Written again, not sent."}).ok
+
+    def stands():
+        page.wait_for_timeout(700)
+        assert page.evaluate("id => !!AnnotateDocs.findComment(id)", cid)
+        expect(here).to_have_count(1)
+        expect(card).to_have_count(1)
+        expect(page.locator(number)).to_have_text(str(before + 1))
+
+    def refresh():
+        if width == 1440:
+            page.locator("#aa-fresh").click()
+        else:
+            page.evaluate("() => AnnotateDocs.reload()")
+    waits = []
+    page.route("**/comments.json?view=old*", lambda route: waits.append(route))
+    rows._polls(page, 1)
+    refresh()
+    stands()
+    assert waits  # its page of 50 is asked for again, and lands after the Refresh
+    for route in list(waits):
+        route.continue_()
+    page.unroute("**/comments.json?view=old*")
+    stands()
+    page.locator(EARLIER).click()  # closed and opened: the whole list is drawn again
+    stands()
+    page.locator(EARLIER).click()
+    stands()
+    _down(page, 4)  # away, and back
+    page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
+    rows._polls(page, 1)
+    stands()
+    page.evaluate("() => AnnotateDocs.reload()")  # a second Refresh
+    stands()
+    assert not _whole(reads), _whole(reads)
+
+
 def _walk(page):
     """Every card of Earlier feedback with the pages it stands on, read from the top to the end."""
     page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
