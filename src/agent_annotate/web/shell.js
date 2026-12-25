@@ -679,15 +679,20 @@ function drawCards(ids) {
   document.dispatchEvent(new CustomEvent('annotate:store'));
   updateSendState();
 }
-// The first card in view stays where it is when one above it gets another height. A redrawn one in view changes below its top.
+// The first card in view stays where it is when one above it changes its height, also when it is drawn again itself.
+// When it leaves its section, the next one in view that is not drawn again stays instead.
 function drawInPlace(ids) {
   const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
-  const card = [...body.querySelectorAll('[data-comment-id]')].find(el => el.getBoundingClientRect().bottom > top);
-  const was = card?.getBoundingClientRect().top;
+  const place = el => ({ id: el.dataset.commentId, top: el.getBoundingClientRect().top, section: el.closest('[data-section]')?.dataset.section });
+  const inView = [...body.querySelectorAll('[data-comment-id]')].filter(el => el.getBoundingClientRect().bottom > top);
+  const held = [inView[0], inView.find(el => !ids.includes(el.dataset.commentId))].filter(Boolean).map(place);
   renderDrawer(ids);
-  if (!card || ids.includes(card.dataset.commentId)) return;
-  const by = (body.querySelector('[data-comment-id="' + cssEsc(card.dataset.commentId) + '"]')?.getBoundingClientRect().top ?? was) - was;
-  if (Math.abs(by) >= 1) body.scrollBy({ top: by, behavior: 'instant' });
+  for (const was of held) {
+    const el = body.querySelector('[data-comment-id="' + cssEsc(was.id) + '"]'), now = el && place(el);
+    if (!now || now.section !== was.section) continue;
+    if (Math.abs(now.top - was.top) >= 1) body.scrollBy({ top: now.top - was.top, behavior: 'instant' });
+    return;
+  }
 }
 function typingOn(id) {
   if (editorOn(editingNote, id) || editorOn(DOC_CARD.editing, id) || editingComment[id]) return true;
