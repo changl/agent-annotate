@@ -132,6 +132,72 @@ def test_workers_flag_only_those_asking_for_action():
         "permission:ctx_a": 'An Orca worker in "Demo" is stuck: permission for 61 min (its coordinator was reminded at 30 min)'}
 
 
+def orca_reads(tmp_path, monkeypatch, mail=(), workers=(), retained=(), runs=(), sends=()):
+    """What queues() reads, given as records. Returns the problems it finds and the reminders it sends."""
+    for name in ("REMINDED", "FLAGGED"):
+        monkeypatch.setattr(hb, name, tmp_path / f"{name}.json")
+    monkeypatch.setattr(hb, "DELIVERIES", tmp_path / "deliveries")
+    monkeypatch.setattr(hb, "registered", lambda project: {"a", "b"})
+    for page, rows in dict(sends).items():
+        (tmp_path / "deliveries/reviews").mkdir(parents=True, exist_ok=True)
+        (tmp_path / f"deliveries/reviews/{page}.json").write_text(json.dumps({"deliveries": rows}))
+    sent = []
+    monkeypatch.setattr(hb, "_mail", lambda end, run, subject, body, kind="status": sent.append((run, subject, body)))
+
+    def orca(end, command, *rest):
+        lists = {"active": workers, "retained": retained}
+        return {"runs": list(runs), "messages": list(mail), "workers": list(lists[rest[rest.index("--terminal-state") + 1]]) if command == "worker-list" else []}
+    monkeypatch.setattr(hb, "_orca", orca)
+    return hb.queues(NOW, 0, save=True), sent
+
+
+@pytest.mark.parametrize("bad", [
+    {"created_at": "soon"}, {"created_at": None}, {"created_at": ago(1)[:-1]}, {"to_handle": 5}, {"subject": ["x"]}, {"payload": 7}, None, "text", 3])
+def test_a_broken_mail_costs_only_itself(tmp_path, monkeypatch, bad):
+    broken = {**q("m0", 5), **bad} if isinstance(bad, dict) else bad
+    got, sent = orca_reads(tmp_path, monkeypatch, [broken, q("m1", 61), q("m2", 40, read=0)], [{"dispatchId": "ctx_live", "runId": "run_x"}])
+    assert sorted(got) == ["orca:mail-unreadable", "question:m1", "unread:m2"] and "1 " in got["orca:mail-unreadable"]
+    assert [subject.split("question ")[1].split()[0] for _, subject, _ in sent] == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("payload", ["[]", "3", "{", '{"dispatchId": ["x"]}'])
+def test_a_payload_that_says_nothing_stops_nothing(tmp_path, monkeypatch, payload):
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("m0", 61, payload=payload), q("m1", 61)], [{"dispatchId": "ctx_live", "runId": "run_x"}])
+    assert "question:m1" in got and "orca:mail-unreadable" not in got
+
+
+@pytest.mark.parametrize("bad", [None, "text", {}, {"dispatchId": ["x"]}, {"dispatchId": "ctx_b", "projection": "x"},
+                                 {"dispatchId": "ctx_b", "projection": {"attention": {"requiresAction": True, "categories": [1]}}}])
+def test_a_broken_worker_costs_only_itself(tmp_path, monkeypatch, bad):
+    flagged = {"dispatchId": "ctx_a", "runId": "run_x", "projection": {"attention": {"requiresAction": True, "categories": ["permission"]}}}
+    (tmp_path / "FLAGGED.json").write_text(json.dumps({"permission:ctx_a": {"since": ago(61), "reminded": True}}))
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("m1", 61, dispatch="ctx_a")], [bad, flagged])
+    assert sorted(got) == ["orca:unreadable", "permission:ctx_a", "question:m1"] and "1 " in got["orca:unreadable"]
+
+
+@pytest.mark.parametrize("bad", [None, "text", {"id": "run_y", "objective": None}, {"id": "run_y", "objective": ""}])
+def test_a_broken_run_costs_only_its_name(tmp_path, monkeypatch, bad):
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("m1", 61)], [{"dispatchId": "ctx_live", "runId": "run_x"}], runs=[bad, {"id": "run_x", "objective": "Demo"}])
+    assert list(got) == ["question:m1"] and "Demo" in got["question:m1"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"state": "pending", "created_at": "soon"}, {"state": "pending", "created_at": ago(1)[:-1]}, {"state": "pending", "created_at": 5}, {"state": "pending"}, "text", None])
+def test_a_send_with_a_broken_time_costs_only_itself(tmp_path, monkeypatch, bad):
+    good = {"state": "pending", "created_at": ago(45)}
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("m1", 61)], [{"dispatchId": "ctx_live", "runId": "run_x"}],
+                        sends={"a": {"d1": good, "d2": bad, "d3": good}, "b": {"d4": good}})
+    assert sorted(got) == ["page:reviews/a", "question:m1", "send:reviews/a#d1", "send:reviews/a#d3", "send:reviews/b#d4"]
+
+
+def test_a_mail_of_the_same_second_answers_only_when_it_came_after_the_question():
+    def found(before, after):
+        note = {**q("n", 61), "type": "status", "to_handle": "dispatch:ctx_live", "payload": None, "sequence": 7 if after else 5}
+        return list(hb.orca_mail([{**q("q1", 61), "sequence": 6}, note][::-1 if after else 1], {"ctx_live": "run_x"}, {}, NOW))
+    assert found(before=True, after=False) == ["question:q1"]
+    assert found(before=False, after=True) == []
+
+
 def flagged_worker(dispatch="ctx_a", why="input"):
     return {"dispatchId": dispatch, "runId": "run_x", "taskId": "task_a",
             "projection": {"attention": {"requiresAction": True, "categories": [why]}}}
