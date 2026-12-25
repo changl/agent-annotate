@@ -271,6 +271,93 @@ def test_not_in_this_send_comes_by_fifty(visit, width):
     assert page.evaluate(STATE)["held"] == 0 and not _whole(reads), _whole(reads)
 
 
+def _all_of_rest(page, width):
+    """The Send window with every older question of Not in this Send read: 210, more than one read may name (200)."""
+    rows._open(page, width)
+    if page.locator("[data-sum-rest]").get_attribute("aria-expanded") == "false":
+        page.locator("[data-sum-rest]").click()
+    for n in (50, 100, 150, 200):
+        page.wait_for_function("n => document.querySelectorAll('#sum-list [data-sum-id^=\"old-\"]').length >= n && document.querySelector('[data-sum-more]')", arg=n)
+        page.locator("[data-sum-more]").click()
+    expect(page.locator('#sum-list [data-sum-id^="old-"]')).to_have_count(N // 2)
+
+
+def _note(page, card, text):
+    page.locator("#earlier-search").fill(f"Old question {card[4:]}?")
+    expect(page.locator("#sec-body-earlier .citem")).to_have_count(4)  # 98, 198, 298 and 398
+    rows._add(page, card, text)
+
+
+LAST = "old-98"  # by name the last of the 210, so the first one a read of 200 names leaves out
+
+
+@WIDTHS
+def test_a_note_sent_elsewhere_leaves_the_window_past_200_held_questions(visit, width):
+    """Review 30: the page kept its own old copy of a card no read named, and went on listing the note as not sent."""
+    a, _ = visit()
+    b, reads = visit(earlier=False)
+    rows._add(b, "question-1", "Yes")
+    _all_of_rest(b, width)
+    _note(a, LAST, "A note from the other computer")
+    rows._polls(b, 1)
+    rows._shows(b, "2", "#sum-send-n")
+    assert rows._window(b)[2] == ["question-1", LAST]
+    rows._send(a, width, visit.sends, 1)
+    rows._polls(b)
+    rows._shows(b, "0", "#sum-send-n")
+    number, _says, going, _words = rows._window(b)
+    assert (number, going) == ("0", []) and rows._count(b) == "0"
+    assert b.evaluate("id => AnnotateDocs.findComment(id).replies.every(r => r.sent_at !== null)", LAST)
+    assert max(r.count("%2C") + r.count(",") for r in reads if "also=" in r) == 199 and not _whole(reads)
+
+
+@WIDTHS
+def test_a_note_sent_here_leaves_the_window_past_200_held_questions(visit, width):
+    page, reads = visit(earlier=False)
+    rows._add(page, "question-1", "Yes")
+    _all_of_rest(page, width)
+    page.locator(f'#sum-list [data-sum-edit="{LAST}"]').click()
+    page.locator(f'#sum-list [data-decision-say-ta="{LAST}"]').click()
+    page.keyboard.type("A note from here", delay=5)
+    rows._shows(page, "2", "#sum-send-n")
+    page.locator("#round-submit-btn").click()
+    page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
+    rows._polls(page, 3)
+    rows._shows(page, "0")
+    feedback(page)
+    rows._add(page, "question-2", "Yes")  # with nothing to send the window does not open
+    _all_of_rest(page, width)
+    rows._polls(page, 3)
+    number, _says, going, _words = rows._window(page)
+    assert (number, going) == ("1", ["question-2"]) and rows._count(page) == "1"
+    assert "A note from here" in (visit.directory / "comments.json").read_text() and not _whole(reads)
+
+
+@WIDTHS
+def test_a_note_sent_elsewhere_leaves_the_list_past_200_cards_with_typed_words(visit, width):
+    """The cards he typed on are named first in each read; with 205 of them the sent one still gets its turn."""
+    a, _ = visit()
+    _note(a, LAST, "A note from the other computer")
+    typed = [f"old-{n}" for n in range(N) if n not in (98, 99)][:205]
+    b, reads = visit(earlier=False, keep={"annotate:drafts:/:review": json.dumps({f"say:{cid}": "Half a thought" for cid in typed})})
+    rows._shows(b, rows._count(b))
+    before = int(rows._count(b))
+    assert b.evaluate("id => AnnotateDocs.findComment(id).replies.some(r => r.sent_at === null)", LAST)
+    rows._send(a, width, visit.sends, 1)
+    rows._polls(b, 3)
+    assert b.evaluate("id => AnnotateDocs.findComment(id).replies.every(r => r.sent_at !== null)", LAST)
+    assert int(rows._count(b)) == before - 1 and not _whole(reads)
+
+
+@pytest.mark.parametrize("width", [1440], ids=["desk"])
+def test_a_link_to_an_old_card_opens_past_200_cards_with_typed_words(visit, width):
+    typed = [f"old-{n}" for n in range(N) if n not in (98, 99)][:205]
+    page, reads = visit(earlier=False, keep={"annotate:drafts:/:review": json.dumps({f"say:{cid}": "Half a thought" for cid in typed})})
+    page.evaluate("id => { location.hash = 'view=review&c=' + id; }", LAST)
+    page.wait_for_function("id => !!AnnotateDocs.findComment(id)", arg=LAST)
+    assert not _whole(reads)
+
+
 @WIDTHS
 def test_a_page_that_failed_to_load_says_so_and_comes_with_try_again(visit, width):
     page, reads = visit()

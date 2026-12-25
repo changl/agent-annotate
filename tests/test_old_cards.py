@@ -1,9 +1,11 @@
 """#40128: older feedback comes a page at a time, newest first, from the whole or the split store alike."""
 
 import json
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import pytest
 from test_page_store import PLAN, REVIEW, _kept, _q, _store
@@ -12,6 +14,7 @@ from agent_annotate.cli import _item_numbers
 from agent_annotate.old_cards import old_cards
 from agent_annotate.sync_server import _page_rules, _page_store
 
+sys.path.insert(0, str(Path(__file__).parent / "browser"))  # its page makers, when this folder runs without them
 DOCS = {"review": REVIEW, "plan:p": PLAN}
 
 

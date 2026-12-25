@@ -453,6 +453,9 @@ let STORE_VIEW = 'page';
 // #40118: cards the short list left out that hold typed text here, or were settled elsewhere while open here (sentElsewhere).
 // Each read names them (`also`), so they come with it; ALSO_READ: those a read that named them has answered, there or not.
 const ALSO = new Set(), ALSO_READ = new Set();
+// Cards shown here with something unsent, or still open, that the last read neither had nor named (`readNamed`): the next one does.
+const WANTED = new Set();
+let readNamed = new Set();
 let alsoFailed = false; // a read for them failed since the last one that answered
 let linkWaits = null; // #40128: the id of a linked card that no read has brought yet
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
@@ -483,6 +486,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     // One short list is kept for its 304: each set of named cards is an address of its own.
     if (view === 'page') for (const url of Object.keys(pollLast)) if (url.includes('view=page') && pollLast[url].data !== got.data) delete pollLast[url];
     storeTaken = Math.max(storeTaken, asked);
+    readNamed = new Set(also);
     if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
     if (data !== LIVE) {
@@ -570,8 +574,10 @@ function sentElsewhere() {
   const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && (!inHisHands(c) || !!(sentSeen = null));
   const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
+  const ids = new Set(here.map(c => c.id));
+  WANTED.forEach(id => ids.has(id) || WANTED.delete(id));
   if (!here.length) return [];
-  const numbers = new Set(here.map(liveNumber).filter(Boolean)), ids = new Set(here.map(c => c.id));
+  const numbers = new Set(here.map(liveNumber).filter(Boolean));
   const waits = new Set([...live.values()].filter(c => ids.has(c.id) || numbers.has(liveNumber(c))).flatMap(c => [...unsentParts(c), ...commentPart(c)])), out = [], take = [];
   let ask = false;
   for (const c of here) {
@@ -586,8 +592,9 @@ function sentElsewhere() {
     }
     else if (now && !NEWS.has(c.id)) { markGone(storedComment(c.id), now, new Set(gone)); NEWS.add(c.id); out.push(c.id); }
     // The short list leaves out an older card with nothing unsent on it: the next read names it.
-    else if (!now && LIVE.partial && !ALSO.has(c.id)) { ALSO.add(c.id); ask = true; }
+    else if (!now && LIVE.partial && !readNamed.has(c.id)) { ALSO.add(c.id); WANTED.add(c.id); ask = true; }
   }
+  take.forEach(id => WANTED.delete(id));
   if (ask) pollStore();
   adoptCards(take);
   return [...take, ...out];
@@ -685,12 +692,14 @@ function clearSentDrafts() {
   });
   return hit;
 }
-// The server's limit is 200: cards with typed text come first, then those no read has named yet, then those near the screen.
+// The server's limit is 200: cards with typed text come first, then the wanted ones (at least 50 of them have a place in each
+// read, so all get their turn), then those no read has named yet, then those near the screen.
 function alsoNow() {
   const all = [...new Set([...ALSO, ...OLD_HELD])];
   if (all.length <= 200) return all.sort();
   const typed = new Set(DOCS.flatMap(doc => withDoc(doc, draftCardIds)));
-  const rank = id => typed.has(id) ? 0 : !ALSO.has(id) ? 3 : ALSO_READ.has(id) ? 2 : 1;
+  const first = new Set([linkWaits, ...WANTED].filter(Boolean).slice(0, Math.max(50, 200 - typed.size))); // linkWaits: the card of a link
+  const rank = id => first.has(id) ? -1 : typed.has(id) ? 0 : !ALSO.has(id) ? 3 : ALSO_READ.has(id) ? 2 : 1;
   return all.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
 }
 const overLimit = id => !!STORE.partial && ALSO.size > 200 && !ALSO_READ.has(id) && !alsoNow().includes(id);
@@ -2793,12 +2802,13 @@ function trimOld() {
   setOld(store => withOld(store, [], drop));
   if (drawerGroups) drawerGroups.groups.earlier = drawerGroups.groups.earlier.filter(c => !drop.has(c.id));
 }
-// Held since this read was asked, or over the number a read may name: they join its answer.
+// Held since this read was asked, or over the number a read may name: they join its answer. Not one that is open or has
+// something unsent here: the server sends those without a name, so it changed there and is asked for (sentElsewhere).
 function withHeld(data, named) {
   if (!data?.partial || !OLD_HELD.size || [...OLD_HELD].every(id => named.includes(id))) return data;
   const has = idsOf(data), add = [];
   for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(STORE[area] || {})) for (const c of items) {
-    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id)) add.push({ area, aid, c: ownCard(c), number: NUM_MAP[c.id] });
+    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id) && !isUnresolvedDecision(c) && !unsentParts(c).length && !needsPush(c)) add.push({ area, aid, c: ownCard(c), number: NUM_MAP[c.id] });
   }
   return withOld(data, add);
 }
