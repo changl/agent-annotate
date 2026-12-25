@@ -458,6 +458,7 @@ let STORE_VIEW = 'page';
 // Each read names them (`also`), so they come with it; ALSO_READ: those a read that named them has answered, there or not.
 const ALSO = new Set(), ALSO_READ = new Set();
 let alsoFailed = false; // a read for them failed since the last one that answered
+let linkWaits = null; // #40128: the id of a linked card that no read has brought yet
 // `asked`: the poll's number, taken when it asked /api/poll, whose answer may stand for this read.
 // `whole`: the first read of the whole list (wantFullStore). It may take a minute; polls, saves and a Send read the
 // short list meanwhile. It lands unless something changed since it was asked (storeNew).
@@ -497,6 +498,17 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     also.forEach(id => ALSO_READ.add(id));
     const held = holdBoxes();
     if (fresh.length) adoptCards(fresh);
+    const linked = linkWaits;
+    if (ALSO_READ.has(linked) && !window.AA?.send?.locked()) {
+      linkWaits = null;
+      adoptCards([linked]);
+      // Followed now, once: to the card, or without it to the version in the address.
+      if (VIEW_DOC && cardLinkId() === linked) {
+        if (!findCommentById(linked)) linkedAt = null;
+        takeCardLink();
+        window.AA.route();
+      }
+    }
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
     const more = isRoundConfirmOpen() && !window.AA.send.locked() ? changedCards() : [];
@@ -702,7 +714,9 @@ function adoptCards(ids) {
   const have = new Set(ids);
   const now = Object.values(LIVE.anchors || {}).concat(Object.values(LIVE.archived || {})).flat().filter(c => have.has(c.id));
   if (STORE.partial && LIVE.numbers) STORE.numbers = Object.assign({}, STORE.numbers, Object.fromEntries(now.filter(c => LIVE.numbers[c.id]).map(c => [c.id, LIVE.numbers[c.id]])));
-  if (now.length) takeLive(now.map(c => c.id));
+  if (!now.length) return;
+  if (STORE.partial && LIVE.partial && LIVE.current_version === STORE.current_version) STORE.omitted = LIVE.omitted; // without them
+  takeLive(now.map(c => c.id));
 }
 // em5q C2: STORE has its own cards and notes lists, so a pending edit never changes a read
 // (pollJson keeps it for its 304). `SHOWN`: the read STORE was last made from.
@@ -864,8 +878,13 @@ function draftCardIds(keep = () => true) {
 }
 // What the reviewer is looking at needs comments view=page left out.
 function needsFullStore() {
-  return !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
+  return !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion() && !linkedOnly() && !linkPending();
 }
+// The card in the address is still being read: until then its version is not opened and nothing else is read for it.
+const linkPending = () => !!linkWaits && cardLinkId() === linkWaits;
+// #40128: the older version a card link opened. It shows that card; the version's other cards come by a press.
+let linkedAt = null;
+const linkedOnly = () => !!STORE.partial && linkedAt === DOC + '|' + CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
 // What the banner says is waiting in LIVE for the document on screen
 // (worked out once per store read: it writes out every comment).
 let waiting = null;
@@ -2025,6 +2044,7 @@ async function freshTap() {
 
 function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
+  linkedAt = null;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
   loadIframe(v);
@@ -2277,7 +2297,8 @@ function sectionOpen(k) {
 }
 function setSectionOpen(k, open) {
   SECTION_OPEN[k] = !!open;
-  try { localStorage.setItem('annotate:sections', JSON.stringify(SECTION_OPEN)); } catch {}
+  // #40128: Earlier feedback reads and draws every old card, so it is open for this visit only.
+  try { localStorage.setItem('annotate:sections', JSON.stringify({ ...SECTION_OPEN, earlier: undefined })); } catch {}
 }
 // A reviewer's own comment or reply that has not gone to the agent yet.
 function userNeedsSend(c) {
@@ -2517,7 +2538,8 @@ function renderDrawerNow(id, previousId) {
   // Lines above the list: typed text without its card, and an older version whose cards are still being read.
   const stuck = (partly && fullFails > 0) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
   const above = (stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
-    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>' : '')
+    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>'
+    : linkedOnly() ? `<div class="vrail-empty">Only the linked card is loaded. <button type="button" class="btn btn-xs btn-ghost" data-load-version>Load all feedback of ${esc(CURRENT_VERSION)}</button></div>` : '')
     + lost.map(([k, cid, text]) => `<div class="kept-draft"><div class="kept-draft-say">Kept on this device, not sent. ${keptWhy(cid)}</div><p>${esc(text)}</p>${stillLoading(cid) ? '' : `<button type="button" class="btn btn-xs btn-ghost" data-kept-delete="${escAttr(k)}">Delete this text</button>`}</div>`).join('');
   if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) ids = null; // drawn whole
   const sectionFor = c => inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
@@ -2550,7 +2572,7 @@ function renderDrawerNow(id, previousId) {
   drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups };
   SECTION_ORDER.forEach(k => { if (!ids || groups[k].some(c => redrawn.has(c.id))) groups[k].sort(byContentOrder); });
 
-  const count = k => groups[k].length + (k === 'earlier' ? omitted().earlier : 0);
+  const count = k => groups[k].length + (k === 'earlier' && !linkedOnly() ? omitted().earlier : 0); // counted for the newest version
   const anything = SECTION_ORDER.some(count) || above;
   if (!anything) {
     empty.style.display = 'flex';
@@ -2566,11 +2588,11 @@ function renderDrawerNow(id, previousId) {
     const bodyId = 'sec-body-' + k;
     const badgeCls = k === 'needs' ? 'badge-error' : k === 'later' ? 'badge-ghost' : k === 'ready' ? 'is-orange' : 'badge-ghost';
     // Earlier feedback reads the older versions' comments when it is opened.
-    const loading = open && k === 'earlier' && omitted().earlier > 0;
+    const left = k === 'earlier' && omitted().earlier > 0, loading = left && sectionOpen(k);
     if (loading) wantFullStore();
     return `<section class="sec sec-${k}" data-section="${k}">
       <button type="button" class="sec-hdr" data-section-toggle="${k}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${bodyId}">${ico('chevDown')}<span>${SECTION_LABEL[k]}</span><span class="badge badge-sm ${badgeCls}">${count(k)}</span></button>
-      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !ids ? cardsHtml(k) : ''}</div>
+      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !ids ? cardsHtml(k) + (left ? '<button type="button" class="btn btn-xs btn-ghost" data-section-toggle="earlier">Show all earlier feedback</button>' : '') : ''}</div>
     </section>`;
   };
   // Earlier feedback goes in blocks, filled by fillEarlier().
@@ -2637,6 +2659,7 @@ function renderDrawerNow(id, previousId) {
   }
 
   if (!ids) wireRailCards(listEl);
+  listEl.querySelectorAll('[data-load-version]').forEach(b => { b.onclick = () => { linkedAt = null; renderDrawer(); }; });
   listEl.querySelectorAll('[data-kept-delete]').forEach(b => { b.onclick = () => {
     if (!confirm('Delete this text? It has not been sent.')) return;
     setDraft(b.dataset.keptDelete, '');
@@ -5367,7 +5390,7 @@ function renderSummaryInto(list, editable) {
     const missing = rest.filter(c => !decisionAnswer(c) && !hasSayDraft(c)).length + left.rest_missing;
     html += `<button type="button" class="sec-hdr sum-group sum-rest-hdr" data-sum-rest="${doc}" aria-expanded="${open ? 'true' : 'false'}">${ico('chevDown')}<span>Not in this Send</span><span class="badge badge-sm badge-ghost">${rest.length + left.rest}</span>${missing ? `<span class="sum-rest-missing">· ${missing} not answered</span>` : ''}</button>`;
     // Its older questions are read when it is opened.
-    if (open && left.rest) { wantFullStore(); html += '<div class="vrail-empty" role="status">Loading…</div>'; }
+    if (left.rest && sumRestOpen.has(doc)) { wantFullStore(); html += '<div class="vrail-empty" role="status">Loading…</div>'; }
     else if (open) html += rest.sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
   }
   list.innerHTML = html;
@@ -6418,7 +6441,16 @@ function takeCardLink() {
     const own = withDoc(doc, () => followsViewer(c) ? null : c.version);
     if (own) p.set('v', own); else p.delete('v');
   }
+  linkedAt = doc + '|' + p.get('v');
   history.replaceState(null, '', location.pathname + location.search + '#' + p.toString());
+}
+// A linked card the short list left out is read by its id. A read that fails is asked again by the page's next poll.
+function wantLinkedCard() {
+  const id = cardLinkId();
+  linkWaits = STORE.partial && id && !ALSO_READ.has(id) && !findCommentById(id) ? id : null;
+  if (!linkWaits) return null;
+  ALSO.add(id);
+  return pollStore();
 }
 function openLinkedCard() {
   const c = linkedCard && findCommentById(linkedCard);
@@ -6453,7 +6485,8 @@ async function init() {
   if (!await startReviewerSession()) return;
 
   try {
-    SECTION_OPEN = JSON.parse(localStorage.getItem('annotate:sections') || '{}') || {};
+    SECTION_OPEN = { ...JSON.parse(localStorage.getItem('annotate:sections') || '{}') };
+    delete SECTION_OPEN.earlier; // kept by a version before 2.43.8
   } catch {}
 
   // T11: live draft capture — every keystroke lands in the persistent
@@ -6525,12 +6558,11 @@ async function init() {
   loadBoard();
   DRAFTS = loadDrafts(DOC);
   for (const doc of DOCS) await loadDocState(doc);
-  // A link to an older card, an older version or text typed on an older card
-  // needs the whole store before the first screen.
-  const linkId = cardLinkId();
-  if (STORE.partial && ((linkId && !findCommentById(linkId)) || DOCS.some(doc => withDoc(doc, needsFullStore)))) await wantFullStore(true);
-  wantDraftCards();
+  // An older version needs the whole store before the first screen; a link to an older card only that card.
+  await wantLinkedCard();
   takeCardLink();
+  if (DOCS.some(doc => withDoc(doc, needsFullStore))) await wantFullStore(true);
+  wantDraftCards();
   DOCS_LOADED_resolve();
   resumeSaves();
   document.dispatchEvent(new CustomEvent('annotate:store'));
@@ -6628,6 +6660,7 @@ window.AnnotateDocs = {
   loaded: DOCS_LOADED,
   viewDoc: () => VIEW_DOC,
   activate: activateDoc,
+  linkPending,
   park: parkDoc,
   whenFrameReady,
   version: (doc) => withDoc(doc, () => CURRENT_VERSION),
@@ -6710,6 +6743,7 @@ window.addEventListener('hashchange', () => {
   if (window.AA && window.AA.send && window.AA.send.holdNav()) return; // em5q L2: followed once the Send is over
   if (new URLSearchParams(location.hash.slice(1)).has('review')) { location.reload(); return; }
   takeCardLink(); // runs before the router's own hashchange listener (app.js)
+  wantLinkedCard();
 });
 
 })();

@@ -4,7 +4,7 @@ FLD holds 12k earlier cards. Drawing them all at once froze the page 4-10 s, on
 every open once the section was left open. Now the section draws its cards in
 blocks: those on screen at once, the rest in the background, and the browser
 skips laying out blocks off screen. Nothing the reviewer sees changes: the count,
-every card in the page (find-in-page), the saved open state, a jump to any card,
+every card in the page (find-in-page), a jump to any card,
 however deep, and the rail's place across a Refresh.
 """
 
@@ -89,9 +89,10 @@ def test_earlier_feedback_reaches_every_card_and_a_deep_jump_lands(tmp_path, ipa
         ids = page.evaluate(IDS)
         assert len(ids) == len(set(ids)) == int(toggle.locator(".badge").inner_text()) >= 600
 
-        # Left open, it opens again on the next visit, with every card in the page.
+        # #40128: left open, it is closed on the next visit; a press brings every card again.
         page.reload(wait_until="networkidle")
-        assert toggle.get_attribute("aria-expanded") == "true"
+        assert toggle.get_attribute("aria-expanded") == "false"
+        toggle.click()
         page.locator(f"{EARLIER} .citem").first.wait_for()
         page.wait_for_function(ALL_DRAWN)
         assert page.evaluate(IDS) == ids

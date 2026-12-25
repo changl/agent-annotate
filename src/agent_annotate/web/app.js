@@ -274,7 +274,7 @@
       document.getElementById('frame-area').classList.toggle('is-plans-index', plansIndex);
       AA.plansIndex.show(plansIndex);
       renderPlanPicker();
-      await DOCS().activate(next, p.get('v') || versions[next] || null, !!prev);
+      await DOCS().activate(next, (!DOCS().linkPending() && p.get('v')) || versions[next] || null, !!prev);
       if (view !== next) return;
     } else {
       DOCS().park();
