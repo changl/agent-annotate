@@ -394,20 +394,20 @@ def test_text_whose_card_is_gone_stays_in_view_and_is_not_counted(tmp_path, monk
         assert "Typed on a deleted card" not in _rail(page)
 
 
-def test_a_failed_whole_read_is_not_started_again_by_every_redraw(tmp_path, monkeypatch):
+def test_a_failed_read_of_an_older_version_is_not_started_again_by_every_redraw(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, _sends):
-        whole = []
-        page.route("**/comments.json?view=poll*", lambda route: (whole.append(1), route.abort())[1])
+        asked = []
+        page.route("**/comments.json?view=old*", lambda route: (asked.append(1), route.abort())[1])
         _publish(tmp_path, directory, page.url.split("#")[0], "v2")
         base = page.url.split("#")[0]
         page.goto("about:blank")
         page.goto(base + "#view=review&v=v1", wait_until="networkidle")
         ready(page)
         feedback(page)
-        first = len(whole)
+        first = len(asked)
         for _ in range(5):
-            page.evaluate("() => window.AnnotateDocs.reload()")
+            page.evaluate("() => { document.querySelector('#comment-list [data-section-toggle]').click(); }")  # draws the list again
             page.wait_for_timeout(200)
-        assert first and len(whole) == first
+        assert first and len(asked) <= first + 1  # a poll may have come between, and tries once
         assert page.locator("#comment-list [data-section]").count()  # what is there is drawn, under "Loading feedback…"
         assert "Older cards are not loaded" in _rail(page)

@@ -220,3 +220,20 @@ def test_not_in_this_send_comes_by_fifty(visit, width):
     page.evaluate("() => AA.send.close()")
     rows._polls(page, 2)
     assert page.evaluate(STATE)["held"] == 0 and not _whole(reads), _whole(reads)
+
+
+@WIDTHS
+def test_a_page_that_failed_to_load_says_so_and_comes_with_try_again(visit, width):
+    page, reads = visit()
+    page.route("**/comments.json?view=old*", lambda route: route.abort())
+    asked = len(reads)
+    page.evaluate("() => { const b = document.getElementById('drawer-body'); b.scrollTop = b.scrollHeight; }")
+    again = page.locator("[data-old-again]")
+    again.wait_for()
+    page.evaluate("() => { const b = document.getElementById('drawer-body'); b.scrollTop -= 200; b.scrollTop += 200; }")
+    page.wait_for_timeout(700)
+    assert len(reads) == asked + 1 and page.evaluate(STATE)["pages"] == 1  # it is not asked for again by itself
+    page.unroute("**/comments.json?view=old*")
+    again.click()
+    page.wait_for_function("() => document.querySelectorAll('.earlier-block').length >= 2")
+    expect(again).to_have_count(0)
