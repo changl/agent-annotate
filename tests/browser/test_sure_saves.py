@@ -260,6 +260,41 @@ def test_a_refusal_gives_the_card_back_with_its_reason(tmp_path, monkeypatch):
         assert _card(page, 2).locator('[data-option-id="now"]').first.is_enabled()
 
 
+@pytest.mark.parametrize("place", ["list", "document"])
+def test_refused_words_come_back_while_he_types_in_the_same_box(tmp_path, monkeypatch, place):
+    """They go above what is in the box; no letter typed meanwhile is lost and the cursor stays where it was."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        _open(page, 1440)
+        root = _card(page, 1) if place == "list" else page.frame_locator("#content-frame").locator('[data-strip-item="question-1"]')
+        held = []
+        page.route("**/api/comments/question-1/decision*", lambda route: held.append(route), times=1)
+        box = root.locator('[data-decision-say-ta="question-1"]').first
+        box.fill("First words")
+        root.locator('[data-note-action="add"]' if place == "list" else '[data-decision-action="comment"]').first.click()
+        if place == "list":
+            _box(page, 1)
+        else:
+            root.locator('[data-decision-action="unfold"]').first.click()
+        box.click()
+        page.keyboard.type("Second end", delay=20)
+        for _ in range(4):
+            page.keyboard.press("ArrowLeft")
+        page.keyboard.type(" words", delay=20)  # in the middle: "Second words| end"
+        page.wait_for_timeout(200)
+        assert held
+        for i, letter in enumerate(" that go on and on"):
+            if i == 6:
+                held[0].fulfill(status=409, content_type="application/json", body='{"error":"refused"}')
+            page.keyboard.type(letter)
+            page.wait_for_timeout(40)
+        assert box.input_value() == "First words\n\nSecond words that go on and on end"
+        page.wait_for_timeout(700)  # past the next redraws
+        page.keyboard.type("!")
+        assert box.input_value() == "First words\n\nSecond words that go on and on! end"
+        page.wait_for_timeout(700)
+        assert page.evaluate("() => JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')['say:question-1']") == box.input_value()
+
+
 def test_two_tabs_ask_for_the_same_save(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (first, directory, _, sends):
         base, device = first.url.split("#")[0], first.context.browser.new_context()

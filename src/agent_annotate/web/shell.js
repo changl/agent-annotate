@@ -1276,8 +1276,13 @@ const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? '
 function giveBack(save, drafts) {
   if (!save.kept || !save.words) return;
   setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
-  // The next redraw reads a box on screen back into its draft, so the box gets them as well.
-  if (save.key !== 'pop' && drafts === typedDrafts(save.key)) boxesOf(save.key).forEach(ta => { ta.value = drafts[save.key]; });
+  // The next redraw reads a box on screen back into its draft, so the box gets them as well. They go above what is in it:
+  // counted from the end, the cursor stays where it was.
+  if (save.key !== 'pop' && drafts === typedDrafts(save.key)) boxesOf(save.key).forEach(ta => {
+    const [from, to] = [ta.value.length - ta.selectionStart, ta.value.length - ta.selectionEnd];
+    ta.value = drafts[save.key];
+    ta.setSelectionRange(ta.value.length - from, ta.value.length - to);
+  });
 }
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
