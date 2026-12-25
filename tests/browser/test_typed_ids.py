@@ -78,7 +78,8 @@ def _both_send(first, other, width):
     _open_send(other, width)
     reads = [Hold(other, "**/comments.json*"), Hold(other, "**/api/poll*")]
     first()
-    other.locator("#round-submit-btn").click(timeout=3000)
+    with other.expect_request(lambda r: r.method == "POST" and "/api/comments?" in r.url):  # its own save goes out too
+        other.locator("#round-submit-btn").click(timeout=3000)
     for read in reads:
         read.release()
     other.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=40000)
