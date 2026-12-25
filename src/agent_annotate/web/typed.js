@@ -122,21 +122,32 @@ const same = (a, b) => a.kind === b.kind && (a.part || '') === (b.part || '')
 // carries it with a mark of the very words, so the server knows a second try. An id stands for one state of the words
 // only: typed on after a save was tried, the text has a new one. A box whose text has no known id saves without one.
 const pins = new Map(); // box → { id, text, tried }: the text in it
-// Those this tab had, also before a reload: of two texts with the same words the box holds its own.
-const HAD = 'annotate:typed-had:' + location.pathname;
-let had = [];
-try { had = JSON.parse(sessionStorage.getItem(HAD)) || []; } catch { /* blocked */ }
-function pin(key, p) {
+// agent-annotate-0gxn: general feedback of a plan is known by its id. Equal words prove nothing: they may have been typed
+// on two of its versions. So its id is noted for a reload, with the mark of its words: in sessionStorage the text in this
+// tab's box, in localStorage the text of the stored draft, which all tabs share.
+const ofPlan = key => key.startsWith('gf|plan:');
+const NOTE = 'annotate:typed-box:' + location.pathname + ':';
+function noted(where, key) { try { return JSON.parse(window[where].getItem(NOTE + key)) || {}; } catch { return {}; } }
+function note(where, key, p) {
+  try { window[where].removeItem(NOTE + key); if (p) window[where].setItem(NOTE + key, JSON.stringify({ id: p.id, mark: markOf(p.text) })); } catch { /* blocked or full: not known */ }
+}
+function pin(key, p, stored = true) {
   pins.set(key, p);
-  if (had.includes(p.id)) return;
-  had = [...had, p.id].slice(-50);
-  try { sessionStorage.setItem(HAD, JSON.stringify(had)); } catch { /* full */ }
+  if (!ofPlan(key)) return;
+  note('sessionStorage', key, p);
+  if (stored) note('localStorage', key, p);
+}
+function unpin(key) {
+  const p = pins.get(key);
+  pins.delete(key);
+  if (!ofPlan(key)) return;
+  note('sessionStorage', key);
+  if (p && noted('localStorage', key).id === p.id) note('localStorage', key);
 }
 const newId = () => TAB + '-' + (++made) + '-' + Date.now().toString(36);
 const idOf = r => r.typed || r.id;
-// agent-annotate-0gxn: general feedback of a plan is known by its id. Equal words prove nothing: they may have been typed
-// on two of its versions. Without an id a save stands for a text only when no other open one has the same words.
-const byId = r => r.kind === 'gf' && !r.cut && String(r.doc).startsWith('plan:');
+// Without an id a save stands for such a text only when no other open one has the same words.
+const byId = r => ofPlan(keyOf(r)) && !r.cut;
 const twins = r => [...records.values()].filter(o => byId(o) && !o.saved && same(o, r) && words(o.text) === words(r.text) && idOf(o) !== idOf(r));
 function isIt(r, typed) {
   if (!byId(r)) return true;
@@ -144,6 +155,13 @@ function isIt(r, typed) {
   return ids.length ? ids.some(t => t.id === idOf(r)) : !twins(r).length;
 }
 const markOf = t => { let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 0x01000193); return t.length + ':' + (h >>> 0).toString(36); };
+// The id of a stored draft with these words, now in `box`: the text this tab had there while that is open, else the one noted
+// beside the draft. A tab of an older release notes nothing: when another open text has the same words, it is not known.
+function draftId(box, text) {
+  const key = keyOf(box), mark = markOf(text), mine = noted('sessionStorage', key), its = noted('localStorage', key);
+  if (mine.mark === mark && [...records.values()].some(r => !r.saved && !r.cut && idOf(r) === mine.id)) return mine.id;
+  return its.mark === mark && !twins({ ...box, text, id: its.id }).length ? its.id : undefined;
+}
 // The box a draft key names.
 function boxFor({ key, doc }) {
   const [, kind, rest] = /^(say|edit|note):(.*)$/s.exec(key) || [null, /^(gf|pop)$/.test(key) ? key : 'reply', key], at = kind === 'note' ? rest.indexOf('|') : -1;
@@ -152,7 +170,7 @@ function boxFor({ key, doc }) {
 // After a key: the box read `was` before it (null: not known) and reads `now`.
 function typedOn(key, was, now) {
   const p = pins.get(key), from = words(was), text = words(now);
-  if (!text) { pins.delete(key); return; }
+  if (!text) return unpin(key);
   const goesOn = p && from && p.text === from && (text === from || !(p.tried || [...records.values()].some(r => r.saved && idOf(r) === p.id)));
   pin(key, goesOn ? Object.assign(p, { text }) : { id: newId(), text });
   return pins.get(key).id;
@@ -214,8 +232,8 @@ function onClick(e) {
     boxes = new Map();
     drawn = new Map();
     for (const r of [...records.values()]) {
-      const p = byId(r) && pins.get(keyOf(r)); // the same words typed on another version of the plan are not cancelled with it
-      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && !(p && p.id !== idOf(r)) && inBox(r, t.ownerDocument)) tell(r, { cut: true });
+      const p = pins.get(keyOf(r)), other = byId(r) && (p ? p.id !== idOf(r) : twins(r).length > 0); // the same words typed on another version of the plan are not cancelled with it
+      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && !other && inBox(r, t.ownerDocument)) tell(r, { cut: true });
     }
     for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
   }
@@ -476,13 +494,16 @@ window.AnnotateTyped = {
   room,
   hold,
   holdAll,
-  // The page filled the box `key` with `text`, a draft or one put back: it goes on under its record's id. With no such
-  // record, or two texts of the same words, the id is not known.
-  shows({ key, doc, text }) {
-    const box = boxFor({ key, doc }), of = words(text);
-    const found = new Set([...records.values()].filter(r => !r.saved && !r.cut && same(r, box) && words(r.text) === of).map(idOf));
-    const own = found.size > 1 && byId(box) ? [...found].filter(id => had.includes(id)) : [...found];
-    if (of && own.length === 1) pin(keyOf(box), { id: own[0], text: of }); else pins.delete(keyOf(box));
+  // The page filled the box `key` with `text`: it goes on under its id. Who knows which text it is says so with `id` (one put
+  // back, one of a refused save: `tried`); without it `text` is the stored draft, or several texts joined. The words alone
+  // name the only record that has them, but never for a plan's general feedback: that id can empty the box.
+  shows({ key, doc, text, id, tried }) {
+    const box = boxFor({ key, doc }), at = keyOf(box), of = words(text), was = pins.get(at);
+    if (!of) return unpin(at);
+    const found = id || ofPlan(at) ? [] : [...new Set([...records.values()].filter(r => !r.saved && !r.cut && same(r, box) && words(r.text) === of).map(idOf))];
+    const known = id || (ofPlan(at) ? draftId(box, of) : found.length === 1 && found[0]);
+    if (!known) return unpin(at);
+    pin(at, was && was.id === known && was.text === of ? was : { id: known, text: of, tried }, !!id);
   },
   // The id and mark of the words in this box, as a save would carry them; undefined when they are not known for certain.
   named({ key, doc, text }) {
@@ -505,7 +526,7 @@ window.AnnotateTyped = {
     for (const r of mine) tell(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) });
     const as = mine.map(r => r.at);
     return () => {
-      for (const [key, p] of pins) if (typed.some(t => t.id === p.id)) pins.delete(key); // its id is closed
+      for (const [key, p] of [...pins]) if (typed.some(t => t.id === p.id)) unpin(key); // its id is closed
       // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
       mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.at === as[i]) tell(r, { saved: Date.now() }); });
       look = true;

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
-from test_send_small_fix import _poll, _press_send, _store
+from test_send_small_fix import _open_send, _poll, _press_send, _store
 from test_typed_text_kept import GENERAL, WIDTHS, _count, _old_page, _two
 
 from agent_annotate.categories import publish_plan_revision
@@ -65,6 +65,11 @@ def _saved(tab):
     """How many texts with these words this device knows as saved."""
     return tab.evaluate("""text => Object.keys(localStorage).filter(k => k.startsWith('annotate:typed:') && !k.endsWith('~') && JSON.parse(localStorage[k]).text === text
         && (JSON.parse(localStorage[k + '~'] || '{}')).saved).length""", GENERAL)
+
+
+def _forgets(tab):
+    """No tab has noted which text the plan's stored draft is, as in a release before that."""
+    tab.evaluate("() => [localStorage, sessionStorage].forEach(s => Object.keys(s).filter(k => k.startsWith('annotate:typed-box:')).forEach(k => s.removeItem(k)))")
 
 
 def _keeps(tab, text):
@@ -158,14 +163,20 @@ def test_words_that_went_without_an_id_stay_with_a_line(tmp_path, monkeypatch, w
 
 
 @WIDTHS
-def test_cancel_on_one_version_keeps_the_same_words_of_another(tmp_path, monkeypatch, width):
+@pytest.mark.parametrize("known", [True, False], ids=["known", "draft-of-an-older-release"])
+def test_cancel_on_one_version_keeps_the_same_words_of_another(tmp_path, monkeypatch, width, known):
     with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
         other = _two(page, width)
         show(other, "v2")
         show(page, "v1")
         for tab in (page, other):
             tab.locator("#gf-ta").fill(GENERAL)
+        if not known:  # which of the two this box has: then neither counts as cancelled
+            _forgets(page)
+            page.reload(wait_until="networkidle")
+            show(page, "v1")
         page.locator("#gf-cancel").click()
+        assert page.evaluate("() => Object.keys(localStorage).filter(k => /^annotate:typed:.*~$/.test(k) && JSON.parse(localStorage[k]).cut).length") == int(known)
         _keeps(other, GENERAL)
         other.reload(wait_until="networkidle")
         show(other, "v2")
@@ -218,3 +229,93 @@ def test_one_text_typed_on_in_two_tabs_at_once_becomes_two(tmp_path, monkeypatch
             tab.locator("#gf-ta").evaluate("(ta, text) => { ta.value += text; ta.dispatchEvent(new InputEvent('input', { bubbles: true })); }", more)
         send(page, 1)
         _keeps(other, GENERAL + ", there")
+
+
+@WIDTHS
+@pytest.mark.parametrize("again", [False, True], ids=["", "reloaded"])
+@pytest.mark.parametrize("picked", ["older", "newer"])
+def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width, picked, again):
+    """Review 31. Two texts with the same words; the box empties when the picked one goes, never when the other does."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        show(page, "v1")
+        page.locator("#gf-ta").fill(GENERAL)
+        box = _two(page, width)  # it had only the older one
+        show(box, "v3")
+        assert box.locator("#gf-ta").input_value() == GENERAL
+        page.evaluate("() => localStorage.removeItem('annotate:drafts:/:plan:alpha')")
+        box.reload(wait_until="networkidle")
+        show(box, "v3")
+        other = _two(page, width)
+        show(other, "v2")
+        other.locator("#gf-ta").fill(GENERAL)
+        assert box.locator("#gf-ta").input_value() == ""
+        box.locator("#typed-here > .gf-row").click()
+        rows = box.locator("#typed-here .typed-item")  # the newest first
+        playwright.expect(rows).to_have_count(2)
+        rows.nth(0 if picked == "newer" else 1).get_by_role("button", name="Put it back").click()
+        if again:
+            box.reload(wait_until="networkidle")
+            show(box, "v3")
+        box.locator("#gf-ta").blur()
+        not_picked, its = (page, other) if picked == "newer" else (other, page)
+        send(not_picked, 1)
+        _keeps(box, GENERAL)
+        send(its, 2)
+        _hears(box)
+        assert box.locator("#gf-ta").input_value() == "" and sent() == ["v1", "v2"]
+
+
+@WIDTHS
+def test_a_draft_of_an_older_release_stays_with_a_line(tmp_path, monkeypatch, width):
+    """Nothing says which text it is: the words stay, also when the only text with these words was sent."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, _sent):
+        show(page, "v1")
+        page.locator("#gf-ta").fill(GENERAL)
+        _forgets(page)
+        other = page.context.new_page()
+        other.set_viewport_size({"width": width, "height": 960})
+        other.goto(page.url, wait_until="networkidle")
+        ready(other)
+        show(other, "v2")
+        other.locator("#gf-ta").blur()
+        send(page, 1)
+        _keeps(other, GENERAL)
+        assert other.evaluate(LINE).startswith("The same words were sent at ")
+
+
+@WIDTHS
+@pytest.mark.parametrize("ends", ["saved", "refused"])
+def test_a_reload_during_the_save_of_the_same_words_keeps_the_box(tmp_path, monkeypatch, width, ends):
+    with _plan(tmp_path, monkeypatch, width) as (page, show, _send, sent):
+        other = _two(page, width)
+        show(other, "v2")
+        show(page, "v1")
+        for tab in (page, other):
+            tab.locator("#gf-ta").fill(GENERAL)
+        held, waits = [], [True]
+
+        def answer(route):
+            if waits[0]:
+                held.append(route)
+            elif ends == "saved":
+                route.continue_()
+            else:
+                route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')
+
+        page.context.route("**/api/comments?*", answer)
+        _open_send(page, width)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
+        other.reload(wait_until="networkidle")
+        show(other, "v2")
+        assert other.locator("#gf-ta").input_value() == GENERAL
+        waits[0] = False
+        for route in held:
+            answer(route)
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
+        _hears(other)
+        assert other.locator("#gf-ta").input_value() == GENERAL  # not empty, and not twice
+        if ends == "saved":
+            assert sent() == ["v1"]
+        else:
+            assert page.locator("#gf-ta").input_value() == GENERAL

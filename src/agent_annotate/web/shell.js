@@ -182,7 +182,7 @@ function loadDrafts(doc) {
   const drafts = readDrafts(doc);
   DRAFTS_KEY.set(drafts, draftsKey(doc));
   DRAFTS_OF.set(draftsKey(doc), drafts);
-  for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
+  for (const [key, d] of Object.entries({ gf: '', ...drafts })) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
 // #40118: the id of the text in a box (named by its draft key), for the save that leaves with it now. See typed.js.
@@ -1424,7 +1424,10 @@ const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? '
 function giveBack(save, drafts) {
   if (!save.kept || !save.words) return;
   drafts = latestDrafts(drafts);
+  if (drafts[save.key] === save.words && holdsOther(save, drafts)) return;
   setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
+  const now = drafts[save.key], its = save.body.typed || [];
+  if (its.length === 1 && (now.text || now) === save.words) window.AnnotateTyped?.shows({ key: save.key, doc: save.doc, text: save.words, id: its[0].id, tried: true });
   // The next redraw reads a box on screen back into its draft, so the box gets them as well. They go above what is in it:
   // counted from the end, the cursor stays where it was.
   if (save.key !== 'pop' && drafts === typedDrafts(save.key)) boxesOf(save.key).forEach(ta => {
@@ -1433,13 +1436,19 @@ function giveBack(save, drafts) {
     ta.setSelectionRange(ta.value.length - from, ta.value.length - to);
   });
 }
+// The box of a plan's general feedback has the words of this save, but as another text, or it is not known which one it is.
+function holdsOther(save, drafts) {
+  if (save.key !== 'gf' || !String(save.doc).startsWith('plan:')) return false;
+  const it = window.AnnotateTyped?.named({ key: 'gf', doc: save.doc, text: drafts.gf });
+  return !(it && (save.body.typed || []).some(t => t.id === it.id));
+}
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
   for (const save of [...SAVES.values()].sort((a, b) => a.at - b.at)) {
     const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : loadDrafts(save.doc); // of a plan that is not selected
     const c = save.card && storedComment(save.card);
     if (save.card && !c) { ALSO.add(save.card); RESUMED.add(save.card); }
-    if (drafts[save.key] === save.words) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
+    if (drafts[save.key] === save.words && !holdsOther(save, drafts)) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
     save.again = true;
     if (save.key === 'pop' || save.key === 'gf') carryComment(save, drafts);
     else if (/\/decision$/.test(save.path)) carryAnswer(document, save, drafts);
@@ -5031,7 +5040,7 @@ const TYPED = {
     const now = [...shown.filter(b => !inDoc(b)).map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
     const next = add(now);
     typeDraft(key, r.kind === 'pop' ? Object.assign({}, r.where, was && was.anchorId ? was : {}, { text: next }) : next);
-    window.AnnotateTyped.shows({ key, doc: TYPED.doc(), text: next });
+    if (next !== now) window.AnnotateTyped.shows({ key, doc: TYPED.doc(), text: next, id: next === r.text ? r.typed || r.id : undefined }); // of two with the same words, the one he picked
     boxes.forEach(b => { b.value = inDoc(b) ? DOC_CARD.editing[id + '|' + r.part] = add(b.value) : next; });
     if (r.kind === 'gf') setGeneralFeedbackOpen(true);
     else if (r.kind === 'pop') { if (!shown.length) reopenPopDraft(); }
