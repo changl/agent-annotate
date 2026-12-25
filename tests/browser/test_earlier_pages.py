@@ -175,6 +175,35 @@ def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, widt
     assert not _whole(reads), _whole(reads)
 
 
+ODD = {"reply-text": {"replies": ["hi"]}, "reply-null": {"replies": [None, "hi"]}, "replies-text": {"replies": "hi"}, "replies-number": {"replies": 5},
+       "nothing": {"replies": None, "decision": None}, "answer-text": {"decision": "accept"}}
+
+
+@pytest.mark.parametrize("width", [1440], ids=["desk"])
+@pytest.mark.parametrize("odd", ODD)
+def test_an_oddly_stored_card_stops_no_page_after_it(visit, width, odd):
+    path = visit.directory / "comments.json"
+    store = json.loads(path.read_text())
+    when = "2026-08-30T00:00:00Z"  # newest of the old ones: on the first page
+    store["anchors"]["s:odd"] = [{"id": "odd", "anchor_id": "s:odd", "version": "v0", "author": "agent:old", "status": "addressed_by_agent", "text": "Oddly stored.",
+                                  "created_at": when, "flagged_at": when, **ODD[odd]}]
+    path.write_text(json.dumps(store))
+    page, reads = visit()
+    wrong = []
+    page.on("pageerror", lambda e: wrong.append(str(e)))
+    expect(page.locator('#sec-body-earlier [data-comment-id="odd"]')).to_have_count(1)
+    _down(page, 5)
+    page.wait_for_timeout(700)
+    rows._polls(page, 1)
+    assert not page.evaluate("() => !!AnnotateDocs.findComment('odd')")  # let go with its page, like any other
+    page.evaluate("() => { document.querySelector('.earlier-top').scrollIntoView(); }")
+    expect(page.locator('#sec-body-earlier [data-comment-id="odd"]')).to_have_count(1)
+    page.evaluate("() => AnnotateDocs.reload()")
+    page.wait_for_timeout(700)
+    expect(page.locator('#sec-body-earlier [data-comment-id="odd"]')).to_have_count(1)
+    assert not wrong and not _whole(reads), (wrong, _whole(reads))
+
+
 def _walk(page):
     """Every card of Earlier feedback with the pages it stands on, read from the top to the end."""
     page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
