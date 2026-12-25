@@ -923,11 +923,18 @@ def _push_answers(comments: list[dict], authors: set[str] | None = None) -> list
 
 def _only_moved(comment: dict) -> bool:
     """The edit time of the reviewer's own comment is that of a moved pin: up to 2.43.6 a move set it, which then sent the
-    old words again. Not when they opened the comment again since it went out: the agent still sees it as handled."""
+    old words again. Not when they opened the comment again since it went out: the agent still sees it as handled.
+    Releases before November 2026 kept no agent_snapshot, but the time of a resolution and the agent's explanation. That has
+    no time; in doubt the comment goes, as it did."""
     move, seen = comment.get("reanchor"), comment.get("agent_snapshot")
+    if isinstance(seen, dict):
+        handled = seen.get("status", "open") != "open"
+    else:
+        handled = bool(comment.get("response_text") or comment.get("resolved_at")
+                       and _iso_timestamp(comment["resolved_at"]) >= _iso_timestamp(comment.get("flagged_at")))
     return (human(comment.get("author")) and isinstance(move, dict) and move.get("strategy") == "manual-repin"
             and abs(_iso_timestamp(comment.get("edited_at")) - _iso_timestamp(move.get("ts"))) <= 2
-            and not (isinstance(seen, dict) and seen.get("status", "open") != "open" == comment.get("status")))
+            and not (handled and comment.get("status") == "open"))
 
 
 def _comment_needs_push(comment: dict, authors: set[str] | None = None) -> bool:
