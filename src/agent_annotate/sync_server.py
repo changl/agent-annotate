@@ -1671,7 +1671,7 @@ def _public_monitor_owner(lease: dict | None) -> dict | None:
 SLOW_REQUEST_SECONDS = 1.0
 SLOW_REQUEST_LINES = 1000  # per server process (~100 B each): a server stuck slow cannot fill the disk
 _SLOW_LOG_LOCK = threading.Lock()
-_STORE_VIEWS = ("page", "poll")  # the only query value a slow line names
+_STORE_VIEWS = ("page", "poll", "old")  # the only query value a slow line names
 # Slow-line route labels. A path is named only when it is one of these routes; dynamic routes by their
 # prefix; anything else is "other". Never a value from the path (preview tokens, card ids, file names).
 _LOG_ROUTES = frozenset({
@@ -2921,6 +2921,28 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         out["numbers"].setdefault(c["id"], c["number"])
         return out
 
+    def _get_old_cards(self, query: dict) -> None:
+        """view=old: the next 50 older cards of a document, newest first (old_cards.py)."""
+        from .old_cards import LISTS, old_cards
+        doc, version, listing, search, after = ((query.get(k) or [""])[0] for k in ("doc", "v", "list", "q", "after"))
+        try:
+            after = json.loads(after) if after else None
+            after = (str(after[0]), int(after[1]), str(after[2])) if after else None
+        except (ValueError, TypeError, IndexError, KeyError):
+            return self._respond(400, b'{"error":"after is not a place in the list"}')
+        with _locked_store(self.artifact_dir, write=False):
+            hot, meta = self._v2_load(read_only=True), self._read_meta()
+        if hot.index is not None:
+            hot.index.lists  # noqa: B018  parsed once, before the lock (see _v2_get_store)
+        with _locked_store(self.artifact_dir, write=False):
+            hot, meta = self._v2_load(read_only=True), self._read_meta()
+            docs = self._cold_docs(hot, meta)
+            if doc not in docs or listing not in LISTS:
+                return self._respond(404, b'{"error":"no such list"}')
+            answer = old_cards(hot, docs, _rules_for(docs)[0], doc, version, listing, search[:200], after)
+            body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
+        self._respond(200, body, conditional=True)
+
     @contextmanager
     def _store_response(self):
         """Prepare one early response and write it only after the store transaction exits successfully."""
@@ -2940,6 +2962,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         view = (urllib.parse.parse_qs(parsed.query).get("view") or [None])[0] if parsed else None
         poll = view in ("poll", "page", "changed")
         agent = self._agent_reader()
+        if view == "old" and not agent:
+            return self._get_old_cards(urllib.parse.parse_qs(parsed.query))
         since = self.headers.get("X-Annotate-Store-Mark", "") if poll and not agent else ""
         named = (urllib.parse.parse_qs(parsed.query).get("also") or [""])[0] if view == "page" and not agent else ""
         also = tuple(sorted({cid for cid in named.split(",") if cid})[:200])

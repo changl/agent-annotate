@@ -479,6 +479,9 @@ async function pollStore(asked = ++storeAsked, whole = false) {
       data = takeChanged(SERVED, data);
       if (!data) return SERVED === from ? pollStore(asked, true) : pollStore(); // it does not fit: all of it; another read landed first: what changed since that one
     }
+    data = withHeld(data, also);
+    // One short list is kept for its 304: each set of named cards is an address of its own.
+    if (view === 'page') for (const url of Object.keys(pollLast)) if (url.includes('view=page') && pollLast[url].data !== got.data) delete pollLast[url];
     storeTaken = Math.max(storeTaken, asked);
     if (whole) STORE_VIEW = 'poll';
     liveBaseMark = baseMark;
@@ -508,6 +511,9 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (fresh.length || cleared.includes('')) showStore(); // '': general feedback
     drawCards([...gone, ...more, ...cleared.filter(Boolean)]);
     if (isRoundConfirmOpen()) window.AA.send.refresh(); // at once, not with the next frame: this redraw is the read's
+    else for (const at of [...OLD_LISTS.keys()]) if (at.startsWith('rest|')) OLD_LISTS.delete(at);
+    trimOld();
+    for (const list of OLD_LISTS.values()) if (list.kind === 'version' && list.failed) { list.failed = false; readOld(list, list.pages[0]); } // the line there that failed, once per poll
     held();
     return true;
   } catch { return readFailed(also); }
@@ -678,12 +684,13 @@ function clearSentDrafts() {
   });
   return hit;
 }
-// The server's limit is 200: cards with typed text come first, then those no read has named yet.
+// The server's limit is 200: cards with typed text come first, then those no read has named yet, then those near the screen.
 function alsoNow() {
-  if (ALSO.size <= 200) return [...ALSO].sort();
+  const all = [...new Set([...ALSO, ...OLD_HELD])];
+  if (all.length <= 200) return all.sort();
   const typed = new Set(DOCS.flatMap(doc => withDoc(doc, draftCardIds)));
-  const rank = id => typed.has(id) ? 0 : ALSO_READ.has(id) ? 2 : 1;
-  return [...ALSO].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
+  const rank = id => typed.has(id) ? 0 : !ALSO.has(id) ? 3 : ALSO_READ.has(id) ? 2 : 1;
+  return all.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 200);
 }
 const overLimit = id => !!STORE.partial && ALSO.size > 200 && !ALSO_READ.has(id) && !alsoNow().includes(id);
 const stillLoading = id => !!STORE.partial && !ALSO_READ.has(id) && !overLimit(id);
@@ -715,9 +722,17 @@ function applyLive() {
   NEWS.clear();
   STORE = mapCards(LIVE, ownCard);
   SHOWN = LIVE;
+  heldPages();
   // Posts still on their way stay on screen (v9o).
   for (const apply of pendingEdits.values()) apply();
   computeNumbers();
+}
+// Pages whose cards are not all in the list that is shown now are read again when they are near the screen.
+function heldPages() {
+  if (!OLD_LISTS.size) return;
+  const has = STORE.partial && idsOf(STORE);
+  for (const list of OLD_LISTS.values()) for (const p of list.pages) p.held = !has || (p.held && p.ids.every(id => has.has(id)));
+  if (!has) OLD_HELD.clear();
 }
 // Read the store and show all of it: on load, refresh, Send and a version switch.
 async function loadStore() {
@@ -832,6 +847,7 @@ function adoptFull(held) {
   for (const { area, aid, c } of where.values()) if (!placed.has(c.id)) (out[area][aid] = out[area][aid] || []).push(c);
   waiting = null;
   STORE = out;
+  heldPages();
   for (const apply of pendingEdits.values()) apply();
   computeNumbers();
 }
@@ -851,12 +867,10 @@ function draftCardIds(keep = () => true) {
   return Object.keys(DRAFTS).filter(k => keep(k) && String(DRAFTS[k] || '').trim()).map(draftCard).filter(Boolean);
 }
 // What the reviewer is looking at needs comments view=page left out.
-function needsFullStore() {
-  return !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion() && !linkedOnly();
+function needsVersion() {
+  return olderShown() && !oldList('version').pages[0]?.held;
 }
-// #40128: the older version a card link opened. It shows that card; the version's other cards come by a press.
-let linkedAt = null;
-const linkedOnly = () => !!STORE.partial && linkedAt === DOC + '|' + CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
+const olderShown = () => !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
 // What the banner says is waiting in LIVE for the document on screen
 // (worked out once per store read: it writes out every comment).
 let waiting = null;
@@ -1995,7 +2009,6 @@ async function freshTap() {
 
 function switchVersion(v) {
   if (!v || v === CURRENT_VERSION) return;
-  linkedAt = null;
   applyLive(); // picking a version shows everything the polls brought
   CURRENT_VERSION = v;
   loadIframe(v);
@@ -2241,7 +2254,6 @@ function isNewerThanViewed(c) {
 // Archived at the bottom when there is any).
 // mme (Chang, card #78): Needs you comes first, Answer later under it.
 const SECTION_ORDER = ['needs', 'later', 'ready','waiting', 'done', 'earlier', 'archived'];
-const EARLIER_BLOCK = 25; // cards per lazily laid-out block in Earlier feedback
 const SECTION_LABEL = { later: 'Answer later', needs: 'Needs you', ready: 'Ready to send', waiting: 'Waiting on agent', done: 'Done', earlier: 'Earlier feedback', archived: 'Archived' };
 function sectionOpen(k) {
   return Object.prototype.hasOwnProperty.call(SECTION_OPEN, k) ? !!SECTION_OPEN[k] : !!SECTION_DEFAULT_OPEN[k];
@@ -2483,20 +2495,19 @@ function renderDrawerNow(id, previousId) {
   }
 
   wantDraftCards();
-  const partly = needsFullStore();
-  if (partly) wantFullStore();
+  const partly = needsVersion(), version = partly && oldList('version');
+  if (partly && !version.failed) readOld(version, version.pages[0]);
   const lost = lostDrafts();
   // Lines above the list: typed text without its card, and an older version whose cards are still being read.
-  const stuck = (partly && fullFails > 0) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
+  const stuck = (partly && version.failed) || (alsoFailed && lost.some(([, cid]) => stillLoading(cid)));
   const above = (stuck ? '<div class="vrail-empty is-stuck" role="status">Older cards are not loaded. What you typed is kept on this device. The page keeps trying.</div>'
-    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>'
-    : linkedOnly() ? `<div class="vrail-empty">Only the linked card is loaded. <button type="button" class="btn btn-xs btn-ghost" data-load-version>Load all feedback of ${esc(CURRENT_VERSION)}</button></div>` : '')
+    : partly ? '<div class="vrail-empty" role="status">Loading feedback…</div>' : '')
     + lost.map(([k, cid, text]) => `<div class="kept-draft"><div class="kept-draft-say">Kept on this device, not sent. ${keptWhy(cid)}</div><p>${esc(text)}</p>${stillLoading(cid) ? '' : `<button type="button" class="btn btn-xs btn-ghost" data-kept-delete="${escAttr(k)}">Delete this text</button>`}</div>`).join('');
   if (above || listEl.querySelector('.kept-draft, :scope > .vrail-empty')) ids = null; // drawn whole
   const sectionFor = c => inScope(c) || hasUnsentText(c) || needsPush(c) ? (c.status === 'archived' ? 'archived' : sectionOf(c)) : 'earlier';
   const redrawn = new Set(ids ? [...ids, previousId] : []);
-  // An Earlier card not drawn yet has no place to patch, and the blocks count on the places of the others.
-  if (ids && unfilledEarlierBlocks().length && (drawerGroups.groups.earlier.some(c => redrawn.has(c.id))
+  // Earlier cards stand in their pages of 50, which only a draw of the whole list puts together.
+  if (ids && (drawerGroups.groups.earlier.some(c => redrawn.has(c.id))
     || ids.map(findCommentById).some(c => c && sectionFor(c) === 'earlier'))) ids = null;
   const groups = ids ? drawerGroups.groups : { later: [], needs: [], ready: [], waiting: [], done: [], earlier: [], archived: [] };
   // Feedback given on earlier versions stays listed, collapsed under
@@ -2520,10 +2531,12 @@ function renderDrawerNow(id, previousId) {
       }
     }
   }
-  drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups };
+  // Above the pages of Earlier feedback: a card with his words, and one he was taken to.
+  const pinned = ids ? drawerGroups.pinned : new Set(groups.earlier.filter(c => hasUnsentText(c) || OLD_PINNED.has(c.id)).map(c => c.id));
+  drawerGroups = { doc: DOC, version: CURRENT_VERSION, groups, pinned };
   SECTION_ORDER.forEach(k => { if (!ids || groups[k].some(c => redrawn.has(c.id))) groups[k].sort(byContentOrder); });
 
-  const count = k => groups[k].length + (k === 'earlier' && !linkedOnly() ? omitted().earlier : 0); // counted for the newest version
+  const count = k => k === 'earlier' ? earlierCount(groups.earlier.length) : groups[k].length;
   const anything = SECTION_ORDER.some(count) || above;
   if (!anything) {
     empty.style.display = 'flex';
@@ -2538,31 +2551,36 @@ function renderDrawerNow(id, previousId) {
     const open = sectionOpen(k) || groups[k].some(hasUnsentText);
     const bodyId = 'sec-body-' + k;
     const badgeCls = k === 'needs' ? 'badge-error' : k === 'later' ? 'badge-ghost' : k === 'ready' ? 'is-orange' : 'badge-ghost';
-    // Earlier feedback reads the older versions' comments when it is opened.
-    const left = k === 'earlier' && omitted().earlier > 0, loading = left && sectionOpen(k);
-    if (loading) wantFullStore();
     return `<section class="sec sec-${k}" data-section="${k}">
       <button type="button" class="sec-hdr" data-section-toggle="${k}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${bodyId}">${ico('chevDown')}<span>${SECTION_LABEL[k]}</span><span class="badge badge-sm ${badgeCls}">${count(k)}</span></button>
-      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : open && !ids ? cardsHtml(k) + (left ? '<button type="button" class="btn btn-xs btn-ghost" data-section-toggle="earlier">Show all earlier feedback</button>' : '') : ''}</div>
+      <div class="sec-body" id="${bodyId}"${open ? '' : ' hidden'}>${open && !ids ? cardsHtml(k) : ''}</div>
     </section>`;
   };
-  // Earlier feedback goes in blocks, filled by fillEarlier().
+  // Earlier feedback goes in pages of 50, filled by fillEarlier() while they are near the screen. Open only because of his
+  // words on a card there, it shows that card and a press for the others.
+  const pages = !ids && sectionOpen('earlier') ? oldList('earlier') : null;
   const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
-    : Array.from({ length: Math.ceil(groups[k].length / EARLIER_BLOCK) }, (_, b) => `<div class="earlier-block" data-block="${b}"></div>`).join('');
+    : (pages ? '<div class="earlier-top"></div>' : '') + groups[k].filter(c => pinned.has(c.id)).map(renderCItem).join('')
+      + (pages ? '<div class="earlier-tail" data-key="' + escAttr(pages.key) + '"></div>'
+        : '<button type="button" class="btn btn-xs btn-ghost" data-section-toggle="earlier">Show all earlier feedback</button>');
   if (!ids) {
     // The blocks themselves are kept, so each keeps its height to the fraction
     // of a pixel and the rail its place (a measured copy drifted on FLD).
-    const kept = Array.from(listEl.getElementsByClassName('earlier-block'));
+    const kept = pages && listEl.querySelector('.earlier-tail')?.dataset.key === pages.key ? earlierBlocks() : [];
+    const searching = oldTop && oldTop.contains(document.activeElement);
     listEl.innerHTML = above + SECTION_ORDER.filter(count).map(sectionHtml).join('');
-    // A block's words never hold an open menu: the click that drew them may close it.
-    const menu = openMenuId;
-    openMenuId = null;
-    listEl.querySelectorAll('.earlier-block').forEach((b, i) => {
-      if (kept[i]) { b.replaceWith(kept[i]); b = kept[i]; b.dataset.block = i; }
-      // Until drawn, a block holds its cards' words, so find-in-page reaches them at once.
-      b.textContent = markupWords(groups.earlier.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join(''));
-    });
-    openMenuId = menu;
+    const tail = listEl.querySelector('.earlier-tail');
+    if (tail) {
+      listEl.querySelector('.earlier-top').replaceWith(earlierTop());
+      if (searching) oldTop.firstChild.focus({ preventScroll: true });
+      pages.pages.forEach((_, i) => {
+        const b = kept[i] || earlierBlock(i);
+        b.dataset.block = i;
+        b.replaceChildren();
+        tail.before(b);
+      });
+      sayOld(pages, tail);
+    }
   } else {
     const old = Array.from(listEl.querySelectorAll([...redrawn].filter(Boolean).map(i => '[data-comment-id="' + cssEsc(i) + '"]').join()));
     const sectionEl = key => Array.prototype.find.call(listEl.children, el => el.dataset.section === key);
@@ -2610,7 +2628,6 @@ function renderDrawerNow(id, previousId) {
   }
 
   if (!ids) wireRailCards(listEl);
-  listEl.querySelectorAll('[data-load-version]').forEach(b => { b.onclick = () => { linkedAt = null; renderDrawer(); }; });
   listEl.querySelectorAll('[data-kept-delete]').forEach(b => { b.onclick = () => {
     if (!confirm('Delete this text? It has not been sent.')) return;
     setDraft(b.dataset.keptDelete, '');
@@ -2627,47 +2644,245 @@ function renderDrawerNow(id, previousId) {
 
   listEl.querySelectorAll('[data-section-toggle]').forEach(btn => { btn.onclick = () => {
     setSectionOpen(btn.dataset.sectionToggle, !sectionOpen(btn.dataset.sectionToggle));
+    if (btn.dataset.sectionToggle === 'earlier' && !sectionOpen('earlier')) closeOld();
     renderDrawer();
   }; });
   if (drawerBodyEl) drawerBodyEl.scrollTop = savedScrollTop;
   if (!ids) {
-    // Earlier feedback: the blocks on screen now, the rest in the background.
-    const blocks = unfilledEarlierBlocks();
+    // Earlier feedback: the pages on screen now, the ones around it with the next frame.
+    const blocks = earlierBlocks();
     const view = drawerBodyEl && drawerBodyEl.getBoundingClientRect();
     const near = view && view.height ? blocks.filter(b => { const r = b.getBoundingClientRect(); return r.bottom > view.top - view.height && r.top < view.bottom + view.height; }) : [];
     fillEarlier(near);
     holdDrawn(near);
-    if (blocks.length) fillEarlierSoon();
+    tendOldSoon();
   }
 }
 
-// Earlier feedback can hold thousands of cards (FLD: 12k), too many to draw at
-// once (4-10 s). Its cards go in blocks: the ones on screen are drawn with the
-// list, the rest a few at a time in the background, so the page answers at once
-// and find-in-page, links and jumps still reach every card. The browser skips
-// laying out blocks off screen (content-visibility, shell.css); each keeps the
-// height measured when it was filled, so scrolling and jumps land as before.
-function unfilledEarlierBlocks() {
-  return [...document.getElementById('sec-body-earlier')?.children || []].filter(b => b.hasAttribute('data-block'));
+// ── Older feedback, 50 cards at a time (#40128) ──────────────────────
+// The short list leaves settled cards on older versions out. Earlier feedback ('earlier') and the Send window's Not in
+// this Send ('rest') read them from the server (view=old), newest first, as the reviewer scrolls, searches or asks for
+// more. A page of 50 is drawn while it is near the screen, and its cards are in the page's lists (OLD_HELD) no longer than
+// that; a card with his words, or one he acted on, always stays.
+const OLD_NEAR = 1500; // px above and below the rail's view
+const OLD_LISTS = new Map(); // 'earlier|review' → { at, key, kind, doc, v, q, pages: [{ ids, from, held }], next, total, busy, failed }
+const OLD_HELD = new Set();
+const OLD_PINNED = new Set(); // Earlier cards he was taken to stand above the pages
+let oldSearch = '';
+function oldList(kind) {
+  const doc = DOC === 'plans' ? 'plan:' + PLAN_ID : 'review', at = kind + '|' + doc;
+  const v = kind === 'rest' ? projectedVersion() : CURRENT_VERSION, q = kind === 'earlier' ? oldSearch : '', key = v + '|' + q;
+  let list = OLD_LISTS.get(at);
+  if (!list || list.key !== key) OLD_LISTS.set(at, list = { at, key, kind, doc, v, q, pages: [], next: null, total: 0, busy: false, failed: false });
+  return list;
+}
+// The next page of a list, or one that was let go, again.
+async function readOld(list, page = null) {
+  if (list.busy || (!page && list.pages.length && !list.next)) return;
+  list.busy = true;
+  const from = page ? page.from : list.next, ask = { view: 'old', list: list.kind, doc: list.doc, v: list.v || '', q: list.q, after: from ? JSON.stringify(from) : '' };
+  const got = await fetch(apiUrl('./comments.json?' + Object.entries(ask).filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&')),
+    { cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(r => r.ok ? r.json() : null).catch(() => null);
+  list.busy = false;
+  if (OLD_LISTS.get(list.at) !== list) return; // another version or search meanwhile
+  list.failed = !got;
+  if (got) {
+    const seen = new Set(list.pages.flatMap(p => p.ids)), ids = page ? page.ids : got.ids.filter(id => !seen.has(id));
+    takeOld(got, new Set(ids));
+    if (page) page.held = true;
+    else { list.pages.push({ ids, from, held: true }); list.next = got.next; list.total = got.total; list.earlier = got.earlier; }
+  }
+  if (list.kind === 'version') { if (got || VIEW_DOC) showStore(); }
+  else if (list.kind === 'rest') { if (isRoundConfirmOpen()) renderSummary(); }
+  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) syncOld(); });
+}
+// A short list with cards added or left out, counted in `omitted` as the server counts them.
+function withOld(store, add, drop = new Set()) {
+  if (!store || !store.partial || (!add.length && !drop.size)) return store;
+  const out = Object.assign({}, store, { numbers: Object.assign({}, store.numbers),
+    omitted: Object.fromEntries(Object.entries(store.omitted || {}).map(([doc, left]) => [doc, Object.assign({}, left)])) });
+  const tally = (area, c, n) => {
+    const left = out.omitted[docOf(c) === 'plans' ? c.doc : 'review'];
+    if (!left) return;
+    left.earlier += n;
+    if (area !== 'anchors' || !c.decision_request || ['archived', 'resolved_in_version'].includes(c.status)) return;
+    left.rest += n;
+    if (!(c.decision && c.decision.verdict)) left.rest_missing += n;
+  };
+  for (const area of ['anchors', 'archived']) {
+    out[area] = {};
+    for (const [aid, items] of Object.entries(store[area] || {})) {
+      const kept = items.filter(c => { if (drop.has(c.id)) tally(area, c, 1); return !drop.has(c.id); });
+      if (kept.length || !items.length) out[area][aid] = kept;
+    }
+  }
+  for (const { area, aid, c, number } of add) {
+    (out[area][aid] = out[area][aid] || []).push(c);
+    if (number != null) out.numbers[c.id] = number;
+    tally(area, c, -1);
+  }
+  return out;
+}
+const idsOf = store => new Set([store?.anchors, store?.archived].flatMap(area => Object.values(area || {}).flat()).map(c => c.id));
+function setOld(change) {
+  const same = SHOWN === LIVE;
+  STORE = change(STORE, ownCard);
+  LIVE = change(LIVE, c => c);
+  if (same) SHOWN = LIVE;
+  waiting = null;
+  computeNumbers();
+}
+function takeOld(got, only) {
+  if (!STORE.partial) return; // the whole list is here: its pages say only which cards to draw
+  const cards = ['anchors', 'archived'].flatMap(area => Object.entries(got[area]).flatMap(([aid, items]) =>
+    items.filter(c => only.has(c.id)).map(c => ({ area, aid, c, number: got.numbers[c.id] }))));
+  const had = idsOf(STORE);
+  cards.forEach(({ c }) => { if (!had.has(c.id)) OLD_HELD.add(c.id); });
+  setOld((store, copy) => { const has = idsOf(store); return withOld(store, cards.filter(({ c }) => !has.has(c.id)).map(x => Object.assign({}, x, { c: copy(x.c) }))); });
+}
+// Cards of no page near the screen go, unless something of his is on them.
+function trimOld() {
+  if (!STORE.partial) { OLD_HELD.clear(); return; }
+  for (const doc of DOCS) withDoc(doc, () => { if (!olderShown()) for (const [at, list] of OLD_LISTS) if (list.kind === 'version' && (doc === 'review') === (list.doc === 'review')) OLD_LISTS.delete(at); });
+  if (!OLD_HELD.size) return;
+  const keep = new Set([...OLD_LISTS.values()].flatMap(list => list.pages.filter(p => p.held).flatMap(p => p.ids)));
+  const drop = new Set([...OLD_HELD].filter(id => {
+    if (keep.has(id) || ALSO.has(id) || OLD_PINNED.has(id) || cardSaves.has(id)) return false;
+    const c = storedComment(id);
+    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c));
+  }));
+  if (!drop.size) return;
+  drop.forEach(id => OLD_HELD.delete(id));
+  setOld(store => withOld(store, [], drop));
+  if (drawerGroups) drawerGroups.groups.earlier = drawerGroups.groups.earlier.filter(c => !drop.has(c.id));
+}
+// Held since this read was asked, or over the number a read may name: they join its answer.
+function withHeld(data, named) {
+  if (!data?.partial || !OLD_HELD.size || [...OLD_HELD].every(id => named.includes(id))) return data;
+  const has = idsOf(data), add = [];
+  for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries(STORE[area] || {})) for (const c of items) {
+    if (OLD_HELD.has(c.id) && !named.includes(c.id) && !has.has(c.id)) add.push({ area, aid, c: ownCard(c), number: NUM_MAP[c.id] });
+  }
+  return withOld(data, add);
+}
+// What Earlier feedback holds of the cards that are here now.
+function earlierCards() {
+  const drafted = new Set(draftCardIds());
+  const old = c => !inScope(c) && !isNewerThanViewed(c) && !drafted.has(c.id);
+  return [...flattenAll(false).filter(c => old(c) && !needsPush(c)),
+    ...Object.entries(STORE.archived || {}).flatMap(([aid, items]) => items.map(c => Object.assign({}, c, { anchor_id: aid }))).filter(c => docOf(c) === DOC && !inScope(c) && !isNewerThanViewed(c))];
+}
+const earlierBlocks = () => [...document.getElementById('sec-body-earlier')?.children || []].filter(b => b.classList.contains('earlier-block'));
+function earlierBlock(i) {
+  const b = document.createElement('div');
+  b.className = 'earlier-block';
+  b.dataset.block = i;
+  return b;
+}
+function blockCards(i) {
+  const page = oldList('earlier').pages[i], here = new Set(drawerGroups.groups.earlier.map(c => c.id));
+  return page ? page.ids.filter(id => here.has(id) && !drawerGroups.pinned.has(id)).map(findCommentById) : [];
+}
+// The search field stays the same element through every redraw, with its words and cursor.
+let oldTop = null;
+function earlierTop() {
+  if (!oldTop) {
+    oldTop = document.createElement('div');
+    oldTop.className = 'earlier-top';
+    oldTop.innerHTML = '<input type="search" class="input input-sm w-full" id="earlier-search" aria-label="Search earlier feedback" autocomplete="off"><div class="earlier-say" aria-live="polite"></div>';
+    let timer = 0;
+    const search = () => {
+      clearTimeout(timer);
+      const words = oldTop.firstChild.value.trim();
+      if (words === oldSearch || !VIEW_DOC) return;
+      oldSearch = words;
+      OLD_PINNED.clear();
+      withDoc(VIEW_DOC, renderDrawer);
+    };
+    oldTop.firstChild.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 300); });
+    oldTop.firstChild.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  }
+  return oldTop;
+}
+// The short list counts what it leaves out for the newest version; an older one's own answer counts for that.
+const earlierCount = here => olderShown() ? Math.max(here, oldList('version').earlier || 0) : here + omitted().earlier;
+// The words above and under the pages.
+function sayOld(list, tail) {
+  const total = earlierCount(drawerGroups.groups.earlier.length).toLocaleString('en-US'), found = list.total.toLocaleString('en-US');
+  const loading = !list.failed && (!list.pages.length || !!list.next);
+  const input = earlierTop().firstChild, say = oldTop.lastChild;
+  input.placeholder = 'Search all ' + total + ' older cards';
+  const text = !list.q ? 'Newest first' : !list.pages.length ? (list.failed ? '' : 'Searching…')
+    : list.total ? `${found} ${list.total === 1 ? 'card' : 'cards'} with “${list.q}”, newest first` : `No older card has “${list.q}”`;
+  if (say.textContent !== text) say.textContent = text;
+  const html = list.failed ? '<div class="vrail-empty" role="alert">Older cards could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-old-again>Try again</button></div>'
+    : loading ? '<div class="vrail-empty" role="status">Loading earlier feedback…</div>' : '';
+  if (tail.innerHTML !== html) tail.innerHTML = html;
+  const again = tail.querySelector('[data-old-again]');
+  if (again) again.onclick = () => { list.failed = false; sayOld(list, tail); tendOldSoon(); };
+}
+// The rail as the list has it now, without drawing its other cards again.
+function syncOld() {
+  const tail = document.querySelector('#sec-body-earlier > .earlier-tail');
+  if (!tail || !drawerGroups) return;
+  const list = oldList('earlier');
+  drawerGroups.groups.earlier = earlierCards();
+  for (let i = earlierBlocks().length; i < list.pages.length; i++) tail.before(earlierBlock(i));
+  sayOld(list, tail);
+  tendOld();
+}
+// Draws the pages near the screen, empties the others, and reads what is missing or comes next.
+function tendOld() {
+  const tail = document.querySelector('#sec-body-earlier > .earlier-tail'), view = document.getElementById('drawer-body').getBoundingClientRect();
+  if (!tail || !view.height || !drawerGroups || drawerGroups.doc !== DOC || tail.parentNode.hidden) return;
+  const list = oldList('earlier'), blocks = earlierBlocks();
+  const near = e => { const r = e.getBoundingClientRect(); return r.bottom > view.top - OLD_NEAR && r.top < view.bottom + OLD_NEAR; };
+  const close = blocks.map(near);
+  blocks.forEach((b, i) => { if (!close[i]) emptyBlock(b, i); });
+  fillEarlier(blocks.filter((b, i) => close[i]));
+  if (STORE.partial) list.pages.forEach((p, i) => { if (!close[i - 1] && !close[i] && !close[i + 1] && blocks[i] && 'block' in blocks[i].dataset) p.held = false; });
+  trimOld();
+  if (list.failed) return;
+  const gone = list.pages.find((p, i) => close[i] && !p.held);
+  if (gone) readOld(list, gone);
+  else if (near(tail)) readOld(list);
+}
+let oldTending = 0;
+function tendOldSoon() {
+  if (!oldTending) oldTending = requestAnimationFrame(() => { oldTending = 0; if (VIEW_DOC) withDoc(VIEW_DOC, tendOld); });
+}
+// A page far from the screen keeps its height only. One with his cursor, his words or an open menu stays drawn.
+function emptyBlock(b, i) {
+  if ('block' in b.dataset || b.contains(document.activeElement) || b.querySelector('.citem-menu:not([hidden])')) return;
+  if ([...b.querySelectorAll('.citem')].some(e => { const c = storedComment(e.dataset.commentId); return c && (cardSaves.has(c.id) || inHisHands(c)); })) return;
+  b.style.containIntrinsicSize = `auto ${b.getBoundingClientRect().height}px`;
+  b.dataset.block = i;
+  b.replaceChildren();
+}
+function closeOld() {
+  oldSearch = '';
+  if (oldTop) oldTop.firstChild.value = '';
+  OLD_PINNED.clear();
+  for (const at of [...OLD_LISTS.keys()]) if (at.startsWith('earlier|')) OLD_LISTS.delete(at);
 }
 function fillEarlier(blocks) {
-  blocks = blocks.filter(b => 'block' in b.dataset);
+  const pages = oldList('earlier').pages;
+  blocks = blocks.filter(b => 'block' in b.dataset && pages[b.dataset.block]?.held);
   if (!blocks.length || !drawerGroups) return;
-  const cards = drawerGroups.groups.earlier;
   const draft = document.createElement('div');
   withIdIndex(() => {
     for (const b of blocks) {
-      const i = Number(b.dataset.block);
+      const cards = blockCards(Number(b.dataset.block));
       delete b.dataset.block;
       // Wired before it is in the page, so no layout per block: the clamps are measured once below.
-      draft.innerHTML = cards.slice(i * EARLIER_BLOCK, (i + 1) * EARLIER_BLOCK).map(renderCItem).join('');
+      draft.innerHTML = cards.map(renderCItem).join('');
       wireRailCards(draft, document.getElementById('comment-list'));
       b.replaceChildren(...draft.childNodes);
     }
   });
   keepEarlierHeights(blocks);
   // Text laid out before a web font arrived (font-display: swap) is measured again.
-  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => keepEarlierHeights(blocks.filter(b => b.isConnected)));
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => keepEarlierHeights(blocks.filter(b => b.isConnected && !('block' in b.dataset))));
 }
 // Lay the blocks out once to measure their clamps and keep their heights.
 function keepEarlierHeights(blocks) {
@@ -2689,29 +2904,14 @@ function holdDrawn(blocks) {
   blocks.forEach(b => { b.style.contentVisibility = 'visible'; });
   requestAnimationFrame(() => requestAnimationFrame(() => blocks.forEach(b => { b.style.contentVisibility = ''; })));
 }
-let earlierFillTimer = 0;
-function fillEarlierSoon() {
-  clearTimeout(earlierFillTimer);
-  earlierFillTimer = setTimeout(function step() {
-    const t = performance.now();
-    if (t - typedAt < 500) { earlierFillTimer = setTimeout(step, 250); return; } // his typing goes first
-    withIdIndex(() => {
-      for (const b of unfilledEarlierBlocks()) {
-        if (performance.now() - t > 10) { earlierFillTimer = setTimeout(step, 0); return; } // keep frames and input flowing
-        fillEarlier([b]);
-      }
-    });
-  }, 0);
-}
-// The card's element in the rail. An Earlier card draws its block first, and
-// every block above it is drawn and measured, so a scroll to it lands.
+// The card's element in the rail. The page of an Earlier card is drawn first, so a scroll to it lands.
 function railCardEl(commentId) {
-  const at = drawerGroups ? drawerGroups.groups.earlier.findIndex(c => c.id === commentId) : -1;
-  if (at !== -1) {
-    const above = Array.from(document.getElementById('comment-list').getElementsByClassName('earlier-block')).slice(0, Math.floor(at / EARLIER_BLOCK) + 1);
-    fillEarlier(above);
-    keepEarlierHeights(above.filter(b => !b.style.containIntrinsicSize)); // filled while the rail was hidden
-    holdDrawn(above.slice(-1));
+  const i = drawerGroups && !drawerGroups.pinned.has(commentId) ? oldList('earlier').pages.findIndex(p => p.ids.includes(commentId)) : -1;
+  const b = i !== -1 && earlierBlocks()[i];
+  if (b) {
+    fillEarlier([b]);
+    if (!b.style.containIntrinsicSize) keepEarlierHeights([b]); // filled while the rail was hidden
+    holdDrawn([b]);
   }
   return document.querySelector('#comment-list [data-comment-id="' + cssEsc(commentId) + '"]');
 }
@@ -3759,45 +3959,6 @@ function renderCItem(c) {
     ${replyFormHtml}
   </div>`;
 }
-// The words cards' markup (renderCItem) shows, for an Earlier feedback block
-// not drawn yet, so find-in-page reaches its cards. Taken from the markup the
-// block will draw, it holds the words the drawn cards show and none they hide:
-// the tags go, and so does all an element marked hidden holds (a closed menu,
-// collapsed replies). Words in separate elements stay apart, except across
-// inline text markup.
-const VOID_TAG = new Set(['area', 'br', 'col', 'embed', 'hr', 'img', 'input', 'source', 'track', 'wbr']), SAME_TAG = {};
-// Parsing the words as HTML cost 20 ms on FLD; this decodes the few entities there
-// are (escaped text, and &rarr; and the like in the markup), each kind parsed once.
-const ENTITY = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-function entityText(entity) {
-  const name = entity.slice(1, -1);
-  if (!(name in ENTITY)) { const t = document.createElement('textarea'); t.innerHTML = entity; ENTITY[name] = t.value; }
-  return ENTITY[name];
-}
-function markupWords(html) {
-  let shown = '', from = 0;
-  for (let at = html.indexOf(' hidden'); at !== -1; at = html.indexOf(' hidden', Math.max(at + 7, from))) {
-    const open = html.lastIndexOf('<', at), close = html.indexOf('>', at);
-    if (open === -1 || close === -1 || html.lastIndexOf('>', at) > open) continue; // in words, not a tag
-    const head = html.slice(open, close + 1), tag = head.match(/^<([a-zA-Z][\w-]*)/);
-    if (!tag || !/\shidden(?=[\s=/>])/.test(head.replace(/"[^"]*"|'[^']*'/g, '""'))) continue; // in a value
-    const name = tag[1].toLowerCase();
-    let end = close + 1;
-    if (!VOID_TAG.has(name) && !head.endsWith('/>')) { // to its closing tag
-      const same = SAME_TAG[name] || (SAME_TAG[name] = new RegExp('<(/?)' + name + '[\\s/>]', 'gi'));
-      let depth = 1;
-      for (let m; depth && (same.lastIndex = end, m = same.exec(html));) {
-        depth += m[1] ? -1 : 1;
-        end = html.indexOf('>', m.index) + 1;
-      }
-      if (depth) end = html.length;
-    }
-    shown += html.slice(from, open);
-    from = end;
-  }
-  return (shown + html.slice(from)).replace(/<\/?(?:a|b|i|em|strong|code)\b[^>]*>/g, '').replace(/<[^>]*>/g, '\n')
-    .replace(/&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/gi, entityText);
-}
 // The card's own text is left out when it only repeats the question (the
 // body strip in adapter.js already does this).
 function sameText(a, b) {
@@ -4635,6 +4796,7 @@ function keepConfirmed(anchorId, comment, isNew = false) {
   delete c.carry_history;
   waiting = null;
   storeNew = storeTaken = ++storeAsked;
+  if (OLD_HELD.delete(c.id)) ALSO.add(c.id); // he acted on it: it stays
   // em5q C2: compared with the card as the server last sent it (no pending edit on top).
   let base = null;
   for (const area of ['anchors', 'archived']) for (const items of Object.values((LIVE && LIVE[area]) || {})) base = base || items.find(x => x.id === c.id);
@@ -4878,7 +5040,12 @@ function focusSidebarCard(commentId) {
   const fc = findCommentById(commentId);
   if (fc && !sectionOpen(sectionOf(fc))) SECTION_OPEN[sectionOf(fc)] = true; // for this visit only
   renderDrawer();
-  const el = railCardEl(commentId);
+  let el = railCardEl(commentId);
+  if (!el && sectionOpen('earlier') && drawerGroups?.groups.earlier.some(c => c.id === commentId)) { // on no page that is here
+    OLD_PINNED.add(commentId);
+    renderDrawer();
+    el = railCardEl(commentId);
+  }
   if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   sendCommentCountsToFrame(); // pin unread coloring may have changed via markRead
 }
@@ -5322,12 +5489,26 @@ function renderSummaryInto(list, editable) {
     const missing = rest.filter(c => !decisionAnswer(c) && !hasSayDraft(c)).length + left.rest_missing;
     html += `<button type="button" class="sec-hdr sum-group sum-rest-hdr" data-sum-rest="${doc}" aria-expanded="${open ? 'true' : 'false'}">${ico('chevDown')}<span>Not in this Send</span><span class="badge badge-sm badge-ghost">${rest.length + left.rest}</span>${missing ? `<span class="sum-rest-missing">· ${missing} not answered</span>` : ''}</button>`;
     // Its older questions are read when it is opened.
-    if (left.rest && sumRestOpen.has(doc)) { wantFullStore(); html += '<div class="vrail-empty" role="status">Loading…</div>'; }
-    else if (open) html += rest.sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
+    if (open) {
+      const old = oldList('rest'), paged = new Set(old.pages.flatMap(p => p.ids)), all = STORE.partial && !left.rest && !old.pages.length;
+      // An older one stands here once its page of 50 is read; the others are always here.
+      const listed = c => all || paged.has(c.id) || c.id === sumEditing || c.version === old.v || followsViewer(c) || (old.pages.length > 0 && !old.next);
+      html += rest.filter(listed).sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
+      if (!all && sumRestOpen.has(doc)) {
+        if (!old.pages.length && !old.failed) readOld(old);
+        html += old.failed ? '<div class="vrail-empty" role="alert">Older questions could not be loaded. <button type="button" class="btn btn-xs btn-ghost" data-sum-more>Try again</button></div>'
+          : old.busy ? '<div class="vrail-empty" role="status">Loading…</div>'
+            : old.next ? '<div class="vrail-empty"><button type="button" class="btn btn-xs btn-ghost" data-sum-more>Show 50 more</button></div>' : '';
+      }
+    }
   }
   list.innerHTML = html;
   list.querySelectorAll('[data-sum-rest]').forEach(btn => btn.addEventListener('click', () => {
     if (!sumRestOpen.delete(btn.dataset.sumRest)) sumRestOpen.add(btn.dataset.sumRest);
+    renderSummary();
+  }));
+  list.querySelectorAll('[data-sum-more]').forEach(btn => btn.addEventListener('click', () => {
+    withDoc(doc, () => { const old = oldList('rest'); old.failed = false; readOld(old); });
     renderSummary();
   }));
 
@@ -6016,9 +6197,10 @@ function onShellKey(e) {
 // ── E3: keyboard shortcuts ────────────────────────────────────────────
 // A previous / F next card · 1–9 pick an option on the active card ·
 // C comment on the active card · ⌘↵ send. Never while typing.
+// Their ids in order, with those of Earlier pages that are here and not drawn now.
 function visibleCards() {
-  fillEarlier(unfilledEarlierBlocks()); // A/F walk every card
-  return Array.from(document.querySelectorAll('#comment-list .citem'));
+  return [...document.querySelectorAll('#comment-list .citem, #comment-list .earlier-block[data-block]')]
+    .flatMap(e => e.dataset.commentId ? [e.dataset.commentId] : withIdIndex(() => blockCards(Number(e.dataset.block))).map(c => c.id));
 }
 function handleShortcut(e) {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -6033,9 +6215,9 @@ function handleShortcut(e) {
     const cards = visibleCards();
     if (!cards.length) return;
     e.preventDefault();
-    let i = cards.findIndex(el => el.dataset.commentId === highlightedCommentId);
+    let i = cards.indexOf(highlightedCommentId);
     i = i === -1 ? (k === 'f' ? 0 : cards.length - 1) : Math.max(0, Math.min(cards.length - 1, i + (k === 'f' ? 1 : -1)));
-    const c = findCommentById(cards[i].dataset.commentId);
+    const c = findCommentById(cards[i]);
     if (!c) return;
     markRead([c]);
     highlightedCommentId = c.id;
@@ -6348,7 +6530,6 @@ function takeCardLink() {
     const own = withDoc(doc, () => followsViewer(c) ? null : c.version);
     if (own) p.set('v', own); else p.delete('v');
   }
-  linkedAt = doc + '|' + p.get('v');
   history.replaceState(null, '', location.pathname + location.search + '#' + p.toString());
 }
 // A linked card the short list left out is read by its id. A read that fails is asked again by the page's next poll.
@@ -6416,11 +6597,12 @@ async function init() {
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
     btn.textContent = open ? 'Show less' : 'Show more';
   });
-  // An Earlier feedback block coming on screen is drawn now if the background
-  // has not reached it, and its "Show more" measured again (see fillEarlier).
+  document.getElementById('drawer-body').addEventListener('scroll', tendOldSoon, { passive: true });
+  new ResizeObserver(tendOldSoon).observe(document.getElementById('drawer-body')); // also when the rail is opened
+  // An Earlier feedback block coming on screen: its "Show more" is measured again (see fillEarlier).
   document.getElementById('comment-list').addEventListener('contentvisibilityautostatechange', (e) => {
     if (e.skipped) return;
-    if ('block' in e.target.dataset) fillEarlier([e.target]);
+    if ('block' in e.target.dataset) tendOldSoon();
     // Handled late (a busy page), the block may be off screen again: unmeasured,
     // a comment would show "Show more" for nothing; its next coming on screen measures it.
     else if (e.target.checkVisibility({ contentVisibilityAuto: true })) syncExcerptClamps(e.target, true);
@@ -6465,10 +6647,10 @@ async function init() {
   loadBoard();
   DRAFTS = loadDrafts(DOC);
   for (const doc of DOCS) await loadDocState(doc);
-  // An older version needs the whole store before the first screen; a link to an older card only that card.
+  // Before the first screen: a linked card the short list left out, and the cards of an older version.
   await wantLinkedCard();
   takeCardLink();
-  if (DOCS.some(doc => withDoc(doc, needsFullStore))) await wantFullStore(true);
+  await Promise.all(DOCS.map(doc => withDoc(doc, () => needsVersion() && readOld(oldList('version')))));
   wantDraftCards();
   DOCS_LOADED_resolve();
   document.dispatchEvent(new CustomEvent('annotate:store'));

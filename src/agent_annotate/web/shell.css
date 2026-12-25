@@ -152,10 +152,12 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
    own, so a block held drawn (keepEarlierHeights) paints to the same pixels; it
    clips 4px out, so a card's ring and focus outline show whole. The last card's
    margin is the block's, so it collapses with the section's as in other sections. */
-.earlier-block{display:flow-root;contain:layout style paint;content-visibility:auto;contain-intrinsic-size:auto 900px;overflow-clip-margin:4px;margin-bottom:6px} /* flow-root: measured as drawn */
+.earlier-block{display:flow-root;contain:layout style paint;content-visibility:auto;contain-intrinsic-size:auto 2200px;overflow-clip-margin:4px;margin-bottom:6px} /* flow-root: measured as drawn */
 .earlier-block>.citem:last-child{margin-bottom:0}
 .earlier-block:has(.citem-menu:not([hidden])){content-visibility:visible;contain:none}
-.earlier-block[data-block]{contain:strict;color:transparent} /* not drawn yet: keeps its height on screen too; its cards' words are there for find-in-page only */
+.earlier-block[data-block]{contain:strict} /* not drawn now: keeps its height on screen too */
+.earlier-top{padding:8px 0 6px}
+.earlier-say{padding:5px 2px 0;font-size:calc(10px * var(--aa-text, 1));color:var(--faint)}
 .earlier-block:not([data-block]):empty{display:none}
 /* v9o: posted, not yet confirmed by the server */
 .citem.is-pending,.thread-reply.is-pending{opacity:.6}
