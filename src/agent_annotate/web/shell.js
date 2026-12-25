@@ -414,14 +414,14 @@ async function askPoll() {
 // arrive, so each one says too little: the largest of the last eight is the closest.
 let serverAhead = 0, aheads = [];
 async function pollJson(url, quiet, headers = {}, limit = 10000) {
-  const gate = pollGate;
+  const gate = pollGate, key = url.split('?plans=')[0]; // the counts are one read, whichever plans are held (plansHeld)
   if (gate) {
     gate.reads.push(url);
-    const was = pollLast[url];
+    const was = pollLast[key];
     if (gate.etags && was?.etag && gate.etags[url] === was.etag) return { ok: true, same: true, data: was.data };
   }
   const asked = ++pollAsked;
-  const last = pollLast[url];
+  const last = pollLast[key];
   if (last?.etag) headers['If-None-Match'] = last.etag;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
   const r = (!last && !Object.keys(headers).length && await headRead(url))
@@ -431,7 +431,7 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
   const serverNow = Number(r.headers.get('X-Annotate-Now')) || Date.parse(r.headers.get('Date'));
   if (serverNow) serverAhead = Math.max(...(aheads = [serverNow - Date.now(), ...aheads].slice(0, 8)));
   const text = await r.text();
-  const current = pollLast[url];
+  const current = pollLast[key];
   if (current && asked < current.asked) return { ok: true, same: true, data: current.data };
   // A 304 validates the entry used by this request, even if the cache moved on.
   let answer = last;
@@ -441,7 +441,7 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
     // Keep the raw text only when it serves as the validator.
     answer = { etag, text: etag ? null : text, data };
   }
-  pollLast[url] = { ...answer, asked };
+  pollLast[key] = { ...answer, asked };
   const same = current?.data === answer.data;
   if (!quiet && !same) pollChanged = true;
   return { ok: true, same, data: answer.data };
@@ -1170,7 +1170,7 @@ function postReadItems(items) {
   if (!items.length) return Promise.resolve(null);
   const asked = ++pollAsked;
   const q = authorQuery();
-  return fetch(apiUrl('./api/read-state' + q + (q ? '&' : '?') + 'counts=1'), {
+  return fetch(apiUrl('./api/read-state' + q + (q ? '&' : '?') + 'counts=1' + (plansHeld() && '&' + plansHeld())), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
@@ -6622,9 +6622,11 @@ function parkDoc() {
 // ./api/categories: which tabs exist, the server's counts per tab (so every
 // device agrees), the findings sets, the plans and the linked pages.
 let CATEGORIES = null;
+// #40128: the plans are nearly all of it and seldom change. Asked with the mark of those held here, the server leaves them out.
+const plansHeld = () => CATEGORIES?.plans_mark ? 'plans=' + CATEGORIES.plans_mark : '';
 async function loadCategories() {
   try {
-    const got = await pollJson('./api/categories');
+    const got = await pollJson('./api/categories' + (plansHeld() && '?' + plansHeld()));
     if (!got.ok) return false;
     if (!got.same) takeCategories(got.data);
     return true;
@@ -6632,7 +6634,8 @@ async function loadCategories() {
 }
 // The page's counts, plans and tabs from an api/categories answer (a read, or a read mark's: see postReadItems).
 function takeCategories(data) {
-  CATEGORIES = data;
+  const { plans, plan_topics, plans_mark } = data.plans ? data : CATEGORIES || {};
+  CATEGORIES = { ...data, plans, plan_topics, plans_mark };
   if (typeof CATEGORIES.read_only === 'boolean') {
     CAPS = Object.assign({}, CAPS, { read_only: CATEGORIES.read_only });
     document.body.classList.toggle('page-read-only', pageReadOnly());
