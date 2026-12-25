@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
-from test_send_small_fix import _open_send, _poll, _press_send, _store
+from test_send_small_fix import Hold, _open_send, _poll, _press_send, _store
 from test_typed_text_kept import GENERAL, WIDTHS, _count, _old_page, _two
 
 from agent_annotate.categories import publish_plan_revision
@@ -71,6 +71,19 @@ def _goes(tab, text):
     """How many cards on the server have these words."""
     return tab.evaluate("""async text => Object.values((await (await fetch('./comments.json?view=poll')).json()).anchors).flat()
         .filter(c => c.text === text).length""", text)
+
+
+def _both_send(first, other, width):
+    """Both have the Send window open and press; the second has heard nothing of the first by then."""
+    _open_send(other, width)
+    reads = [Hold(other, "**/comments.json*"), Hold(other, "**/api/poll*")]
+    first()
+    other.locator("#round-submit-btn").click(timeout=3000)
+    for read in reads:
+        read.release()
+    other.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=40000)
+    other.wait_for_function("() => !document.getElementById('round-submit-btn').textContent.includes('Sending')", timeout=40000)
+    other.keyboard.press("Escape")
 
 
 def _forgets(tab):
@@ -245,8 +258,9 @@ def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width
     with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
         show(page, "v1")
         page.locator("#gf-ta").fill(GENERAL)
+        at = "v1" if picked == "newer" else "v2"  # where the other one goes out from: this tab's list has it then
         box = _two(page, width)  # it had only the older one
-        show(box, "v3")
+        show(box, at)
         assert box.locator("#gf-ta").input_value() == GENERAL
         page.evaluate("() => localStorage.removeItem('annotate:drafts:/:plan:alpha')")
         other = _two(page, width)
@@ -258,7 +272,7 @@ def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width
         page.locator("#gf-ta").press("Backspace")
         page.evaluate("() => localStorage.removeItem('annotate:drafts:/:plan:alpha')")
         box.reload(wait_until="networkidle")
-        show(box, "v3")
+        show(box, at)
         assert box.locator("#gf-ta").input_value() == ""
         box.locator("#typed-here > .gf-row").click()
         rows = box.locator("#typed-here .typed-item")  # the one typed in last first: the older
@@ -266,7 +280,7 @@ def test_put_it_back_takes_the_text_that_was_picked(tmp_path, monkeypatch, width
         rows.nth(1 if picked == "newer" else 0).get_by_role("button", name="Put it back").click()
         if again:
             box.reload(wait_until="networkidle")
-            show(box, "v3")
+            show(box, at)
         box.locator("#gf-ta").blur()
         not_picked, its = (page, other) if picked == "newer" else (other, page)
         send(not_picked, 1)
@@ -294,11 +308,10 @@ def test_a_draft_of_an_older_release_goes_once(tmp_path, monkeypatch, width, sec
         for tab in (page, other):
             show(tab, "v1")
             assert tab.locator("#gf-ta").input_value() == GENERAL
-        send(page, 1)
         if second == "sends at once":
-            _press_send(other, width)
-            other.keyboard.press("Escape")
+            _both_send(lambda: send(page, 1), other, width)
         else:
+            send(page, 1)
             other.locator("#gf-ta").blur()
         _hears(other)
         assert sent() == ["v1"] and other.locator("#gf-ta").input_value() == ""
@@ -326,9 +339,7 @@ def test_a_draft_that_is_no_known_text_goes_once_from_two_tabs(tmp_path, monkeyp
             if words == "sent before":
                 assert page.evaluate(LINE).startswith("The same words were sent at ")
             n += 1
-            send(page, n)
-            _press_send(other, width)
-            other.keyboard.press("Escape")
+            _both_send(lambda: send(page, n), other, width)
             _hears(other)
             assert other.locator("#gf-ta").input_value() == ""
             assert _goes(page, text) == (n if words == "sent before" else n - 1), n
@@ -357,7 +368,8 @@ def test_a_reload_during_the_save_of_the_same_words_keeps_the_box(tmp_path, monk
         _open_send(page, width)
         page.locator("#round-submit-btn").click()
         page.wait_for_function("() => Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
-        other.reload(wait_until="networkidle")
+        other.reload(wait_until="load")  # a save is on its way, so the network does not rest
+        ready(other)
         show(other, "v2")
         assert other.locator("#gf-ta").input_value() == GENERAL
         waits[0] = False

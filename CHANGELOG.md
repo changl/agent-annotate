@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On a slow line, saves and Send go first. When one takes longer than a second, pictures that are out of view wait in the room they have and come when it is done, or after a minute. A picture in view is never broken off, and one that is opened comes at once. The regular check for news no longer brings the list of plans again each time (#40128).
+- General feedback on a plan, open in two tabs and sent in one, leaves the box in the other tab too, so it does not go twice. The box is not emptied while the cursor is in it, and another text with the same words stays (agent-annotate-0gxn).
+- "Put it back", with two unsent texts of the same words, brings back the one that was picked (agent-annotate-0gxn).
 - Refresh, pressed while the page was just checking for news, opens the version its button names. Before, it could stay on the old one (agent-annotate-gtuk).
 
 ## 2.43.10

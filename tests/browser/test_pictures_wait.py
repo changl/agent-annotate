@@ -8,15 +8,16 @@ import json
 
 import pytest
 from review_fixtures import complete
+from single_page import CHROME, feedback, ready
 from test_card_layout import _page, _serve
 from test_keep_drafts import _directory, _session
+from test_send_small_fix import _open_send
 
 from agent_annotate.categories import publish_plan_revision
 from agent_annotate.pagegen import generate
 
 playwright = pytest.importorskip("playwright.sync_api")
 
-from single_page import CHROME  # noqa: E402
 from test_pagegen_images import png, write  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
@@ -173,8 +174,8 @@ def test_a_picture_in_a_changed_line_of_a_plan_comes_back(tmp_path):
     """The line is shown with its changed words marked, and put back: with the picture itself, not with a copy of a held one."""
     page_dir = _page(tmp_path)
     write(page_dir / "assets" / "0123456789ab-pic0.png", png(900, 600, (20, 90, 200)))
-    line = '<h1>Alpha</h1><section data-anchor-id="s:one"><h2>One</h2>{}<p>The {} words. <img src="assets/0123456789ab-pic0.png"' \
-           ' alt="pic0" loading="lazy" width="900" height="600"></p></section>'
+    line = '<div class="aa"><h1>Alpha</h1><section data-anchor-id="s:one"><h2>One</h2>{}<p>The {} words. <img src="assets/0123456789ab-pic0.png"' \
+           ' alt="pic0" loading="lazy" width="900" height="600"></p></section></div>'
     for word in ("first", "second"):
         publish_plan_revision(page_dir, "alpha", line.format("<p>The same line.</p>" * 200, word), title="Alpha")
     process, base = _serve(tmp_path, page_dir)
@@ -183,21 +184,29 @@ def test_a_picture_in_a_changed_line_of_a_plan_comes_back(tmp_path):
             page = runner.chromium.launch(executable_path=str(CHROME), headless=True).new_page()
             page.set_default_timeout(8000)
             page.add_init_script("localStorage.setItem('annotate:plan-changes', 'off')")
-            held, previous = [], []
-            page.route("**/assets/*-pic0.png", held.append)
-            page.route("**/plans/alpha/v1.html", previous.append)
+            held, previous, saves = [], [], []
+            page.route("**/assets/*-pic0.png", lambda route: held.append(route))
+            page.route("**/plans/alpha/v1.html", lambda route: previous.append(route))
             page.goto(base + "#view=plans&plan=alpha", wait_until="domcontentloaded")
             frame = page.locator("#content-frame").element_handle().content_frame()
             frame.wait_for_selector("#sp-rev-toggle")
-            page.evaluate("holdPictures()")
-            assert _waiting(frame) == {"pic0"}
+            ready(page)
+            feedback(page)
+            page.locator("#general-feedback-toggle").click()
+            page.locator("#gf-ta").fill("One thought.")
+            page.route("**/api/comments?*", lambda route: saves.append(route))
+            _open_send(page, 1280)
+            page.locator("#round-submit-btn").click()
+            frame.wait_for_function("() => document.querySelector('.aa img[srcset]')")
             previous[0].continue_()  # the earlier version comes while the picture waits
             toggle = frame.locator("#sp-rev-toggle")
             frame.wait_for_function("() => document.querySelector('.sp-changed')")
-            toggle.click()
+            toggle.evaluate("b => b.click()")  # the page is not free yet
             assert frame.locator("ins.sp-ins").text_content() == "second" and not frame.locator(".aa img").count()
-            page.evaluate("freePictures()")
-            toggle.click()
+            saves[0].continue_()
+            page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))")
+            page.wait_for_timeout(500)
+            toggle.evaluate("b => b.click()")
             assert frame.locator(".aa img").count() == 1 and not _waiting(frame)
     finally:
         process.terminate()
