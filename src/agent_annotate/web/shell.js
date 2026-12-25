@@ -680,12 +680,12 @@ function drawCards(ids) {
   updateSendState();
 }
 // The first card in view stays where it is when one above it changes its height, also when it is drawn again itself.
-// When it leaves its section, the next one in view that is not drawn again stays instead.
+// When it leaves its section, the next one in view that is not drawn again stays instead. Without `ids`: a draw of the whole list.
 function drawInPlace(ids) {
   const body = document.getElementById('drawer-body'), top = body.getBoundingClientRect().top;
   const place = el => ({ id: el.dataset.commentId, top: el.getBoundingClientRect().top, section: el.closest('[data-section]')?.dataset.section });
   const inView = [...body.querySelectorAll('[data-comment-id]')].filter(el => el.getBoundingClientRect().bottom > top);
-  const held = [inView[0], inView.find(el => !ids.includes(el.dataset.commentId))].filter(Boolean).map(place);
+  const held = [...inView.slice(0, 1), ...inView.filter(el => !ids?.includes(el.dataset.commentId))].map(place);
   renderDrawer(ids);
   for (const was of held) {
     const el = body.querySelector('[data-comment-id="' + cssEsc(was.id) + '"]'), now = el && place(el);
@@ -776,15 +776,14 @@ function applyLive() {
   for (const apply of pendingEdits.values()) apply();
   computeNumbers();
 }
-// Pages whose cards are not all in the list that is shown now are read again when they are near the screen.
+// The pages are read again when they are near the screen. Until then each shows those of its cards that are still here.
 function heldPages() {
   if (!OLD_LISTS.size) return;
-  const has = STORE.partial && idsOf(STORE);
   for (const list of OLD_LISTS.values()) for (const p of list.pages) {
-    p.held = !has || (p.held && p.ids.every(id => has.has(id)));
+    if (!STORE.partial) p.held = true;
     p.old = true;
   }
-  if (!has) OLD_HELD.clear();
+  if (!STORE.partial) OLD_HELD.clear();
 }
 // Read the store and show all of it: on load, refresh, Send and a version switch.
 async function loadStore() {
@@ -2810,8 +2809,9 @@ async function readOld(list, page = null) {
   list.failed = !got;
   if (got) {
     const seen = new Set(list.pages.flatMap(p => p === page ? [] : p.ids)), ids = got.ids.filter(id => !seen.has(id));
+    const here = page?.held && idsOf(STORE); // drawn already, maybe without a card that comes now
     takeOld(got, new Set(ids));
-    moved = !!page && ids.join() !== page.ids.join();
+    moved = !!page && (ids.join() !== page.ids.join() || !!here && ids.some(id => !here.has(id)));
     if (page) Object.assign(page, { ids, held: true });
     else { list.pages.push({ ids, from, until: list.kind === 'version' ? null : got.next || OLD_END, held: true }); list.next = got.next; }
     list.total = got.total;
@@ -2819,7 +2819,7 @@ async function readOld(list, page = null) {
   } else if (page) page.old = true;
   if (list.kind === 'version') { if (got || VIEW_DOC) showStore(); }
   else if (list.kind === 'rest') { if (isRoundConfirmOpen()) renderSummary(); }
-  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) { if (moved) renderDrawer(); else syncOld(); } });
+  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) { if (moved) drawInPlace(); else syncOld(); } });
 }
 // A short list with cards added or left out, counted in `omitted` as the server counts them.
 function withOld(store, add, drop = new Set()) {
