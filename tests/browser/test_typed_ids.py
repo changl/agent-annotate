@@ -1,4 +1,6 @@
 """A typed text has an id: a box empties only when the server has that very text, never one with the same words."""
+import json
+import re
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -56,6 +58,15 @@ def _hears(tab):
         _poll(tab)
 
 
+LINE = "() => document.getElementById('gf-ta-say').textContent"
+
+
+def _saved(tab):
+    """How many texts with these words this device knows as saved."""
+    return tab.evaluate("""text => Object.keys(localStorage).filter(k => k.startsWith('annotate:typed:') && !k.endsWith('~') && JSON.parse(localStorage[k]).text === text
+        && (JSON.parse(localStorage[k + '~'] || '{}')).saved).length""", GENERAL)
+
+
 def _keeps(tab, text):
     _hears(tab)
     assert tab.locator("#gf-ta").input_value() == text and _count(tab) == "1"
@@ -87,23 +98,80 @@ def test_the_same_words_typed_on_two_versions_are_two_texts(tmp_path, monkeypatc
         send(page, 1)
         _keeps(other, GENERAL)
         assert sent() == [sent_on]
-        send(other, 2)
+        if first != "old-release":  # there nothing tells which of the two went, so neither counts as saved
+            assert _saved(other) == 1 and other.evaluate(LINE).startswith("The same words were sent at ")
+        other.reload(wait_until="networkidle")
+        show(other, "v2")
+        _keeps(other, GENERAL)
+        send(other, 2)  # also while the line stands there: he pressed it
         assert sent() == sorted([sent_on, "v2"])
 
 
 @WIDTHS
-@pytest.mark.xfail(strict=True, reason="agent-annotate-0gxn: until a box is emptied by its id")
-def test_one_text_shown_in_two_tabs_goes_once(tmp_path, monkeypatch, width):
+@pytest.mark.parametrize("second", ["same-version", "newer-version", "slept"])
+def test_one_text_shown_in_two_tabs_goes_once(tmp_path, monkeypatch, width, second):
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        show(page, "v1")
+        page.locator("#gf-ta").fill(GENERAL)
+        if second == "slept":  # it hears nothing of what the first tab does
+            page.context.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation(), true)")
+        other = _two(page, width)
+        show(other, "v1" if second == "same-version" else "v3")
+        assert other.locator("#gf-ta").input_value() == GENERAL
+        send(page, 1)
+        _hears(other)
+        assert sent() == ["v1"]
+        # The cursor is in the box: nothing is taken from under his hands. It empties when he leaves it.
+        assert other.evaluate("document.activeElement.id") == "gf-ta" and other.locator("#gf-ta").input_value() == GENERAL
+        other.locator("#gf-ta").blur()
+        playwright.expect(other.locator("#gf-ta")).to_have_value("")
+        playwright.expect(other.locator("#send-count")).to_have_text(re.compile("^0?$"))
+        other.reload(wait_until="networkidle")
+        show(other, "v1")
+        assert other.locator("#gf-ta").input_value() == ""
+
+
+@WIDTHS
+def test_words_that_went_without_an_id_stay_with_a_line(tmp_path, monkeypatch, width):
+    """As a tab of an older release sends them, or an older server stores them. The line goes when the words change."""
     with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
         show(page, "v1")
         page.locator("#gf-ta").fill(GENERAL)
         other = _two(page, width)
         show(other, "v1")
-        assert other.locator("#gf-ta").input_value() == GENERAL
+        box = other.locator("#gf-ta")
+        hint, place = other.evaluate(LINE), box.bounding_box()
+        page.route("**/api/comments?*", lambda route: route.continue_(post_data=json.dumps({k: v for k, v in route.request.post_data_json.items() if k != "typed"})))
         send(page, 1)
-        _hears(other)
-        assert sent() == ["v1"]
-        assert other.locator("#gf-ta").input_value() == "" and _count(other) in ("0", "")
+        box.blur()
+        _keeps(other, GENERAL)
+        assert other.evaluate(LINE).startswith("The same words were sent at ") and box.bounding_box() == place
+        box.press("End")
+        box.press("!")
+        other.wait_for_function("hint => document.getElementById('gf-ta-say').textContent === hint", arg=hint)
+        assert box.bounding_box() == place
+        box.press("Backspace")  # typed since: the same words again are his
+        other.wait_for_timeout(500)
+        assert other.evaluate(LINE) == hint
+        send(other, 2)
+        assert sent() == ["v1", "v1"]
+
+
+@WIDTHS
+def test_cancel_on_one_version_keeps_the_same_words_of_another(tmp_path, monkeypatch, width):
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        other = _two(page, width)
+        show(other, "v2")
+        show(page, "v1")
+        for tab in (page, other):
+            tab.locator("#gf-ta").fill(GENERAL)
+        page.locator("#gf-cancel").click()
+        _keeps(other, GENERAL)
+        other.reload(wait_until="networkidle")
+        show(other, "v2")
+        _keeps(other, GENERAL)
+        send(other, 1)
+        assert sent() == ["v2"]
 
 
 @WIDTHS

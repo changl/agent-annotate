@@ -218,7 +218,7 @@ function setDraft(key, value, drafts = DRAFTS) {
     const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC), now = latestDrafts(drafts);
     if (!value && now !== drafts && JSON.stringify(now[key]) === mine) delete now[key]; // the plan was opened again since
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
+    if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine && !(key === 'gf' && window.AnnotateTyped?.shared({ key, doc: k.slice(draftsKey('').length), text: JSON.parse(mine) }))) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
     try { put(); } catch { if (value) window.AnnotateTyped?.room(put, k, key, value.text || value); }
   } catch {}
@@ -482,9 +482,9 @@ async function pollStore(asked = ++storeAsked, whole = false) {
   const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && SERVED && !SERVED.partial && SERVED.store_mark ? SERVED : null;
   const view = whole ? 'poll' : from ? 'changed' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
-  const also = alsoNow();
+  const also = alsoNow(), names = [...goneText(), ...also];
   try {
-    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), !!from,
+    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && names.length ? '&also=' + names.join(',') : ''), !!from,
       from || baseMark ? { 'X-Annotate-Store-Mark': from ? from.store_mark : baseMark } : {}, whole ? bigSignal() : view === 'page' ? 10000 : 60000);
     if (!got.ok) return readFailed(also);
     // The 8 s poll and a read after Save can overlap; an older read that
@@ -732,9 +732,30 @@ function lostDrafts() {
 }
 // Texts another tab on this page cleared, by document and draft key: sent there, or deleted by hand.
 const CLEARED = new Map();
+// agent-annotate-0gxn: general feedback of a plan leaves its box here when the server has this very text, by its id, whichever
+// tab sent it. Not while the cursor is in the box: when he has left it (wireGeneralFeedback).
+function clearSentPlan() {
+  return DOCS.includes('plans') && withDoc('plans', () => {
+    const text = DRAFTS.gf;
+    if (!planTextWent()) return false;
+    const at = VIEW_DOC === 'plans' ? boxesOf('gf') : [];
+    if (document.hasFocus() && at.includes(document.activeElement)) return false;
+    setDraft('gf', '');
+    window.AnnotateTyped.shows({ key: 'gf', doc: typedDoc('plans'), text: '' });
+    at.forEach(ta => { if (ta.value === text) ta.value = ''; });
+    return true;
+  });
+}
+const planText = () => DRAFTS.gf ? window.AnnotateTyped?.named({ key: 'gf', doc: typedDoc('plans'), text: DRAFTS.gf }) : undefined;
+const planTextWent = () => { const it = planText(); return !!it && liveTexts().typed.has(it.id + '|' + it.mark); };
+// Its stored copy is gone: another tab took it out. The read names it, for the short list leaves out what went from an older version.
+function goneText() {
+  const it = DOCS.includes('plans') && withDoc('plans', planText);
+  try { return it && !(JSON.parse(localStorage.getItem(draftsKey('plans')) || '{}') || {}).gf ? ['t:' + it.id] : []; } catch { return []; }
+}
 // Such a text goes here too once the server's list shows it, and only while this tab holds exactly that text.
 function clearSentDrafts() {
-  const hit = []; // their cards, '' for general feedback
+  const hit = clearSentPlan() ? [''] : []; // their cards, '' for general feedback
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
@@ -4922,7 +4943,20 @@ function myWords(c) {
   const said = [c.decision, ...(c.decision_history || [])].filter(d => d && isMine(d.by))
     .map(d => ({ text: d.text, ts: d.ts, pending: !!d.pending, sent: !d.pending && !d.round_pending && !d.discarded }));
   const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !r.discarded_at && !noteUnsent(c, r) }));
-  return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
+  return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, typed: Array.isArray(c.typed) ? c.typed : [], ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
+}
+// The last read list by card id and number, the reviewer's own comments and the typed texts they came with.
+function liveTexts() {
+  if (typedLive.of === LIVE) return typedLive;
+  typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [], typed: new Set() };
+  for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
+    typedLive.ids.set(c.id, c);
+    if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
+    if (!isMine(c.author)) continue;
+    typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
+    if (Array.isArray(c.typed)) c.typed.forEach(t => typedLive.typed.add(t.id + '|' + t.mark));
+  }
+  return typedLive;
 }
 // A short mark of the question a text was typed on, 0 without one.
 const questionMark = c => [...String((c && questionKey(c)) || '')].reduce((h, x) => (h * 31 + x.codePointAt(0)) | 0, 0);
@@ -4932,19 +4966,13 @@ const TYPED = {
   question: id => questionMark(findCommentById(id)),
   popAt: () => pendingAnchor && Object.assign({}, pendingAnchor),
   store: () => LIVE,
+  planTextWent: () => DOCS.includes('plans') && withDoc('plans', planTextWent),
   ids: typedIds,
   // A save with this very text is still being asked for (SAVES), here or in another tab, however long that takes.
   onWay: r => [...SAVES.values()].some(s => String(s.words || '').trim() === String(r.text).trim() && (s.card ? !!r.card && typedIds(r).includes(s.card) : !r.card)),
   // The reviewer's words the server has for a typed text, in the last read; `recent` ones may still be on their way.
   words(r, recent) {
-    if (typedLive.of !== LIVE) {
-      typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [] };
-      for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
-        typedLive.ids.set(c.id, c);
-        if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
-        if (isMine(c.author)) typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
-      }
-    }
+    liveTexts();
     const kept = r.card ? [typedLive.ids.get(r.card), ...(typedLive.numbers.get(r.n) || [])] : typedLive.own;
     const now = !recent ? [] : r.card ? typedIds(r).map(storedComment) : flattenStore(false).filter(c => c.pending);
     // General feedback and a new comment are proved only by words in their own document and place.
@@ -5326,6 +5354,10 @@ function wireGeneralFeedback() {
     typeDraft('gf', e.target.value || '');
     updateSendState();
   });
+  // What another tab sent leaves the box when the cursor does (clearSentPlan), here and in the Send window.
+  document.addEventListener('focusout', e => {
+    if (e.target.matches?.('#gf-ta, #sum-gf-ta')) setTimeout(() => { if (clearSentPlan()) { withDoc('plans', renderGeneralFeedback); updateSendState(); if (isRoundConfirmOpen()) window.AA.send.refresh(); } });
+  });
   renderGeneralFeedback();
 }
 
@@ -5706,7 +5738,7 @@ function renderSummaryInto(list, editable) {
   const gfHost = editable ? document.getElementById('sum-gf-host') : null;
   if (gfHost) {
     gfHost.innerHTML = `<label class="rl-gf"><span class="rl-gf-lbl">General feedback</span>
-      <textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea></label>`;
+      <textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea><span class="gf-hint" id="sum-gf-ta-say" data-hint="" role="status"></span></label>`;
   } else if (gf) {
     html += group('General feedback', 1);
     html += `<div class="sum-row" data-sum-id="gf-${doc}">
@@ -5761,6 +5793,7 @@ function renderSummaryInto(list, editable) {
   const grow = () => { gta.style.height = 'auto'; gta.style.height = (gta.scrollHeight + 2) + 'px'; };
   if (gta) {
     gta.value = DRAFTS.gf || '';
+    window.AnnotateTyped?.sentToo();
     gta.addEventListener('input', () => {
       typeDraft('gf', gta.value || '');
       const box = document.getElementById('gf-ta');
