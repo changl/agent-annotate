@@ -538,13 +538,18 @@ async function pollStore(asked = ++storeAsked, whole = false) {
   } catch { return readFailed(also); }
 }
 // An old card may hold text, a number or null where its replies or its answer should be. It is made whole here, where every list or saved card
-// comes in, so no reader stops at it. An odd reply becomes an empty one: the others keep their places.
+// comes in, so no reader stops at it. An odd reply becomes an empty one: the others keep their places. A name or words that are no
+// text become text, as the names of a Send's parts have them anyway.
 function tidyList(got) {
   const row = x => !!x && typeof x === 'object' && !Array.isArray(x), rows = x => Array.isArray(x) ? x.every(row) ? x : x.map(r => row(r) ? r : {}) : [];
+  const words = (x, ...fields) => fields.forEach(f => { if (x[f] && typeof x[f] !== 'string') x[f] = String(x[f]); });
   for (const area of ['anchors', 'archived']) for (const items of Object.values(got?.[area] || {})) for (const c of (Array.isArray(items) ? items : []).filter(row)) {
     if (c.replies) c.replies = rows(c.replies);
     if (c.reopened) c.reopened = rows(c.reopened);
     if (c.decision && !row(c.decision)) c.decision = null;
+    words(c, 'author', 'edited_by');
+    if (c.replies) c.replies.forEach(r => words(r, 'author', 'edited_by', 'text'));
+    if (c.decision) words(c.decision, 'by', 'text');
   }
   return got;
 }
@@ -2889,7 +2894,7 @@ function takeOld(got, only) {
 // What the short list brings without being asked, by the server's rule (sync_server.py, _page_rules: hot): such a card is not
 // the page of 50's to take away, and when it is gone from the list, it changed there.
 function comesUnasked(c) {
-  c = Object.assign({}, c, { replies: (c.replies || []).filter(r => r.ts) }); // not the empty ones of tidyList
+  c = Object.assign({}, c, { replies: (c.replies || []).filter(r => Object.keys(r).length) }); // not the empty ones of tidyList
   const d = c.decision || {}, kind = commentCategory(c);
   const newest = kind === 'review' ? LIVE?.current_version : kind === 'plans' ? PLANS.find(p => 'plan:' + p.id === c.doc)?.current : undefined;
   return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || isUnresolvedDecision(c)
@@ -3766,7 +3771,7 @@ function decisionNote(c) {
   }
   return d.text.trim();
 }
-const tsOf = s => new Date(s || 0).getTime();
+const tsOf = s => (typeof s === 'string' && new Date(s).getTime()) || 0; // the server's _iso_timestamp: 0 without a time
 // The server's _note_unsent: new notes carry sent_at; older ones go by the card's last send.
 function noteUnsent(c, r) {
   if (r.discarded_at) return false;
@@ -5474,19 +5479,19 @@ function needsPush(c) {
   if (c.status === 'archived') return false;
   const edited = isMine(c.author) && ownEdited(c);
   if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
-  const flaggedAt = c.flagged_at ? new Date(c.flagged_at).getTime() : 0;
-  let latest = !isAgentAuthor(c.author) && c.created_at ? new Date(c.created_at).getTime() : 0;
+  const flaggedAt = c.flagged_at ? tsOf(c.flagged_at) : 0;
+  let latest = !isAgentAuthor(c.author) && c.created_at ? tsOf(c.created_at) : 0;
   // The server's _only_moved: up to 2.43.6 a moved pin set the edit time. One opened again since is still handled for the agent.
   // Releases before November 2026 kept no agent_snapshot, but the time of a resolution and the agent's explanation.
-  const handled = c.agent_snapshot ? (c.agent_snapshot.status || 'open') !== 'open' : !!c.response_text || (!!c.resolved_at && new Date(c.resolved_at).getTime() >= flaggedAt);
+  const handled = c.agent_snapshot ? (c.agent_snapshot.status || 'open') !== 'open' : !!c.response_text || (!!c.resolved_at && tsOf(c.resolved_at) >= flaggedAt);
   const openedAgain = handled && c.status === 'open';
   const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && !openedAgain
-    && Math.abs(new Date(c.edited_at).getTime() - new Date(c.reanchor.ts).getTime()) <= 2000;
-  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, new Date(c.edited_at).getTime());
+    && Math.abs(tsOf(c.edited_at) - tsOf(c.reanchor.ts)) <= 2000;
+  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, tsOf(c.edited_at));
   for (const r of (c.replies || [])) {
-    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, new Date(r.ts).getTime());
+    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, tsOf(r.ts));
   }
-  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, new Date(c.decision.ts).getTime());
+  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, tsOf(c.decision.ts));
   if (edited || (c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;

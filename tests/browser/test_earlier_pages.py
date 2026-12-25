@@ -115,9 +115,10 @@ def test_cards_come_by_fifty_and_only_those_near_the_screen_stay(visit, width):
 
 
 @WIDTHS
-@pytest.mark.parametrize("what", ["question", "edit"])
+@pytest.mark.parametrize("what", ["question", "edit", "note"])
 def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, width, what):
-    """Its page of 50 is read again without it: a question the agent opened again, words of the reviewer changed in another tab."""
+    """Its page of 50 is read again without it: a question the agent opened again, words of the reviewer changed in another tab,
+    or a note there from before notes had a time."""
     path, cid = visit.directory / "comments.json", "mine"
 
     def change(**fields):
@@ -125,9 +126,9 @@ def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, widt
         store["anchors"]["s:mine"] = [{**(store["anchors"].get("s:mine") or [{}])[0], **fields}]
         path.write_text(json.dumps(store))
     when = "2026-08-30T00:00:00Z"  # newest of the old ones: on the first page
-    change(id=cid, anchor_id="s:mine", version="v0", status="addressed_by_agent", created_at=when, replies=[], text="Written long ago.", flagged_at=when,
+    change(id=cid, anchor_id="s:mine", version="v0", status="addressed_by_agent", created_at=when, replies=[{"author": "reviewer@example.com", "text": "Noted long ago."}] if what == "note" else [], text="Written long ago.", flagged_at=when,
            **({"author": "agent:old", "decision_request": {"prompt": "Which one?", "options": [{"id": "a", "label": "A"}]}, "decision": {"verdict": "accept", "by": "reviewer@example.com", "ts": when}}
-              if what == "question" else {"author": "reviewer@example.com"}))
+              if what == "question" else {"author": "reviewer@example.com"} if what == "edit" else {"author": "agent:old"}))
     page, reads = visit()
     section, number = ("needs", "#tab-feedback-n") if what == "question" else ("ready", "#send-count")
     card = page.locator(f'#comment-list [data-comment-id="{cid}"]')
@@ -138,7 +139,7 @@ def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, widt
         change(status="open", decision=None)
     else:
         other, _ = visit(earlier=False)
-        assert other.request.put(f"{visit.base}api/comments/{cid}", data={"text": "Written again, not sent."}).ok
+        assert other.request.put(f"{visit.base}api/comments/{cid}" + ("/replies/0" if what == "note" else ""), data={"text": "Written again, not sent."}).ok
 
     def stands():
         page.wait_for_timeout(700)
@@ -151,12 +152,18 @@ def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, widt
         if width == 1440:
             page.locator("#aa-fresh").click()
         else:
-            page.evaluate("() => AnnotateDocs.reload()")
+            page.locator("#aa-fresh").dispatch_event("click")  # the feedback sheet covers it
     waits = []
-    page.route("**/comments.json?view=old*", lambda route: waits.append(route))
     rows._polls(page, 1)
+    if what == "note":  # its page of 50 goes before the Refresh, and the line is down: only the last check knows of the edit
+        page.route("**/comments.json?view=page*", lambda route: route.abort())
+        _down(page, 5)
+        page.wait_for_timeout(700)
+        page.evaluate("() => { document.querySelector('.earlier-top').scrollIntoView(); }")
+    page.route("**/comments.json?view=old*", lambda route: waits.append(route))
     refresh()
     stands()
+    page.unroute("**/comments.json?view=page*")
     assert waits  # its page of 50 is asked for again, and lands after the Refresh
     for route in list(waits):
         route.continue_()
@@ -176,7 +183,8 @@ def test_a_card_that_leaves_earlier_feedback_does_not_leave_the_page(visit, widt
 
 
 ODD = {"reply-text": {"replies": ["hi"]}, "reply-null": {"replies": [None, "hi"]}, "replies-text": {"replies": "hi"}, "replies-number": {"replies": 5},
-       "nothing": {"replies": None, "decision": None}, "answer-text": {"decision": "accept"}}
+       "nothing": {"replies": None, "decision": None}, "answer-text": {"decision": "accept"},
+       "author-number": {"author": 7, "replies": [{"author": 5, "text": 12, "ts": "2026-08-29T00:00:00Z", "sent_at": "2026-08-30T00:00:00Z"}], "decision": {"verdict": "comment", "by": 5, "text": 3}}}
 
 
 @pytest.mark.parametrize("width", [1440], ids=["desk"])
