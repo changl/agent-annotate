@@ -501,7 +501,8 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     if (ALSO_READ.has(linked) && !window.AA?.send?.locked()) {
       linkWaits = null;
       adoptCards([linked]);
-      if (VIEW_DOC && cardLinkId() === linked && findCommentById(linked)) { takeCardLink(); window.AA.route(); }
+      // Followed now, once: to the card, or without it to the version in the address.
+      if (VIEW_DOC && cardLinkId() === linked) { takeCardLink(); window.AA.route(); }
     }
     const gone = sentElsewhere();
     // The open Send window lists what another tab saved, as it does when it opens (readUnsent).
@@ -868,8 +869,10 @@ function draftCardIds(keep = () => true) {
 }
 // What the reviewer is looking at needs comments view=page left out.
 function needsVersion() {
-  return olderShown() && !oldList('version').pages[0]?.held;
+  return olderShown() && !linkPending() && !oldList('version').pages[0]?.held;
 }
+// The card in the address is still being read: until then its version is not opened and nothing else is read for it.
+const linkPending = () => !!linkWaits && cardLinkId() === linkWaits;
 const olderShown = () => !!STORE.partial && (DOC === 'review' || DOC === 'plans') && !!CURRENT_VERSION && CURRENT_VERSION !== projectedVersion();
 // What the banner says is waiting in LIVE for the document on screen
 // (worked out once per store read: it writes out every comment).
@@ -6746,6 +6749,7 @@ window.AnnotateDocs = {
   loaded: DOCS_LOADED,
   viewDoc: () => VIEW_DOC,
   activate: activateDoc,
+  linkPending,
   park: parkDoc,
   whenFrameReady,
   version: (doc) => withDoc(doc, () => CURRENT_VERSION),

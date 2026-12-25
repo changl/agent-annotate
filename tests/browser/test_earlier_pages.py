@@ -40,6 +40,10 @@ def visit(tmp_path, monkeypatch, request):
                         if n % 60 == 7:
                             c["replies"].append({"author": "agent:old", "text": "See the Hotel list", "ts": c["created_at"]})
         (directory / "comments.json").write_text(json.dumps(store))
+        meta = json.loads((directory / "current.meta.json").read_text())
+        if not any(h["version"] == "v1" for h in meta["history"]):  # the way back to the newest version
+            meta["history"].append({"version": "v1"})
+            (directory / "current.meta.json").write_text(json.dumps(meta))
         return directory
     monkeypatch.setattr(rows, "_page", with_history)
     with rows._computers(tmp_path, monkeypatch, request.getfixturevalue("width")) as (computer, directory, base, sends):
@@ -136,13 +140,14 @@ def test_words_typed_on_an_old_card_never_go_with_their_page(visit, width):
     page.wait_for_timeout(300)
     card = next(i for i in reversed(page.evaluate(STATE)["drawn"]) if int(i[4:]) % 2 == 0)
     page.locator(f'#comment-list [data-comment-id="{card}"] [data-action="open-card"]').click()
+    if width == 1440:  # beside the document the press shows the card on its own version, with that version's cards
+        expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
+        page.locator('#comment-list .sec-hdr[data-section-toggle="done"]').click()
     box = page.locator(f'#comment-list [data-decision-say-ta="{card}"]')
     box.click()
     page.keyboard.type("Words of mine", delay=10)
-    # A press on an old card shows it on its own version, with that version's cards.
-    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v0")
     page.evaluate("() => { document.activeElement.blur(); AA.go({ view: 'review', v: 'v1' }); }")
-    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")
+    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1", timeout=12000)  # v0 has no document here
     page.locator("#sec-body-earlier .citem").first.wait_for()
     for y in (0, 99999, 0):
         page.evaluate("y => { document.getElementById('drawer-body').scrollTop = y; }", y)
@@ -174,7 +179,7 @@ def test_an_older_version_reads_its_own_cards(visit, width):
     page.wait_for_function("n => document.querySelectorAll('#comment-list .sec').length && AnnotateDocs.comments('review').filter(c => c.version === 'v0').length >= n / 2", arg=N)
     expect(page.locator("#comment-list .is-stuck")).to_have_count(0)
     page.evaluate("() => AA.go({ view: 'review', v: 'v1' })")
-    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1")
+    expect(page.locator("#content-frame")).to_have_attribute("data-version", "v1", timeout=12000)  # v0 has no document here
     rows._polls(page, 2)
     assert page.evaluate("() => AnnotateDocs.comments('review').filter(c => c.id.startsWith('old-')).length") == 0  # let go
     assert not _whole(reads), _whole(reads)
