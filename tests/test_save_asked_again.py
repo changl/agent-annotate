@@ -347,6 +347,44 @@ def test_what_was_there_before_the_press_goes_also_unnamed(page):  # noqa: F811
     assert page.call("POST", "/api/rounds/submit", {**SEND, "since": "2999-01-01T00:00:00Z", "what": {}})["comment_ids"] == [cid]
 
 
+T = "2026-10-02T00:00:00Z"
+ODD = [{"decision": "accept"}, {"decision": 5}, {"decision": ["accept"]}, {"decision": {"verdict": "comment", "typed": ["x"]}},
+       {"replies": "hi"}, {"replies": ["hi", None]}, {"replies": {"k": 1}}, {"replies": [{}, {"author": None, "text": "x"}]}, {"replies": [{"author": ME, "typed": 5, "sent_at": T}]},
+       {"reopened": "x"}, {"reopened": ["x"]}, {"reopened": [{"by": [ME]}]}, {"decision_history": [{"typed": 5}, "x"]}, {"restored_by": [ME], "restored_at": 5},
+       {"edited_by": 5, "edited_at": 5}, {"created_at": "yesterday"}, {"created_at": None}, {"typed": "x"}, {"typed": 5}, {"typed": ["x", {}, {"id": ["x"], "mark": "save"}]}, {"typed": {"id": "x"}},
+       {"deleted_saves": 5}, {"status": None}, {"text": ["x"]}]
+
+
+@pytest.mark.parametrize("path", ["/api/rounds/submit", "/api/push-session"])
+@pytest.mark.parametrize("names", [True, False], ids=["named", "old-tab"])
+def test_oddly_stored_cards_never_stop_the_others(page, server, path, names):  # noqa: F811
+    """One card whose decision was a word closed the connection of every Send. Agents and older releases stored such rows."""
+    _, directory, _ = server
+    cid = page.ask()
+    page.answer(cid, SAVE, **A, text="A")
+    own = page.feedback(OTHER_SAVE, text="Own words")["id"]
+    store = json.loads((directory / "comments.json").read_text())
+    odd = [{"id": f"odd-{who}-{n}", "anchor_id": "s:old", "text": "t", "author": author, "created_at": T, "version": "v1", "status": "open",
+            "flagged_for_session": True, "flagged_at": T, **row} for n, row in enumerate(ODD) for who, author in (("agent", "agent:test"), ("own", ME))]
+    store["anchors"]["s:old"] = [*odd, *store["anchors"]["s:old"]]
+    store["deleted_saves"] = "x"
+    (directory / "comments.json").write_text(json.dumps(store))
+    # Beside them a card is read by the id of its text, and every save of the reviewer is taken, asked again or not.
+    page.call("GET", "/comments.json?view=page&also=t:tab9-1-x")
+    for again in ({}, {"again": True, "over": [""], "stood": ""}):
+        note = {"id": f"tab3-{len(again)}-abc", "mark": "save"}
+        page.call("POST", f"/api/comments/{own}/reply", {"text": f"Note {len(again)}", "typed": [note], **again})
+        page.feedback({**note, "id": note["id"] + "d"}, text=f"More {len(again)}", **again)
+        page.answer(page.ask(), {**note, "id": note["id"] + "e"}, text="Yes", **again)
+    parts = {cid: _parts(page, cid), own: [f"comment|{own}|"]}
+    press = {"since": page.card(cid)["decision"]["ts"], "what": parts} if names else {}
+    sent = page.call("POST", path, {**SEND, **press})
+    assert (own if "push" in path else cid) in {*sent["comment_ids"], *sent["held_ids"]}
+    assert not any(i.startswith("odd") for i in sent["held_ids"])
+    after = {c["id"]: c for c in page.cards()}
+    assert all(after[c["id"]].get(key) == c.get(key) for c in odd for key in ("decision", "replies", "reopened", "typed"))
+
+
 # Every kind a Send can take: how it is there before the press, and how it is made (again) after it.
 def _library(directory):
     save_copy(directory, {"schema_version": 1, "blocks": [{"id": b, "title": b, "current": "r1", "status": "needs_you", "revisions": [
