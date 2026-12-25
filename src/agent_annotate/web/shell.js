@@ -5912,7 +5912,10 @@ async function prepareDocCore(taken, held) {
     const created = IDENTITY ? await save(undefined, 'comments', 'gf', taken.gf, taken.gfTyped,
       Object.assign({ anchor_id: at, anchor_label: 'General feedback', version: taken.version, target: null }, taken.place), { anchorId: at, anchorLabel: 'General feedback' }) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
-    else { ok = keepConfirmed(at, created, true) && ok; if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
+    else { ok = keepConfirmed(at, created, true) && ok;
+      // The text that went has no id here any more: one that has was typed or put back meanwhile, with the same words.
+      if (taken.drafts.gf === taken.gf && !window.AnnotateTyped?.named({ key: 'gf', doc: taken.doc, text: taken.gf })) setDraft('gf', '', taken.drafts);
+    }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');

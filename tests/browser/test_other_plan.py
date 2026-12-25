@@ -196,14 +196,16 @@ def _refused(page):
     page.wait_for_timeout(500)
 
 
-def _a_send_waits(page, width):
-    """A Send of a note on Beta waits for the save of another; after ten seconds the page is free."""
+def _a_send_waits(page, width, box='#comment-list [data-decision-say-ta="beta-open-2"]'):
+    """A Send of a text in `box` on Beta waits for the save of another; after ten seconds the page is free."""
     line = Line(page.context)
     _go(page, "plans", "beta")
     line.how = "dead"
     _note(page, "beta-open-1")
     line.wait(page, 1)
-    page.locator('#comment-list [data-decision-say-ta="beta-open-2"]').fill(WORDS)
+    if box == "#gf-ta" and not page.locator(box).is_visible():
+        page.locator("#general-feedback-toggle").click()
+    page.locator(box).fill(WORDS)
     _open_send(page, width)
     page.locator("#round-submit-btn").click()
     page.wait_for_function("() => !AA.send.locked() && !document.body.querySelector(':scope > [inert]')", timeout=20000)
@@ -243,6 +245,25 @@ def test_a_waiting_send_takes_the_words_of_the_press_after_another_plan_and_back
         box = page.locator('#comment-list [data-decision-say-ta="beta-open-2"]')
         assert box.is_visible() and box.input_value() == "Other words"
     assert _drafts(page) == left
+
+
+@WIDTHS
+def test_the_same_words_typed_anew_during_a_send_stay(plans, width):
+    """Another text with the same words: the Send that waits takes the one of the press, and the box keeps the new one."""
+    page, directory = plans
+    line, box = _a_send_waits(page, width, "#gf-ta"), page.locator("#gf-ta")
+    feedback(page)
+    for words in ("", WORDS):
+        box.fill(words)
+    line.how = "good"
+    for _ in range(600):
+        went = [c for aid, items in json.loads((directory / "comments.json").read_text())["anchors"].items() if aid.startswith("general:") for c in items if c["text"] == WORDS]
+        if went:
+            break
+        page.wait_for_timeout(50)
+    page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=40000)
+    page.wait_for_timeout(1500)
+    assert len(went) == 1 and box.input_value() == WORDS and _drafts(page) == {"plan:beta": {"gf": WORDS}}
 
 
 def _drafts(page):
