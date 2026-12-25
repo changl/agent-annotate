@@ -171,13 +171,17 @@ const DRAFTS_KEY = new WeakMap();
 // own boxes (general feedback, composer) and the cards drawn in the rail.
 let VIEW_DRAFTS = null, CARD_DRAFTS = null;
 function draftsKey(doc) {
-  return 'annotate:drafts:' + location.pathname + ':' + (doc === 'plans' ? 'plan:' + PLAN_ID : doc);
+  return 'annotate:drafts:' + location.pathname + ':' + typedDoc(doc);
 }
+const typedDoc = doc => doc === 'plans' ? 'plan:' + PLAN_ID : doc;
 function loadDrafts(doc) {
   const drafts = readDrafts(doc);
   DRAFTS_KEY.set(drafts, draftsKey(doc));
+  for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
+// #40118: the id of the text in a box (named by its draft key), for the save that leaves with it now. See typed.js.
+const typedOf = (key, text) => window.AnnotateTyped?.typed({ key, doc: typedDoc(DOC), text });
 function readDrafts(doc) {
   let drafts;
   try { drafts = JSON.parse(localStorage.getItem(draftsKey(doc)) || '{}') || {}; } catch { return {}; }
@@ -664,6 +668,7 @@ function clearSentDrafts() {
     if (!window.AnnotateTyped?.posted({ key, card: id, doc, text })) return;
     CLEARED.delete(at);
     delete DRAFTS[key];
+    window.AnnotateTyped.shows({ key, doc: typedDoc(doc), text: '' });
     hit.push(id);
     const box = key === 'gf' ? '#gf-ta, #sum-gf-ta' : key.startsWith('say:') ? '[data-decision-say-ta="' + cssEsc(id) + '"]' : '[data-reply-for="' + cssEsc(key) + '"]';
     if (key === 'gf' && doc !== VIEW_DOC) return; // the box on screen is another document's
@@ -1119,8 +1124,9 @@ const SAVE_LIMIT = 15000;
 // #40118: tells typed.js which texts this save carries, then that the server has them.
 const going = post => window.AnnotateTyped ? window.AnnotateTyped.going(post) : () => {};
 // A save returns null with no answer, false when refused; `ms`: what is left of a Send's one limit (em5q D2).
-async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, ms = SAVE_LIMIT) {
-  const has = going({ kind: anchorId.startsWith('general:') ? 'gf' : 'pop', doc: (extra && extra.doc) || 'review', text });
+// `typed`: the ids of the texts in it (typedOf), taken at the press.
+async function apiCreateComment(anchorId, anchorLabel, text, version, target, extra, ms = SAVE_LIMIT, typed) {
+  const has = going({ kind: anchorId.startsWith('general:') ? 'gf' : 'pop', doc: (extra && extra.doc) || 'review', text, typed });
   try {
     const r = await fetch(apiUrl('./api/comments' + authorQuery()), {
       method: 'POST',
@@ -1135,6 +1141,7 @@ async function apiCreateComment(anchorId, anchorLabel, text, version, target, ex
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
+        typed,
         ...extra,
       }),
       signal: AbortSignal.timeout(ms),
@@ -1146,7 +1153,7 @@ async function apiCreateComment(anchorId, anchorLabel, text, version, target, ex
 }
 
 async function apiPutComment(id, patch) {
-  const has = going({ card: id, text: patch.text });
+  const has = going({ card: id, text: patch.text, typed: patch.typed });
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + authorQuery()), {
       method: 'PUT',
@@ -1163,8 +1170,8 @@ async function apiPutComment(id, patch) {
   return null;
 }
 
-async function apiReply(id, text, ms = SAVE_LIMIT) {
-  const has = going({ card: id, text });
+async function apiReply(id, text, ms = SAVE_LIMIT, typed) {
+  const has = going({ card: id, text, typed });
   try {
     const r = await fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/reply' + authorQuery()), {
       method: 'POST',
@@ -1172,6 +1179,7 @@ async function apiReply(id, text, ms = SAVE_LIMIT) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
+        typed,
         author: AUTHOR,
         author_name: IDENTITY && IDENTITY.name,
         author_email: IDENTITY && IDENTITY.email,
@@ -1217,8 +1225,8 @@ async function apiRestore(id) {
 
 // `win`: the window of the document the card is in, which sends it (a card in
 // the document posts from the document, as it always has).
-async function apiDecision(id, verdict, text, optionId, win = window, ms = SAVE_LIMIT) {
-  const has = going({ card: id, text });
+async function apiDecision(id, verdict, text, optionId, win = window, ms = SAVE_LIMIT, typed) {
+  const has = going({ card: id, text, typed });
   try {
     const r = await win.fetch(apiUrl('./api/comments/' + encodeURIComponent(id) + '/decision' + authorQuery()), {
       method: 'POST',
@@ -1227,6 +1235,7 @@ async function apiDecision(id, verdict, text, optionId, win = window, ms = SAVE_
       body: JSON.stringify({
         verdict,
         text: text || undefined,
+        typed,
         option_id: optionId,
         evidence: document.getElementById('content-frame')?.contentWindow?.__ANNOTATE_CONTENT_META__?.evidence?.[id],
         author: AUTHOR,
@@ -3466,13 +3475,13 @@ function answerBlockHtml(c) {
       ${c.decision?.catalog_conflict && !S.doc ? '<p>A newer decision is current in Plans; this vote is preserved in history.</p>' : ''}
     </div>`;
 }
-async function apiReplyNote(id, idx, ts, text) {
-  const has = going({ card: id, text });
+async function apiReplyNote(id, idx, ts, text, typed) {
+  const has = going({ card: id, text, typed });
   try {
     const url = apiUrl('./api/comments/' + encodeURIComponent(id) + '/replies/' + idx + authorQuery());
     const r = text == null
       ? await fetch(url + (url.includes('?') ? '&' : '?') + 'ts=' + encodeURIComponent(ts), { method: 'DELETE', signal: AbortSignal.timeout(SAVE_LIMIT) })
-      : await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ts, text }), signal: AbortSignal.timeout(SAVE_LIMIT) });
+      : await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ts, text, typed }), signal: AbortSignal.timeout(SAVE_LIMIT) });
     if (r.ok) has();
     return r.ok;
   } catch { return false; }
@@ -3484,7 +3493,8 @@ async function addNote(root, id) {
   const drafts = DRAFTS, typed = drafts['say:' + id];
   // No answer yet: the first note answers the card in words.
   if (!decisionAnswer(c)) return submitDecision(root, id, 'comment', text, undefined, typed);
-  const saved = await saveInTurn(id, typed, () => apiReply(id, text));
+  const ids = typedOf('say:' + id, text);
+  const saved = await saveInTurn(id, typed, () => apiReply(id, text, undefined, ids));
   if (saved) {
     keepSaved(saved);
     clearSayDraft(id, typed, drafts);
@@ -3495,15 +3505,16 @@ async function addNote(root, id) {
 async function saveNote(root, id, key, text) {
   const c = findCommentById(id);
   if (!c || !text) return false;
+  const ids = typedOf('note:' + id + '|' + key, text);
   if (key === 'decision') {
     const d = answerOf(c);
     const verdict = d.verdict;
     const body = verdict === 'select' ? choiceLabel({ ...c, decision: d }) + '\n\n' + text : text;
     // No box text goes with it, so the add-note box keeps what it holds.
-    return !!(await submitDecision(root, id, verdict, body, d.option_id));
+    return !!(await submitDecision(root, id, verdict, body, d.option_id, null, ids));
   }
   const n = cardNotes(c).find(n => n.key === key);
-  const ok = n && await saveInTurn(id, null, () => apiReplyNote(id, n.idx, n.ts, text));
+  const ok = n && await saveInTurn(id, null, () => apiReplyNote(id, n.idx, n.ts, text, ids));
   if (ok) { await refreshStore(id); markReadAfterAction(id); }
   return !!ok;
 }
@@ -3951,7 +3962,7 @@ function wireCardActions(root, scope = root) {
     if (!c || !text) return;
     btn.disabled = true;
     // Saved text goes to the agent with the next Send; a closed comment re-opens.
-    const patch = c.status === 'open' ? { text } : { text, status: 'open' };
+    const patch = { text, typed: typedOf('edit:' + id, text), ...(c.status === 'open' ? {} : { status: 'open' }) };
     if (await saveInTurn(id, null, () => apiPutComment(id, patch))) { // em5q: a Send waits for it and holds the card if it fails
       delete editingComment[id];
       setDraft('edit:' + id, '');
@@ -3982,7 +3993,7 @@ function wireCardActions(root, scope = root) {
     ta.value = '';
     delete replyError[id];
     renderDrawer();
-    let posted = await settlePending(apiReply(id, text));
+    let posted = await settlePending(apiReply(id, text, undefined, typedOf(id, text)));
     pendingEdits.delete(reply);
     unpost();
     // An answer lost on the way back: the server may have the reply anyway.
@@ -4033,7 +4044,7 @@ function decisionCommentText(root, id) {
 // em5q: `typed`, the box's text this save carries (its draft is cleared only
 // while it still reads exactly that). Saves on one card (answers, notes, note
 // edits) go one after another, so a late answer to an earlier one never covers
-// a later one, and a Send waits for them (submitPage).
+// a later one, and a Send waits for them (submitPage). `ids`: see typedOf.
 const cardSaves = new Map(); // card id → { post, typed }
 const covered = new WeakMap(); // an answer on its way → the saved one under it, which a failure puts back
 async function saveInTurn(id, typed, send) {
@@ -4041,7 +4052,7 @@ async function saveInTurn(id, typed, send) {
   cardSaves.set(id, save);
   try { return await settlePending(save.post); } finally { if (cardSaves.get(id) === save) cardSaves.delete(id); }
 }
-async function submitDecision(root, id, verdict, text, optionId, typed = null) {
+async function submitDecision(root, id, verdict, text, optionId, typed = null, ids = typedOf('say:' + id, typed)) {
   setDecisionButtonsDisabled(root, id, true);
   setDecisionFeedback(root, id, 'Sending…', false);
   const c = storedComment(id);
@@ -4068,7 +4079,7 @@ async function submitDecision(root, id, verdict, text, optionId, typed = null) {
   }
   const drafts = typedDrafts('say:' + id);
   const win = (root.ownerDocument || root).defaultView || window;
-  const result = await saveInTurn(id, typed, () => apiDecision(id, verdict, text, optionId, win));
+  const result = await saveInTurn(id, typed, () => apiDecision(id, verdict, text, optionId, win, undefined, ids));
   pendingEdits.delete(optimistic);
   if (!result) {
     if (c) {
@@ -4409,7 +4420,7 @@ async function savePopover() {
   });
   setActiveTab('feedback');
   focusSidebarCard(temp.id);
-  let created = await settlePending(apiCreateComment(at.anchorId, at.anchorLabel, text, at.version || CURRENT_VERSION, at.target, place));
+  let created = await settlePending(apiCreateComment(at.anchorId, at.anchorLabel, text, at.version || CURRENT_VERSION, at.target, place, undefined, typedOf('pop', text)));
   dropPendingComment(temp);
   // An answer lost on the way back: the server may have the comment anyway.
   if (!created && await pollStore()) created = sentLanded('pop', sent, LIVE);
@@ -4593,6 +4604,7 @@ const TYPED = {
     const now = [...shown.filter(b => !inDoc(b)).map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
     const next = add(now);
     typeDraft(key, r.kind === 'pop' ? Object.assign({}, r.where, was && was.anchorId ? was : {}, { text: next }) : next);
+    window.AnnotateTyped.shows({ key, doc: TYPED.doc(), text: next });
     boxes.forEach(b => { b.value = inDoc(b) ? DOC_CARD.editing[id + '|' + r.part] = add(b.value) : next; });
     if (r.kind === 'gf') setGeneralFeedbackOpen(true);
     else if (r.kind === 'pop') { if (!shown.length) reopenPopDraft(); }
@@ -5389,9 +5401,9 @@ function takeDrafts() {
   const carried = c => cardSaves.has(c.id) && cardSaves.get(c.id).typed === DRAFTS['say:' + c.id];
   return {
     drafts: DRAFTS, version: CURRENT_VERSION, place: planFields(),
-    says: flattenAll(false).filter(c => (hasSayDraft(c) || strandedSay(c)) && !carried(c)).map(c => ({ c, text: DRAFTS['say:' + c.id] })),
-    replies: flattenAll(false).filter(replyDraft).map(c => ({ c, text: DRAFTS[c.id] })),
-    gf: gfDraft() ? DRAFTS.gf : '',
+    says: flattenAll(false).filter(c => (hasSayDraft(c) || strandedSay(c)) && !carried(c)).map(c => ({ c, text: DRAFTS['say:' + c.id], typed: typedOf('say:' + c.id, DRAFTS['say:' + c.id]) })),
+    replies: flattenAll(false).filter(replyDraft).map(c => ({ c, text: DRAFTS[c.id], typed: typedOf(c.id, DRAFTS[c.id]) })),
+    gf: gfDraft() ? DRAFTS.gf : '', gfTyped: typedOf('gf', gfDraft()),
   };
 }
 // Saves those drafts, as they read at the press, to the plan and version they
@@ -5412,22 +5424,22 @@ async function prepareDocCore(taken, held, by) {
     return r;
   };
   const here = (key, text) => (taken.drafts[key] || '') === text; // not here: another tab sent it since the press
-  for (const { c: shown, text } of taken.says) {
+  for (const { c: shown, text, typed } of taken.says) {
     if (!here('say:' + shown.id, text)) continue;
     const target = targetOf(shown);
     if (held.has(shown.id) || held.has(target.id)) continue;
     wrote++;
     const r = await save(ms => isUnresolvedDecision(target)
-      ? apiDecision(target.id, 'comment', text.trim(), undefined, window, ms) : apiReply(target.id, text.trim(), ms));
+      ? apiDecision(target.id, 'comment', text.trim(), undefined, window, ms, typed) : apiReply(target.id, text.trim(), ms, typed));
     if (r) { ok = keepSaved(r) && ok; clearSayDraft(shown.id, text, taken.drafts); delete decisionChanging[shown.id]; }
     else { ok = false; failed.push(shown.id); held.add(shown.id).add(target.id); }
   }
-  for (const { c: shown, text } of taken.replies) {
+  for (const { c: shown, text, typed } of taken.replies) {
     if (!here(shown.id, text)) continue;
     const target = targetOf(shown);
     if (held.has(shown.id) || held.has(target.id)) continue;
     wrote++;
-    const r = await save(ms => apiReply(target.id, text.trim(), ms));
+    const r = await save(ms => apiReply(target.id, text.trim(), ms, typed));
     if (r && (taken.drafts[shown.id] || '') === text) {
       setDraft(shown.id, '', taken.drafts);
       document.querySelectorAll('[data-reply-for="' + cssEsc(shown.id) + '"]').forEach(ta => { if (ta.value === text) ta.value = ''; });
@@ -5438,7 +5450,7 @@ async function prepareDocCore(taken, held, by) {
   if (gf && here('gf', taken.gf)) {
     wrote += IDENTITY ? 1 : 0;
     const at = 'general:' + taken.version;
-    const created = IDENTITY ? await save(ms => apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place, ms)) : null;
+    const created = IDENTITY ? await save(ms => apiCreateComment(at, 'General feedback', gf, taken.version, null, taken.place, ms, taken.gfTyped)) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
     else { ok = keepConfirmed(at, created, true) && ok; if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
   }

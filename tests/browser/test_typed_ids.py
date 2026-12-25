@@ -106,6 +106,38 @@ def test_one_text_shown_in_two_tabs_goes_once(tmp_path, monkeypatch, width):
 
 
 @WIDTHS
+def test_a_save_carries_the_id_of_its_text(tmp_path, monkeypatch, width):
+    """A second try has the same id, also after a reload and from another tab; a text typed on or typed anew has its own."""
+    with _plan(tmp_path, monkeypatch, width) as (page, show, send, sent):
+        def fails(tab):
+            """What a save that never reaches the server carries."""
+            carried = []
+            tab.route("**/api/comments*", lambda route: (carried.append(route.request.post_data_json["typed"]), route.abort("failed")), times=1)
+            assert _press_send(tab, width)
+            tab.keyboard.press("Escape")
+            (typed,), = carried
+            return typed
+
+        show(page, "v1")
+        page.locator("#gf-ta").press_sequentially(GENERAL)
+        first = fails(page)
+        assert first["mark"].startswith(f"{len(GENERAL)}:")
+        other = _two(page, width)
+        show(other, "v1")
+        page.reload(wait_until="networkidle")
+        show(page, "v1")
+        assert fails(page) == fails(other) == first
+        page.locator("#gf-ta").press("End")
+        page.locator("#gf-ta").press_sequentially("!")
+        second = fails(page)
+        page.locator("#gf-ta").press("Backspace")
+        third = fails(page)
+        assert len({typed["id"] for typed in (first, second, third)}) == 3 and third["mark"] == first["mark"]
+        send(page, 1)
+        assert sent() == ["v1"]
+
+
+@WIDTHS
 def test_one_text_typed_on_in_two_tabs_at_once_becomes_two(tmp_path, monkeypatch, width):
     with _plan(tmp_path, monkeypatch, width) as (page, show, send, _sent):
         show(page, "v1")
