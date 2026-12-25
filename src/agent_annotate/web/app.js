@@ -872,16 +872,18 @@
     setNote(GO_ON, 'is-queued', 3600000);
     if (open) render();
   }
-  // The same tab after a reload in the middle of a Send (cutSend): it only asks what became of it.
+  // The same tab after a reload in the middle of a Send (cutSend): it only asks what became of it, for half a minute, as a
+  // request that was on its way can still land.
   async function afterReload(cut) {
     const docs = window.AnnotateDocs;
     let got = null;
     if (cut.left) {
-      setNote('Asking whether your Send arrived…', 'is-queued', 3600000);
-      for (let n = 1; !(got = await docs.askSaved(cut.id)); n++) await docs.pause(n);
+      setNote('Checking whether your Send arrived…', 'is-queued', 3600000);
+      const until = Date.now() + 30000;
+      for (let n = 1; !(got = await docs.askSaved(cut.id)) || !(got.sent || got.old || Date.now() > until); n++) await docs.pause(n);
     }
     const sent = got && got.sent, n = sent ? sent.comment_count + sent.edit_count : 0;
-    if (sent) { setNote('✅ Your Send arrived (' + n + ')', 'is-success', 20000); return; }
+    if (sent) { setNote(n ? '✅ Your Send arrived (' + n + ')' : 'Your Send arrived: everything had already been sent', 'is-success', 20000); return; }
     const line = got && got.old ? 'Not known whether your Send arrived. What still waits here has not gone: press Send again.' : 'The Send did not go out. Press Send again.';
     setNote(line, 'is-queued', 20000);
     if (sending || !plan().total) return;
@@ -959,7 +961,7 @@
     lastSend = { ts: new Date().toISOString(), version: docs.version('review') || '', result, items: sent, fresh: true, send_id: r.send_id, delivery_id: r.delivery_id };
     if (failedSay) {
       // A partial Send: the summary stays open on what is still pending.
-      setNote(result, r.delivered ? 'is-success' : 'is-queued');
+      setNote(open ? result : result + '. ' + failedSay, r.delivered ? 'is-success' : 'is-queued', open ? 0 : 20000);
       shownFor = r;
       shownSay = failedSay;
       render();

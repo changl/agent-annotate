@@ -70,6 +70,10 @@ def _once(directory, n, how):
     assert str(card.get("replies")).count(WORDS) <= 1
 
 
+def _box_empty(page, n):
+    return not page.evaluate("n => (JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')['say:question-' + n] || '')", n)
+
+
 def _open(page, width):
     page.set_viewport_size({"width": width, "height": 960})
     ready(page)
@@ -169,8 +173,10 @@ def test_the_tab_is_loaded_again_before_the_answer(tmp_path, monkeypatch, cut, h
             for n, _ in SERIES[1:3]:
                 _is_answered(page, n)
         elif cut == "send":
+            if how == "dead":  # it can still land: for half a minute the page only asks
+                page.wait_for_function("() => /Checking whether your Send arrived/.test(document.getElementById('send-note').textContent)")
             page.wait_for_function("how => how === 'lost' ? /Your Send arrived \\(2\\)/.test(document.getElementById('send-note').textContent)"
-                                   " : /The Send did not go out/.test(document.getElementById('round-confirm-sub').textContent)", arg=how, timeout=20000)
+                                   " : /The Send did not go out/.test(document.getElementById('round-confirm-sub').textContent)", arg=how, timeout=45000)
         else:
             page.wait_for_function("() => /The Send did not go out. Press Send again/.test(document.getElementById('round-confirm-sub').textContent)")
         asked = len([p for p in line.asked if p.startswith("rounds")])
@@ -191,6 +197,35 @@ def test_the_tab_is_loaded_again_before_the_answer(tmp_path, monkeypatch, cut, h
         for n, what in SERIES[1:3]:
             _once(directory, n, what)
         assert page.evaluate("() => Object.keys(localStorage).filter(k => /^annotate:(saves|send):/.test(k))") == []
+
+
+def test_a_send_that_lands_after_the_page_gave_it_up_goes_once(tmp_path, monkeypatch):
+    """The tab was loaded again while its request was still under way, and the request arrives after "did not go out"."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
+        line, held = Line(page.context, re.compile(r"/api/rounds/submit")), []
+        page.context.on("request", lambda r: held.append(r) if "/api/rounds/submit" in r.url else None)
+        _open(page, 1440)
+        for n in (2, 3):
+            _press(page, n, "both")
+        _saved(page, 2, 3)
+        line.how = "dead"
+        _open_send(page, 1440)
+        page.locator("#round-submit-btn").click()
+        line.wait(page, 1)
+        url, body = held[0].url, held[0].post_data
+        page.reload()
+        ready(page)
+        page.wait_for_function("() => /The Send did not go out/.test(document.getElementById('round-confirm-sub').textContent)", timeout=45000)
+        line.how = "good"
+        assert page.evaluate("async ([url, body]) => (await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).status", [url, body]) == 200
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis') || /already been sent/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
+        wait_sends(sends, 1)
+        (sent,) = _rounds(directory)
+        assert [a["comment_id"] for a in sent["answers"]] == ["question-2", "question-3"]
+        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
+        for n in (2, 3):
+            _once(directory, n, "both")
 
 
 def test_a_slow_line_says_so_and_a_note_shows_at_once(tmp_path, monkeypatch):
@@ -248,18 +283,23 @@ def test_two_tabs_ask_for_the_same_save(tmp_path, monkeypatch):
         assert len(_rounds(directory)) == 1 and len(_rounds(directory)[0]["answers"]) == 1
 
 
+CLOSED = {"withdrawn": "The agent withdrew this question meanwhile", "resolved": "The agent finished this card meanwhile",
+          "addressed": "The agent finished this card meanwhile", "aside": "It was set aside for later somewhere else"}
+
+
 @pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
-@pytest.mark.parametrize("since", ["answered", "discarded", "withdrawn", "published"])
+@pytest.mark.parametrize("since", ["answered", "discarded", "published", *CLOSED])
 @pytest.mark.parametrize("how", ["lost", "dead"])
 def test_a_save_asked_again_in_the_open_tab_never_undoes_what_was_done_since(tmp_path, monkeypatch, width, since, how):
     """Review 29A. "lost": the server had the save before the other screen acted; "dead": it had not."""
-    if (width == 390 and since not in ("answered", "discarded")) or (how, since) == ("lost", "withdrawn"):
-        pytest.skip("the same on both; an answered question is not withdrawn")
+    if (width == 390 and since not in ("answered", "discarded", "resolved")) or how == "lost" and since in ("withdrawn", "aside"):
+        pytest.skip("the same on both; an answered question is not withdrawn or set aside")
+    what = "both" if width == 1440 else "choice"
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
         base, line = page.url.split("#")[0], Line(page.context)
         _open(page, width)
         line.how = how
-        _press(page, 2, "both")
+        _press(page, 2, what)
         _is_answered(page, 2)
         line.wait(page, 1)
         other = page.context.browser.new_context().new_page()
@@ -278,21 +318,42 @@ def test_a_save_asked_again_in_the_open_tab_never_undoes_what_was_done_since(tmp
             _agent(base, "api/comments/question-2", {"decision_request": None, "withdraw_reason": "settled"}, "PUT")
         if since == "published":
             _publish(tmp_path, directory, base, "v2")
+        if since == "resolved":
+            _publish(tmp_path, directory, base, "v2", numbers={1, 3, 4, 5})
+            _agent(base, "api/comments/question-2", {"status": "resolved_in_version", "resolved_in_version": "v2",
+                                                     "resolution_anchor_id": "s:checks"}, "PUT")
+        if since == "addressed":
+            _agent(base, "api/comments/question-2", {"status": "addressed_by_agent", "response_text": "Done."}, "PUT")
+        if since == "aside":
+            _card(other, 2).locator('[data-decision-action="later"]').first.click()
+            other.wait_for_timeout(500)
         before = [c for c in _store(directory) if c["number"] == 2]
         line.how = "good"
         page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=20000)
         page.wait_for_timeout(1000)
         after = [c for c in _store(directory) if c["number"] == 2]
-        if since in ("answered", "discarded") or how == "lost":
+        if since != "published" or how == "lost":
             assert after == before  # not a byte changed
         if since in ("answered", "discarded"):
             assert (after[0]["decision"]["option_id"], bool(after[0]["decision"].get("discarded"))) == ("later", since == "discarded")
-        else:
-            assert sum(f"2. {WORDS}" in str((c.get("decision") or {}).get("text")) for c in after) == 1  # the answer is there, once
+        elif since == "published" or how == "lost":
+            assert sum("Ship now" in str((c.get("decision") or {}).get("text")) for c in after) == 1  # the answer is there, once
+        else:  # the card stays as it was closed; what was pressed is in its box, and goes when Send is pressed
+            text = "Ship now" + (f"\n\n2. {WORDS}" if what == "both" else "")
+            _box(page, 2).wait_for(state="visible")
+            assert _box(page, 2).input_value() == text
+            assert f"{CLOSED[since]}. Your answer was not saved." in _card(page, 2).inner_text()
+            _open_send(page, width)
+            page.locator("#round-submit-btn").click()
+            _sent(page)
+            wait_sends(sends, 1)
+            assert str(_rounds(directory)).count("Ship now") and str(_store(directory)).count("Ship now") >= 1
+            assert _box_empty(page, 2)
         if how == "dead" and since in ("answered", "discarded"):
             text = _card(page, 2).inner_text()
+            assert "Your choice was: Ship now." in text
             assert ("discarded" if since == "discarded" else "answered somewhere else since") in text and "Not saved" in text, text
-            assert page.evaluate("() => JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')['say:question-2']") == f"2. {WORDS}"
+            assert page.evaluate("() => JSON.parse(localStorage.getItem('annotate:drafts:/:review') || '{}')['say:question-2'] || ''") == (f"2. {WORDS}" if what == "both" else "")
 
 
 def test_an_older_answer_kept_here_never_goes_over_a_newer_one(tmp_path, monkeypatch):

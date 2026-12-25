@@ -603,8 +603,9 @@ def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
         for r in c.get("replies") or []:
             if "sent_at" in r and not r["sent_at"] and not r.get("discarded_at") and r.get("author") in authors:
                 yield name(r["author"], r.get("ts"), r.get("edited_at"), r.get("text")), r.get("edited_at") or r.get("ts")
-    return {c["id"] for items in store["anchors"].values() for c in items
-            if any(_iso_timestamp(ts) >= since and name not in (what.get(c["id"]) or ()) for name, ts in parts(c))}
+    names = {name for of_card in what.values() if isinstance(of_card, list) for name in of_card if isinstance(name, str)}
+    return {c["id"] for items in store["anchors"].values() for c in items  # any card's: a new version takes parts along to its copy
+            if any(_iso_timestamp(ts) >= since and name not in names for name, ts in parts(c))}
 
 
 def _places(store: dict, ids: set) -> dict:
@@ -668,6 +669,26 @@ def _overtaken(payload: dict, *now: set[str]) -> bool:
     since, by hand on another screen: the repeat is refused. A first try is the last press and goes, as ever."""
     over = payload.get("over")
     return payload.get("again") is True and isinstance(over, list) and any(not names & {o for o in over if isinstance(o, str)} for names in now)
+
+
+def _finished(c: dict) -> str:
+    """Why a card no longer waits for the reviewer, "" while it does (shell.js: finished)."""
+    status = c.get("status")
+    return ("withdrawn" if c.get("withdrawn") else status if status in ("addressed_by_agent", "resolved_in_version", "archived")
+            else "later" if _is_set_aside(c) else "")
+
+
+def _finished_since(payload: dict, store: dict, card: dict, order: dict) -> str | None:
+    """The same for the card itself: `stood` was its state at the press, and by now the agent closed it or it was set aside.
+    A repeat never opens it again. A question that a new version asks again still waits: that repeat is taken."""
+    now, stood = _finished(card), payload.get("stood")
+    if payload.get("again") is not True or not isinstance(stood, str) or now in ("", stood):
+        return None
+    if now == "later":
+        return "it was set aside for later somewhere else"
+    if any(not _finished(c) for c in _unanswered_copies(store, card, order)):
+        return None
+    return "the agent withdrew this question meanwhile" if now == "withdrawn" and card.get("status") != "resolved_in_version" else "the agent finished this card meanwhile"
 
 
 def _newer_answers(store: dict, card: dict, order: dict) -> list[set[str]]:
@@ -1811,6 +1832,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     _cold_versions = None  # (snapshot store, versions of its live cold anchors items, from the open record)
     _cold_declined = {}  # page dir -> (docs signature, item count) when a split found too little cold
     _store_responses = {}
+    # shortcut: Sends that had nothing to deliver, (send_id, pushed), are known until this server stops; after that
+    # _after_press alone keeps a repeat from taking later words. Upgrade: keep them in the store.
+    _empty_sends = set()
     _store_builds = {}  # whole reads being built: (store signature, view, mark) -> Future, joined by the next reader
     _store_revision = None
     _item_stamps = {}  # id -> ((area, anchor, marshal bytes), _item_stamp) as of the last _store_cards
@@ -2575,6 +2599,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 return self._respond(200, json.dumps({**c, "ok": True}, ensure_ascii=False).encode())
             if _overtaken(payload, {reply.get("text")}):
                 return self._respond(409, json.dumps({"error": "the note was changed somewhere else", "card": c}, ensure_ascii=False).encode())
+            if why := _finished_since(payload, store, c, self._version_order()):
+                return self._respond(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
             remember(c, author)
             answers = reply is _answering_reply(c)
             if method == "PUT":
@@ -4238,12 +4264,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                                     resolution_anchor, "resolution"))
                     return
             # What the reviewer changes here: a pin's place alone is no edit, and a Save without a change is nothing at all.
-            changes = payload.keys() - {"author", "author_name", "author_email", "typed", "over", "again"} if human(author) else set()
+            changes = payload.keys() - {"author", "author_name", "author_email", "typed", "over", "again", "stood"} if human(author) else set()
             typed = _typed(payload, author) if "text" in payload else []
             if _holds(c, typed, author):
                 return self._respond(200, json.dumps(c, ensure_ascii=False).encode(), "application/json")
             if human(author) and _overtaken(payload, {c.get("text") if "text" in payload else c.get("status", "open")}):
                 return self._respond(409, json.dumps({"error": "it was changed somewhere else", "card": c}, ensure_ascii=False).encode())
+            if human(author) and (why := _finished_since(payload, store, c, self._version_order())):
+                return self._respond(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
             if typed:
                 c["typed"] = [*(c.get("typed") or []), *typed]
             if (changes and changes <= {"text", "status"} and "text" in changes and c.get("flagged_for_session")
@@ -4450,6 +4478,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         if same:
                             found = (anchor_id, c)
                             break
+                        if why := _finished_since(payload, store, c, self._version_order()):
+                            return self._respond(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
                         remember(c, author)
                         c.setdefault("replies", []).append(reply)
                         # T9: a USER reply on an agent-addressed comment is
@@ -4718,7 +4748,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         """
         from .categories import validate_send
         author = self._author(parsed)
-        send, held = {}, set()
+        payload, send, held = {}, {}, set()
         if self.headers.get("Content-Length", "0") not in ("", "0"):
             payload = self._bounded_json_body()
             if payload is None:
@@ -4769,6 +4799,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 self._v2_save(store)
             else:
                 delivery["delivery"] = "noop"
+                self._empty_sends.add((send.get("send_id"), True))
         print(f"  POST /api/push-session → {flagged_count} comment(s), {delivery['delivery']}, monitors={delivery['monitor_count']}, by {author}", flush=True)
         self._respond(200, json.dumps({
             "ok": True,
@@ -4835,6 +4866,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         once. `pushed`: older pages send a round and a push under one id, so each looks for its own."""
         sent = next((r for r in reversed(_receipts(self.artifact_dir / "rounds.ndjson")) if send.get("send_id")
                      and r.get("send_id") == send["send_id"] and r.get("by") in authors and bool(r.get("pushed")) == pushed), None)
+        if not sent and send.get("send_id") and (send["send_id"], pushed) in self._empty_sends:
+            sent = {"id": None, "delivery": "noop"}
         if not sent:
             return None
         ids = list(dict.fromkeys(a["comment_id"] for a in sent.get("answers") or []))
@@ -4998,6 +5031,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 gone = (c.get("decision") or {}).get("discarded")
                 return defer(409, json.dumps({"error": "the answer was discarded somewhere else" if gone else "it was answered somewhere else since",
                                               "card": c}, ensure_ascii=False).encode())
+            if why := _finished_since(payload, store, c, self._version_order()):
+                return defer(409, json.dumps({"error": why, "card": c, "finished": True}, ensure_ascii=False).encode())
 
             remember(c, author)
             # em5q: words on a withdrawn question are a note; #40100: unless they replace its unsent answer
@@ -5267,6 +5302,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             if not comment_ids and not edits and not note:
                 if cleared_archived:
                     self._v2_save(store)
+                self._empty_sends.add((send.get("send_id"), False))
                 return defer(200, json.dumps({"ok": True, "delivery": "noop", "comment_count": 0,
                                               "comment_ids": [], "verdict_counts": verdict_counts,
                                               "undecided_count": len(undecided_ids),
@@ -6087,6 +6123,7 @@ def make_handler(
     BoundHandler.trusted_access_origins = trusted_access_origins
     # Cache the current revision per view, encoding and reader, with a separate marked variant.
     BoundHandler._store_responses = {}
+    BoundHandler._empty_sends = set()
     BoundHandler._store_builds = {}
     BoundHandler._store_snapshot = None
     BoundHandler._store_merged = None

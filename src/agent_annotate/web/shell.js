@@ -1137,18 +1137,20 @@ const SAVE_LIMIT = 15000;
 // #40118: tells typed.js which texts this save carries, then that the server has them.
 const going = post => window.AnnotateTyped ? window.AnnotateTyped.going(post) : () => {};
 // An edit's words stay in its box until the server has them, so nothing of it is kept apart (newSave).
-const apiPutComment = (id, patch, at = Date.now()) => sure({ id: newSendId(), at, card: id, method: 'PUT', path: 'comments/' + encodeURIComponent(id), body: Object.assign(whoAmI(), { over: [(c => c && (patch.text === undefined ? c.status || 'open' : c.text))(storedComment(id))] }, patch) });
+const apiPutComment = (id, patch, at = Date.now()) => sure({ id: newSendId(), at, card: id, method: 'PUT', path: 'comments/' + encodeURIComponent(id), body: Object.assign(whoAmI(), { stood: finished(id), over: [(c => c && (patch.text === undefined ? c.status || 'open' : c.text))(storedComment(id))] }, patch) });
 
 // ── A save until the server has answered it ──
 // No answer is not a refusal: on a slow line the server often has the save already. So the page never calls it failed. It
 // keeps the save on this device, shows it as being saved and asks again, with the same id (the server takes it once),
 // until there is an answer; also after a reload. Only a refusal gives the words back, with the server's reason.
 // { id, at, card, path, body, key: its box's draft key, words: the text of that box, doc: its drafts, place }
-// body.over: what stood there at the press. Asked `again`, the server refuses a save when something newer stands there.
+// body.over: what stood there at the press, body.stood: whether the card was closed then. Asked `again`, the server refuses
+// a save when something newer stands there or the card was closed since.
 const OUT = 'annotate:saves:' + location.pathname + ':', SLOW_AFTER = 10000;
 const SAVES = new Map(); // every tab's, by id
 const underWay = new Set(); // those this tab asks for
-let refusedWhy = '', overtaken = false; // the server's reason, and whether something newer stands there: read right after a save came back as refused
+// The server's reason, whether something newer stands there, whether the card was closed since: read right after a refusal.
+let refusedWhy = '', overtaken = false, closedSince = false;
 function readSave(id, json) { try { SAVES.set(id, JSON.parse(json)); } catch { /* not one */ } }
 try { for (const k of Object.keys(localStorage)) if (k.startsWith(OUT)) readSave(k.slice(OUT.length), localStorage.getItem(k)); } catch {}
 window.addEventListener('storage', e => {
@@ -1159,6 +1161,11 @@ window.addEventListener('storage', e => {
 const whoAmI = () => ({ author: AUTHOR, author_name: IDENTITY && IDENTITY.name, author_email: IDENTITY && IDENTITY.email });
 // The server's _answer_names. This device's own saves for the card, still on their way, may go under a later one.
 const answerId = d => !d || !d.verdict ? '' : (d.id || d.ts) + (d.discarded || d.discarded_at ? '!' : '');
+// The server's _finished.
+function finished(id) {
+  const c = storedComment(id);
+  return !c ? '' : c.withdrawn ? 'withdrawn' : ['addressed_by_agent', 'resolved_in_version', 'archived'].includes(c.status) ? c.status : isSetAside(c) ? 'later' : '';
+}
 function overOf(id) {
   const names = [id, ...(typedCards().copies.get(NUM_MAP[id]) || [])].map(storedComment).map((c, i) => c && (!i || c.decision) ? answerId(covered.has(c.decision) ? covered.get(c.decision) : c.decision) : null);
   return [...new Set([...names, ...[...SAVES.values()].filter(s => s.card === id).map(s => s.id)])].filter(x => x !== null);
@@ -1166,7 +1173,7 @@ function overOf(id) {
 function newSave(fields) {
   // `kept`: it is on the device, so its words can leave their box. Not with a full device: then the box keeps them.
   const save = Object.assign({ id: newSendId(), at: Date.now(), doc: typedDoc(DOC), kept: true }, fields);
-  if (save.card) save.body.over = overOf(save.card);
+  if (save.card) Object.assign(save.body, { over: overOf(save.card), stood: finished(save.card) });
   SAVES.set(save.id, save);
   try { localStorage.setItem(OUT + save.id, JSON.stringify(save)); } catch { save.kept = false; }
   return save;
@@ -1183,7 +1190,7 @@ async function askUntil(id, path, method, ask, again, win = window) {
     const body = JSON.stringify(again || n > 1 ? Object.assign({ again: true }, ask) : ask);
     const limit = Math.min(SAVE_LIMIT * n, 60000);
     const asked = win.fetch(apiUrl('./api/' + path + authorQuery()), { method, headers: { 'Content-Type': 'application/json' }, body, signal: win.AbortSignal.timeout(limit) })
-      .then(async r => { const data = await r.json(); return r.ok ? { data } : r.status <= 500 && data.error ? { error: data.error, card: data.card } : null; }).catch(() => null);
+      .then(async r => { const data = await r.json(); return r.ok ? { data } : r.status <= 500 && data.error ? { error: data.error, card: data.card, finished: data.finished } : null; }).catch(() => null);
     const r = await Promise.race([asked, new Promise(go => setTimeout(go, limit + 1000))]); // a document that was left never answers
     if (r) return r;
     await pause(n);
@@ -1224,6 +1231,7 @@ async function sure(save, win) {
     }
     refusedWhy = r.error || 'the server was changed meanwhile and does not have it';
     overtaken = !!r.card;
+    closedSince = !!r.finished;
     if (r.card && storedComment(r.card.id)) keepSaved(r.card); // the card shows what is newer
     return false;
   } finally {
@@ -2325,7 +2333,7 @@ function strandedSay(c) {
 }
 function strandedSayHtml(c) {
   return `<div class="decision-stranded">
-    <div class="decision-feedback">This card changed while you were typing. Your text is kept and goes as a reply when you send.</div>
+    <div class="decision-feedback">${esc((decisionHint[c.id]?.error && decisionHint[c.id].msg) || 'This card changed while you were typing.')} Your text is kept and goes as a reply when you send.</div>
     <textarea class="textarea textarea-sm decision-say-ta" data-decision-say-ta="${escAttr(c.id)}" rows="2" aria-label="Your reply on #${NUM_MAP[c.id] || ''}"></textarea>
   </div>`;
 }
@@ -3497,7 +3505,7 @@ function answerBlockHtml(c) {
 }
 async function apiReplyNote(id, idx, ts, text, typed, at) {
   const path = 'comments/' + encodeURIComponent(id) + '/replies/' + idx;
-  if (text != null) return sure({ id: newSendId(), at, card: id, method: 'PUT', path, body: { ts, text, typed, over: [storedComment(id)?.replies?.[idx]?.text] } });
+  if (text != null) return sure({ id: newSendId(), at, card: id, method: 'PUT', path, body: { ts, text, typed, stood: finished(id), over: [storedComment(id)?.replies?.[idx]?.text] } });
   try {
     const url = apiUrl('./api/' + path + authorQuery());
     return (await fetch(url + (url.includes('?') ? '&' : '?') + 'ts=' + encodeURIComponent(ts), { method: 'DELETE', signal: AbortSignal.timeout(SAVE_LIMIT) })).ok;
@@ -4114,8 +4122,13 @@ async function carryAnswer(root, save, drafts) {
       if (was.expanded) cardExpanded[id] = true;
       failedAnswer[id] = optimistic;
     }
+    // The choice stays readable: on a card that was closed meanwhile it goes in the box with the words, and goes when they
+    // are sent; on one answered elsewhere the line names it.
+    const choice = choiceLabel(Object.assign({}, storedComment(id), { decision: save.body }));
+    if (closedSince) save.words = [choice, save.words].filter(Boolean).join('\n\n');
     // Kept as state: the document redraws its card after this returns.
-    decisionHint[id] = { msg: notSaved(!!save.words), error: true };
+    decisionHint[id] = { msg: closedSince ? refusedWhy[0].toUpperCase() + refusedWhy.slice(1) + '. Your answer was not saved.'
+      : notSaved(!!save.words) + (overtaken && choice ? ' Your choice was: ' + choice + '.' : ''), error: true };
     giveBack(save, drafts);
     drawSaves();
     setDecisionFeedback(root, id, decisionHint[id].msg, true);
@@ -6678,7 +6691,7 @@ window.AnnotateDocs = {
   whoName,
   createComment: (anchorId, anchorLabel, text, version, target, extra) => sure({ id: newSendId(), at: Date.now(), key: 'pop', path: 'comments', doc: 'review',
     body: Object.assign({ anchor_id: anchorId, anchor_label: anchorLabel, text, version, target: target || null }, whoAmI(), extra) }),
-  decide: (id, verdict, text) => sure({ id: newSendId(), at: Date.now(), card: id, path: 'comments/' + encodeURIComponent(id) + '/decision', body: Object.assign({ verdict, text, defer_push: true, over: overOf(id) }, whoAmI()) }),
+  decide: (id, verdict, text) => sure({ id: newSendId(), at: Date.now(), card: id, path: 'comments/' + encodeURIComponent(id) + '/decision', body: Object.assign({ verdict, text, defer_push: true, over: overOf(id), stood: finished(id) }, whoAmI()) }),
   refreshStore: reloadPage,
   ico,
   typed: TYPED,

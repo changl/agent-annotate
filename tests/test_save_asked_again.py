@@ -164,6 +164,36 @@ def test_a_repeat_never_goes_over_the_answer_on_a_newer_copy(page, server):  # n
     assert page.card(new)["decision"]["option_id"] == "b" and "decision" not in page.card(old)
 
 
+@pytest.mark.parametrize("closed", ["resolved_in_version", "addressed_by_agent", "archived", "withdrawn", "later"])
+@pytest.mark.parametrize("path", ["decision", "reply"])
+def test_a_repeat_never_opens_a_card_that_was_closed_since(page, server, closed, path):  # noqa: F811
+    cid, (_, directory, _) = page.ask(), server
+    if closed == "later":
+        page.call("POST", f"/api/comments/{cid}/answer-later", {"on": True})
+    elif closed == "withdrawn":
+        page.call("PUT", f"/api/comments/{cid}", {"decision_request": None}, author="agent:test")
+    else:
+        store = json.loads((directory / "comments.json").read_text())
+        next(c for items in store["anchors"].values() for c in items)["status"] = closed
+        (directory / "comments.json").write_text(json.dumps(store))
+    kept, body = _state(page, cid), {**A, "text": "A", "defer_push": True, "typed": [SAVE], "over": [""]}
+    said = page.call("POST", f"/api/comments/{cid}/{path}", {**body, "stood": "", "again": True}, code=409)
+    assert said["finished"] and said["card"]["id"] == cid and _state(page, cid) == kept
+    page.call("POST", f"/api/comments/{cid}/{path}", {**body, "stood": closed, "again": True})  # it was closed at the press already
+
+
+def test_a_repeat_on_a_question_that_was_asked_again_is_taken(page, server):  # noqa: F811
+    old, _ = page.ask(), page.ask(version="v2")
+    _, directory, _ = server
+    store = json.loads((directory / "comments.json").read_text())
+    for items in store["anchors"].values():
+        for c in items:
+            c.update(number=7, origin_id=old, **({"status": "addressed_by_agent"} if c["id"] == old else {"created_at": "2999-01-01T00:00:00Z"}))
+    (directory / "comments.json").write_text(json.dumps(store))
+    page.call("POST", f"/api/comments/{old}/decision", {**A, "text": "A", "defer_push": True, "typed": [SAVE], "over": [""], "stood": "", "again": True})
+    assert page.card(old)["decision"]["option_id"] == "a"
+
+
 def test_a_repeated_edit_never_undoes_a_newer_one(page):  # noqa: F811
     cid = page.feedback(text="Old")["id"]
     edit = {"text": "Mine", "typed": [SAVE], "over": ["Old"]}
@@ -211,6 +241,23 @@ def test_a_send_asked_again_goes_once(page, server, path):  # noqa: F811
     assert len(rounds) == 1 and page.events() == events
     assert page.card(cid)["replies"][-1]["sent_at"] is None
     assert page.call("POST", path, {**SEND, "send_id": "send-0002"})["comment_ids"] == [cid]
+
+
+@pytest.mark.parametrize("path", ["/api/rounds/submit", "/api/push-session"])
+def test_a_send_with_nothing_new_stays_that_when_it_is_asked_again(page, path):  # noqa: F811
+    """Review 29A: another tab sent the answer first, the reply "nothing new" was lost, then a comment was written."""
+    cid = page.ask()
+    page.answer(cid, SAVE, **A, text="A")
+    press = {"since": page.card(cid)["decision"]["ts"], "what": {cid: _parts(page, cid)}}
+    page.call("POST", "/api/rounds/submit", {**SEND, "send_id": "send-other"})
+    for named in (press, {}):  # also without the names, as from a tab of 2.43.7
+        mine = {**SEND, **named, "send_id": f"send-mine-{len(named)}"}
+        first = page.call("POST", path, mine)
+        late = page.feedback(text=f"Later {len(named)}")["id"]
+        events, again = page.events(), page.call("POST", path, mine)
+        assert first["delivery"] == again["delivery"] == "noop" and again["comment_ids"] == [] and page.events() == events
+        assert page.call("GET", f"/api/saved?id={mine['send_id']}")["sent"]["comment_count"] == 0
+        assert late in page.call("POST", "/api/push-session", {**SEND, "send_id": f"send-next-{len(named)}"})["comment_ids"]
 
 
 def test_a_push_under_the_id_of_its_round_still_goes(page):  # noqa: F811
@@ -274,6 +321,20 @@ def test_what_is_written_after_the_press_waits_for_the_next_send(page, server, a
     assert set(sent["comment_ids"]) == {mine, own} - {late}
     left = page.call("POST", "/api/rounds/submit", {**SEND, "send_id": "send-0002"})
     assert left["comment_ids"] == [late]
+
+
+def test_an_answer_that_a_new_version_took_along_still_goes(page, server):  # noqa: F811
+    """Saved in the second of the press; the page did not see the new version yet and named it on the old card."""
+    old, new = page.ask(), page.ask(version="v2")
+    page.answer(old, SAVE, **A, text="A")
+    press = {"since": page.card(old)["decision"]["ts"], "what": {old: _parts(page, old)}}
+    _, directory, _ = server
+    store = json.loads((directory / "comments.json").read_text())
+    cards = {c["id"]: c for items in store["anchors"].values() for c in items}
+    cards[new].update(decision=cards[old].pop("decision"), replies=cards[old].pop("replies"))
+    (directory / "comments.json").write_text(json.dumps(store))
+    sent = page.call("POST", "/api/rounds/submit", {**SEND, **press})
+    assert sent["comment_ids"] == [new] and not sent["held_ids"]
 
 
 def test_what_was_there_before_the_press_goes_also_unnamed(page):  # noqa: F811
