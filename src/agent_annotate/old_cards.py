@@ -39,6 +39,8 @@ def old_cards(hot: dict, docs: dict, rules, doc: str, version: str | None, listi
               size: int = SIZE) -> dict:
     """The next `size` cards of `doc` from versions before `version`, after the place `after` (a page's `next`).
 
+    `hot`: the cards the reviewer may see, as the whole list has them (sync_server._whole_store). Nothing is checked again here.
+
     `search`: only cards that show each of these words. `total` counts all that match, on every page.
     `earlier`, for a version: how many cards its Earlier feedback has."""
     current, versions, _ = docs[doc]
@@ -53,9 +55,9 @@ def old_cards(hot: dict, docs: dict, rules, doc: str, version: str | None, listi
         if not isinstance(c, dict) or rules.doc_of(c) != doc or order.get(c.get("version"), -1) > at:
             return
         if (c.get("version") == here) != (listing == "version"):
-            before += listing == "version" and not (area == "anchors" and c.get("withdrawn")) and rules.visible(c) and not rules.hot({**c, "version": None})
+            before += listing == "version" and not (area == "anchors" and c.get("withdrawn")) and not rules.hot({**c, "version": None})
             return
-        if (area == "anchors" and c.get("withdrawn")) or not rules.visible(c) or (listing == "rest" and not _rest(area, c)):
+        if (area == "anchors" and c.get("withdrawn")) or (listing == "rest" and not _rest(area, c)):
             return
         if listing == "earlier" and rules.hot({**c, "version": None}):
             return  # open, or something unsent on it: it stands in another section, on every version

@@ -131,3 +131,86 @@ def test_the_server_answers_from_one_file_and_from_a_split_store(tmp_path, n):
     finally:
         process.terminate()
         process.wait(10)
+
+
+def _unpublished(directory, store):
+    """The first publication was interrupted: no version is published, v1 is only staged."""
+    path = directory / "current.meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "current": None, "history": []}))
+    (directory / ".review-drafts").mkdir(exist_ok=True)
+    (directory / ".review-drafts" / "v1.json").write_text(json.dumps({"version": "v1"}))
+
+
+def _staged(directory, store):
+    """v9 is staged: a note and a question on numbers of visible cards."""
+    (directory / ".review-drafts").mkdir(exist_ok=True)
+    (directory / ".review-drafts" / "v9.json").write_text(json.dumps({"version": "v9"}))
+    note = store["anchors"]["s:old2"][0]
+    store["anchors"]["s:old2"] += [{**note, "id": "staged-note", "version": "v9"}, {**note, "id": "staged-question", "version": "v9", "status": "open", "decision": None}]
+
+
+def _settled(directory, store):
+    """Withdrawn, archived, set back to open, and answered by another reviewer."""
+    store["anchors"]["s:old4"][0]["withdrawn"] = {"reason": "Settled", "decision_request": store["anchors"]["s:old4"][0].pop("decision_request")}
+    store["anchors"]["s:old6"][0]["status"] = "archived"
+    store["anchors"]["s:old8"][0].update(status="open", decision=None)
+    store["anchors"]["s:old10"][0]["decision"] = {"verdict": "comment", "text": "Mine", "by": "Other <other@example.com>", "ts": "2026-09-01T10:00:00Z"}
+
+
+@pytest.mark.parametrize("n", [60, 400], ids=["one file", "split"])
+@pytest.mark.parametrize("state", [None, _unpublished, _staged, _settled], ids=lambda f: getattr(f, "__name__", "as it is").strip("_"))
+def test_the_new_reads_together_are_the_whole_list_card_for_card_and_label_for_label(tmp_path, state, n):
+    from browser.test_card_layout import _serve
+    from browser.test_keep_drafts import _directory
+    from browser.test_page_budget import _long_history
+    directory = _directory(tmp_path)
+    _long_history(directory, n)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    for i in range(0, 30, 2):  # five questions, three copies each
+        store["anchors"][f"s:old{i}"][0]["number"] = 1000 + i // 6
+    if state and state is not _unpublished:
+        state(directory, store)
+    path.write_text(json.dumps(store))
+    process, base = _serve(tmp_path, directory)
+    if state is _unpublished:  # after the start: the server's own check asks for the page
+        state(directory, store)
+
+    def get(**query):
+        with urllib.request.urlopen(base + "comments.json?" + urllib.parse.urlencode(query)) as r:
+            answer = json.load(r)
+        return {c["id"]: c for area in ("anchors", "archived") for cs in answer.get(area, {}).values() for c in cs}, answer
+    try:
+        whole, answer = get(view="poll")
+        labels, now = _item_numbers(answer), answer.get("current_version") or ""
+        short, page = get(view="page")
+        got, numbers = dict(short), dict(page["numbers"])
+
+        def take(cards, answer):
+            assert cards.keys() <= whole.keys(), cards.keys() - whole.keys()  # nothing he may not see
+            for cid, c in cards.items():
+                own = {k: v for k, v in whole[cid].items() if k not in ("carry_history", "number")}  # its number: the label below
+                assert {k: v for k, v in c.items() if k != "number"} == own, cid
+                assert answer["numbers"].get(cid) == labels[cid], cid
+            got.update(cards)
+            numbers.update(answer["numbers"])
+        for listing in ("earlier", "rest"):
+            seen, after = 0, None
+            while seen == 0 or after:
+                cards, answer = get(view="old", doc="review", v=now, list=listing, **({"after": json.dumps(after)} if after else {}))
+                take(cards, answer)
+                seen, after = seen + len(cards), answer["next"]
+                if not cards:
+                    break
+            assert seen == answer["total"]
+        for version in {c.get("version") for c in store["anchors"]["s:old2"]} | {"v0", "v1", "v9"}:
+            take(*get(view="old", doc="review", v=version, list="version"))
+        assert not get(view="old", doc="review", v=now, list="earlier", q="staged")[0]
+        named = [c["id"] for items in store["anchors"].values() for c in items][:150]
+        cards, answer = get(view="page", also=",".join(named))
+        take(cards, answer)
+        gone = {cid for cid, c in whole.items() if c.get("withdrawn")}  # listed in History only
+        assert got.keys() | gone == whole.keys() and all(numbers[cid] == labels[cid] for cid in got)
+    finally:
+        process.terminate()
+        process.wait(10)
