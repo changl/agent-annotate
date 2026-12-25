@@ -201,3 +201,26 @@ def test_a_tap_during_a_slow_check_keeps_what_the_button_says_at_once(tmp_path, 
         page.wait_for_function("() => document.querySelector('#aa-fresh .aa-fresh-n').textContent === '1'")
         page.locator("#aa-fresh").click()
         page.locator("#comment-list", has_text="New question 12?").wait_for()
+
+
+def test_a_tap_opens_a_newer_version_the_page_knows_than_its_button_names(tmp_path):
+    """The check has read the versions, up to v3, and still waits for the cards: the button names v2, the tap opens v3 at once."""
+    directory = _directory(tmp_path)
+    with _open(tmp_path, directory, "chrome") as (page, _):
+        _publish_v2(tmp_path, directory)
+        _poll(page, 2)
+        assert _state(page)["version"] == "v2"
+        kept, let_go = _hold(page, "**/comments.json*")
+        source = tmp_path / "review.md"
+        source.write_text(source.read_text().replace("version: v2", "version: v3"))
+        generate(source, directory)
+        from review_fixtures import complete
+        complete(directory)
+        page.evaluate("() => AA.rail.setTab('history')")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+        _wait_for(page, kept)
+        page.wait_for_function("""() => { AnnotateDocs.renderHistoryInto('review'); return !!document.querySelector('.vrow[data-version="v3"]'); }""")
+        assert _state(page)["version"] == "v2"
+        page.locator("#aa-fresh").click()
+        page.wait_for_function("() => document.getElementById('content-frame').dataset.version === 'v3'", timeout=8000)
+        let_go()

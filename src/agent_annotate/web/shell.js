@@ -2190,7 +2190,8 @@ async function freshTap() {
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
   const named = btn.querySelector('.aa-fresh-v').textContent; // a version the page may not have yet
-  try { await pollNow(named && VIEW_DOC && named !== withDoc(VIEW_DOC, latestVersion)); } finally { btn.classList.remove('is-checking'); }
+  const known = () => named === latestVersion() || (META.history || []).some(h => h.version === named);
+  try { await pollNow(named && VIEW_DOC && !withDoc(VIEW_DOC, known)); } finally { btn.classList.remove('is-checking'); }
   if (typedDoc(VIEW_DOC) !== freshFor) return;
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
