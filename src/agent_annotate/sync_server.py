@@ -586,12 +586,13 @@ def _held_ids(payload: dict) -> set | None:
 def _written_after(payload: dict):
     """(name, time) -> was it written after the press of this Send, here or on another screen? Then it waits for the next one,
     whatever kind it is. `since`: the press, in this server's time; `what`: the names of what was there then, or came from the
-    saves this Send waited for (shell.js: partNames), by card. A page without them: nothing is."""
+    saves this Send waited for (shell.js: partNames), by card. A page without them: nothing is. A time of whole seconds (the
+    cards') cannot say which came first within one, so there only the name counts; a Library revision's is exact."""
     what, since = payload.get("what"), _iso_timestamp(payload.get("since"))
     if not isinstance(what, dict) or not since:
         return lambda name, ts: False
     names = {name for some in what.values() if isinstance(some, list) for name in some if isinstance(name, str)}
-    return lambda name, ts: _iso_timestamp(ts) >= since and name not in names
+    return lambda name, ts: _iso_timestamp(ts) >= (since if "." in str(ts) else int(since)) and name not in names
 
 
 def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
@@ -1927,6 +1928,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Annotate-Instance", _INSTANCE)  # verify.INSTANCE_HEADER: route proof belongs to this process
+        self.send_header("X-Annotate-Now", str(int(time.time() * 1000)))  # Date has whole seconds: too coarse for "before the press"
         super().end_headers()
 
     # Set per-instance via make_handler():

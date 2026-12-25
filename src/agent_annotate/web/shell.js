@@ -404,7 +404,9 @@ async function askPoll() {
   if (!got.ok) { if (got.status === 404) pollBatched = false; return null; }
   return got.data && got.data.etags || null;
 }
-let serverAhead = 0; // ms the server's clock is ahead of this device's (the Date header: whole seconds)
+// ms the server's clock is ahead of this device's (an older server: its Date header, whole seconds). An answer takes time to
+// arrive, so each one says too little: the largest of the last eight is the closest.
+let serverAhead = 0, aheads = [];
 async function pollJson(url, quiet, headers = {}, limit = 10000) {
   const gate = pollGate;
   if (gate) {
@@ -420,7 +422,8 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
     || await fetch(apiUrl(url), { cache: last ? 'no-store' : 'no-cache', headers, signal: limit.aborted === undefined ? AbortSignal.timeout(limit) : limit });
   // Read the empty 304 body: an unread one ends as an aborted request.
   if (!r.ok && (r.status !== 304 || !last?.etag)) return { ok: false, status: r.status };
-  if (Date.parse(r.headers.get('Date'))) serverAhead = Date.parse(r.headers.get('Date')) - Date.now();
+  const serverNow = Number(r.headers.get('X-Annotate-Now')) || Date.parse(r.headers.get('Date'));
+  if (serverNow) serverAhead = Math.max(...(aheads = [serverNow - Date.now(), ...aheads].slice(0, 8)));
   const text = await r.text();
   const current = pollLast[url];
   if (current && asked < current.asked) return { ok: true, same: true, data: current.data };
@@ -1295,7 +1298,7 @@ function resumeSaves() {
     save.again = true;
     if (save.key === 'pop' || save.key === 'gf') carryComment(save, drafts);
     else if (/\/decision$/.test(save.path)) carryAnswer(document, save, drafts);
-    else carryNote(document, save, drafts);
+    else carryNote(save, drafts);
   }
 }
 
@@ -3586,11 +3589,12 @@ async function carryNote(save, drafts) {
   if (i !== -1) cur.replies.splice(i, 1);
   if (saved) {
     if (!save.kept) cleared();
+    // The card as the server answered: only it is drawn, and nothing is read. The next poll brings the rest.
     keepSaved(saved);
-    drawSaves();
-    await refreshStore(id);
-    markReadAfterAction(id, !isSay);
+    markReadAfterAction(id, true);
     renderVersionRail();
+    updateSendState();
+    document.dispatchEvent(new CustomEvent('annotate:store'));
   } else {
     if (isSay) decisionHint[id] = { msg: notSaved(), error: true }; else replyError[id] = notSaved();
     giveBack(save, drafts);
@@ -5683,7 +5687,7 @@ async function submitPageNow(alsoPending, receipt, say) {
     const unlisted = new Set(j.unlisted_ids || []); // another copy of the question went, without these words: nothing is said of them
     its.filter(it => !unlisted.has(it.id)).forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
   };
-  const pressed = { since: new Date(Math.floor((sendingNow.at + serverAhead) / 1000) * 1000).toISOString(), what: Object.fromEntries(sendingNow.parts) };
+  const pressed = { since: new Date(sendingNow.at + serverAhead).toISOString(), what: Object.fromEntries(sendingNow.parts) };
   const send = async (path, its, fields) => {
     keepSend({ id: sendId, left: true });
     const r = await askUntil(sendId, path, 'POST', Object.assign(receiptPayload(its, sendId), pressed, fields, keep));

@@ -15,6 +15,7 @@ playwright = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 # The last release without ids; its tag, or here the commit it was made from.
 BEFORE = ("v2.43.7", "8e2b273f")
+OLD_FILES = ("shell.js", "typed.js", "app.js", "library.js")  # a tab of that release has all its files from it
 
 
 def _file_before(name):
@@ -68,7 +69,7 @@ def test_the_same_words_typed_on_two_versions_are_two_texts(tmp_path, monkeypatc
         other = _two(page, width)
         show(other, "v2")
         if first == "old-release":
-            for name in ("shell.js", "typed.js"):
+            for name in OLD_FILES:
                 page.route(f"**/{name}*", lambda route, _request, body=_file_before(name): route.fulfill(body=body, content_type="text/javascript"))
             page.reload(wait_until="networkidle")
         show(page, "v1")
@@ -76,8 +77,8 @@ def test_the_same_words_typed_on_two_versions_are_two_texts(tmp_path, monkeypatc
             assert tab.locator("#gf-ta").input_value() == ""
             tab.locator("#gf-ta").fill(GENERAL)
         if first == "old-release":
-            page.unroute("**/shell.js*")
-            page.unroute("**/typed.js*")
+            for name in OLD_FILES:
+                page.unroute(f"**/{name}*")
         if first != "goes-on-to-v3":
             page.reload(wait_until="networkidle")
         sent_on = "v3" if first == "goes-on-to-v3" else "v1"
@@ -115,6 +116,7 @@ def test_a_save_carries_the_id_of_its_text(tmp_path, monkeypatch, width):
             tab.route("**/api/comments*", lambda route: (carried.append([t for t in route.request.post_data_json["typed"] if t["mark"] != "save"]), route.fulfill(status=409, content_type="application/json", body='{"error":"refused"}')), times=1)
             assert _press_send(tab, width)
             tab.keyboard.press("Escape")
+            feedback(tab)  # on the phone the box is in the sheet, which the Send window closed
             (typed,), = carried
             return typed
 

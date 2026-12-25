@@ -9,7 +9,7 @@ import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
 from test_keep_drafts import _session
-from test_send_small_fix import _agent, _box, _card, _open_send, _page, _publish, _rounds, _store
+from test_send_small_fix import _agent, _box, _card, _open_send, _page, _publish, _reviewer, _rounds, _store
 
 from agent_annotate.copy_state import save_copy
 
@@ -205,6 +205,49 @@ def test_the_tab_is_loaded_again_before_the_answer(tmp_path, monkeypatch, cut, h
         for n, what in SERIES[1:3]:
             _once(directory, n, what)
         assert page.evaluate("() => Object.keys(localStorage).filter(k => /^annotate:(saves|send):/.test(k))") == []
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+@pytest.mark.parametrize("how", ["lost", "dead"])
+@pytest.mark.parametrize("what", ["reply", "note", "comment"])
+def test_other_words_on_their_way_go_on_after_a_reload(tmp_path, monkeypatch, what, how, width):
+    """A kept reply or note stopped with a script error after the reload: on a dead line nothing showed the words any more,
+    and they were never asked again."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, _sends):
+        base, line, errors = page.url.split("#")[0], Line(page.context), []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        _agent(base, "api/comments/batch", {"items": [{"anchor_id": "s:checks", "text": "Which build?", "version": "v1"}]})
+        _reviewer(base, "api/comments/question-1/decision", {"verdict": "select", "text": "Ship now", "option_id": "now", "defer_push": True})
+
+        def opened():
+            page.reload()
+            _open(page, width)
+            page.evaluate("""() => document.querySelectorAll('#comment-list [data-section-toggle][aria-expanded="false"]').forEach(b => b.click())""")
+            card = page.locator("#comment-list [data-comment-id]", has_text="Which build?") if what == "reply" else _card(page, 1)
+            if card.locator('[data-action="open-card"]').count():
+                card.locator('[data-action="open-card"]').click()
+            return card
+
+        card = opened()
+        line.how = how
+        if what == "comment":
+            page.evaluate("() => window.AnnotateDocs.setMobileSheetOpen(false)")
+            page.frame_locator("#content-frame").locator('[data-anchor-id="s:checks"] h2').click(position={"x": 10, "y": 5})
+            page.locator("#pop-ta").fill(WORDS)
+            page.locator("#pop-save").click()
+        else:
+            card.locator("[data-reply-for]" if what == "reply" else "[data-decision-say-ta]").fill(WORDS)
+            card.locator('[data-action="reply"]' if what == "reply" else '[data-note-action="add"]').first.click()
+        line.wait(page, 1)
+        opened()
+        # Lost: the server has them, so they can stand there as saved. Dead: only this tab has them.
+        page.wait_for_function("""([words, saving]) => { const t = document.getElementById('comment-list').innerText;
+            return t.includes(words) && (!saving || t.includes('aving')); }""", arg=[WORDS, how == "dead"])
+        line.how = "good"
+        page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=30000)
+        page.wait_for_function("() => !document.getElementById('comment-list').innerText.includes('aving')")
+        assert str(_store(directory)).count(WORDS) == 1
+        assert page.locator("#comment-list").inner_text().count(WORDS) == 1 and errors == []
 
 
 def test_a_send_that_lands_after_the_page_gave_it_up_goes_once(tmp_path, monkeypatch):

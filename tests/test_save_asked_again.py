@@ -392,6 +392,18 @@ def _write(page, kind, n):  # noqa: F811
     return "r_" + request["request_id"]
 
 
+def test_a_library_edit_goes_by_the_exact_press(page, server):  # noqa: F811
+    """Saved in another tab just before the press, not read here yet: it goes. Saved after it, in the same second: it waits."""
+    _library(server[1])
+    before = _write(page, "library-edit", 0)
+    time.sleep(0.01)
+    press = {"since": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "what": {}}
+    time.sleep(0.01)
+    after = _write(page, "library-edit", 1)
+    sent = [page.call("POST", "/api/rounds/submit", body)["edits"] for body in ({**SEND, **press}, {**SEND, "send_id": "send-0002"})]
+    assert [[e["revision_id"] for e in edits] for edits in sent] == [[before], [after]]
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("names", [True, False], ids=["named", "old-tab"])
 def test_a_send_takes_no_kind_written_after_its_press(page, server, kind, names):  # noqa: F811
