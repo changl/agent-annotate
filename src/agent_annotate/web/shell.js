@@ -2884,7 +2884,7 @@ function trimOld() {
   const drop = new Set([...OLD_HELD].filter(id => {
     if (keep.has(id) || ALSO.has(id) || OLD_PINNED.has(id) || cardSaves.has(id)) return false;
     const c = storedComment(id);
-    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c));
+    return !c || !(c.pending || (c.decision && c.decision.pending) || (c.replies || []).some(r => r.pending) || inHisHands(c) || isUnresolvedDecision(c)); // opened again: the short list has it
   }));
   if (!drop.size) return;
   drop.forEach(id => OLD_HELD.delete(id));

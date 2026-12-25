@@ -155,6 +155,9 @@ def test_each_old_card_stands_once_whatever_becomes_old_or_open_meanwhile(visit,
         stands = _walk(page)
         assert not [cid for cid, pages in stands.items() if len(pages) != 1], stands
         assert (old | more) - set(stands) == set() and not gone & set(stands), (old | more) - set(stands)
+        for cid in gone:  # an open question again: it needs the reviewer, also after its old page was read without it
+            assert page.evaluate("id => !!AnnotateDocs.findComment(id)", cid)
+            expect(page.locator(f'#comment-list [data-section="needs"] [data-comment-id="{cid}"]')).to_have_count(1)
         page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
         change(again=(second, True))
     assert not _whole(reads), _whole(reads)
