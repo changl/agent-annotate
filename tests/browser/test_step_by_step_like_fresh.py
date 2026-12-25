@@ -57,6 +57,7 @@ def test_a_page_drawn_step_by_step_is_like_one_opened_fresh(tmp_path, monkeypatc
             page.reload(wait_until="networkidle")
             ready(page)
             feedback(page)
+            page.locator('#comment-list [data-section-toggle="earlier"]').click()
             page.wait_for_function(LOADED)
             return page
 

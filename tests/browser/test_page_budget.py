@@ -262,14 +262,14 @@ def test_expired_startup_full_read_holds_new_review_version_for_refresh(tmp_path
 
         page.route("**/comments.json?view=poll", publish_during_full_read, times=1)
         with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            page.goto(base + "#view=review&feedback=old-0", wait_until="networkidle")
+            page.goto(base + "#view=review&v=v0", wait_until="networkidle")
         full = loaded.value.json()
         assert full["snapshot_expired"] and full["current_version"] == "v2"
         assert full["anchors"]["d:q31"][0]["id"] == "reissued-v2"
 
         frame = page.locator("#content-frame")
         question = page.locator('#comment-list [data-comment-id="reissued-v2"]')
-        playwright.expect(frame).to_have_attribute("data-version", "v0")  # the version of the linked card
+        playwright.expect(frame).to_have_attribute("data-version", "v0")  # the version in the address
         assert page.evaluate("window.AnnotateDocs.store().current_version") == "v1"
         assert page.evaluate("!!window.AnnotateDocs.findComment('old-0')")
         playwright.expect(question).to_have_count(0)
