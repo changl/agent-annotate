@@ -811,7 +811,8 @@
   }
   function syncCounts(p) {
     $('#round-submit-btn').disabled = p.total === 0 || sending;
-    $('#sum-send-n').textContent = p.loading ? '…' : String(p.total);
+    const count = $('#sum-send-n'); // not there while the button says "Sending…"
+    if (count) count.textContent = p.loading ? '…' : String(p.total);
     p.tabs.forEach(t => { const b = $(`#sum-list [data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;

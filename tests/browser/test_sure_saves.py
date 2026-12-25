@@ -119,7 +119,8 @@ def test_five_answers_and_one_send_without_an_answer_from_the_server(tmp_path, m
 @pytest.mark.parametrize("how", ["lost", "dead"])
 def test_the_send_itself_gets_no_answer(tmp_path, monkeypatch, how):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, _, sends):
-        line = Line(page.context, re.compile(r"/api/rounds/submit"))
+        line, errors = Line(page.context, re.compile(r"/api/rounds/submit")), []
+        page.on("pageerror", lambda e: errors.append(str(e)))
         _open(page, 1440)
         for n in (1, 2):
             _press(page, n, "both")
@@ -140,6 +141,7 @@ def test_the_send_itself_gets_no_answer(tmp_path, monkeypatch, how):
         (sent,) = _rounds(directory)
         assert [a["comment_id"] for a in sent["answers"]] == ["question-1", "question-2"] and len(sent["receipt"]) == 2
         page.wait_for_function("() => document.getElementById('send-count').textContent === '1'")
+        assert errors == []
         _open_send(page, 1440)
         page.locator("#round-submit-btn").click()
         _sent(page)
