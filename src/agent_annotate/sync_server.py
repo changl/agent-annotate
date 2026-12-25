@@ -623,8 +623,24 @@ def _texts(c: dict):
 
 
 def _holds(text: dict, typed: list[dict], author: str) -> bool:
-    """This text of `author` came with these very words: the save is a second try."""
-    return bool(typed) and (text.get("by") or text.get("author")) == author and all(t in (text.get("typed") or []) for t in typed)
+    """This text of `author` came with this very save (mark "save"), or with these very words: it is a second try."""
+    have, words = text.get("typed") or [], [t for t in typed if t["mark"] != "save"]
+    return ((text.get("by") or text.get("author")) == author
+            and (any(t in have for t in typed if t["mark"] == "save") or bool(words) and all(t in have for t in words)))
+
+
+def _same_unsent_answer(c: dict, author: str, chosen: tuple, text: str | None, old_page: bool) -> bool:
+    """The reviewer's own answer, not sent yet, given once more: the page got no reply to the save and asked again.
+    `old_page`: one without ids then opened the card again with the words in the box, and Send took them as an answer
+    in words or a note: the words of the answer that is here are no second one, and never replace its choice."""
+    d = c.get("decision")
+    if (not isinstance(d, dict) or not d.get("round_pending") or d.get("discarded_at") or d.get("by") != author
+            or c.get("status") not in ("open", "user_confirmed")):
+        return False
+    said = str(d.get("text") or "")
+    words = said.partition("\n\n")[2].strip() if d.get("verdict") == "select" else said
+    return ((d.get("verdict"), d.get("option_id"), d.get("text")) == (*chosen, text)
+            or old_page and chosen == ("comment", None) and bool(text) and words == text)
 
 
 def _same_unsent_note(c: dict, author: str, text: str) -> dict | None:
@@ -4356,7 +4372,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             for anchor_id, items in store["anchors"].items():
                 for c in items:
                     if c.get("id") == comment_id:
-                        same = any(_holds(t, typed, author) for t in _texts(c)) if typed else _same_unsent_note(c, author, text)
+                        same = (any(_holds(t, typed, author) for t in _texts(c)) if typed
+                                else _same_unsent_note(c, author, text) or _same_unsent_answer(c, author, ("comment", None), text, True))
                         if same:
                             found = (anchor_id, c)
                             break
@@ -4880,7 +4897,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             old_status = c.get("status")
             typed = _typed(payload, author)
             chosen = (verdict, payload.get("option_id") if isinstance(payload.get("option_id"), str) else None)
-            if any(_holds(t, typed, author) and (t.get("verdict", "comment"), t.get("option_id")) == chosen for t in _texts(c)):
+            again = _same_unsent_answer(c, author, chosen, text, not typed)
+            if again and typed and not _holds(c["decision"], typed, author):  # from another tab: its words are here too
+                c["decision"]["typed"] = [*(c["decision"].get("typed") or []), *typed]
+                self._v2_save(store)
+            if again or any(_holds(t, typed, author) and (t.get("verdict", "comment"), t.get("option_id")) == chosen for t in _texts(c)):
                 return defer(200, json.dumps({**c, "delivery": "noop", "delivery_id": None, "monitor_count": 0, "monitor_owner": None}).encode())
 
             remember(c, author)
