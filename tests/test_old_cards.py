@@ -56,6 +56,23 @@ def test_pages_follow_each_other_newest_first_without_a_gap():
     assert seen == [f"c{i:03}" for i in reversed(range(130))]
 
 
+def test_a_page_read_again_has_every_card_between_its_two_places():
+    """Review 30: cards become old, are opened again and are added between two reads; none falls between two pages."""
+    store, places, end = _many(), [None], ("", -1, "")
+    while len(places) == 1 or places[-1] != end:
+        places.append(tuple(_ask(store, after=places[-1])["next"] or end))
+    for name, when in (("top", "2026-10-01"), ("mid", "2026-09-08"), ("low", "2026-08-01")):
+        store["anchors"][f"s:{name}"] = [_q(name, f"s:{name}", "v1", "Settled now?", number=500, status="addressed_by_agent",
+                                          created_at=f"{when}T10:00:00Z", decision={"verdict": "accept"})]
+    again = store["anchors"]["s:100"][0]
+    again["status"] = "open"
+    again.pop("decision")
+    pages = [_ask(store, after=a, until=b)["ids"] for a, b in zip(places, places[1:], strict=False)]
+    seen = [cid for page in pages for cid in page]
+    assert len(pages) == 3 and pages[0][0] == "top" and pages[-1][-1] == "low" and "c100" not in seen
+    assert seen == _ask(store, size=1000)["ids"] and len(seen) == len(set(seen)) == 132
+
+
 def test_the_search_finds_every_word_a_card_shows():
     store = _many()
     page = _ask(store, search="hotel  LIST")

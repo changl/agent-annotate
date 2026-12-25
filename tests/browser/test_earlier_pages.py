@@ -114,6 +114,52 @@ def test_cards_come_by_fifty_and_only_those_near_the_screen_stay(visit, width):
     assert not _whole(reads), _whole(reads)
 
 
+def _walk(page):
+    """Every card of Earlier feedback with the pages it stands on, read from the top to the end."""
+    page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
+    page.wait_for_timeout(600)
+    stands = {}
+    for _ in range(500):
+        for i, cid in page.evaluate("() => [...document.querySelectorAll('#sec-body-earlier .earlier-block')].flatMap((b, i) => [...b.querySelectorAll('.citem')].map(e => [i, e.dataset.commentId]))"):
+            stands.setdefault(cid, set()).add(i)
+        at_end = page.evaluate("() => { const b = document.getElementById('drawer-body'), was = b.scrollTop; b.scrollTop += 700; return b.scrollTop === was; }")
+        page.wait_for_timeout(80)
+        if at_end and page.locator("#sec-body-earlier [role=status]").count() == 0:
+            return stands
+    raise AssertionError("the end was not reached")
+
+
+@WIDTHS
+def test_each_old_card_stands_once_whatever_becomes_old_or_open_meanwhile(visit, width):
+    """Review 30: a page that was let go is read again after an agent settled, opened again and added cards on it."""
+    page, reads = visit()
+    path = visit.directory / "comments.json"
+
+    def change(**cards):
+        """Each card on v0 as its page of 50 has it by date: settled, or an open question."""
+        store = json.loads(path.read_text())
+        for cid, (when, settled) in cards.items():
+            card = {"id": cid, "anchor_id": f"s:{cid}", "version": "v0", "author": "agent:old", "created_at": when, "replies": [], "text": "Asked long ago.",
+                    "status": "addressed_by_agent" if settled else "open", "decision_request": {"prompt": f"{cid}?", "options": [{"id": "accept", "label": "Yes"}]}}
+            store["anchors"][f"s:{cid}"] = [{**card, "decision": {"verdict": "accept", "ts": when}} if settled else card]
+        path.write_text(json.dumps(store))
+        rows._polls(page, 1)
+        page.evaluate("() => AnnotateDocs.reload()")
+        page.wait_for_timeout(600)
+    second, fifth = "2026-08-15T03:30:00Z", "2026-08-08T03:30:00Z"
+    change(second=(second, False), fifth=(fifth, False), again=(second, True))
+    _down(page, 7)
+    change(second=(second, True), fifth=(fifth, True), again=(second, False), top=("2026-08-30T00:00:00Z", True), last=("2026-07-01T00:00:00Z", True))
+    old = {f"old-{n}" for n in range(N)}
+    for more, gone in (({"second", "fifth", "top", "last"}, {"again"}), ({"second", "fifth", "top", "last", "again"}, set())):
+        stands = _walk(page)
+        assert not [cid for cid, pages in stands.items() if len(pages) != 1], stands
+        assert (old | more) - set(stands) == set() and not gone & set(stands), (old | more) - set(stands)
+        page.evaluate("() => { document.getElementById('drawer-body').scrollTop = 0; }")
+        change(again=(second, True))
+    assert not _whole(reads), _whole(reads)
+
+
 @WIDTHS
 def test_the_search_asks_the_server_and_keeps_its_words(visit, width):
     page, reads = visit()

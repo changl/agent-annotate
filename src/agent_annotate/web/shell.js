@@ -732,7 +732,10 @@ function applyLive() {
 function heldPages() {
   if (!OLD_LISTS.size) return;
   const has = STORE.partial && idsOf(STORE);
-  for (const list of OLD_LISTS.values()) for (const p of list.pages) p.held = !has || (p.held && p.ids.every(id => has.has(id)));
+  for (const list of OLD_LISTS.values()) for (const p of list.pages) {
+    p.held = !has || (p.held && p.ids.every(id => has.has(id)));
+    p.old = true;
+  }
   if (!has) OLD_HELD.clear();
 }
 // Read the store and show all of it: on load, refresh, Send and a version switch.
@@ -2566,6 +2569,12 @@ function renderDrawerNow(id, previousId) {
   // Earlier feedback goes in pages of 50, filled by fillEarlier() while they are near the screen. Open only because of his
   // words on a card there, it shows that card and a press for the others.
   const pages = !ids && sectionOpen('earlier') ? oldList('earlier') : null;
+  if (pages && pages.pages.length) { // a card that came to Earlier feedback without a Refresh: its page is read again, once
+    const known = pages.known || (pages.known = new Set()), listed = new Set(pages.pages.flatMap(p => p.ids));
+    const came = groups.earlier.filter(c => !listed.has(c.id) && !known.has(c.id));
+    came.forEach(c => known.add(c.id));
+    if (came.length) pages.pages.forEach(p => { p.old = true; });
+  }
   const cardsHtml = k => k !== 'earlier' ? groups[k].map(renderCItem).join('')
     : (pages ? '<div class="earlier-top"></div>' : '') + groups[k].filter(c => pinned.has(c.id)).map(renderCItem).join('')
       + (pages ? '<div class="earlier-tail" data-key="' + escAttr(pages.key) + '"></div>'
@@ -2672,7 +2681,7 @@ function renderDrawerNow(id, previousId) {
 // more. A page of 50 is drawn while it is near the screen, and its cards are in the page's lists (OLD_HELD) no longer than
 // that; a card with his words, or one he acted on, always stays.
 const OLD_NEAR = 1500; // px above and below the rail's view
-const OLD_LISTS = new Map(); // 'earlier|review' → { at, key, kind, doc, v, q, pages: [{ ids, from, held }], next, total, busy, failed }
+const OLD_LISTS = new Map(); // 'earlier|review' → { at, key, kind, doc, v, q, pages: [{ ids, from, until, held, old }], next, total, busy, failed }
 const OLD_HELD = new Set();
 const OLD_PINNED = new Set(); // Earlier cards he was taken to stand above the pages
 let oldSearch = '';
@@ -2695,11 +2704,15 @@ function oldList(kind) {
   if (!list || list.key !== key) OLD_LISTS.set(at, list = { at, key, kind, doc, v, q, pages: [], next: null, total: 0, busy: false, failed: olderServer });
   return list;
 }
-// The next page of a list, or one that was let go, again.
+// The next page of a list, or one read before, again: the cards between its two places (`from`, `until`), so none falls
+// between two pages when a card became old or was opened again meanwhile. `old`: the list changed since it was read.
+const OLD_END = ['', -1, ''];
 async function readOld(list, page = null) {
   if (olderServer || list.busy || (!page && list.pages.length && !list.next)) return;
   list.busy = true;
-  const from = page ? page.from : list.next, ask = { view: 'old', list: list.kind, doc: list.doc, v: list.v || '', q: list.q, after: from ? JSON.stringify(from) : '' };
+  let moved = false;
+  const from = page ? page.from : list.next, ask = { view: 'old', list: list.kind, doc: list.doc, v: list.v || '', q: list.q, after: from ? JSON.stringify(from) : '', until: page && page.until ? JSON.stringify(page.until) : '' };
+  if (page) page.old = false;
   const got = await fetch(apiUrl('./comments.json?' + Object.entries(ask).filter(([, x]) => x).map(([k, x]) => k + '=' + encodeURIComponent(x)).join('&')),
     { cache: 'no-store', signal: AbortSignal.timeout(20000) }).then(oldAnswer).catch(() => null);
   list.busy = false;
@@ -2707,14 +2720,17 @@ async function readOld(list, page = null) {
   if (OLD_LISTS.get(list.at) !== list) return; // another version or search meanwhile
   list.failed = !got;
   if (got) {
-    const seen = new Set(list.pages.flatMap(p => p.ids)), ids = page ? page.ids : got.ids.filter(id => !seen.has(id));
+    const seen = new Set(list.pages.flatMap(p => p === page ? [] : p.ids)), ids = got.ids.filter(id => !seen.has(id));
     takeOld(got, new Set(ids));
-    if (page) page.held = true;
-    else { list.pages.push({ ids, from, held: true }); list.next = got.next; list.total = got.total; list.earlier = got.earlier; }
-  }
+    moved = !!page && ids.join() !== page.ids.join();
+    if (page) Object.assign(page, { ids, held: true });
+    else { list.pages.push({ ids, from, until: list.kind === 'version' ? null : got.next || OLD_END, held: true }); list.next = got.next; }
+    list.total = got.total;
+    list.earlier = got.earlier;
+  } else if (page) page.old = true;
   if (list.kind === 'version') { if (got || VIEW_DOC) showStore(); }
   else if (list.kind === 'rest') { if (isRoundConfirmOpen()) renderSummary(); }
-  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) syncOld(); });
+  else if (VIEW_DOC) withDoc(VIEW_DOC, () => { if (oldList('earlier') === list) { if (moved) renderDrawer(); else syncOld(); } });
 }
 // A short list with cards added or left out, counted in `omitted` as the server counts them.
 function withOld(store, add, drop = new Set()) {
@@ -2754,10 +2770,11 @@ function setOld(change) {
 }
 function takeOld(got, only) {
   if (!STORE.partial) return; // the whole list is here: its pages say only which cards to draw
-  const cards = ['anchors', 'archived'].flatMap(area => Object.entries(got[area]).flatMap(([aid, items]) =>
+  let cards = ['anchors', 'archived'].flatMap(area => Object.entries(got[area]).flatMap(([aid, items]) =>
     items.filter(c => only.has(c.id)).map(c => ({ area, aid, c, number: got.numbers[c.id] }))));
   const had = idsOf(STORE);
-  cards.forEach(({ c }) => { if (!had.has(c.id)) OLD_HELD.add(c.id); });
+  cards = cards.filter(({ c }) => !had.has(c.id) || OLD_HELD.has(c.id)); // one that is still shown open here waits for the Refresh
+  cards.forEach(({ c }) => OLD_HELD.add(c.id));
   setOld((store, copy) => { const has = idsOf(store); return withOld(store, cards.filter(({ c }) => !has.has(c.id)).map(x => Object.assign({}, x, { c: copy(x.c) }))); });
 }
 // Cards of no page near the screen go, unless something of his is on them.
@@ -2863,7 +2880,7 @@ function tendOld() {
   if (STORE.partial) list.pages.forEach((p, i) => { if (!close[i - 1] && !close[i] && !close[i + 1] && blocks[i] && 'block' in blocks[i].dataset) p.held = false; });
   trimOld();
   if (list.failed) return;
-  const gone = list.pages.find((p, i) => close[i] && !p.held);
+  const gone = list.pages.find((p, i) => close[i] && (!p.held || p.old));
   if (gone) readOld(list, gone);
   else if (near(tail)) readOld(list);
 }

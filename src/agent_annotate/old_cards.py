@@ -36,11 +36,13 @@ def _words(c: dict) -> str:
 
 
 def old_cards(hot: dict, docs: dict, rules, doc: str, version: str | None, listing: str, search: str = "", after: tuple | None = None,
-              size: int = SIZE) -> dict:
+              size: int = SIZE, until: tuple | None = None) -> dict:
     """The next `size` cards of `doc` from versions before `version`, after the place `after` (a page's `next`).
 
     `hot`: the cards the reviewer may see, as the whole list has them (sync_server._whole_store). Nothing is checked again here.
 
+    `until`: a page that was read before, again: every card after `after` down to this place, however many. A card that became
+    old meanwhile, or is open again, moves no other card to another page (review 30).
     `search`: only cards that show each of these words. `total` counts all that match, on every page.
     `earlier`, for a version: how many cards its Earlier feedback has."""
     current, versions, _ = docs[doc]
@@ -75,7 +77,7 @@ def old_cards(hot: dict, docs: dict, rules, doc: str, version: str | None, listi
         look(area, aid, c)
     found.sort(key=lambda row: row[0], reverse=True)
     rest = [row for row in found if row[0] < after] if after else found
-    page = rest if listing == "version" else rest[:size]
+    page = [row for row in rest if row[0] >= until] if until else rest if listing == "version" else rest[:size]
     out = {"ids": [c.get("id") for *_, c in page], "anchors": {}, "archived": {}, "total": len(found),
            "next": list(page[-1][0]) if len(rest) > len(page) else None}
     if listing == "version":

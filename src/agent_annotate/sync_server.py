@@ -2942,12 +2942,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
     def _get_old_cards(self, query: dict) -> None:
         """view=old: the next 50 older cards of a document, newest first (old_cards.py)."""
         from .old_cards import LISTS, old_cards
-        doc, version, listing, search, after = ((query.get(k) or [""])[0] for k in ("doc", "v", "list", "q", "after"))
+        doc, version, listing, search, *places = ((query.get(k) or [""])[0] for k in ("doc", "v", "list", "q", "after", "until"))
         try:
-            after = json.loads(after) if after else None
-            after = (str(after[0]), int(after[1]), str(after[2])) if after else None
+            places = [json.loads(p) if p else None for p in places]
+            after, until = ((str(p[0]), int(p[1]), str(p[2])) if p else None for p in places)
         except (ValueError, TypeError, IndexError, KeyError):
-            return self._respond(400, b'{"error":"after is not a place in the list"}')
+            return self._respond(400, b'{"error":"after or until is not a place in the list"}')
         with _locked_store(self.artifact_dir, write=False):
             hot, meta = self._v2_load(read_only=True), self._read_meta()
         if hot.index is not None:
@@ -2957,7 +2957,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             docs = self._cold_docs(hot, meta)
             if doc not in docs or listing not in LISTS:
                 return self._respond(404, b'{"error":"no such list"}')
-            answer = old_cards(self._whole_store(meta), docs, _rules_for(docs)[0], doc, version, listing, search[:200], after)
+            answer = old_cards(self._whole_store(meta), docs, _rules_for(docs)[0], doc, version, listing, search[:200], after, until=until)
             numbers = self._whole_numbers(meta)
             answer["numbers"] = {cid: numbers[cid] for cid in answer["ids"] if cid in numbers}
             body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
