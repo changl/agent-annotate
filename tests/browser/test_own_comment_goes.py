@@ -1,4 +1,5 @@
 """The reviewer's own comment, edited after it went out, reaches the agent's inbox, together with a reply."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,18 @@ class Comment:
         page.locator(self.at + '[data-action="reply"]').click()
         page.wait_for_function("([id, text]) => AnnotateDocs.findComment(id).replies.some(r => r.text === text && !r.pending)", arg=[self.id, text])
 
+    def move(self, page):
+        """Re-pin, then another place in the document."""
+        self.show(page)
+        page.locator(self.at + '[data-action="menu"]').click()
+        page.locator(self.at + '[data-action="repin"]').click()
+        if self.width == 390:
+            page.evaluate("() => AnnotateDocs.setMobileSheetOpen(false)")
+        was = page.evaluate("id => AnnotateDocs.findComment(id).anchor_id", self.id)
+        place = "s:checks" if was != "s:checks" else "d:q3"
+        page.evaluate("place => document.getElementById('content-frame').contentWindow.openPopover(place, 10, 10)", place)  # as a click there does
+        page.wait_for_function("([id, was]) => AnnotateDocs.findComment(id).anchor_id !== was", arg=[self.id, was])
+
     def send(self, page):
         rows._open(page, self.width)
         row = page.locator(f'#sum-list [data-sum-id="{self.id}"] .rl-note').inner_text()
@@ -77,6 +90,27 @@ def test_the_window_the_receipt_and_the_inbox_say_the_same(tmp_path, monkeypatch
 
 
 @WIDTHS
+@pytest.mark.parametrize("text", ["First words", "New words"], ids=["unchanged", "changed"])
+@pytest.mark.parametrize("addressed", [False, True], ids=["open", "addressed"])
+def test_a_save_from_before_this_version_shows_as_it_did(tmp_path, monkeypatch, capsys, width, text, addressed):
+    """Up to 2.43.6 every Save took the sent mark off, changed or not; this test passes there too."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        comment = Comment(base, directory, width, capsys)
+        path = directory / "comments.json"
+        whole = json.loads(path.read_text())
+        next(c for items in whole["anchors"].values() for c in items if c["id"] == comment.id).update(text=text, flagged_for_session=False)
+        path.write_text(json.dumps(whole))
+        if addressed:
+            _agent(base, f"api/comments/{comment.id}", {"status": "addressed_by_agent", "response_text": "Done."}, method="PUT")
+        page = computer()
+        rows._polls(page)
+        rows._shows(page, "0" if addressed else "1")
+        if not addressed:
+            assert comment.send(page)[:3] == (text,) * 3
+        rows._shows(page, "0")
+
+
+@WIDTHS
 def test_an_edit_on_one_computer_goes_with_the_send_of_another(tmp_path, monkeypatch, capsys, width):
     with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
         comment = Comment(base, directory, width, capsys)
@@ -90,6 +124,31 @@ def test_an_edit_on_one_computer_goes_with_the_send_of_another(tmp_path, monkeyp
         rows._polls(one)
         rows._shows(one, "1")
         assert comment.send(one) == ("Edited comment: Newest words",) * 4
+
+
+@WIDTHS
+@pytest.mark.parametrize("addressed", [False, True], ids=["open", "addressed"])
+@pytest.mark.parametrize("did, said", [
+    (["move"], None), (["move", "move", "edit"], "Edited comment: New words"), (["edit", "move"], "Edited comment: New words"),
+    (["move", "reply"], "A reply")], ids=["move", "moves-edit", "edit-move", "move-reply"])
+def test_a_moved_pin_sends_no_old_words_from_either_computer(tmp_path, monkeypatch, capsys, width, did, said, addressed):
+    """Review 26. Moved on one computer, looked at and sent on the other."""
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        comment = Comment(base, directory, width, capsys)
+        if addressed:
+            _agent(base, f"api/comments/{comment.id}", {"status": "addressed_by_agent", "response_text": "Done."}, method="PUT")
+        one, other = computer(), computer()
+        other.wait_for_timeout(1100)  # a second later: the times are whole seconds
+        for what in did:
+            {"move": lambda: comment.move(one), "edit": lambda: comment.edit(one, "New words"), "reply": lambda: comment.reply(one, "A reply")}[what]()
+        for page in (one, other):
+            rows._polls(page)
+            rows._shows(page, "1" if said else "0")
+        if said:
+            assert comment.send(other) == (said,) * 4
+            rows._polls(one)
+            rows._shows(one, "0")
+        assert next(c for c in _store(directory) if c["id"] == comment.id)["reanchor"]["strategy"] == "manual-repin"
 
 
 @WIDTHS
