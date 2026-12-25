@@ -1224,8 +1224,9 @@ const pause = n => new Promise(go => setTimeout(go, Math.min(500 * 2 ** n, 5000)
 async function askSaved(id) {
   try {
     const q = authorQuery(), r = await fetch(apiUrl('./api/saved' + q + (q ? '&' : '?') + 'id=' + encodeURIComponent(id || '')), { cache: 'no-store', signal: AbortSignal.timeout(SAVE_LIMIT) });
-    const data = await r.json();
-    return r.ok && data.repeats ? data : r.status === 404 && data.error ? { old: true } : null;
+    if (r.status === 404) return { old: true }; // whatever its body: 2.43.7 answers in plain text
+    const data = r.ok && await r.json();
+    return data && data.repeats ? data : null;
   } catch { return null; }
 }
 // An older server cannot be asked again: its list says whether it has the save.
@@ -5568,7 +5569,10 @@ function cutSend() {
   try { return JSON.parse(sessionStorage.getItem(SENDING) || 'null'); } catch { return null; } finally { keepSend(null); }
 }
 // The parts of a card that are not sent yet, by the server's names (_after_press), as this Send takes them.
-const partNames = c => [...unsentParts(c), ...(isMine(c.author) ? ['comment|' + c.id + '|' + (c.edited_at || '')] : [])];
+function partNames(c) {
+  const edited = isMine(c.edited_by || c.author) ? c.edited_at || '' : '';
+  return [...unsentParts(c), ...(edited || isMine(c.author) ? ['comment|' + c.id + '|' + edited] : []), ...(isMine(c.restored_by) ? ['restored|' + c.id + '|' + c.restored_at] : [])];
+}
 function named(c) {
   if (c.id && (unsentParts(c).length || needsPush(c))) sendingNow.parts.set(c.id, [...(sendingNow.parts.get(c.id) || []), ...partNames(c)]);
 }
@@ -5582,6 +5586,7 @@ async function submitPageNow(alsoPending, receipt, say) {
   let sentCount = 0, delivered = false, last = null, unknown = false;
   const lines = Array.isArray(receipt) ? receipt : [], sendId = lines.length ? newSendId() : null;
   flattenStore(false).forEach(named);
+  sendingNow.parts.set('library', window.AA.providers.library?.revisions() || []);
   keepSend({ id: sendId });
   // em5q: what was on screen at the press: the documents, each one's drafts,
   // plan and version, and the Review version, which the round records (a newer

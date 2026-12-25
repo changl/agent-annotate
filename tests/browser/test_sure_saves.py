@@ -1,11 +1,17 @@
 """25 December: on a slow line the server had every answer, the page called each one failed and opened its card again.
 No answer is not a failure: the page asks again by itself until it knows, for a save and for a Send. Made-up page."""
 import re
+import subprocess
+import tarfile
+from pathlib import Path
 
 import pytest
 from single_page import CHROME, feedback, ready
 from test_explicit_send_browser import sandbox_page, wait_sends
+from test_keep_drafts import _session
 from test_send_small_fix import _agent, _box, _card, _open_send, _page, _publish, _rounds, _store
+
+from agent_annotate.copy_state import save_copy
 
 pytestmark = pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
 WORDS = "Only if QA passes, and tell me first"
@@ -468,14 +474,74 @@ def test_what_is_answered_elsewhere_after_the_press_waits_for_the_next_send(tmp_
         assert next(c for c in _store(directory) if c["id"] == "question-2")["decision"]["round_pending"]
 
 
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
+def test_nothing_done_after_the_press_goes_with_that_send(tmp_path, monkeypatch, width):
+    """Review 29A: the page is free after ten seconds; a Library approval given then went out with the Send still on its way.
+    Every other kind: test_a_send_takes_no_kind_written_after_its_press (server)."""
+    directory = _page(tmp_path)
+    save_copy(directory, {"schema_version": 1, "blocks": [{"id": "hero", "title": "Hero", "current": "r1", "status": "needs_you", "revisions": [
+        {"id": "r1", "created_at": "2026-10-02T00:00:00+00:00", "author": {"id": "agent:builder"}, "status": "draft", "delta": {"ops": [{"insert": "Headline\n"}]}}]}]})
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (first, directory, _, sends):
+        base, device = first.url.split("#")[0], first.context.browser.new_context()
+        line, page = Line(device, re.compile(r"/api/rounds/submit")), device.new_page()
+        page.goto(base)
+        _open(page, width)
+        _press(page, 1, "choice")
+        _saved(page, 1)
+        line.how = "dead"
+        _open_send(page, width)
+        page.locator("#round-submit-btn").click()
+        page.wait_for_function("() => /you can go on/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
+        page.locator("#round-cancel-btn").click()
+        feedback(page)
+        _press(page, 3, "words")
+        page.evaluate("() => window.AA.go({ view: 'library', item: 'hero' })")
+        page.locator("#sp-approve-btn").wait_for(state="attached")
+        page.locator("#sp-approve-btn").evaluate("b => b.click()")
+        page.wait_for_function("async () => (await (await fetch('./api/copy')).json()).blocks[0].revisions.some(r => r.round_pending)")
+        tab, computer = device.new_page(), first
+        for n, other in ((4, tab), (5, computer)):
+            other.goto(base + "#view=review")
+            _open(other, 1440)
+            _press(other, n, "choice")
+            _saved(other, n)
+        line.how = "good"
+        page.wait_for_function("() => /Sent to session|Waiting for the agent/.test(document.getElementById('send-note').textContent)", timeout=30000)
+        wait_sends(sends, 1)
+        (sent,) = _rounds(directory)
+        assert [a["comment_id"] for a in sent["answers"]] == ["question-1"] and sent["edits"] == [] and len(sent["receipt"]) == 1
+        _open_send(page, width)
+        page.locator("#round-submit-btn").click()
+        _sent(page)
+        wait_sends(sends, 2)
+        rest = _rounds(directory)[1]
+        assert [a["comment_id"] for a in rest["answers"]] == ["question-3", "question-4", "question-5"] and [e["status"] for e in rest["edits"]] == ["approved"]
+
+
+@pytest.fixture(scope="module")
+def release_2437(tmp_path_factory):
+    """The real code of 2.43.7, which knows nothing of repeats."""
+    at, root = tmp_path_factory.mktemp("release"), Path(__file__).parents[2]
+    if subprocess.run(["git", "-C", str(root), "archive", "-o", str(at / "src.tar"), "bd4bd048", "src"], capture_output=True).returncode:
+        pytest.skip("this checkout has no history")
+    with tarfile.open(at / "src.tar") as tar:
+        tar.extractall(at, filter="data")
+    return at / "src"
+
+
+@pytest.mark.parametrize("width", [1440, 390], ids=["desk", "phone"])
 @pytest.mark.parametrize("how", ["lost", "dead"])
 @pytest.mark.parametrize("what", ["answer", "comment", "send"])
-def test_nothing_is_repeated_to_an_older_server(tmp_path, monkeypatch, what, how):
-    """Review 29A: put back to a release without ids while the tab is open, a repeat made a second comment."""
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"] * 2, directory=_page(tmp_path)) as (page, directory, _, sends):
+def test_nothing_is_repeated_to_an_older_server(tmp_path, monkeypatch, release_2437, what, how, width):
+    """Review 29A: 2.43.7 is put back while the tab is open. A repeat made a second comment there; later a save hung for ever,
+    as that server says 404 in plain text."""
+    directory = _page(tmp_path)
+    with _session(tmp_path, directory) as (page, base, restart):
+        monkeypatch.setenv("PYTHONPATH", str(release_2437))
+        restart()
+        assert page.request.get(base + "api/saved?id=x").status == 404
         line = Line(page.context, re.compile(r"/api/rounds/submit") if what == "send" else POSTS)
-        _open(page, 1440)
-        page.route("**/api/saved*", lambda route: route.fulfill(status=404, content_type="application/json", body='{"error":"Not found"}'))
+        _open(page, width)
         if what == "send":
             _press(page, 2, "both")
             _saved(page, 2)
@@ -483,11 +549,12 @@ def test_nothing_is_repeated_to_an_older_server(tmp_path, monkeypatch, what, how
         if what == "answer":
             _press(page, 2, "both")
         elif what == "comment":
+            page.evaluate("() => window.AnnotateDocs.setMobileSheetOpen(false)")
             page.frame_locator("#content-frame").locator('[data-anchor-id="s:checks"] h2').click(position={"x": 10, "y": 5})
             page.locator("#pop-ta").fill(WORDS)
             page.locator("#pop-save").click()
         else:
-            _open_send(page, 1440)
+            _open_send(page, width)
             page.locator("#round-submit-btn").click()
             page.wait_for_function("() => /Not known whether this Send arrived/.test(document.getElementById('round-confirm-sub').textContent)", timeout=20000)
         page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=20000)

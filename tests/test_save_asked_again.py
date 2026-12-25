@@ -1,9 +1,13 @@
 """A save whose reply never reached the page is asked again, by the page or by hand: the server has it once."""
 import json
+import time
+from datetime import datetime, timezone
 
 import pytest
 from test_comment_carryover import _call, server  # noqa: F401
 from test_typed_ids_server import ME, ONE, OTHER, page  # noqa: F401
+
+from agent_annotate.copy_state import save_copy
 
 SAVE, OTHER_SAVE = {"id": "tab1-9-abc", "mark": "save"}, {"id": "tab2-9-abc", "mark": "save"}
 A = {"verdict": "select", "option_id": "a"}
@@ -341,3 +345,71 @@ def test_what_was_there_before_the_press_goes_also_unnamed(page):  # noqa: F811
     cid = page.ask()
     page.answer(cid, SAVE, **A, text="A")
     assert page.call("POST", "/api/rounds/submit", {**SEND, "since": "2999-01-01T00:00:00Z", "what": {}})["comment_ids"] == [cid]
+
+
+# Every kind a Send can take: how it is there before the press, and how it is made (again) after it.
+def _library(directory):
+    save_copy(directory, {"schema_version": 1, "blocks": [{"id": b, "title": b, "current": "r1", "status": "needs_you", "revisions": [
+        {"id": "r1", "created_at": "2026-10-02T00:00:00+00:00", "author": {"id": "agent:builder"}, "status": "draft",
+         "delta": {"ops": [{"insert": "Text\n"}]}}]} for b in ("one", "two")]})
+
+
+KINDS = ["answer", "note", "comment", "edit", "opened-again", "finding", "restored", "library-edit", "library-approval"]
+
+
+def _write(page, kind, n):  # noqa: F811
+    """Something of the reviewer's of this kind; returns what the round shows of it."""
+    block = ("one", "two")[n]
+    if kind == "answer":
+        return page.answer(page.ask(), text=f"Answer {n}")["id"]
+    if kind in ("note", "opened-again", "finding", "restored"):
+        cid = page.call("POST", "/api/comments", {"anchor_id": "s:old", "text": f"Look {n}", "version": "v1"}, author="agent:test", code=201)["id"]
+        if kind == "note":
+            page.reply(cid, text=f"Note {n}")
+        elif kind == "opened-again":
+            page.call("PUT", f"/api/comments/{cid}", {"status": "addressed_by_agent"}, author="agent:test")
+            page.call("PUT", f"/api/comments/{cid}", {"status": "open"})
+        elif kind == "finding":
+            page.change(cid, fixed={"by": "agent:test", "ts": "2026-10-02T00:00:00Z", "note": "Done", "proof": []}, status="addressed_by_agent",
+                        category="findings", finding={"title": "Gap"})
+            page.call("POST", f"/api/comments/{cid}/reopen", {"text": f"Still wrong {n}"})
+        else:
+            page.change(cid, author=ME, created_at="2026-10-02T00:00:00Z")
+            page.call("POST", f"/api/comments/{cid}/archive", {})
+            page.call("POST", f"/api/comments/{cid}/restore", {})
+        return cid
+    if kind in ("comment", "edit"):
+        cid = page.feedback(text=f"Words {n}")["id"]
+        if kind == "edit":
+            page.change(cid, created_at="2026-10-02T00:00:00Z")
+            page.call("PUT", f"/api/comments/{cid}", {"text": f"Other words {n}"})
+        return cid
+    request = {"request_id": f"0000000{n}-0000-4000-8000-000000000000"}
+    if kind == "library-edit":
+        page.call("POST", f"/api/copy/{block}/revisions", {"delta": {"ops": [{"insert": f"New {n}\n"}]}, "base_revision": "r1", **request})
+    else:
+        page.call("POST", f"/api/copy/{block}/approve", {"revision_id": "r1", **request})
+    return "r_" + request["request_id"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("names", [True, False], ids=["named", "old-tab"])
+def test_a_send_takes_no_kind_written_after_its_press(page, server, kind, names):  # noqa: F811
+    """Review 29A: a Library approval given while the Send was on its way went out with it."""
+    _, directory, _ = server
+    _library(directory)
+
+    def change(cid, **fields):
+        store = json.loads((directory / "comments.json").read_text())
+        next(c for items in store["anchors"].values() for c in items if c["id"] == cid).update(fields)
+        (directory / "comments.json").write_text(json.dumps(store))
+    page.change = change
+    before = _write(page, kind, 0)
+    pressed = datetime.now(timezone.utc)
+    time.sleep(1.1 - pressed.microsecond / 1e6)  # the server's times are cut to the second
+    press = {"since": datetime.now(timezone.utc).replace(microsecond=0).isoformat(), "what": {}} if names else {}
+    after = _write(page, kind, 1)
+    went = lambda r: {*r["comment_ids"], *(e["revision_id"] for e in r["edits"])}  # noqa: E731
+    assert went(page.call("POST", "/api/rounds/submit", {**SEND, **press})) == ({before} if names else {before, after})
+    if names:
+        assert went(page.call("POST", "/api/rounds/submit", {**SEND, "send_id": "send-0002"})) == {after}

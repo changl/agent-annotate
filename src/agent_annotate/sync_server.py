@@ -583,29 +583,37 @@ def _held_ids(payload: dict) -> set | None:
     return set(held)
 
 
-def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
-    """Cards on which something of the reviewer's was written after the press of this Send, here or on another screen: they
-    wait for the next one. `since`: the press, in this server's time; `what`: the parts each card had then, or got from the
-    saves this Send waited for (shell.js: partNames)."""
+def _written_after(payload: dict):
+    """(name, time) -> was it written after the press of this Send, here or on another screen? Then it waits for the next one,
+    whatever kind it is. `since`: the press, in this server's time; `what`: the names of what was there then, or came from the
+    saves this Send waited for (shell.js: partNames), by card. A page without them: nothing is."""
     what, since = payload.get("what"), _iso_timestamp(payload.get("since"))
     if not isinstance(what, dict) or not since:
-        return set()
+        return lambda name, ts: False
+    names = {name for some in what.values() if isinstance(some, list) for name in some if isinstance(name, str)}
+    return lambda name, ts: _iso_timestamp(ts) >= since and name not in names
+
+
+def _after_press(payload: dict, store: dict, authors: set[str]) -> set[str]:
+    """The cards with such a part. A part's name counts on any card: a new version takes parts along to its own copy."""
+    late = _written_after(payload)
     def parts(c):
         def name(*bits):
             return "|".join(str(b or "") for b in bits)
         d, reopen = c.get("decision") or {}, (c.get("reopened") or [{}])[-1]
-        if c.get("author") in authors:
-            yield name("comment", c["id"], c.get("edited_at")), c.get("edited_at") or c.get("created_at")
+        edited = c.get("edited_at") if (c.get("edited_by") or c.get("author")) in authors else None  # also a card of the agent he opened again
+        if edited or c.get("author") in authors:
+            yield name("comment", c["id"], edited), edited or c.get("created_at")
+        if c.get("restored_by") in authors:
+            yield name("restored", c["id"], c.get("restored_at")), c.get("restored_at")
         if d.get("round_pending") and d.get("by") in authors:
             yield name("answer", d.get("id"), d["by"], d.get("ts"), d.get("verdict")), d.get("ts")
         if c.get("round_pending") and reopen.get("by") in authors:
             yield name("reopen", c["id"], reopen.get("ts")), reopen.get("ts")
         for r in c.get("replies") or []:
-            if "sent_at" in r and not r["sent_at"] and not r.get("discarded_at") and r.get("author") in authors:
+            if r.get("author") in authors and _note_unsent(c, r):
                 yield name(r["author"], r.get("ts"), r.get("edited_at"), r.get("text")), r.get("edited_at") or r.get("ts")
-    names = {name for of_card in what.values() if isinstance(of_card, list) for name in of_card if isinstance(name, str)}
-    return {c["id"] for items in store["anchors"].values() for c in items  # any card's: a new version takes parts along to its copy
-            if any(_iso_timestamp(ts) >= since and name not in names for name, ts in parts(c))}
+    return {c["id"] for items in store["anchors"].values() for c in items if any(late(name, ts) for name, ts in parts(c))}
 
 
 def _places(store: dict, ids: set) -> dict:
@@ -5248,7 +5256,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 # The recovery checkpoint returned this object to the cache.
                 # Reclaim it before edits that a later validation may abort.
                 store = self._v2_load()
-            later = _after_press(payload, store, reviewer_authors)
+            later, late = _after_press(payload, store, reviewer_authors), _written_after(payload)
             held |= later
             if again := self._sent_already(send, reviewer_authors, False):
                 return defer(200, json.dumps({**again, "held_ids": sorted(held), **skipped}).encode())
@@ -5260,7 +5268,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                       "title": block["title"], "delta": revision["delta"], "base_revision": revision.get("base_revision"),
                       "status": revision["status"], "by": revision["author"]["id"], "ts": revision["created_at"]}
                      for block in library_blocks for revision in block["revisions"]
-                     if revision.get("round_pending") and revision["author"]["id"] in reviewer_authors]
+                     if revision.get("round_pending") and revision["author"]["id"] in reviewer_authors
+                     and not late("revision|" + revision["id"], revision["created_at"])]
             cleared_archived = False
             verdict_counts = {v: 0 for v in self._DECISION_VERDICTS}
             undecided_ids = []
