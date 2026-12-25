@@ -7,8 +7,9 @@ const now = Date.parse("2026-11-26T07:30:00Z");
 const ago = (min: number) => new Date(now - min * 60000).toISOString();
 
 type Problems = Record<string, string>;
-const realFetch = globalThis.fetch;
+const realFetch = globalThis.fetch, realBase = process.env.BASE_URL;
 afterEach(() => { globalThis.fetch = realFetch; setSystemTime(); });
+afterEach(() => { if (realBase === undefined) delete process.env.BASE_URL; else process.env.BASE_URL = realBase; });
 const TOKEN = "test-changbot-key";
 const ROOM = 15_040; // variable.value is varchar(15040) in the running Windmill database
 

@@ -546,7 +546,7 @@ def test_a_report_too_long_for_the_variable_says_how_many_are_left_out(monkeypat
     assert {"page:reviews/y", "orca:unreadable"} <= set(got["problems"])
 
 
-LEAD = "run_3822be7d9cd9"
+LEAD = hb.USAGE_LEAD
 BUSY = {"busy:M1Max16": "The M1Max16 has been over its limits"}
 MAIL = {"unread:m1": '[run_x] Orca mail to the coordinator of "Demo" unread for 31 min'}
 
