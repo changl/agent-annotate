@@ -4,7 +4,7 @@ to copy. Nothing is deleted, counted or sent, and words the server has on that c
 import json
 
 import pytest
-from single_page import CHROME
+from single_page import CHROME, feedback
 from test_explicit_send_browser import sandbox_page
 from test_old_drafts_kept import DRAFTS, _load
 from test_send_small_fix import _agent, _page, _reviewer
@@ -66,15 +66,21 @@ def test_a_draft_that_is_in_its_box_is_not_listed(tmp_path, monkeypatch):
         assert _rows(page) == []
 
 
-def test_a_recorded_text_on_an_archived_card_is_not_called_still_in_its_box(tmp_path, monkeypatch):
+@WIDTHS
+def test_a_recorded_text_on_an_archived_card_is_not_called_still_in_its_box(tmp_path, monkeypatch, width):
     with sandbox_page(tmp_path, monkeypatch, ["queued"], directory=_page(tmp_path)) as (page, _, _, _):
         base = page.url.split("#")[0]
-        _load(page, base, 1440, {})
+        _load(page, base, width, {})
         page.locator('#comment-list [data-decision-say-ta="question-2"]').click()
         page.keyboard.type(LEFT, delay=2)
         _agent(base, "api/comments/question-2/archive", {})
         page.reload(wait_until="networkidle")
         page.wait_for_timeout(1000)
+        feedback(page)
         rows = _rows(page)
-        assert len(rows) == 1 and rows[0][1] == LEFT and rows[0][2] == ["Copy"]
+        assert len(rows) == 1 and rows[0][1] == LEFT and rows[0][2] == ["Show", "Copy"]
         assert rows[0][0].endswith("Not saved")
+        page.locator("#typed-here .typed-item button").first.click()  # to its card, among the archived ones
+        words = page.locator('#comment-list [data-comment-id="question-2"] [data-typed-lost]')
+        playwright.expect(words).to_contain_text(LEFT)
+        playwright.expect(words).to_be_in_viewport()

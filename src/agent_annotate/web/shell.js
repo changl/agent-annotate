@@ -498,7 +498,7 @@ async function pollStore(asked = ++storeAsked, whole = false) {
     }
     data = withHeld(data, also);
     // One short list is kept for its 304: each set of named cards is an address of its own.
-    if (view === 'page') for (const url of Object.keys(pollLast)) if (url.includes('view=page') && pollLast[url].data !== got.data) delete pollLast[url];
+    if (view === 'page') for (const url of Object.keys(pollLast)) if (url.includes('comments.json?view=page') && pollLast[url].data !== got.data) delete pollLast[url];
     storeTaken = Math.max(storeTaken, asked);
     readNamed = new Set(also);
     if (whole) STORE_VIEW = 'poll';
@@ -603,7 +603,7 @@ function sentElsewhere() {
   // Withdrawn by the agent on the version he reads. With a new version, or with anything of his on it, it waits for his Refresh.
   // `sentSeen`: one that waits is looked at again at the next poll, so it goes once an empty box is left.
   const pulled = (now, c) => settled && !!now && !!now.withdrawn && !c.withdrawn && (!inHisHands(c) || !!(sentSeen = null));
-  const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && isUnresolvedDecision(c); };
+  const sent = c => { const now = live.get(c.id); return now ? (now.flagged_at !== c.flagged_at && since(now.flagged_at, c.flagged_at) > 0) || pulled(now, c) : settled && needsReviewer(c); };
   const here = flattenStore(false).filter(c => !c.pending && !cardSaves.has(c.id) && (sent(c) || mine(c).length));
   const ids = new Set(here.map(c => c.id));
   WANTED.forEach(id => ids.has(id) || WANTED.delete(id));
@@ -1116,13 +1116,20 @@ function computeNumbers() {
 
 // A document's versions: the page's own (current.meta.json) for Review,
 // the selected plan's revisions (./api/plans/<id>) for Plans.
+// #40128: without History on screen, a long page's list comes short (history_short): the names of all versions in their
+// order, and the rest of the latest only. Dates, labels and what is new in a version are History's alone.
+const VERSIONS = './current.meta.json', VERSIONS_SHORT = VERSIONS + '?view=page';
+const versionsShown = () => !document.getElementById('vrail-body-review').closest('[hidden]');
+// Review's list is read at two addresses: of two answers, the one asked later counts.
+let versionsAsked = 0, versionsTaken = 0, versionsRead = null;
 async function loadMeta() {
   const doc = DOC, of = typedDoc(doc);
   try {
-    const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : './current.meta.json';
+    const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : early[VERSIONS_SHORT] || !versionsShown() ? VERSIONS_SHORT : VERSIONS;
     const earlyMeta = takeEarly(url);
     const startupReview = earlyMeta && doc === 'review';
-    const readMeta = () => pollJson(url).catch(() => ({ ok: false }));
+    let asked = ++versionsAsked;
+    const readMeta = () => { asked = ++versionsAsked; return pollJson(url).catch(() => ({ ok: false })); };
     let got = earlyMeta ? await earlyMeta.catch(() => ({ ok: false })) : await readMeta();
     // Review may have published between the early meta read and the store read.
     if (startupReview && STORE.current_version && got.data?.current !== STORE.current_version) {
@@ -1135,7 +1142,8 @@ async function loadMeta() {
     }
     const version = startupReview && STORE.current_version;
     if ((!got.ok && !version) || of !== typedDoc(DOC)) return false;
-    if (got.same && got.data.current === META.current && (META.current || (META.history || []).length)) return true;
+    if (doc === 'review' && asked < versionsTaken) return true;
+    if (doc === 'review' ? META === got.data : got.same && got.data.current === META.current && (META.current || (META.history || []).length)) return true;
     let meta = got.data || {};
     // If another publish races the retry, install metadata for the store we will show.
     if (version && meta.current !== version) {
@@ -1144,17 +1152,39 @@ async function loadMeta() {
       meta = { ...meta, current: version, history: at < 0 ? [...history, { version }] : history.slice(0, at + 1) };
     }
     if (doc === 'plans') { META = { current: meta.current, history: meta.history || [], content_stamps: {}, title: meta.title }; return true; }
-    if (JSON.stringify(meta.history || []) !== JSON.stringify(META.history || [])) historyDirty = true;
-    if (meta.project_info && meta.delivery_status) {
-      HAS_SUMMARY = true;
-      SUMMARY_PROJECT = meta.project_info;
-      SUMMARY_DELIVERY = meta.delivery_status;
-      delete meta.project_info;
-      delete meta.delivery_status;
-    }
-    META = meta;
+    takeVersions(meta, asked);
     return true;
   } catch { return false; }
+}
+function takeVersions(meta, asked, summary = true) {
+  versionsTaken = asked;
+  const mark = m => m.history_mark || JSON.stringify(m.history || []);
+  if (mark(meta) !== mark(META)) historyDirty = true;
+  if (summary && meta.project_info && meta.delivery_status) {
+    HAS_SUMMARY = true;
+    SUMMARY_PROJECT = meta.project_info;
+    SUMMARY_DELIVERY = meta.delivery_status;
+  }
+  META = meta;
+}
+// What History draws from the list: the versions and their content stamps.
+const versionsMark = m => m.history_mark ? m.history_mark + m.stamps_mark : JSON.stringify([m.history, m.content_stamps]);
+// History is on screen: read the whole list, and draw if it is another than the one held. One that failed is asked again by the next check.
+const versionsMissing = () => versionsShown() && withDoc('review', () => !!META.history_short);
+function wantAllVersions() {
+  if (versionsRead) return;
+  const asked = ++versionsAsked;
+  versionsRead = pollJson(VERSIONS).catch(() => ({ ok: false })).then(got => {
+    versionsRead = null;
+    if (got.ok) return withDoc('review', () => {
+      if (META === got.data) return;
+      const other = META.history_short || versionsMark(META) !== versionsMark(got.data);
+      if (asked > versionsTaken) takeVersions(got.data, asked, VIEW_DOC === 'review'); // elsewhere the delivery has a read of its own
+      if (other && versionsShown()) window.AA.rail.renderHistory();
+    });
+    const note = document.querySelector('#vrail-body-review .vrail-empty');
+    if (note && versionsMissing()) note.textContent = 'The versions could not be loaded. Trying again…';
+  });
 }
 
 async function loadSeen() {
@@ -1236,15 +1266,24 @@ function markReadItems(list) {
   items.forEach(it => { READ[it.id] = { ts: now, sig: it.sig }; });
   return postReadItems(items);
 }
+// Marks on their way to the server. One that failed is still in READ: the next check reads them all, and so it does after each mark from then on.
+let marksOut = 0, markFailed = false;
 function postReadItems(items) {
   if (!items.length) return Promise.resolve(null);
   const asked = ++pollAsked;
-  const q = authorQuery();
+  marksOut++;
+  const q = authorQuery(), list = './api/read-state' + q, marks = pollLast[list]; // READ is these, with `items` in it already
   return fetch(apiUrl('./api/read-state' + q + (q ? '&' : '?') + 'counts=1' + (plansHeld() && '&' + plansHeld())), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
-  }).then(async r => {
+  }).catch(() => null).then(async r => {
+    marksOut--;
+    if (!r?.ok) { markFailed = true; if (pollLast[list]) pollLast[list].etag = null; }
+    if (!r) return null;
+    // #40128: nothing but this mark is new there, so the next poll does not read them all again. A read that landed meanwhile may not have it.
+    const [before, after] = (r.headers.get('X-Annotate-Marks') || '').split(' ');
+    if (after && !marksOut && !markFailed && marks?.etag === before && marks === pollLast[list]) marks.etag = after;
     // uzd.10: the answer is api/categories after this mark, as a read gets it; an older server's is not.
     const data = r.ok ? await r.clone().json().catch(() => null) : null;
     const url = './api/categories', etag = r.headers.get('ETag');
@@ -1551,7 +1590,7 @@ function isAgentAuthor(a) {
   return !!a && a.indexOf('agent:') === 0;
 }
 function lastReplyAuthor(c) {
-  const replies = (c.replies || []).filter(r => !r.discarded_at);
+  const replies = (c.replies || []).filter(r => !r.discarded_at && Object.keys(r).length); // not the empty ones of tidyList
   return replies.length ? replies[replies.length - 1].author : null;
 }
 function classify(c) {
@@ -1567,6 +1606,10 @@ function classify(c) {
   // user_confirmed, resolved_in_version or archived
   return 'done';
 }
+
+// An open question, or an open card whose last reply is the agent's: under Needs you on every version, and always in the
+// short list (the server's comment_needs_reviewer).
+const needsReviewer = c => classify(c) === 'review';
 
 // The one status text for an item, shared by the rail, the pin popover and
 // the page body's baked question cards, so all three always agree.
@@ -2017,6 +2060,7 @@ function versionActivityHtml(h, next, rounds, done, byNum) {
 // Long pages: History lists the latest 20 versions; Show 20 earlier adds more.
 const HISTORY_PAGE = 20;
 const historyLimit = {};
+const versionsNote = (body) => body.querySelector('.vrail-empty[role="status"]');
 function renderVersionRail(shown) {
   const body = document.getElementById('vrail-body-' + DOC);
   if (!body) return;
@@ -2025,6 +2069,17 @@ function renderVersionRail(shown) {
   if (body.closest('[hidden]')) { if (DOC === VIEW_DOC) renderVersionBanner(); return; }
   wantFullHistory();
   wantFullStore(); // what each version's comments came to
+  const whole = META.history_short && pollLast[VERSIONS]?.data; // read at an earlier opening, the same as far as this tab knows: drawn, and asked for again
+  if (whole && versionsMark(whole) === versionsMark(META)) {
+    META = { ...META, history: whole.history, content_stamps: whole.content_stamps, history_short: false };
+    wantAllVersions();
+  }
+  if (META.history_short) {
+    wantAllVersions();
+    if (!versionsNote(body)) body.innerHTML = '<div class="vrail-empty" role="status">Loading the versions…</div>';
+    if (DOC === VIEW_DOC) renderVersionBanner();
+    return 1; // not known yet: the section stays
+  }
   const doc = DOC;
   const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('#vrail-body-' + doc + ' .vitem');
   const focusedVersion = focused ? focused.dataset.version : null;
@@ -2059,7 +2114,7 @@ function renderVersionRail(shown) {
     if (c.status === 'resolved_in_version' || c.status === 'addressed_by_agent') (doneBy[c.version] = doneBy[c.version] || []).push(c);
   }
   for (const c of flattenAll(false)) {
-    const v = followsViewer(c) ? CURRENT_VERSION : c.version;
+    const v = followsViewer(c) || needsReviewer(c) ? CURRENT_VERSION : c.version;
     const k = countsBy[v] = countsBy[v] || { review: 0, waiting: 0, done: 0, total: 0 };
     const cls = classify(c);
     k[cls === 'review' ? 'review' : cls === 'waiting' ? 'waiting' : 'done']++;
@@ -2186,6 +2241,7 @@ let pollNow = async () => {};
 let freshFor = null; // the document of the last tap: one opened during the check is left alone
 async function freshTap() {
   freshFor = typedDoc(VIEW_DOC);
+  window.AnnotateTyped?.pressed();
   const btn = document.getElementById('aa-fresh');
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
@@ -2196,7 +2252,7 @@ async function freshTap() {
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
     const latest = latestVersion();
-    if (latest && CURRENT_VERSION !== latest) return switchVersion(latest);
+    if (latest && CURRENT_VERSION !== latest) { switchVersion(latest); window.AnnotateTyped?.refreshed(); return; }
     const w = waitingChanges();
     applyLive();
     renderAll();
@@ -2424,7 +2480,7 @@ function onCurrentVersion(c) {
 }
 function inScope(c) {
   const scope = drawerScope();
-  return !scope || c.version === scope || followsViewer(c);
+  return !scope || c.version === scope || followsViewer(c) || needsReviewer(c);
 }
 // Version the chrome should scroll/pin for: an unresolved card carried over
 // from an older version is located on the CURRENT document (its anchor id
@@ -2981,7 +3037,7 @@ function comesUnasked(c) {
   c = Object.assign({}, c, { replies: (c.replies || []).filter(r => Object.keys(r).length) }); // not the empty ones of tidyList
   const d = c.decision || {}, kind = commentCategory(c);
   const newest = kind === 'review' ? LIVE?.current_version : kind === 'plans' ? PLANS.find(p => 'plan:' + p.id === c.doc)?.current : undefined;
-  return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || isUnresolvedDecision(c)
+  return newest === undefined || c.version === newest || !!(c.round_pending || d.round_pending || d.pending) || needsReviewer(c)
     || (c.replies || []).some(r => 'sent_at' in r && !r.sent_at) || unsentParts(c).length > 0 || needsPush(c)
     || (c.status !== 'archived' && ((ownEdited(c) && !isAgentAuthor(c.author)) // words of another person, too
       || (c.replies || []).some(r => !isAgentAuthor(r.author) && !GENERATED_REPLY.test(r.text || '') && noteUnsent(c, r))));
@@ -4123,7 +4179,7 @@ function isLineCard(c) {
 // with the way to its version; one-line cards too, as in final/ (UI-19).
 function newerLocationHtml(c) {
   const news = NEWS.has(c.id) ? '<div class="citem-loc" role="status">Something new on this card — <button type="button" class="btn btn-link btn-xs" data-news-refresh>Refresh</button></div>' : '';
-  return news + (isNewerThanViewed(c) && followsViewer(c)
+  return news + (isNewerThanViewed(c) && inScope(c)
     ? `<div class="citem-loc unified-newer-location">Not in ${esc(CURRENT_VERSION)} — <button type="button" class="btn btn-link btn-xs" data-action="goto" data-id="${escAttr(c.id)}" data-anchor="${escAttr(c.anchor_id)}" data-version="${escAttr(c.version)}">open ${esc(c.version)}</button></div>`
     : '');
 }
@@ -5017,6 +5073,10 @@ const TYPED = {
   }),
   hasRow() { const lost = lostDrafts(); return r => !!r.card && lost.some(([, id, text]) => typedIds(r).includes(id) && text.includes(r.text.trim())); },
   ahead: () => serverAhead,
+  stands: () => frameIsReady(),
+  sameQuestion(a, b) { const [x, y] = [a, b].map(id => questionKey(findCommentById(id) || {})); return !!x && x === y; },
+  // The list, open at this card ('': at none) or with general feedback open; the caller scrolls. True on a phone.
+  openList(id, gf) { focusSidebarCard(id, true); if (gf) { gfOpen = true; renderGeneralFeedback(); } return isMobileLayout(); },
   canPutBack: r => !pageReadOnly() && (r.card ? !!TYPED.putAt(r) : r.doc === TYPED.doc() && (r.kind !== 'pop' || !!r.where)),
   // The card and box a text may return to. Its question or the note it edits has changed: only the box for a
   // new note, never an answer. null: there is no such box now, so the text stays where it is shown.
@@ -5307,7 +5367,7 @@ function wirePinPopover() {
 
 // Scroll the drawer to a card and mark it active. If the current chip filter
 // hides the card, fall back to the All filter so the focus is never a no-op.
-function focusSidebarCard(commentId) {
+function focusSidebarCard(commentId, still) {
   highlightedCommentId = commentId;
   // The card must be visible: Feedback tab (before the overlay opens, so
   // focus lands on it), and its section open.
@@ -5323,7 +5383,7 @@ function focusSidebarCard(commentId) {
     renderDrawer();
     el = railCardEl(commentId);
   }
-  if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  if (el && !still) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   sendCommentCountsToFrame(); // pin unread coloring may have changed via markRead
 }
 
@@ -5775,7 +5835,7 @@ function renderSummaryInto(list, editable) {
     if (open) {
       const old = oldList('rest'), paged = new Set(old.pages.flatMap(p => p.ids)), all = STORE.partial && !left.rest && !old.pages.length;
       // An older one stands here once its page of 50 is read; the others are always here.
-      const listed = c => all || paged.has(c.id) || c.id === sumEditing || c.version === old.v || followsViewer(c) || (old.pages.length > 0 && !old.next);
+      const listed = c => all || paged.has(c.id) || c.id === sumEditing || c.version === old.v || followsViewer(c) || needsReviewer(c) || (old.pages.length > 0 && !old.next);
       html += rest.filter(listed).sort((a, b) => restTs(b) - restTs(a) || byNum(b, a)).map(decisionRow).join('');
       if (!all && sumRestOpen.has(doc)) {
         if (!old.pages.length && !old.failed) readOld(old);
@@ -6945,7 +7005,7 @@ async function init() {
     setTimeout(() => w.forEach(f => f()), 0);
   });
 
-  prefetch('./current.meta.json');
+  prefetch(VERSIONS_SHORT);
   const who = resolveIdentity();
   await Promise.all([loadSessionMonitor(), loadCapabilities()]);
   document.getElementById('share-row').hidden = !(CAPS && CAPS.private_share_links);
@@ -7034,6 +7094,7 @@ async function init() {
       const delivery = onDoc ? gated(gate, loadMeta).then(() => gated(gate, loadDelivery)) : gated(gate, loadDelivery);
       await gated(gate, () => Promise.all([backRead || pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
       if (historyDirty) loadHistory();
+      if (versionsShown() && (!onDoc || doc !== 'review' || versionsMissing())) gated(gate, wantAllVersions); // with Review on screen, loadMeta reads it
       gated(gate, loadBoard);
       pollReads = [...new Set(gate.reads)];
       changed = pollChanged;

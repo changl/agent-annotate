@@ -349,7 +349,7 @@ def test_first_review_open_refreshes_meta_when_store_shows_a_new_publish(tmp_pat
 
     # The early meta response is from before the publish, the real store and
     # later meta responses come from the v2 already published in this fixture.
-    with opened(tmp_path, versions, routes=[("**/current.meta.json", meta)]) as (page, _, _):
+    with opened(tmp_path, versions, routes=[("**/current.meta.json*", meta)]) as (page, _, _):
         assert frame_version(page) == "v2"
         assert len(reads) >= 2
 
@@ -415,7 +415,7 @@ def test_startup_publish_keeps_draft_and_refresh_on_the_reissued_version(tmp_pat
 
     routes = [("**/comments.json?view=page", store)]
     if later_meta:
-        routes.append(("**/current.meta.json", meta))
+        routes.append(("**/current.meta.json*", meta))
     with opened(tmp_path, versions, routes=routes, init=[MANUAL_REVIEW_POLL]) as (page, _, _):
         assert frame_version(page) == "v3"
         assert len(reads) >= 2
@@ -433,7 +433,7 @@ def test_startup_publish_keeps_draft_and_refresh_on_the_reissued_version(tmp_pat
 
         # An in-flight poll leaves the Refresh click using the installed metadata.
         paused = []
-        pattern = "**/current.meta.json"
+        pattern = "**/current.meta.json*"
         page.route(pattern, lambda route: paused.append(route))
         try:
             with page.expect_request(pattern):
@@ -548,7 +548,7 @@ def test_startup_withdrawal_sends_the_shown_draft_as_a_note(tmp_path, versions):
             published.append("v4")
         route.continue_()
 
-    routes = [("**/comments.json?view=page", store), ("**/current.meta.json", meta)]
+    routes = [("**/comments.json?view=page", store), ("**/current.meta.json*", meta)]
     with opened(tmp_path, versions, routes=routes, init=[MANUAL_REVIEW_POLL]) as (page, _, _):
         assert published == ["v3", "v4"] and frame_version(page) == "v3", (published, frame_version(page))
         page.evaluate("() => window.AA.rail.reveal()")

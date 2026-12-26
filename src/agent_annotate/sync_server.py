@@ -46,7 +46,7 @@ USAGE (directory layout, version-pivot, comment lifecycle)
 
     Routes:
       GET  /                                → current.html (?v=vN → versions/vN.html)
-      GET  /current.meta.json               → current meta JSON
+      GET  /current.meta.json               → current meta JSON (?view=page: of the older versions only their names)
       GET  /comments.json                   → entire v2 comment store
       GET  /api/comments?status=&version=   → filtered comments
       PUT  /api/comments/<id>               → set status / response_text / decision_request
@@ -1302,7 +1302,7 @@ def _answered_question(c: dict) -> bool:
 
 def _page_rules(docs: dict) -> types.SimpleNamespace:
     """What the page view (view=page) asks of one item, for these documents (see _page_store)."""
-    from .categories import comment_category
+    from .categories import comment_category, comment_needs_reviewer
     orders = {key: {v: i for i, v in enumerate(versions)} for key, (_, versions, _) in docs.items()}
 
     def doc_of(c):
@@ -1323,6 +1323,8 @@ def _page_rules(docs: dict) -> types.SimpleNamespace:
             return True
         if c.get("decision_request") and not d.get("verdict") and c.get("status") not in ("archived", "resolved_in_version", "addressed_by_agent"):
             return True  # shell.js isUnresolvedDecision: follows the reviewer to every version
+        if c.get("status") == "open" and comment_needs_reviewer(c):
+            return True  # the agent replied last: under Needs you on every version
         replies = c.get("replies") if isinstance(c.get("replies"), list) else []
         return any(isinstance(r, dict) and "sent_at" in r and not r["sent_at"] for r in replies) or _comment_needs_push(c)
 
@@ -3255,10 +3257,14 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _v2_get_meta(self):
         with _locked_store(self.artifact_dir, write=False):
-            representation = self._v2_meta_representation()
+            representation = self._v2_meta_representation(
+                urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("view") == ["page"])
         self._respond(200, b"", representation=representation)
 
-    def _v2_meta_representation(self):
+    def _v2_meta_representation(self, short=False):
+        """`short` (?view=page), on a page with more versions than History lists at first: of each only its name, and
+        what the page needs without History (#40128). `history_mark` and `stamps_mark` stand for the whole list and its
+        content stamps, in both answers."""
         from .delivery import delivery_status
         from .workspace import owner_data
 
@@ -3280,7 +3286,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                     "delivery_status": delivery_status(_monitor_project(self.bus_dir), self.slug)}
         owner = owner_data(self._registered_record() or {})
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
-        key = (signature, json.dumps((injected, owner), sort_keys=True), compressed)
+        key = (signature, json.dumps((injected, owner), sort_keys=True), compressed, short)
         # Two encodings for each of at most two injected/auth contexts. Never
         # cache a validator alone: injection changes must change the actual body.
         with type(self)._meta_response_lock:
@@ -3308,6 +3314,16 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         if isinstance(target.get("terminal_name"), str):
                             meta["owner"]["terminal_name"] = target["terminal_name"]
                         meta["owner"] = {k: v for k, v in meta["owner"].items() if k != "target"}
+                    history = meta.get("history")
+                    if isinstance(history, list) and len(history) > 20 and all(isinstance(h, dict) for h in history):
+                        for name, value in (("history_mark", history), ("stamps_mark", meta.get("content_stamps"))):
+                            meta[name] = hashlib.sha256(json.dumps(value).encode()).hexdigest()[:16]
+                        if short:
+                            meta.pop("content_stamps", None)
+                            meta["history_short"] = True
+                            latest = meta.get("current") or history[-1].get("version")
+                            meta["history"] = [h if h.get("version") == latest else
+                                               {k: h[k] for k in ("version", "fixes") if k in h} for h in history]
                     data = json.dumps(meta).encode()
                 except (OSError, ValueError):
                     data = b"{}"
@@ -5610,7 +5626,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             result.update(finding=finding, category="findings")
         return result
 
-    def _get_categories(self):
+    def _get_categories(self, extra_headers=None):
         from .categories import (
             CATEGORIES,
             _current_versions,
@@ -5714,7 +5730,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         except (ValueError, OSError, LookupError, TypeError, AttributeError) as exc:
             # Unexpected page data is reported, never a dropped connection.
             return self._respond(400, json.dumps({"error": f"page data could not be read: {exc}"}).encode())
-        return self._respond(200, body, cache_control="no-store", conditional=True)
+        return self._respond(200, body, cache_control="no-store", conditional=True, extra_headers=extra_headers)
 
     def _cold_tally(self, hot, meta, versions, agent) -> tuple:
         """categories.tally of the cold items comments.json still points at, as this reader sees them
@@ -5899,8 +5915,19 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         author = self._author(parsed)
         with _READ_LOCK:
             data = _load_read_state(self.artifact_dir)
-        record = self._reviewer_state(data, author)
-        self._respond(200, json.dumps({"author": author, "read": record}, ensure_ascii=False).encode(), "application/json")
+        self._respond_marks(data, author)
+
+    def _respond_marks(self, data: dict, author: str) -> None:
+        self._respond(200, json.dumps({"author": author, "read": self._reviewer_state(data, author)}, ensure_ascii=False).encode(), "application/json")
+
+    def _marks_etag(self, data: dict, author: str) -> str:
+        """The ETag GET /api/read-state gives these marks."""
+        self._capture = []
+        try:
+            self._respond_marks(data, author)
+            return self._capture[0]
+        finally:
+            self._capture = None
 
     def _v2_post_read_state(self, parsed):
         """Record that `author` has read the given comments at the given
@@ -5920,8 +5947,10 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         author = self._author(parsed)
         now = _now_iso()
         count = 0
+        counts = urllib.parse.parse_qs(parsed.query).get("counts") == ["1"]
         with _READ_LOCK:
             data = _load_read_state(self.artifact_dir)
+            before = self._marks_etag(data, author) if counts else None
             record = data.setdefault(_author_key(author), {})
             for it in items:
                 if not isinstance(it, dict):
@@ -5932,9 +5961,11 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 record[str(cid)] = {"ts": now, "sig": str(it.get("sig") or "")}
                 count += 1
             _save_read_state(self.artifact_dir, data)
-        if urllib.parse.parse_qs(parsed.query).get("counts") == ["1"]:
+            marks = f"{before} {self._marks_etag(data, author)}" if counts else None
+        if counts:
             # uzd.10: the counts this mark changes, exactly as GET /api/categories answers them (body and ETag).
-            return self._get_categories()
+            # #40128: and the marks' ETag before and after, so a tab that had them reads only another one's again (38 kB on FLD).
+            return self._get_categories({"X-Annotate-Marks": marks})
         self._respond(200, json.dumps({"ok": True, "author": author, "count": count}, ensure_ascii=False).encode(), "application/json")
 
     def _v2_post_seen(self, parsed):

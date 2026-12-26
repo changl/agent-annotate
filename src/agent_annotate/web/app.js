@@ -671,9 +671,13 @@
     // av1: where that Send got to replaces "Sent", when the server's latest delivery is this Send.
     const dn = last && docs && docs.deliveryNote();
     const lastWords = dn && (last.delivery_ids || [last.delivery_id]).includes(dn.id) ? dn.text + ' (' + last.items.length + ')' : last && last.result;
-    n.title = live || !lastWords || lastWords === (last && last.result) ? '' : dn.title;
+    // agent-annotate-ky7t: only while Send has nothing to say about a round on its way or refused.
+    const onWay = live || stuck || sending || (last && docs.deliveryLabel(last.delivery_ids || [last.delivery_id]) !== 'Sent');
+    const away = (!onWay && window.AnnotateTyped?.away()) || '';
+    n.title = away || live || !lastWords || lastWords === (last && last.result) ? '' : dn.title;
     if (live) { n.textContent = note.text; n.className = 'send-note' + (note.cls ? ' ' + note.cls : ''); }
     else if (stuck) { n.textContent = 'Older cards not loaded; your text is kept'; n.className = 'send-note'; }
+    else if (away) sayAway(n, away, 'send-note');
     else if (last) { n.textContent = lastWords + ' · ' + UI.fmtTs(last.ts); n.className = 'send-note unified-durable-receipt'; }
     else { n.textContent = ''; n.className = 'send-note'; }
     // D2: the phone bar, on every tab.
@@ -690,9 +694,17 @@
     fb.title = btn.title;
     const elsewhere = AA.TABS.filter(t => t.id !== AA.view && k[t.id].needs).map(t => t.label + ' ' + k[t.id].needs);
     const sub = $('#round-bar-sub');
-    sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
-    sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
+    if (away) sayAway(sub, away, 'round-bar-sub');
+    else sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
+    if (!away) sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
     if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(p); }
+  }
+  function sayAway(el, text, cls) {
+    el.className = cls + ' is-away';
+    if (el.children.length === 2 && el.firstChild.textContent === text) return; // the button stays while it is pressed
+    el.innerHTML = '<span></span> <button type="button">Show</button>';
+    el.firstChild.textContent = text;
+    el.lastChild.onclick = () => window.AnnotateTyped.showAway();
   }
   function setNote(text, cls, ms) {
     note = { text, cls: cls || '', until: Date.now() + (ms || 6000) };

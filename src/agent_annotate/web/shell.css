@@ -54,6 +54,10 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .send-note.is-success{color:var(--ok-text)}
 .send-note.is-queued{color:var(--muted)}
 .send-note:empty{display:none}
+.hdr-right > .is-away,.round-bar-txt > .is-away{display:flex;gap:4px;overflow:visible}
+.is-away span{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.is-away button{flex:none;position:relative;font-weight:700;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.is-away button::after{content:"";position:absolute;inset:-14px -6px} /* a finger's size */
 
 /* E1 avatar menu (owner + reviewer) */
 .text-size{position:relative}

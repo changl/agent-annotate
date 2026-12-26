@@ -121,7 +121,7 @@ ReviewHTTPServer(('127.0.0.1', port), handler).serve_forever()
                 page.locator('body[data-ready="1"]').wait_for(timeout=30000)
                 # The first normal timer poll picks up content stamps written
                 # while the iframe bootstraps. Exclude that real change from idle.
-                with page.expect_response(lambda response: response.url.endswith("/current.meta.json"), timeout=30000):
+                with page.expect_response(lambda response: "/current.meta.json" in response.url, timeout=30000):
                     page.wait_for_timeout(9000)
                 before_cpu = cpu_seconds(server.pid)
                 started = time.monotonic()

@@ -1,5 +1,12 @@
 # agent-annotate — changelog
 
+## 2.43.12
+
+- After Refresh to a new version, text that was typed but not sent can be off the screen. The line beside Send then says "Your text is still here. Show"; on a phone it stands in the bar at the bottom. Show opens the card and brings the text into view. The page never scrolls there by itself. While a Send is on its way or was refused, the line says that first. "Typed on this device" has the same Show (agent-annotate-ky7t).
+- When the agent was the last to reply on an open card of an older version, the card stands under "Needs you" on every version and is counted there, like an open question. Before, it was in "Earlier feedback", which is closed at first (agent-annotate-mmz9).
+- After an answer the page no longer loads the whole list of read marks again: 38 kB each time on a page with 2,500 of them. It still does when another tab or computer marked something as read (#40128).
+- On a page with more than 20 versions, a visit and the regular check for news bring only the names of the older versions. Their dates and labels come when History is opened (#40128).
+
 ## 2.43.11
 
 - On a slow line, saves and Send go first. When one takes longer than a second, pictures that are out of view wait in the room they have and come when it is done, or after a minute. A picture in view is never broken off, and one that is opened comes at once. The regular check for news no longer brings the list of plans again each time (#40128).
