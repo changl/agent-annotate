@@ -748,8 +748,9 @@ async function readLatePlan() {
     withDoc('plans', () => {
       takePlan(got.data);
       firstVersion();
-      if (VIEW_DOC === 'plans') { loadIframe(CURRENT_VERSION); renderAll(); } // his visit could not read it: the frame is empty
+      if (VIEW_DOC === 'plans') notHisAct(() => { loadIframe(CURRENT_VERSION); renderAll(); }); // his visit could not read it: the frame is empty
     });
+    askHistory(); // some states there belong to the version that is known now
     wantDraftCards();
   }
   // One that stays broken is asked for once a minute in the end; one that only came too late, with the next check.
@@ -1160,19 +1161,15 @@ function computeNumbers() {
 // A document's versions: the page's own (current.meta.json) for Review,
 // the selected plan's revisions (./api/plans/<id>) for Plans.
 // #40128: without History on screen, a long page's list comes short (history_short): the names of all versions in their
-// order, and the rest of the latest only. Dates, labels and what is new in a version are History's alone.
-const VERSIONS = './current.meta.json', VERSIONS_SHORT = VERSIONS + '?view=page';
-const versionsShown = () => !document.getElementById('vrail-body-review').closest('[hidden]');
-// Review's list is read at two addresses: of two answers, the one asked later counts.
-let versionsAsked = 0, versionsTaken = 0, versionsRead = null;
+// order, and the rest of the latest only. Dates, labels and what is new in a version are History's alone (readHistory).
+const VERSIONS_SHORT = './current.meta.json?view=page';
 async function loadMeta() {
   const doc = DOC, of = typedDoc(doc);
   try {
-    const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : early[VERSIONS_SHORT] || !versionsShown() ? VERSIONS_SHORT : VERSIONS;
+    const url = doc === 'plans' ? './api/plans/' + encodeURIComponent(PLAN_ID) : VERSIONS_SHORT;
     const earlyMeta = takeEarly(url);
     const startupReview = earlyMeta && doc === 'review';
-    let asked = ++versionsAsked;
-    const readMeta = () => { asked = ++versionsAsked; return pollJson(url).catch(() => ({ ok: false })); };
+    const readMeta = () => pollJson(url).catch(() => ({ ok: false }));
     let got = earlyMeta ? await earlyMeta.catch(() => ({ ok: false })) : await readMeta();
     // Review may have published between the early meta read and the store read.
     if (startupReview && STORE.current_version && got.data?.current !== STORE.current_version) {
@@ -1185,7 +1182,6 @@ async function loadMeta() {
     }
     const version = startupReview && STORE.current_version;
     if ((!got.ok && !version) || of !== typedDoc(DOC)) return false;
-    if (doc === 'review' && asked < versionsTaken) return true;
     if (doc === 'review' ? META === got.data : got.same && got.data.current === META.current && (META.current || (META.history || []).length)) return true;
     let meta = got.data || {};
     // If another publish races the retry, install metadata for the store we will show.
@@ -1195,42 +1191,19 @@ async function loadMeta() {
       meta = { ...meta, current: version, history: at < 0 ? [...history, { version }] : history.slice(0, at + 1) };
     }
     if (doc === 'plans') { takePlan(meta); return true; }
-    takeVersions(meta, asked);
+    const mark = m => m.history_mark || JSON.stringify(m.history || []);
+    if (mark(meta) !== mark(META)) historyDirty = true;
+    if (meta.project_info && meta.delivery_status) {
+      HAS_SUMMARY = true;
+      SUMMARY_PROJECT = meta.project_info;
+      SUMMARY_DELIVERY = meta.delivery_status;
+    }
+    META = meta;
     return true;
   } catch { return false; }
 }
 function takePlan(meta) {
   META = { current: meta.current, history: meta.history || [], content_stamps: {}, title: meta.title };
-}
-function takeVersions(meta, asked, summary = true) {
-  versionsTaken = asked;
-  const mark = m => m.history_mark || JSON.stringify(m.history || []);
-  if (mark(meta) !== mark(META)) historyDirty = true;
-  if (summary && meta.project_info && meta.delivery_status) {
-    HAS_SUMMARY = true;
-    SUMMARY_PROJECT = meta.project_info;
-    SUMMARY_DELIVERY = meta.delivery_status;
-  }
-  META = meta;
-}
-// What History draws from the list: the versions and their content stamps.
-const versionsMark = m => m.history_mark ? m.history_mark + m.stamps_mark : JSON.stringify([m.history, m.content_stamps]);
-// History is on screen: read the whole list, and draw if it is another than the one held. One that failed is asked again by the next check.
-const versionsMissing = () => versionsShown() && withDoc('review', () => !!META.history_short);
-function wantAllVersions() {
-  if (versionsRead) return;
-  const asked = ++versionsAsked;
-  versionsRead = pollJson(VERSIONS).catch(() => ({ ok: false })).then(got => {
-    versionsRead = null;
-    if (got.ok) return withDoc('review', () => {
-      if (META === got.data) return;
-      const other = META.history_short || versionsMark(META) !== versionsMark(got.data);
-      if (asked > versionsTaken) takeVersions(got.data, asked, VIEW_DOC === 'review'); // elsewhere the delivery has a read of its own
-      if (other && versionsShown()) window.AA.rail.renderHistory();
-    });
-    const note = document.querySelector('#vrail-body-review .vrail-empty');
-    if (note && versionsMissing()) note.textContent = 'The versions could not be loaded. Trying again…';
-  });
 }
 
 async function loadSeen() {
@@ -1494,6 +1467,7 @@ async function sure(save, win) {
     clearTimeout(slow);
     underWay.delete(save.id);
     forget(save);
+    historyActed();
   }
 }
 function forget(save) {
@@ -1705,24 +1679,10 @@ function counted(what, make) {
   return COUNTED.get(key);
 }
 
-function withdrawnQuestions() {
-  return flattenStore(true).filter(c => c.withdrawn).map(c => ({
-    cat: commentCategory(c), number: NUM_MAP[c.id], version: c.version,
-    prompt: c.withdrawn.decision_request.prompt, reason: c.withdrawn.reason,
-  }));
-}
-
 
 // ── ↑NEW detection ──────────────────────────────────────────────────
-function hasNewContent(version) {
-  const stamp = (META.content_stamps || {})[version];
-  if (!stamp) return false;
-  const seenRec = SEEN[version];
-  if (!seenRec) return true; // never visited -> not "new", just unvisited; handled separately
-  return seenRec.whole_hash !== stamp.whole;
-}
-function neverVisited(version) {
-  return !SEEN[version];
+function hasNewContent(version, stamp) {
+  return !!stamp && !!SEEN[version] && SEEN[version].whole_hash !== stamp; // never visited: not "new", just unvisited
 }
 
 // Persistent project modules are independent of whichever review version is open.
@@ -1883,29 +1843,20 @@ function boardLink() {
 let HISTORY_DATA = null;
 let historyDirty = true;
 let historyLoading = false;
-// The header and Send read only the latest round; the full list loads once History is opened.
-let historyFull = false;
+// The header and Send read only the latest round; History has an answer of its own (readHistory).
 async function loadHistory() {
   if ((HISTORY_DATA && !historyDirty) || historyLoading) return;
   historyLoading = true;
-  const full = historyFull;
   try {
-    const r = await fetch(apiUrl('./api/history' + (full ? '' : '?latest=1')), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    const r = await fetch(apiUrl('./api/history?latest=1'), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
     const data = await r.json();
     if (!r.ok || !Array.isArray(data.rounds)) throw new Error('history');
     HISTORY_DATA = data;
-    historyDirty = full !== historyFull;
+    historyDirty = false;
     if (window.AA) window.AA.changed();
   } catch { /* History keeps the last rounds it had */ } finally {
     historyLoading = false;
-    if (full !== historyFull) loadHistory();
   }
-}
-function wantFullHistory() {
-  if (historyFull) return;
-  historyFull = true;
-  historyDirty = true;
-  loadHistory();
 }
 function roundItemText(answer) {
   const c = answer.comment_id ? findCommentById(answer.comment_id) : null;
@@ -2012,7 +1963,8 @@ async function loadDelivery() {
     const roots = [document, frameDoc()].filter(Boolean);
     if (recolour) roots.forEach(root => recolourChips(root));
     const words = roots.flatMap(root => [...root.querySelectorAll('[data-delivery-ids]')])
-      .map(label => [label, deliveryLabel(label.dataset.deliveryIds.split(',').filter(Boolean))]).filter(([label, text]) => label.textContent !== text);
+      .map(label => [label, deliveryLabel(label.dataset.deliveryIds.split(',').filter(Boolean))]).concat(roots.flatMap(root => [...root.querySelectorAll('[data-hist-edit]')]).map(label => [label, editDelivery(label.dataset.histEdit, label.dataset.pending)]))
+      .filter(([label, text]) => label.textContent !== text);
     if (!words.length) return;
     const held = holdBoxes(); // on a phone the shorter word takes a line off its row
     words.forEach(([label, text]) => { label.textContent = text; });
@@ -2027,43 +1979,6 @@ async function loadDelivery() {
 // yvj: one list. Each version's chevron opens what was sent on it and what
 // the agent did in response; the separate Sent rounds list is gone.
 let HISTORY_SHOWN = null; // the tabs History shows (app/rail.js); null = every tab
-// The versions in publish order: a republish updates its version's time in
-// place, so the list's own order is not the order they went live.
-function historyByTime() {
-  const t = (h) => Date.parse(h.ts) || 0;
-  return (META.history || []).slice().sort((a, b) => t(a) - t(b));
-}
-function versionAt(ts) {
-  const t = Date.parse(ts) || 0;
-  const hs = historyByTime();
-  let at = null;
-  for (const h of hs) if ((Date.parse(h.ts) || 0) <= t) at = h.version;
-  return at || (hs[0] || {}).version || null;
-}
-// What the agent published next: the first other version to go live after
-// the last round sent on this one (or after this one, with no rounds).
-function publishedAfter(h, rounds) {
-  const t = Math.max(Date.parse(h.ts) || 0, ...rounds.map(r => Date.parse(r.ts) || 0));
-  return historyByTime().find(x => x.version !== h.version && (Date.parse(x.ts) || 0) > t) || null;
-}
-// The rounds sent on each version of this document, oldest first. Review
-// rounds name their version; others (and older records) go under the
-// version on screen at their time. Review also carries Library and Findings
-// lines, which have no versions of their own.
-function roundsByVersion(shown) {
-  const known = new Set((META.history || []).map(h => h.version));
-  const rounds = window.AA && window.AA.send ? window.AA.send.receipts() : sentRounds();
-  const out = {};
-  for (const r of rounds) {
-    const items = r.items.filter(it => (!shown || shown.includes(it.cat)) &&
-      ((it.cat === DOC && (DOC !== 'plans' || !it.doc || it.doc === 'plan:' + PLAN_ID)) ||
-        (DOC === 'review' && !(window.AA && window.AA.isDoc(it.cat)))));
-    if (!items.length) continue;
-    const v = DOC === 'review' && known.has(r.version) ? r.version : versionAt(r.ts);
-    if (v) (out[v] = out[v] || []).unshift(Object.assign({}, r, { items }));
-  }
-  return out;
-}
 // What the agent did on a version's comments: resolved or addressed them.
 function versionFolds(value) {
   const key = 'annotate:vfold:' + location.pathname + ':' + (DOC === 'plans' ? 'plan:' + PLAN_ID : DOC);
@@ -2072,142 +1987,273 @@ function versionFolds(value) {
     return JSON.parse(localStorage.getItem(key) || '{}') || {};
   } catch { return {}; }
 }
-// mme (Chang, card #78): each item once: what you answered, and as its chip
-// where it stands now. The agent's second list of the same items is gone; the
-// version it published next is named on the round's line.
-function itemChipHtml(c) {
-  if (!c) return '';
-  const cls = classify(c), st = numState(c);
-  return ` <span class="vact-chip${st ? ' is-' + st : ''}">${esc(statusLabel(c, cls))}</span>`;
+// #40128: all that History shows comes in one answer, made by the server from one snapshot (history_answer.py). Its states are put
+// right in place. Its versions and lines are taken into the list only from a good answer that was asked for at or after something he
+// did himself, or that brings a new version; every document on screen takes them in the same step, and a drawing in between shows
+// what was taken last. The list keeps its place as far as the browser keeps it.
+const HISTORY_PAGE = 20, historyLimit = {}; // the latest 20 versions; Show 20 earlier adds more
+const HISTS = {}; // per document and tabs: the newest answer {answer, lines, gone}, the one taken into the list {shown: rows, more, lines, gone, no}, and whether its states are known now
+const HIST_ON = new Set(); // the documents History shows
+let histTabsOn = ''; // the tabs of the page when History was drawn
+let histNo = 0, histFrom = 0, histAct = 0; // the questions have numbers: older answers than histFrom do not count; histAct: the first question after what he did last
+let histBusy = false, histAgain = false, histTaking = false;
+let histSent = false; // his Send arrived, and no answer has come since
+const OWN_SENDS = []; // his Sends of this visit, oldest first {no, id, ts, version, items}: every answer from question `no` on has them, an earlier one perhaps
+let histEdits = {}; // {revision of a Library text: whether the Send that took it has arrived}, whatever versions are listed
+let histGone = null; // the mark of the withdrawn questions that stand there
+const histPane = () => document.getElementById('history-body');
+const histTabs = () => HISTORY_SHOWN || ['review', 'library', 'findings', 'plans'];
+const pageTabs = () => [...window.AA.TABS.map(t => t.id), ...DOCS].join();
+function histOf() {
+  const doc = DOC === 'plans' ? 'plan:' + PLAN_ID : DOC, key = [doc, ...histTabs()].join('|');
+  return HISTS[key] || (HISTS[key] = { doc, lines: {}, alone: !histTabs().includes(DOC) }); // alone: Library or Findings, with the versions their lines were sent on
 }
-function versionActivityHtml(h, next, rounds, done, byNum) {
+function historyStarts() { HIST_ON.clear(); histTabsOn = pageTabs(); }
+// Asked at every check while History is open, and at once after anything he did. One question at a time, for all that History shows.
+async function askHistory() {
+  if (histPane().hidden) return;
+  histAgain = true;
+  if (histBusy) return;
+  histBusy = true;
+  try {
+    while (histAgain) {
+      await null; // a drawing under way names all its documents first
+      histAgain = false;
+      if (HIST_ON.size) await readHistory();
+    }
+  } finally { histBusy = false; }
+}
+// A check asks for what History shows. The states of every other answer (History closed, other tabs, another plan) are not known from now on.
+function historyCheck() {
+  const shown = histPane().hidden ? [] : [...HIST_ON].map(doc => withDoc(doc, histOf));
+  Object.values(HISTS).forEach(h => { if (!shown.includes(h)) h.blank = true; });
+  askHistory();
+}
+// After his Send or a Refresh no state is shown until an answer comes that was asked for after it. `sent`: what his Send took is in the list at once.
+function historyNews(sent) {
+  histFrom = histAct = histNo + 1;
+  if (sent) OWN_SENDS.push({ no: histFrom, ...sent });
+  Object.values(HISTS).forEach(h => { h.blank = true; });
+  if (sent && !histPane().hidden) drawHistory([...HIST_ON]);
+  else HIST_ON.forEach(doc => withDoc(doc, () => showKnown(histOf())));
+  askHistory();
+}
+// What is drawn of an answer: the versions, and their lines. Alone, a version is there for its lines only.
+function histShape(h, { rows: listed, more, lines }) {
+  const rows = JSON.stringify([listed.map(([v, ts, label, once]) => [v, ts, label, once]), more > 0]);
+  return [h.alone ? '' : rows, rows + JSON.stringify(Object.entries(lines).map(([v, x]) => [v, x.next, x.sends.map(s => [s.ts, s.n, s.items.map(it => it.slice(0, 3))]), x.closed.map(c => c.slice(0, 2))]))];
+}
+// He opened History, changed the tab, picked a version or saved something: an answer asked for from now on is taken whole.
+function historyActed() { histAct = histNo + 1; askHistory(); }
+// Drawn again though he did nothing: what waits in History goes on waiting.
+function notHisAct(draw) { const act = histAct; draw(); histAct = act; }
+function drawHistory(parts) {
+  histTaking = true;
+  try { window.AA.rail.renderHistory(parts); } finally { histTaking = false; }
+}
+async function readHistory() {
+  const no = ++histNo, asks = [...HIST_ON].map(doc => withDoc(doc, () => {
+    const h = histOf();
+    return { doc, h, body: { doc: h.doc, tabs: histTabs(), viewed: CURRENT_VERSION, rows: historyLimit[DOC] || HISTORY_PAGE,
+      have: Object.fromEntries(Object.entries(h.lines).map(([v, x]) => [v, x.mark])), withdrawn: h.gone?.mark, mark: h.answer?.mark } };
+  }));
+  const all = await fetch(apiUrl('./api/history/now' + authorQuery()), { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({ asks: asks.map(a => a.body) }) }).then(r => r.ok ? r.json() : r.status === 404 ? { answers: [] } : null).catch(() => null);
+  if (no < histFrom || asks.some(({ doc, body }) => withDoc(doc, () => CURRENT_VERSION !== body.viewed))) { histAgain = true; return; }
+  asks.forEach(({ h, body }, i) => {
+    const got = all?.answers[i], ok = got && !got.error;
+    h.failed = h.blank = !ok; // what stands there may be old
+    h.moved = !!all && !got; // a server from before this question (a roll back), or the plan is gone
+    if (!ok) return;
+    h.viewed = body.viewed;
+    histSent = false;
+    if (got.same) return;
+    Object.assign(h, { answer: got, gone: got.withdrawn.items ? got.withdrawn : h.gone,
+      lines: Object.fromEntries(Object.entries(got.lines).map(([v, x]) => [v, x.sends ? x : h.lines[v]])) });
+    if (h.doc === 'review') histEdits = got.edits;
+  });
+  const shown = asks.filter(({ doc, h }) => HIST_ON.has(doc) && withDoc(doc, histOf) === h); // else he looks at other tabs or another plan by now
+  // Good, and the first since he did something (a document whose answer failed keeps that for its next good one), or with a new version.
+  const good = shown.filter(({ h }) => !h.failed), now = h => ({ rows: h.answer.rows, more: h.answer.more, lines: h.lines });
+  if (good.some(({ h }) => !h.shown || no >= histAct && h.shown.no < histAct || histShape(h, h.shown)[0] !== histShape(h, now(h))[0])) {
+    const parts = new Set();
+    good.forEach(({ doc, h }) => {
+      const was = h.shown, next = histShape(h, now(h));
+      if (!was || OWN_SENDS.some(s => s.no > was.no) || histShape(h, was).some((x, i) => x !== next[i])) parts.add(doc);
+      h.shown = { ...now(h), gone: h.gone, no };
+      if (h.gone.mark !== histGone) parts.add('withdrawn');
+    });
+    if (parts.size) drawHistory([...parts]);
+  }
+  shown.forEach(({ doc, h }) => withDoc(doc, () => { drawHistStates(h); sayHistory(h); }));
+}
+// States that are not known now are blank in their room.
+function showKnown(h) {
+  document.getElementById('vrail-body-' + DOC).classList.toggle('is-blank', !!h.blank);
+  if (DOC === 'review') histPane().classList.toggle('is-blank', !h.answer || !!h.blank);
+}
+// The states alone, in place.
+function drawHistStates(h) {
+  showKnown(h);
+  if (!h.answer) return;
+  const body = document.getElementById('vrail-body-' + DOC);
+  const put = (el, html) => { if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; } };
+  const rows = new Map(h.answer.rows.map(r => [r[0], r]));
+  body.querySelectorAll('.vitem').forEach(el => {
+    const r = rows.get(el.dataset.version);
+    if (!r) return;
+    put(el.querySelector('.vrow-dots'), histDot(r));
+    put(el.querySelector('.vrow-end'), histCount(r));
+  });
+  const chips = new Map(Object.values(h.lines).flatMap(x => [...x.sends.flatMap(s => s.items.map(it => it.slice(2))), ...x.closed.map(([id, , ...chip]) => [id, ...chip])])
+    .filter(c => c.length).map(c => [c[0], histChip(...c)]));
+  body.querySelectorAll('[data-hist-chip]').forEach(el => {
+    const chip = chips.get(el.dataset.histChip);
+    el.style.visibility = chip ? '' : 'hidden'; // reopened elsewhere: its line goes with the next redraw
+    if (chip) put(el, chip);
+  });
+  histPane().querySelectorAll('[data-hist-edit]').forEach(el => { const says = editDelivery(el.dataset.histEdit, el.dataset.pending); if (el.textContent !== says) el.textContent = says; });
+}
+// One read, so one place that says it failed: over the top of the list, where it moves nothing.
+function sayHistory(h) {
+  const note = document.getElementById('hist-note');
+  const bad = [...HIST_ON].map(doc => withDoc(doc, histOf)).filter(x => x.failed && x.answer);
+  const text = !bad.length ? '' : (histSent ? 'Your Send arrived. ' : '') + (bad.some(x => x.moved) ? reloadLine('its History')
+    : histSent ? 'History is loading again…' : 'The current state could not be loaded. Trying again…');
+  if (note.dataset.html !== text) note.innerHTML = (note.dataset.html = text) && `<div>${text}</div>`;
+  const body = document.getElementById('vrail-body-' + DOC), more = body.querySelector('.vrail-more'), empty = body.querySelector('.vrail-empty[role]');
+  if (more) more.disabled = false;
+  if (more && h.failed && h.answer.rows.length < (historyLimit[DOC] || 0)) more.textContent = 'Could not be loaded. Try again';
+  if (!empty || !h.failed) return;
+  if (h.moved) empty.outerHTML = reloadLine('its History');
+  else empty.textContent = histSent ? 'Your Send arrived. History is loading again…' : 'The versions could not be loaded. Trying again…';
+}
+function withdrawnQuestions() {
+  const gone = [...HIST_ON].map(doc => withDoc(doc, histOf).shown?.gone).find(Boolean);
+  histGone = gone?.mark;
+  return gone?.items || [];
+}
+// Whether the Send that took a Library edit has arrived; `pending`: none had, when the page read the Library. Outside History the page knows its latest Send alone.
+function editDelivery(id, pending) {
+  return histEdits[id] ? 'Sent' : pending && !(id in histEdits) ? 'not sent yet' : deliveryLabel(((HISTORY_DATA?.rounds || []).find(r => (r.edits || []).some(e => e.revision_id === id)) || {}).id);
+}
+const editDeliveryHtml = (id, pending) => `<span data-hist-edit="${escAttr(id)}"${pending ? ' data-pending="1"' : ''}>${esc(editDelivery(id, pending))}</span>`;
+// mme (Chang, card #78): each item once: what you answered, and as its chip where it stands now.
+function histChip(id, words, colour) {
+  const c = findCommentById(id); // words of his that have not gone out are known here alone
+  const st = pageReadOnly() ? '' : c && c.status !== 'archived' && (strandedSay(c) || replyDraft(c)) ? 'pending' : colour;
+  return `<span class="vact-chip${st ? ' is-' + st : ''}">${esc(words)}</span>`;
+}
+const histDot = ([, , , , , needs, waits]) => waits > 0 && !needs ? '<span class="vrow-dot-hollow" title="Your comments awaiting agent"></span>' : '<span class="vrow-dot"></span>';
+const histCount = ([v, , , , stamp, needs]) => (hasNewContent(v, stamp) ? '<span class="vrow-new" title="Content updated since your last visit">↑NEW</span>' : '')
+  + (needs > 0 ? `<span class="badge badge-error badge-xs vrow-badge">${needs}</span>` : '');
+const histState = (cls, html) => `<span class="${cls}" data-html="${escAttr(html)}">${html}</span>`;
+const histChipAt = chip => chip.length ? ` <span data-hist-chip="${escAttr(chip[0])}" data-html="${escAttr(histChip(...chip))}">${histChip(...chip)}</span>` : '';
+function versionActivityHtml(x) {
   const tag = (cat) => cat !== DOC && window.AA && window.AA.rail ? window.AA.rail.tagHtml(cat) + ' ' : '';
-  const listed = new Set();
-  const itemComment = (it) => {
-    const m = /^#(\d+(?:·\d+)?) · /.exec(it.label || '');
-    const c = m && byNum[m[1]] ? findCommentById(byNum[m[1]]) : null;
-    if (c) listed.add(c.id);
-    return c;
-  };
-  const nextHtml = next ? ` · next: ${esc(next.version)}` : '';
-  const sent = rounds.map((r, i) => `<div class="vact-block">
-      <div class="vact-head">You sent ${r.n ?? r.items.length} · ${esc(fmtTs(r.ts))}${i === rounds.length - 1 ? nextHtml : ''}</div>
-      <ul>${r.items.map(it => `<li>${tag(it.cat)}${esc(it.label)}${it.answer ? ' → ' + esc(it.answer) : ''}${itemChipHtml(itemComment(it))}</li>`).join('')}</ul>
+  const nextHtml = x.next ? ` · next: ${esc(x.next)}` : '';
+  const sent = x.sends.map((s, i) => `<div class="vact-block">
+      <div class="vact-head">You sent ${s.n} · ${esc(fmtTs(s.ts))}${i === x.sends.length - 1 ? nextHtml : ''}</div>
+      <ul>${s.items.map(([cat, text, ...chip]) => `<li>${tag(cat)}${esc(text)}${histChipAt(chip)}</li>`).join('')}</ul>
     </div>`).join('');
-  const rest = done.filter(c => !listed.has(c.id)).map(c => {
-    const n = NUM_MAP[c.id];
-    return `<li>${n ? '#' + n + ' · ' : ''}${esc(displayPrompt(c) || firstLine(c.text))}${itemChipHtml(c)}</li>`;
-  }).join('');
   // With no round on this version, only these (activity needs one or the other).
-  const agent = rest ? `<div class="vact-block vact-agent">
-      <div class="vact-head">${rounds.length ? 'Also closed by the agent' : 'Closed by the agent' + nextHtml}</div>
-      <ul>${rest}</ul>
-    </div>` : '';
-  return sent + agent;
+  return sent + (x.closed.length ? `<div class="vact-block vact-agent">
+      <div class="vact-head">${x.sends.length ? 'Also closed by the agent' : 'Closed by the agent' + nextHtml}</div>
+      <ul>${x.closed.map(([id, text, ...chip]) => `<li>${esc(text)}${histChipAt([id, ...chip])}</li>`).join('')}</ul>
+    </div>` : '');
 }
-// Long pages: History lists the latest 20 versions; Show 20 earlier adds more.
-const HISTORY_PAGE = 20;
-const historyLimit = {};
-const versionsNote = (body) => body.querySelector('.vrail-empty[role="status"]');
+// What the list shows: the answer taken last, and his Sends since then, as the page itself knows them. Null when neither is there.
+function histList(h) {
+  const { rows, more, lines, no } = h.shown || { rows: [], more: 0, lines: {}, no: 0 }, list = { rows: [...rows], more, lines: { ...lines } };
+  const here = it => histTabs().includes(it.cat) && (it.cat === DOC ? DOC !== 'plans' || !it.doc || it.doc === h.doc : DOC === 'review' && !window.AA.isDoc(it.cat));
+  const versions = META.history?.length ? META.history : DOC === 'plans' && PLANS.find(p => p.id === PLAN_ID)?.history || []; // the list of plans has them, also when the plan is late
+  const cards = Object.fromEntries(Object.entries(NUM_MAP).map(([id, n]) => [n, id])), order = versions.map(v => v.version);
+  const there = new Set(Object.values(lines).flatMap(x => x.sends.map(s => s.id)));
+  for (const s of OWN_SENDS.filter(s => s.no > no && !(s.id && there.has(s.id)))) {
+    const items = s.items.filter(here).map(it => {
+      const c = findCommentById(cards[(/^#(\d+(?:·\d+)?) · /.exec(it.label || '') || [])[1]]);
+      return [it.cat, it.label + (it.answer ? ' → ' + it.answer : ''), ...(c ? [c.id, statusLabel(c, classify(c)), numState(c)] : [])];
+    });
+    const dated = versions.filter(v => tsOf(v.ts) <= tsOf(s.ts)).sort((a, b) => tsOf(a.ts) - tsOf(b.ts)); // a plan's lines go under the revision of their time
+    const version = DOC === 'review' ? s.version : dated.pop()?.version;
+    if (!items.length || !order.includes(version)) continue;
+    const at = list.rows.findIndex(r => r[0] === version), x = list.lines[version], has = new Set(items.map(it => it[2]));
+    if (at !== -1) list.rows[at] = [...list.rows[at].slice(0, 7), true];
+    else { // Library or Findings alone, or nothing read yet
+      const v = versions[order.indexOf(version)], below = list.rows.findIndex(r => order.indexOf(r[0]) < order.indexOf(version));
+      list.rows.splice(below === -1 ? list.rows.length : below, 0, [version, v.ts, v.label, true, null, 0, 0, true]);
+    }
+    list.lines[version] = { next: null, sends: [...(x?.sends || []), { ts: s.ts, n: items.length, items }], closed: (x?.closed || []).filter(c => !has.has(c[0])) };
+  }
+  return h.shown || list.rows.length ? list : null;
+}
 function renderVersionRail(shown) {
   const body = document.getElementById('vrail-body-' + DOC);
   if (!body) return;
   if (shown !== undefined) HISTORY_SHOWN = shown;
   // Built when History is opened, never while it is hidden.
   if (body.closest('[hidden]')) { if (DOC === VIEW_DOC) renderVersionBanner(); return; }
-  wantFullHistory();
-  wantFullStore(); // what each version's comments came to
-  const whole = META.history_short && pollLast[VERSIONS]?.data; // read at an earlier opening, the same as far as this tab knows: drawn, and asked for again
-  if (whole && versionsMark(whole) === versionsMark(META)) {
-    META = { ...META, history: whole.history, content_stamps: whole.content_stamps, history_short: false };
-    wantAllVersions();
-  }
-  if (META.history_short) {
-    wantAllVersions();
-    if (!versionsNote(body)) body.innerHTML = '<div class="vrail-empty" role="status">Loading the versions…</div>';
+  if (!histTaking) historyActed();
+  if (shown === undefined && HIST_ON.has(DOC)) return drawHistory([DOC]); // not from renderHistory, which also sets how much of the list shows
+  HIST_ON.add(DOC);
+  const doc = DOC, h = histOf();
+  if (h.viewed !== CURRENT_VERSION) h.blank = true; // some states belong to the version on screen
+  h.viewed = CURRENT_VERSION;
+  showKnown(h);
+  const list = histList(h);
+  if (!list) {
+    if (!body.querySelector('.vrail-empty[role]')) body.innerHTML = '<div class="vrail-empty" role="status">Loading the versions…</div>';
     if (DOC === VIEW_DOC) renderVersionBanner();
     return 1; // not known yet: the section stays
   }
-  const doc = DOC;
+  // After "Show 20 earlier" the cursor goes to the first new row, unless he has gone somewhere else meanwhile.
+  const at = document.activeElement, follows = !at || at === document.body || body.contains(at) && at.classList.contains('vrail-more');
   const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('#vrail-body-' + doc + ' .vitem');
   const focusedVersion = focused ? focused.dataset.version : null;
   const focusedToggle = focused && document.activeElement.classList.contains('vrow-toggle');
   // The keyboard hint belongs to the document on screen only, as in final/.
   const hint = body.parentNode.querySelector('.unified-history-hint');
   if (hint) hint.hidden = doc !== VIEW_DOC;
-  const byVersion = roundsByVersion(HISTORY_SHOWN);
-  // Library or Findings alone: only the versions their lines were sent on.
-  const sentOnly = !!HISTORY_SHOWN && !HISTORY_SHOWN.includes(doc);
-  const allHistory = (META.history || []).slice().reverse().filter(h => !sentOnly || byVersion[h.version]);
-  // The version on screen is always listed, however far back.
-  const limit = Math.max(historyLimit[doc] || HISTORY_PAGE, allHistory.findIndex(h => h.version === CURRENT_VERSION) + 1);
-  const history = allHistory.slice(0, limit);
+  const { rows: history, more: left, lines } = list;
   if (!history.length) {
     body.innerHTML = '<div class="vrail-empty">No versions found</div>';
     return 0;
   }
   const folds = versionFolds();
-  const byNum = {};
-  for (const [id, n] of Object.entries(NUM_MAP)) byNum[n] = id;
-  // mme: an agent label shared by many versions ("Round 19:00Z") tells them
-  // apart no better than nothing; every row carries its own time.
-  const labelUses = {};
-  for (const h of allHistory) labelUses[h.label] = (labelUses[h.label] || 0) + 1;
+  // Library or Findings alone: only the versions their lines were sent on.
+  const sentOnly = h.alone;
   // mme: the latest round's items show without a tap.
-  const latestRound = (allHistory.find(h => byVersion[h.version]) || {}).version;
-  // One pass over the comments for every version: per-version scans made
-  // History freeze for 2.2 s on FLD (535 versions × 1,418 comments).
-  const doneBy = {}, countsBy = {};
-  for (const c of flattenAll(true)) {
-    if (c.status === 'resolved_in_version' || c.status === 'addressed_by_agent') (doneBy[c.version] = doneBy[c.version] || []).push(c);
-  }
-  for (const c of flattenAll(false)) {
-    const v = followsViewer(c) || needsReviewer(c) ? CURRENT_VERSION : c.version;
-    const k = countsBy[v] = countsBy[v] || { review: 0, waiting: 0, done: 0, total: 0 };
-    const cls = classify(c);
-    k[cls === 'review' ? 'review' : cls === 'waiting' ? 'waiting' : 'done']++;
-    k.total++;
-  }
-  body.innerHTML = history.map(h => {
-    const rounds = byVersion[h.version] || [];
-    const done = sentOnly ? [] : (doneBy[h.version] || []);
-    const activity = rounds.length || done.length;
-    const next = activity ? publishedAfter(h, rounds) : null;
-    const open = !!activity && (h.version in folds ? folds[h.version] : sentOnly || h.version === CURRENT_VERSION || h.version === latestRound);
-    const pid = 'vact-' + doc + '-' + h.version;
-    const counts = countsBy[h.version] || { review: 0, waiting: 0, done: 0, total: 0 };
-    const isCur = h.version === CURRENT_VERSION;
-    const isNew = !neverVisited(h.version) && hasNewContent(h.version);
-    let dotHtml = '<span class="vrow-dot"></span>';
-    if (counts.waiting > 0 && counts.review === 0) dotHtml = '<span class="vrow-dot-hollow" title="Your comments awaiting agent"></span>';
-    const badgeHtml = counts.review > 0
-      ? `<span class="badge badge-error badge-xs vrow-badge">${counts.review}</span>`
-      : '';
-    const newHtml = isNew ? '<span class="vrow-new" title="Content updated since your last visit">↑NEW</span>' : '';
+  const latestRound = (history.find(([v]) => lines[v]?.sends.length) || [])[0];
+  const says = body.querySelector('.vrail-empty[role]')?.outerHTML || '<div class="vrail-empty" role="status">Loading the versions…</div>'; // under his own Sends, until the first answer
+  body.innerHTML = history.map(row => {
+    const [version, ts, label, once, , , , activity] = row;
+    const open = activity && (version in folds ? folds[version] : sentOnly || version === CURRENT_VERSION || version === latestRound);
+    const pid = 'vact-' + doc + '-' + version;
+    const isCur = version === CURRENT_VERSION;
     const toggleHtml = activity
-      ? `<button type="button" class="btn btn-ghost btn-xs btn-square vrow-toggle" aria-expanded="${open}" aria-controls="${escAttr(pid)}" aria-label="What was sent and done on ${escAttr(h.version)}" title="What was sent and done on ${escAttr(h.version)}">${ico('chevRight')}</button>`
+      ? `<button type="button" class="btn btn-ghost btn-xs btn-square vrow-toggle" aria-expanded="${open}" aria-controls="${escAttr(pid)}" aria-label="What was sent and done on ${escAttr(version)}" title="What was sent and done on ${escAttr(version)}">${ico('chevRight')}</button>`
       : '';
-    return `<div class="vitem" role="listitem" data-version="${escAttr(h.version)}">
+    // mme: an agent label shared by many versions ("Round 19:00Z") tells them apart no better than nothing; every row carries its own time.
+    return `<div class="vitem" role="listitem" data-version="${escAttr(version)}">
       <div class="vitem-row">
-        <button type="button" aria-current="${isCur ? 'page' : 'false'}" class="vrow ${isCur ? 'current' : ''}" data-version="${escAttr(h.version)}" title="${escAttr(h.label || '')}">
-          ${dotHtml}
-          <span class="vrow-label">${esc(h.version)}${h.label && labelUses[h.label] === 1 ? ' &middot; ' + esc(h.label) : ''}</span>
-          ${h.ts ? `<span class="vrow-time">${esc(fmtTs(h.ts))}</span>` : ''}
-          ${newHtml}
-          ${badgeHtml}
+        <button type="button" aria-current="${isCur ? 'page' : 'false'}" class="vrow ${isCur ? 'current' : ''}" data-version="${escAttr(version)}" title="${escAttr(label || '')}">
+          ${histState('vrow-dots', histDot(row))}
+          <span class="vrow-label">${esc(version)}${label && once ? ' &middot; ' + esc(label) : ''}</span>
+          ${ts ? `<span class="vrow-time">${esc(fmtTs(ts))}</span>` : ''}
+          ${histState('vrow-end', histCount(row))}
         </button>
         ${toggleHtml}
       </div>
-      ${activity ? `<div class="vact" id="${escAttr(pid)}"${open ? '' : ' hidden'}>${versionActivityHtml(h, next, rounds, done, byNum)}</div>` : ''}
+      ${activity ? `<div class="vact" id="${escAttr(pid)}"${open ? '' : ' hidden'}>${versionActivityHtml(lines[version])}</div>` : ''}
     </div>`;
-  }).join('') + (allHistory.length > limit
-    ? `<button type="button" class="btn btn-ghost btn-xs vrail-more">Show ${Math.min(HISTORY_PAGE, allHistory.length - limit)} earlier</button>` : '');
+  }).join('') + (h.shown ? '' : says) + (left ? `<button type="button" class="btn btn-ghost btn-xs vrail-more">Show ${Math.min(HISTORY_PAGE, left)} earlier</button>` : '');
   const more = body.querySelector('.vrail-more');
   if (more) more.addEventListener('click', () => {
-    historyLimit[doc] = limit + HISTORY_PAGE;
-    withDoc(doc, () => renderVersionRail());
-    const rows = body.querySelectorAll('.vrow');
-    if (rows[limit]) rows[limit].focus();
+    historyLimit[doc] = history.length + HISTORY_PAGE;
+    h.focusAt = history.length;
+    more.disabled = true;
+    more.textContent = 'Loading…';
+    askHistory();
   });
   Array.from(body.querySelectorAll('.vrow')).forEach(row => {
     row.addEventListener('click', () => {
@@ -2252,8 +2298,10 @@ function renderVersionRail(shown) {
   if (restore) {
     rove(restore);
     const toggle = focusedToggle && restore.parentNode.querySelector('.vrow-toggle');
-    (toggle || restore).focus();
+    (toggle || restore).focus({ preventScroll: true }); // the answer may be late, and he has scrolled on
   }
+  if (h.focusAt && rows[h.focusAt]) { if (follows) rows[h.focusAt].focus({ preventScroll: true }); h.focusAt = 0; }
+  if (h.shown) drawHistStates(h); // a newer answer may know them, though its lines wait
   if (doc === VIEW_DOC) renderVersionBanner();
   return rows.length;
 }
@@ -2293,9 +2341,11 @@ async function freshTap() {
   const btn = document.getElementById('aa-fresh');
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
+  historyNews();
   const named = btn.querySelector('.aa-fresh-v').textContent; // a version the page may not have yet
   const known = () => named === latestVersion() || (META.history || []).some(h => h.version === named);
   try { await pollNow(named && VIEW_DOC && !withDoc(VIEW_DOC, known)); } finally { btn.classList.remove('is-checking'); }
+  if (!histPane().hidden && pageTabs() !== histTabsOn) window.AA.rail.renderHistory(); // a tab came or went
   if (typedDoc(VIEW_DOC) !== freshFor) return;
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
@@ -6230,13 +6280,16 @@ async function submitPageNow(alsoPending, receipt, say) {
     markSent(last.comment_ids, last.delivery_id, left);
   }
   historyDirty = true;
+  if (last && !failed.length) histSent = true;
+  const order = (it) => lines.indexOf(it);
+  sent.sort((a, b) => order(a) - order(b));
+  const went = recorded.length ? recorded : sent; // the lines as the server recorded them, which History counts too: also what it took without a line of this tab
+  historyNews(went.length && { id: sendId, ts: new Date(Date.now() + serverAhead).toISOString(), version, items: went });
   // uzd.10: the one read-back of this Send; the caller shows it with reload(result.readBack).
   // em5q: it lands when it lands; the result does not wait for it.
   const back = readBack();
   DOC_CARD.open = {}; // a Send folds every card he opened again
   loadHistory();
-  const order = (it) => lines.indexOf(it);
-  sent.sort((a, b) => order(a) - order(b));
   failed.sort((a, b) => order(a) - order(b));
   if (last) {
     // Legacy monitor counts do not prove that Orca accepted the prompt.
@@ -6251,8 +6304,7 @@ async function submitPageNow(alsoPending, receipt, say) {
   // Its card arrived too late: neither sent nor failed, and no longer among the texts without a card.
   const late = Object.keys(taken).flatMap(doc => withDoc(doc, () => { const lost = new Set(lostDrafts().map(([key]) => key));
     return [...waiting[doc]].filter(([key, text]) => DRAFTS[key] === text && !lost.has(key) && !failedIds.has(doc + '|' + draftCard(key))); })).length;
-  // The lines as the server recorded them, which History counts too: also what it took without a line of this tab.
-  return { ok: !failed.length, late, sent: recorded.length ? recorded : sent, failed, already, unknown, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  return { ok: !failed.length, late, sent: went, failed, already, unknown, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
 }
 // em5q: the activity each card showed when a Send's request left (`leaving`):
 // on the answer, the cards it names show that activity as sent at once; anything
@@ -6461,7 +6513,7 @@ function wireBridge() {
       autoCollapseForFullscreen(false); // version switch discards any overlay
       sendCommentCountsToFrame();
       markSeen(CURRENT_VERSION);
-      loadSeen().then(() => renderVersionRail());
+      loadSeen().then(() => notHisAct(() => renderVersionRail())); // the document has loaded, also one that came by itself
       // If a goto-location click triggered a version switch to get here,
       // the scroll-to couldn't be sent until now (the previous iframe
       // document, and its anchor registry, didn't exist yet).
@@ -7171,12 +7223,12 @@ async function init() {
       await gated(gate, () => Promise.all([backRead || pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
       if (planIsLate() && Date.now() >= lateAt) readLatePlan(); // nothing waits for it
       if (historyDirty) loadHistory();
-      if (versionsShown() && (!onDoc || doc !== 'review' || versionsMissing())) gated(gate, wantAllVersions); // with Review on screen, loadMeta reads it
+      historyCheck();
       gated(gate, loadBoard);
       pollReads = [...new Set(gate.reads)];
       changed = pollChanged;
       if (changed) {
-        if (onDoc) renderVersionRail();
+        if (onDoc) renderVersionBanner();
         if (window.AA) window.AA.changed();
       }
     } finally {
@@ -7229,6 +7281,9 @@ window.AnnotateDocs = {
   openQuestions: (doc) => withDoc(doc, () => flattenAll(false).filter(isOpenQuestion).length),
   items: (doc) => withDoc(doc, sendItems),
   renderSummaryInto: (doc, el) => withDoc(doc, () => renderSummaryInto(el, doc === VIEW_DOC)),
+  historyStarts,
+  historyActed,
+  editDeliveryHtml,
   renderHistoryInto: (doc, shown) => withDoc(doc, () => renderVersionRail(shown)),
   isArchivePlan,
   submitPage,
@@ -7254,7 +7309,6 @@ window.AnnotateDocs = {
   planId: () => PLAN_ID,
   selectPlan,
   sentRounds,
-  sentRoundsRaw: () => HISTORY_DATA?.rounds || [],
   withdrawnQuestions,
   store: () => STORE,
   comments: (includeArchived) => flattenStore(includeArchived),

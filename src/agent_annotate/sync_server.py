@@ -1833,7 +1833,7 @@ _STORE_VIEWS = ("page", "poll", "old")  # the only query value a slow line names
 _LOG_ROUTES = frozenset({
     "/", "/content", "/comments.json", "/current.meta.json", "/api/capabilities", "/api/poll", "/api/comments",
     "/api/comments/batch", "/api/seen", "/api/identity", "/api/share-link", "/api/copy", "/api/read-state",
-    "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history",
+    "/api/session-monitor", "/api/delivery", "/api/project", "/api/board", "/api/categories", "/api/history", "/api/history/now",
     "/api/reviewer/session", "/api/plan-topics", "/api/rounds/submit", "/api/rounds/discard", "/api/push-session"})
 _LOG_PREFIXES = ("/api/comments/", "/api/plans/", "/api/copy/", "/plans/", "/__review_preview/", "/assets/")
 _LOG_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
@@ -2329,8 +2329,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         return True
 
     def _refuse_moved_write(self, route_path: str, *, respond=None) -> bool:
-        # A reviewer session only issues a cookie, which the read-only view needs.
-        if route_path == "/api/reviewer/session":
+        # A reviewer session only issues a cookie, which the read-only view needs. History's question changes nothing.
+        if route_path in ("/api/reviewer/session", "/api/history/now"):
             return False
         moved = self._moved()
         if not moved:
@@ -2536,6 +2536,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._v2_post_rounds_submit(parsed)
         if route_path == "/api/rounds/discard":
             return self._v2_post_rounds_discard(parsed)
+        if route_path == "/api/history/now":
+            return self._post_history_now(parsed)
         if route_path == "/api/push-session":
             return self._v2_post_push_session(parsed)
         if route_path == "/api/seen":
@@ -3139,6 +3141,70 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             body = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode()
         self._respond(200, body, conditional=True, extra_headers={"X-Annotate-View": "old"})
 
+    def _post_history_now(self, parsed) -> None:
+        """{asks: [...]} -> {answers: [...]}: History as it stands, of the review and of a plan, all from one snapshot
+        (history_answer.py); null for a plan that is gone, {error} for one that cannot be read. A read: it comes as a POST because
+        a question names a mark for each listed version, and those can be too many for an address."""
+        from .categories import plan_meta
+        from .delivery import delivery_status
+        from .history_answer import history_answer, snapshot
+        from .paths import BUS_ARCHIVE_ROOT
+        from .review_history import review_history
+        body, bad = self._read_json_body()
+        if bad:
+            return None
+        asks = body.get("asks") if isinstance(body, dict) else None
+
+        def sound(ask):
+            return (isinstance(ask, dict) and re.fullmatch(r"review|plan:[a-z0-9-]{1,64}", str(ask.get("doc"))) and isinstance(ask.get("tabs"), list)
+                    and type(ask.get("rows")) is int)
+        if not (isinstance(asks, list) and 1 <= len(asks) <= 4 and all(map(sound, asks))):
+            return self._respond(400, b'{"error":"asks: 1 to 4, each with doc (review or plan:<id>), tabs and rows"}')
+        authors, kept = self._reviewer_authors(self._author(parsed)), type(self)._history_now
+        bus = self.bus_dir / f"{self.slug}.ndjson" if self.bus_dir else None
+        asked = [json.dumps([*(ask.get(k) for k in ("doc", "tabs", "viewed", "rows")), sorted(authors)]) for ask in asks]
+        plans = [self.artifact_dir / "plans" / ask["doc"][5:] / "meta.json" for ask in asks if ask["doc"] != "review"]
+
+        def state():
+            sent = delivery_status(_monitor_project(self.bus_dir), self.slug).get("deliveries") or ()
+            return self._history_signature(bus, *plans), {d["id"]: d["delivered"] for d in sent}
+
+        with _locked_store(self.artifact_dir, write=False):
+            # Every tab with History open asks this again and again: while no file changed, no card is read for it.
+            now = state()
+            if all(ask.get("mark") and kept.get(key) == (*now, ask["mark"]) for ask, key in zip(asks, asked)):
+                return self._respond(200, json.dumps({"answers": [{"mark": ask["mark"], "same": True} for ask in asks]}).encode(), cache_control="no-store")
+            hot = self._v2_load(read_only=True)
+        if hot.index is not None:
+            hot.index.lists  # noqa: B018  parsed once, before the lock (see _v2_get_store)
+        try:
+            with type(self)._history_response_lock, _locked_store(self.artifact_dir, write=False):
+                meta = self._read_meta()
+                rounds = review_history(self.artifact_dir, bus, BUS_ARCHIVE_ROOT, bus_cache=type(self)._history_bus_cache, sends_only=True)["rounds"]
+                store, (files, delivered) = self._whole_store(meta), state()
+                cards, numbers = [(area, anchor, c) for area in ("anchors", "archived") for anchor, items in store[area].items() for c in items], self._whole_numbers(meta)
+                answers = []
+                for ask, key in zip(asks, asked):
+                    kept.pop(key, None)
+                    try:
+                        try:
+                            mine = meta if ask["doc"] == "review" else plan_meta(self.artifact_dir, ask["doc"][5:], store=self._v2_load(read_only=True))
+                        except KeyError:
+                            answers.append(None)
+                            continue
+                        answers.append(history_answer(snapshot(
+                            doc=ask["doc"], versions=[h for h in mine.get("history") or [] if isinstance(h, dict)], stamps=meta.get("content_stamps") or {} if mine is meta else {},
+                            cards=cards, numbers=numbers, rounds=rounds, delivered=delivered,
+                            reader=authors, unsent=lambda c: _comment_needs_push(c, authors)), ask))
+                        kept[key] = files, delivered, answers[-1]["mark"]
+                    except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:  # one broken plan does not take the review down
+                        answers.append({"error": f"could not be read: {exc}"})
+                while len(kept) > 32:
+                    del kept[next(iter(kept))]
+        except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
+            return self._respond(500, json.dumps({"error": f"History could not be read: {exc}"}).encode())
+        return self._respond(200, json.dumps({"answers": answers}, ensure_ascii=False, separators=(",", ":")).encode(), cache_control="no-store")
+
     @contextmanager
     def _store_response(self):
         """Prepare one early response and write it only after the store transaction exits successfully."""
@@ -3349,31 +3415,33 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             return self._respond(503, b'{"error":"history changed during reconstruction; retry"}')
         return self._respond(200, b"", "application/json", representation=representation)
 
+    def _history_signature(self, bus, *more) -> tuple:
+        """The state on disk of all that History is made from, and of the files `more`."""
+        from .cold import stamp
+        from .paths import BUS_ARCHIVE_ROOT
+        from .review_history import history_buses
+        from .store import backend
+        signature = []
+        for path in (self._store_path(), self._meta_path(), self.artifact_dir / "rounds.ndjson", *history_buses(bus, BUS_ARCHIVE_ROOT), *more):
+            try:
+                stat = path.stat()
+                signature.append((str(path), stat.st_dev, stat.st_ino, stat.st_size,
+                                  stat.st_mtime_ns, stat.st_ctime_ns))
+            except FileNotFoundError:
+                signature.append((str(path),))
+        # SQLite indexes the bus. The read transaction can update its WAL even when History inputs are unchanged.
+        return backend(self.artifact_dir) if bus is not None else None, signature, stamp(self.artifact_dir)
+
     def _v2_history_representation(self, parsed):
         from .paths import BUS_ARCHIVE_ROOT
-        from .review_history import history_buses, review_history
-        from .store import backend
+        from .review_history import review_history
 
         bus = self.bus_dir / f"{self.slug}.ndjson" if self.bus_dir else None
         compressed = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         latest = urllib.parse.parse_qs(parsed.query).get("latest") == ["1"]
 
         def disk_signature():
-            from .cold import stamp
-            paths =[self._store_path(), self._meta_path(), self.artifact_dir / "rounds.ndjson",
-                     *history_buses(bus, BUS_ARCHIVE_ROOT)]
-            if not latest:
-                paths.extend(self.artifact_dir / kind for kind in ("versions", "content"))
-            signature = []
-            for path in paths:
-                try:
-                    stat = path.stat()
-                    signature.append((str(path), stat.st_dev, stat.st_ino, stat.st_size,
-                                      stat.st_mtime_ns, stat.st_ctime_ns))
-                except FileNotFoundError:
-                    signature.append((str(path),))
-            # SQLite indexes the bus. The read transaction can update its WAL even when History inputs are unchanged.
-            return (backend(self.artifact_dir) if bus is not None else None, signature, stamp(self.artifact_dir))
+            return self._history_signature(bus, *(() if latest else (self.artifact_dir / kind for kind in ("versions", "content"))))
 
         responses = type(self)._history_responses
         cache = responses.get(latest, {})
@@ -6253,6 +6321,7 @@ def make_handler(
     BoundHandler._history_responses = {}
     BoundHandler._history_response_lock = threading.Lock()
     BoundHandler._history_bus_cache = {}
+    BoundHandler._history_now = {}
     return BoundHandler
 
 

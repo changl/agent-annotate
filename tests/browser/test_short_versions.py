@@ -1,4 +1,4 @@
-"""#40128: on a page with many versions, a visit and the regular check read their names only; History reads the whole list."""
+"""#40128: on a page with many versions, the page reads their names only; History has an answer of its own."""
 
 import json
 import re
@@ -11,7 +11,7 @@ playwright = pytest.importorskip("playwright.sync_api")
 expect = playwright.expect
 
 SHORT = re.compile(r"/current\.meta\.json\?view=page$")
-WHOLE = re.compile(r"/current\.meta\.json$")
+NOW = "**/api/history/now*"
 
 
 def _entry(n):
@@ -36,6 +36,10 @@ def _reads(seen):
     return ["short" if query else "whole" for _, path, query in seen if path == "/current.meta.json"]
 
 
+def _asks(seen):
+    return sum(path == "/api/history/now" for _, path, _ in seen)
+
+
 def _open(page):
     page.locator("#tab-history").click()
 
@@ -48,32 +52,32 @@ def _close(page):
     page.locator("#tab-feedback").click()
 
 
-def test_only_an_open_history_reads_the_whole_list_of_versions(tmp_path):
+def test_only_an_open_history_asks_and_nothing_reads_the_whole_list(tmp_path):
     directory, path = _page(tmp_path)
     with _session(tmp_path, directory) as (page, _, _):
         seen = _record(page)
         _manual(page)
         _poll(page)
-        assert _reads(seen) and set(_reads(seen)) == {"short"}, _reads(seen)
+        assert _reads(seen) and set(_reads(seen)) == {"short"} and not _asks(seen), seen
         seen.clear()
         _poll(page, 2)  # nothing new: not read again
-        assert _reads(seen) == [], seen
+        assert _reads(seen) == [] and not _asks(seen), seen
         seen.clear()
         _open(page)
         expect(_rows(page)).to_have_count(20)
         expect(_rows(page).nth(5)).to_contain_text("Label ")
         expect(_rows(page).nth(5).locator(".vrow-time")).not_to_be_empty()
-        assert _reads(seen) == ["whole"], _reads(seen)
+        assert _reads(seen) == [] and _asks(seen) == 1, seen
         # Opened again, nothing published since: drawn at once, and asked once whether it is still the same.
         _close(page)
         _poll(page)
         page.evaluate("""() => { window.notes = 0; new MutationObserver(() => {
           if (document.querySelector('#vrail-body-review .vrail-empty')) window.notes++; }).observe(document.body, { childList: true, subtree: true }); }""")
         seen.clear()
-        with page.expect_response(WHOLE) as again:
+        with page.expect_response(NOW) as again:
             _open(page)
         expect(_rows(page)).to_have_count(20)
-        assert again.value.status == 304 and _reads(seen) == ["whole"] and page.evaluate("() => window.notes") == 0, _reads(seen)
+        assert again.value.json()["answers"][0].get("same") and _reads(seen) == [] and _asks(seen) == 1 and page.evaluate("() => window.notes") == 0, seen
         # A version published while it is closed is there at the next opening; one while it is open, at the next check.
         for name, is_open in (("newer", False), ("newest", True)):
             (_open if is_open else _close)(page)
@@ -81,7 +85,8 @@ def test_only_an_open_history_reads_the_whole_list_of_versions(tmp_path):
             meta["history"].append({"version": name, "ts": "2026-12-20T10:00:00Z", "label": f"The {name} one"})
             path.write_text(json.dumps(meta))
             _poll(page)
-            _open(page)
+            if not is_open:
+                _open(page)
             expect(_rows(page).first).to_contain_text(f"The {name} one")
 
 
@@ -107,12 +112,12 @@ def test_a_list_that_cannot_be_read_says_so_and_comes_with_the_next_check(tmp_pa
     directory, _ = _page(tmp_path)
     with _session(tmp_path, directory) as (page, _, _):
         _manual(page)
-        page.route(WHOLE, lambda route: route.abort())
+        page.route(NOW, lambda route: route.abort())
         _open(page)
         note = page.locator("#vrail-body-review .vrail-empty")
         expect(note).to_have_text("The versions could not be loaded. Trying again…")
         expect(_rows(page)).to_have_count(0)
-        page.unroute(WHOLE)
+        page.unroute(NOW)
         _poll(page)
         expect(_rows(page)).to_have_count(20)
         expect(note).to_have_count(0)
@@ -120,7 +125,7 @@ def test_a_list_that_cannot_be_read_says_so_and_comes_with_the_next_check(tmp_pa
 
 @pytest.mark.parametrize("while_open", [False, True], ids=["closed", "open"])
 def test_new_content_in_a_visited_version_shows_also_in_another_tab(tmp_path, while_open):
-    # Review 36: only the version's content stamp changes, after the whole list was read.
+    # Review 36: only the version's content stamp changes, after History was read.
     directory, path = _page(tmp_path)
     store = json.loads((directory / "comments.json").read_text())
     card = next(c for cards in store["anchors"].values() for c in cards if c["id"] == "question-11")
@@ -142,18 +147,17 @@ def test_new_content_in_a_visited_version_shows_also_in_another_tab(tmp_path, wh
 
         if not while_open:
             _close(page)
-            _poll(page)
             change()
             _poll(page)
             held = []
-            page.route(WHOLE, lambda route: route.continue_() if held else held.append(route))
+            page.route(NOW, lambda route: route.continue_() if held else held.append(route))
         page.evaluate("() => window.AA.go({ view: 'library', history: 'all' })")
         page.wait_for_function("() => window.AA.view === 'library' && AnnotateDocs.viewDoc() === null")
         _open(page)
-        if not while_open:  # the check before said that the list is another: the old one is not shown meanwhile
-            expect(page.locator("#vrail-body-review .vrail-empty")).to_have_text("Loading the versions…")
-            expect(_rows(page)).to_have_count(0)
+        if not while_open:  # no old state is in sight until the answer is there
             page.wait_for_timeout(200)
+            assert held and page.evaluate("""() => [...document.querySelectorAll('#vrail-body-review :is(.vrow-dots, .vrow-end, .vact-chip)')]
+              .every(el => getComputedStyle(el).visibility === 'hidden')""")
             held[0].continue_()
         expect(_rows(page)).to_have_count(20)
         if while_open:
@@ -197,31 +201,3 @@ def test_a_late_short_answer_does_not_replace_a_newer_whole_list(tmp_path):
         page.wait_for_timeout(600)
         expect(_rows(page).first).to_contain_text("The second one")
         expect(_rows(page).first).to_be_focused()
-
-
-def test_where_a_send_got_to_follows_the_last_answer_also_after_history_was_open(tmp_path):
-    # The same short answer before and after: it must count again, not the whole one read in between.
-    directory, _ = _page(tmp_path)
-    with _session(tmp_path, directory) as (page, _, _):
-        def answer(state):
-            def handle(route):
-                if route.request.headers.get("if-none-match") == f'"{state}"':
-                    return route.fulfill(status=304, headers={"ETag": f'"{state}"'})
-                data = route.fetch(headers={k: v for k, v in route.request.headers.items() if k != "if-none-match"}).json()
-                data["delivery_status"] = {"deliveries": [{"id": "one", "delivered": state == "sent"}]}
-                return route.fulfill(json=data, headers={"ETag": f'"{state}"'})
-            return handle
-
-        label = "() => AnnotateDocs.deliveryLabel('one')"
-        page.route("**/api/poll?*", lambda route: route.fulfill(status=404, content_type="application/json", body="{}"))
-        page.route(SHORT, answer("sent"))
-        page.route(WHOLE, answer("waiting"))
-        _manual(page)
-        _poll(page)
-        assert page.evaluate(label) == "Sent"
-        _open(page)
-        expect(_rows(page)).to_have_count(20)
-        assert page.evaluate(label) == "Waiting for the agent"
-        _close(page)
-        _poll(page)
-        assert page.evaluate(label) == "Sent"

@@ -8,6 +8,7 @@ reviewer opens it (test_page_store); a Send carries only this round.
 import gzip
 import json
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from test_fix_ui_shell import MANUAL_REVIEW_POLL, _reissued_card, _stage_review
@@ -42,14 +43,6 @@ def _long_history(directory, n=1500):
     meta = json.loads(meta_path.read_text())
     meta["history"] = [{"version": "v0"}] + meta.get("history", [])  # an older published version
     meta_path.write_text(json.dumps(meta))
-
-
-def _whole_list(page):
-    """Reads every card: only History does, not Earlier feedback (#40128). Then the list again, with Earlier open."""
-    page.locator("#tab-history").click()
-    page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-    page.locator("#tab-feedback").click()
-    page.locator('#comment-list [data-section-toggle="earlier"]').click()
 
 
 def test_first_load_and_send_stay_under_a_tenth_of_the_store(tmp_path):
@@ -364,86 +357,47 @@ def test_refresh_tapped_during_a_check_shows_the_version_the_button_names(tmp_pa
         playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_be_hidden()
 
 
-def test_refresh_excludes_questions_withdrawn_during_earlier_load(tmp_path):
+def test_refresh_shows_the_question_that_took_the_place_of_a_withdrawn_one(tmp_path):
+    """Both came since the last read, and one is withdrawn already: the button counts one, and Refresh shows one."""
     directory = _directory(tmp_path)
-    _long_history(directory, 2)
-
-    def question(cid):
-        return {
-            "id": cid, "anchor_id": "s:checks", "version": "v1", "author": "agent:late",
-            "status": "open", "text": cid, "replies": [],
-            "decision_request": {"prompt": cid, "options": [{"id": "yes", "label": "Yes"}]},
-        }
-
     with _session(tmp_path, directory) as (page, base, _):
-        def update(route):
-            path = directory / "comments.json"
-            store = json.loads(path.read_text())
-            store["anchors"].setdefault("s:checks", []).extend([
-                question("superseded-question"), question("replacement-question"),
-            ])
-            path.write_text(json.dumps(store))
-            _agent(base, "api/comments/superseded-question", {
-                "decision_request": None, "withdraw_reason": "Superseded by a later question",
-            }, method="PUT")
-            route.continue_()
-
-        page.route("**/comments.json?view=poll", update, times=1)
         rail = page.locator("#comment-list")
-        _whole_list(page)
-        playwright.expect(rail.locator('[data-comment-id="old-0"]')).to_be_visible()
-        fresh = page.locator("#aa-fresh")
-        playwright.expect(fresh.locator(".aa-fresh-n")).to_have_text("1")
-        fresh.click()
+        _agent(base, "api/comments/batch", {"items": [{
+            "id": cid, "anchor_id": "s:checks", "version": "v1", "text": cid,
+            "decision_request": {"prompt": cid, "options": [{"id": "yes", "label": "Yes"}]},
+        } for cid in ("superseded-question", "replacement-question")]})
+        _agent(base, "api/comments/superseded-question", {
+            "decision_request": None, "withdraw_reason": "Superseded by a later question",
+        }, method="PUT")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_have_text("1")
+        playwright.expect(rail.locator('[data-comment-id="replacement-question"]')).to_have_count(0)
+        page.locator("#aa-fresh").click()
         playwright.expect(rail.locator('[data-comment-id="replacement-question"]')).to_be_visible()
         playwright.expect(rail.locator('[data-comment-id="superseded-question"]')).to_have_count(0)
 
 
-def test_opening_earlier_feedback_keeps_plan_history_after_a_new_revision(tmp_path):
+def test_feedback_on_a_new_plan_revision_waits_for_refresh(tmp_path):
     directory = _directory(tmp_path)
     publish_plan_revision(directory, "rollout", "<h1>Rollout v1</h1>", title="Rollout")
-    path = directory / "comments.json"
-    store = json.loads(path.read_text())
-    historical = {
-        "id": "plan-legacy", "anchor_id": "s:rollout", "text": "Legacy rollout feedback",
-        "category": "plans", "doc": "plan:rollout", "version": "v0", "status": "addressed_by_agent",
-        "author": "reviewer@example.com", "created_at": "2026-09-01T10:00:00Z", "replies": [],
-    }
-    store["anchors"]["s:rollout"] = [historical]
-    path.write_text(json.dumps(store))
-
     with _session(tmp_path, directory) as (page, base, _):
         page.goto(base + "#view=plans&plan=rollout", wait_until="networkidle")
         playwright.expect(page.frame_locator("#content-frame").get_by_role("heading", name="Rollout v1")).to_be_visible()
-        rail = page.locator("#comment-list")
-        old = rail.locator('[data-comment-id="plan-v1"]')
-        current = rail.locator('[data-comment-id="plan-v2"]')
-
-        def publish_revision(route):
-            # The full read sees v2 and feedback absent from the v1 snapshot.
-            publish_plan_revision(directory, "rollout", "<h1>Rollout v2</h1>", title="Rollout")
-            latest = json.loads(path.read_text())
-            latest["anchors"]["s:rollout"].extend([
-                dict(historical, id="plan-v1", version="v1", text="New feedback on the first revision"),
-                dict(historical, id="plan-v2", version="v2", text="Feedback on the second revision"),
-            ])
-            path.write_text(json.dumps(latest))
-            route.continue_()
-
-        page.route("**/comments.json?view=poll", publish_revision, times=1)
-        _whole_list(page)
-        playwright.expect(rail.locator('[data-comment-id="plan-legacy"]')).to_be_visible()
-        assert page.evaluate("!window.AnnotateDocs.findComment('plan-v1')")
-        playwright.expect(current).to_have_count(0)
+        publish_plan_revision(directory, "rollout", "<h1>Rollout v2</h1>", title="Rollout")
+        _agent(base, "api/comments/batch", {"items": [{
+            "id": f"plan-{version}", "anchor_id": "s:rollout", "doc": "plan:rollout", "version": version, "text": f"Is {version} right?",
+            "decision_request": {"prompt": f"Is {version} right?", "options": [{"id": "yes", "label": "Yes"}]},
+        } for version in ("v1", "v2")]})
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        cards = page.locator('#comment-list [data-comment-id="plan-v1"], #comment-list [data-comment-id="plan-v2"]')
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_have_text("2")
-
+        playwright.expect(cards).to_have_count(0)
+        playwright.expect(page.frame_locator("#content-frame").get_by_role("heading", name="Rollout v1")).to_be_visible()
         page.locator("#aa-fresh").click()
-        rail.locator('[data-section-toggle="done"]').click()
-        playwright.expect(current).to_be_visible()
-        playwright.expect(old).to_be_visible()
+        playwright.expect(cards).to_have_count(2)
 
 
-def test_approval_managed_plan_keeps_new_questions_behind_refresh(tmp_path):
+def test_a_new_question_on_a_filed_plan_waits_for_refresh(tmp_path):
     directory = _directory(tmp_path)
     path = directory / "comments.json"
     store = json.loads(path.read_text())
@@ -454,120 +408,19 @@ def test_approval_managed_plan_keeps_new_questions_behind_refresh(tmp_path):
                      "ts": "2026-10-01T00:00:00Z", "consequence": "Release."}],
     }}
     path.write_text(json.dumps(store))
-
     with _session(tmp_path, directory) as (page, base, _):
         page.goto(base + "#view=plans&plan=rollout", wait_until="networkidle")
         playwright.expect(page.frame_locator("#content-frame").get_by_role("heading", name="Filed rollout")).to_be_visible()
-
-        def add_question(route):
-            _agent(base, "api/comments/batch", {"items": [{
-                "id": "catalog-question", "anchor_id": "s:rollout", "doc": "plan:rollout", "version": "v1",
-                "text": "Can we release?", "decision_request": {
-                    "prompt": "Can we release?", "options": [{"id": "yes", "label": "Yes"}],
-                },
-            }]})
-            route.continue_()
-
-        page.route("**/comments.json?view=poll", add_question, times=1)
-        page.locator("#tab-history").click()
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-        page.locator("#tab-feedback").click()
+        _agent(base, "api/comments/batch", {"items": [{
+            "id": "catalog-question", "anchor_id": "s:rollout", "doc": "plan:rollout", "version": "v1", "text": "Can we release?",
+            "decision_request": {"prompt": "Can we release?", "options": [{"id": "yes", "label": "Yes"}]},
+        }]})
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
         question = page.locator('#comment-list [data-comment-id="catalog-question"]')
-        playwright.expect(question).to_have_count(0)
         playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_have_text("1")
+        playwright.expect(question).to_have_count(0)
         page.locator("#aa-fresh").click()
         playwright.expect(question).to_be_visible()
-
-
-def test_late_full_response_keeps_the_newer_etag(tmp_path):
-    """An answer that comes late never puts an older list, or its mark, in place of a newer one."""
-    directory = _directory(tmp_path)
-    _long_history(directory, 2)
-    full_url = "comments.json?view=poll"
-    with _session(tmp_path, directory) as (first, base, _):
-        # Only this test polls, and each poll ends before the next step: the page drops one asked for while another is on
-        # its way, and the next comes 8 s later. A poll that ends sets the timer for the next one: __polls counts them.
-        page = first.context.new_page()
-        page.add_init_script(MANUAL_REVIEW_POLL)
-        page.add_init_script("""(() => { const timeout = window.setTimeout; window.__polls = 0;
-            window.setTimeout = (fn, ...args) => { if (fn.name === 'refresh') window.__polls++; return timeout(fn, ...args); }; })()""")
-        page.goto(base + "#view=review", wait_until="networkidle")
-        _loaded(page)
-
-        def ask():
-            return page.evaluate("() => { const n = window.__polls; document.dispatchEvent(new Event('visibilitychange')); return n; }")
-
-        def ended(n):
-            page.wait_for_function("n => window.__polls > n", arg=n)
-
-        def poll(url):
-            with page.expect_response(lambda r: r.url.endswith(url)) as response:
-                n = ask()
-            ended(n)
-            return response.value
-
-        def refresh():
-            page.locator("#aa-fresh").click()
-            playwright.expect(page.locator("#aa-fresh.is-checking")).to_have_count(0)
-
-        held = []
-        page.route("**/" + full_url, lambda route: held.append((route, route.fetch())), times=1)
-        page.locator("#tab-history").click()
-        # The handler appends only after its own fetch returns.
-        for _ in range(100):
-            if held:
-                break
-            page.wait_for_timeout(100)
-        route, initial = held.pop()
-        comment_url = base + "api/comments"
-        assert page.request.post(comment_url, data={
-            "id": "temporary", "anchor_id": "s:checks", "text": "Temporary note", "version": "v1",
-        }).status == 201
-        poll("comments.json?view=page")  # #40118: the short list goes on meanwhile, and sees the new note
-        with page.expect_response(lambda r: r.url.endswith(full_url) and r.headers["etag"] != initial.headers["etag"]) as again:
-            route.fulfill(response=initial)  # older than what the page has seen: read again
-        assert again.value.ok
-        _whole_list(page)
-        playwright.expect(page.locator('#comment-list [data-comment-id="old-0"]')).to_be_visible()
-        badge = page.locator("#aa-fresh .aa-fresh-n")
-        playwright.expect(badge).to_have_text("1")
-
-        assert page.request.delete(comment_url + "/temporary").ok
-        after_delete = poll("comments.json?view=changed")  # from here on only what changed since the newer one
-        assert after_delete.status == 200 and "temporary" not in after_delete.text()
-        playwright.expect(badge).to_be_hidden()
-        refresh()
-        assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
-
-        # The same for an answer that holds only what changed: it brings the note, and comes after the note is gone again.
-        changed_url, late = "comments.json?view=changed", []
-        note = {"id": "temporary", "anchor_id": "s:checks", "text": "Temporary note", "version": "v1"}
-        assert page.request.post(comment_url, data=note).status == 201
-        page.route("**/" + changed_url, lambda route: late.append((route, route.fetch())), times=1)
-        n = ask()
-        for _ in range(100):
-            if late:
-                break
-            page.wait_for_timeout(100)
-        route, older = late.pop()
-        assert "Temporary note" in older.text()
-        assert page.request.delete(comment_url + "/temporary").ok
-        with page.expect_response(lambda r: r.url.endswith(changed_url)) as newer:
-            page.evaluate("() => window.AnnotateDocs.reload()")  # the read after a Send, beside the poll
-        newer_mark = newer.value.json()["store_mark"]
-        assert newer_mark != older.json()["store_mark"]
-        route.fulfill(response=older)
-        ended(n)
-        assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
-        playwright.expect(badge).to_be_hidden()
-        assert page.request.post(comment_url, data={**note, "id": "later", "text": "Later note"}).status == 201
-        after_late = poll(changed_url)
-        assert after_late.request.headers["x-annotate-store-mark"] == newer_mark
-        assert "Later note" in after_late.text() and "Temporary note" not in after_late.text()
-        playwright.expect(badge).to_have_text("1")
-        refresh()
-        page.wait_for_function("() => !!window.AnnotateDocs.findComment('later')")
-        assert page.evaluate("!window.AnnotateDocs.findComment('temporary')")
 
 
 def test_a_tab_open_during_a_restart_still_says_that_something_new_came(tmp_path):
@@ -618,124 +471,94 @@ def test_unchanged_multi_plan_full_store_revalidates_after_restart(tmp_path, mon
         assert response.status == 304
 
 
-def _expect_full_adoption(page, response):
-    full = response.json()
-    assert full["snapshot_expired"]
-    page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-    assert page.evaluate("window.AnnotateDocs.store()") == full
-    playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_be_hidden()
-
-
-@pytest.mark.parametrize("backend", ["json", "sqlite"])
-@pytest.mark.parametrize("archived_only", [False, True], ids=["new-note", "archived-only"])
-def test_earlier_feedback_keeps_history_when_a_restart_expires_its_mark(tmp_path, backend, archived_only):
+def test_no_way_in_the_page_reads_the_whole_list(tmp_path):
+    """#40128: 2.5 MB on a long page. Every way that once led to it, and every one that asks for cards at all."""
     directory = _directory(tmp_path)
-    _long_history(directory, 2)
-    if archived_only:
-        path = directory / "comments.json"
-        store = json.loads(path.read_text())
-        del store["anchors"]["s:old0"]
-        path.write_text(json.dumps(store))
-    if backend == "sqlite":
-        page_storage.import_page(directory, project="bus", slug="items-model", state_dir=tmp_path / "state")
-    assert page_storage.backend(directory) == backend
-
-    with _session(tmp_path, directory) as (page, base, restart):
-        restart()
-        note_url = base + "api/comments"
-        assert page.request.post(note_url, data={
-            "id": "restart-note", "anchor_id": "s:checks", "text": "Note after restart", "version": "v1",
-        }).status == 201
-        if archived_only:
-            assert page.request.delete(note_url + "/restart-note").ok
-
-        rail = page.locator("#comment-list")
-        archived = rail.locator('[data-comment-id="old-1"]')
-        note = rail.locator('[data-comment-id="restart-note"]')
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            _whole_list(page)
-        playwright.expect(archived).to_be_visible()
-        _expect_full_adoption(page, loaded.value)
-        if not archived_only:
-            playwright.expect(rail.locator('[data-comment-id="old-0"]')).to_be_visible()
-            playwright.expect(note).to_be_visible()
-
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=changed")):
-            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-        playwright.expect(archived).to_be_visible()
-        playwright.expect(page.locator("#aa-fresh .aa-fresh-n")).to_be_hidden()
-
-
-@pytest.mark.parametrize("backend", ["json", "sqlite"])
-def test_expired_mark_adopts_notes_on_both_plan_revisions(tmp_path, backend):
-    directory = _directory(tmp_path)
+    _long_history(directory, 120)
+    path = directory / "comments.json"
+    store = json.loads(path.read_text())
+    card = next(c for cards in store["anchors"].values() for c in cards if c["id"] == "question-11")
+    for n, (category, anchor) in enumerate((("library", "copy:item1"), ("findings", "s:finding"))):
+        store["anchors"][anchor] = [{**card, "id": f"{category}-1", "number": 9001 + n, "category": category, "anchor_id": anchor}]
+    path.write_text(json.dumps(store))
     publish_plan_revision(directory, "rollout", "<h1>Rollout v1</h1>", title="Rollout")
-    path = directory / "comments.json"
-    store = json.loads(path.read_text())
-    store["anchors"]["s:rollout"] = [{
-        "id": "plan-history", "anchor_id": "s:rollout", "doc": "plan:rollout", "category": "plans",
-        "version": "v0", "status": "addressed_by_agent", "author": "reviewer@example.com",
-        "text": "Settled earlier plan feedback", "created_at": "2026-09-01T00:00:00Z", "replies": [],
-    }]
-    path.write_text(json.dumps(store))
-    if backend == "sqlite":
-        page_storage.import_page(directory, project="bus", slug="items-model", state_dir=tmp_path / "state")
-    assert page_storage.backend(directory) == backend
-
+    publish_plan_revision(directory, "rollout", "<h1>Rollout v2</h1>", title="Rollout")
     with _session(tmp_path, directory) as (page, base, restart):
-        page.goto(base + "#view=plans&plan=rollout", wait_until="networkidle")
-        playwright.expect(page.frame_locator("#content-frame").get_by_role("heading", name="Rollout v1")).to_be_visible()
+        page.set_default_timeout(15000)  # v0 has no document: the page waits 8 s for one before it follows the next press
+        asked, tour = [], []
+
+        def step(name):
+            page.wait_for_load_state("networkidle")
+            tour.append((name, sorted({parse_qs(urlsplit(u).query).get("view", ["none"])[0] for u in asked})))
+            asked.clear()
+
+        def poll():
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_timeout(400)
+        page.on("request", lambda r: asked.append(r.url) if urlsplit(r.url).path.endswith("/comments.json") else None)
+        page.reload(wait_until="networkidle")
+        step("load")
+        page.locator('#comment-list [data-section-toggle="earlier"]').click()
+        page.locator("#sec-body-earlier .citem").first.wait_for()
+        step("Earlier feedback")
+        page.locator("#earlier-search").fill("old")
+        page.wait_for_timeout(700)
+        step("its search")
+        page.evaluate("() => AA.go({ view: 'review', v: 'v0' })")
+        page.wait_for_function("() => document.querySelector('#content-frame').src.includes('v=v0')")
+        page.wait_for_timeout(500)
+        step("an older version")
+        page.reload(wait_until="networkidle")
+        step("load on it")
+        page.goto(base + "#view=review&v=v1", wait_until="networkidle")
+        page.reload(wait_until="networkidle")
+        asked.clear()
+        page.evaluate("() => { location.hash = 'view=review&c=old-0'; }")
+        page.wait_for_function("() => !!AnnotateDocs.findComment('old-0')")
+        step("a link to an old card")
+        for view in ("library", "findings", "plans"):
+            page.evaluate("view => AA.go({ view })", view)
+            page.wait_for_function("view => AA.view === view", arg=view)
+            page.wait_for_timeout(300)
+            step(view)
+            page.locator("#tab-history").click()
+            if page.locator('[data-hist-filter="all"]').is_visible():
+                page.locator('[data-hist-filter="all"]').click()
+            page.wait_for_timeout(500)
+            page.locator("#tab-feedback").click()
+            step(view + ", History of all tabs")
+        page.goto(base + "#view=plans&plan=rollout&v=v1", wait_until="networkidle")
+        page.reload(wait_until="networkidle")
+        step("an older plan")
+        page.goto(base + "#view=review", wait_until="networkidle")
+        page.reload(wait_until="networkidle")
+        _loaded(page)
+        page.route("**/comments.json*", lambda route: route.abort())
+        poll()
+        page.locator('#comment-list [data-section-toggle="earlier"]').click()
+        poll()
+        page.unroute("**/comments.json*")
+        for _ in range(3):
+            poll()
+        step("after reads that failed")
         restart()
-
-        def add_note(version):
-            _agent(base, "api/comments/batch", {"items": [{
-                "id": f"late-{version}-note", "anchor_id": "s:rollout", "doc": "plan:rollout",
-                "version": version, "text": f"Feedback on {version}",
-            }]})
-
-        def publish_during_read(route):
-            add_note("v1")
-            publish_plan_revision(directory, "rollout", "<h1>Rollout v2</h1>", title="Rollout")
-            add_note("v2")
-            route.continue_()
-
-        page.route("**/comments.json?view=poll", publish_during_read, times=1)
-        rail = page.locator("#comment-list")
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            _whole_list(page)
-        _expect_full_adoption(page, loaded.value)
-        assert page.evaluate("['late-v1-note', 'late-v2-note'].every(id => window.AnnotateDocs.findComment(id))")
-        playwright.expect(rail.locator('[data-comment-id="plan-history"]')).to_be_visible()
-
-
-def test_expired_mark_keeps_an_older_answer_when_its_prompt_is_repeated(tmp_path):
-    directory = _directory(tmp_path)
-    for version in ("v1", "v2"):
-        publish_plan_revision(directory, "rollout", f"<h1>Rollout {version}</h1>", title="Rollout")
-    path = directory / "comments.json"
-    store = json.loads(path.read_text())
-    question = {"prompt": "Is rollout ready?", "options": [{"id": "yes", "label": "Yes"}]}
-    store["anchors"]["s:rollout"] = [{
-        "id": "old-answer", "anchor_id": "s:rollout", "doc": "plan:rollout", "category": "plans",
-        "version": "v1", "status": "addressed_by_agent", "author": "agent:review-test",
-        "text": "Settled earlier plan question", "created_at": "2026-09-01T00:00:00Z", "replies": [],
-        "decision_request": question,
-        "decision": {"verdict": "accept", "by": "reviewer@example.com", "at": "2026-09-02T00:00:00Z"},
-    }]
-    path.write_text(json.dumps(store))
-
-    with _session(tmp_path, directory) as (page, base, restart):
-        page.goto(base + "#view=plans&plan=rollout", wait_until="networkidle")
-        playwright.expect(page.frame_locator("#content-frame").get_by_role("heading", name="Rollout v2")).to_be_visible()
-        assert page.evaluate("!window.AnnotateDocs.findComment('old-answer')")
-        restart()
-        _agent(base, "api/comments/batch", {"items": [{
-            "id": "repeated-question", "anchor_id": "s:rollout", "doc": "plan:rollout", "version": "v2",
-            "text": "Current plan question", "decision_request": question,
-        }]})
-        rail = page.locator("#comment-list")
-        with page.expect_response(lambda r: r.url.endswith("comments.json?view=poll")) as loaded:
-            _whole_list(page)
-        playwright.expect(rail.locator('[data-section="earlier"] [data-comment-id="old-answer"]')).to_be_visible()
-        playwright.expect(rail.locator('[data-comment-id="repeated-question"]')).to_be_visible()
-        _expect_full_adoption(page, loaded.value)
+        for _ in range(3):
+            poll()
+        page.locator("#aa-fresh").click()
+        page.wait_for_timeout(500)
+        step("after a restart, and Refresh")
+        page.locator('#comment-list [data-comment-id="question-11"] .decision-btn').first.click()
+        page.wait_for_timeout(800)
+        page.evaluate("() => AA.send.open()")
+        rest = page.locator("[data-sum-rest]")
+        if rest.count():
+            rest.first.click()
+            page.wait_for_timeout(500)
+        page.locator("#round-submit-btn").click()
+        page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+        poll()
+        step("a Send")
+        assert not [t for t in tour if set(t[1]) - {"page", "old"}], tour
+        read = dict(tour)  # each of these did ask for cards
+        assert all(read[name] for name in ("load", "Earlier feedback", "its search", "an older version", "a link to an old card", "an older plan",
+                                           "after reads that failed", "a Send")), tour

@@ -116,6 +116,7 @@ def test_earlier_updates_full_size_history_and_archives(tmp_path, monkeypatch):
             rows.first.wait_for()
             assert rows.count() == 20
             page.locator("#vrail-body-review .vrail-more").click()
+            rows.nth(24).wait_for()  # the server names the older ones
             assert rows.count() == 25 and page.locator("#vrail-body-review .vrail-more").count() == 0
 
             page.evaluate("() => window.AA.rail.reveal('documents')")

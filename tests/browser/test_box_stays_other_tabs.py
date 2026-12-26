@@ -7,7 +7,6 @@ from single_page import CHROME, browser_page, feedback, go
 from test_box_with_words_stays import WATCH, _leave, _moves
 from test_copy_editor import copy_site  # noqa: F401
 from test_fix_ui_findings import findings, open_finding, refresh_in_background  # noqa: F401
-from test_page_budget import _long_history
 from test_send_small_fix import Hold
 from test_single_page_acceptance import workspace  # noqa: F401
 
@@ -99,25 +98,25 @@ def test_a_proof_that_failed_to_load_comes_with_the_next_read(tmp_path, findings
 
 
 @WIDTHS
-def test_a_slow_whole_list_moves_nothing_in_findings(tmp_path, findings, width):  # noqa: F811
+def test_a_slow_list_that_changes_moves_nothing_in_findings(tmp_path, findings, width):  # noqa: F811
+    """Another computer sends a comment of his that is still unsent here. The list that says so is slow, and lands under his words."""
     _comments(findings, "finding:contrast", "findings", 12)
-    _long_history(findings, 60)
-    with browser_page(tmp_path, findings, width=width) as (page, _):
+    with browser_page(tmp_path, findings, width=width) as (page, base):
         go(page, "findings")
-        assert page.evaluate("() => window.AnnotateDocs.store().partial")
         open_finding(page, "finding-21")
         feedback(page)
-        whole = Hold(page, "**/comments.json?view=poll*")
-        page.locator("#tab-history").click()
-        whole.wait()
-        page.locator("#tab-feedback").click()
+        unsent = int(page.locator("#send-count").text_content())
+        assert page.request.post(base + "api/push-session", data={}).ok
+        slow = Hold(page, "**/comments.json?view=page*", answered=True)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        slow.wait()
         page.locator("#f-reopen").click()
         box = page.locator("#f-reopen-ta")
         box.scroll_into_view_if_needed()
         _type_and_leave(page, box)
         page.evaluate("() => { document.getElementById('f-reopen-ta').dataset.old = '1'; }")
-        whole.release()
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+        slow.release()
+        page.wait_for_function("n => +document.getElementById('send-count').textContent < n", arg=unsent)
         page.wait_for_timeout(700)
         assert not box.get_attribute("data-old")  # it was drawn again
         assert page.evaluate("() => document.querySelector('#rail-findings .fix-proof-img img').naturalWidth") > 0  # and its proof shows

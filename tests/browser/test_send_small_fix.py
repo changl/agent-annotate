@@ -754,34 +754,6 @@ class Gate:
         route.fulfill(response=response)
 
 
-def test_p3_the_whole_list_lands_when_two_saves_overtake_its_reads(tmp_path):
-    from test_keep_drafts import _directory, _session
-    from test_page_budget import _long_history
-
-    directory = _directory(tmp_path)
-    _long_history(directory, 2)  # older cards the page view leaves out: History reads the whole store
-    with _session(tmp_path, directory) as (page, _base, _):
-        gate = Gate(page, re.compile(r"comments\.json\?view=poll"))
-        gate.mode = "hold"
-        page.evaluate("() => { AA.rail.setTab('history'); AA.rail.setTab('feedback'); }")
-        box = page.locator('#comment-list [data-decision-say-ta="question-11"]').first
-        for i in range(2):  # an answer, then a note on it: two saves, each confirmed while a whole-store read is out
-            gate.wait(page)
-            gate.mode = "fail"  # Repair 1 (16): the save's own read fails, so it cannot bring the whole store instead
-            if i:
-                page.locator('#comment-list [data-comment-id="question-11"] [data-action="open-card"]').click()
-            box.fill(f"Earlier test words {i}")
-            page.locator('#comment-list [data-comment-id="question-11"] [data-note-action="add"]').click()
-            page.wait_for_function("""t => (window.AnnotateDocs.comments().find(c => c.id === 'question-11').replies || [])
-                .some(r => (r.text || '').includes(t))""", arg=f"Earlier test words {i}")
-            gate.mode = "hold" if i == 0 else "pass"  # the next whole read: held once more, then through
-            gate.land()  # lands after the save: skipped
-        page.wait_for_timeout(3000)
-        # Its read three times: a save during a whole read asks for the short list (#40118).
-        assert gate.log[:3] == ["hold", "hold", "pass"], gate.log
-        assert page.evaluate("() => !AnnotateDocs.store().partial && !!AnnotateDocs.findComment('old-0')")
-
-
 # ── Repair 1 ───────────────────────────────────────────────────────────────
 
 def _reviewer(base, path, body):
@@ -1320,24 +1292,20 @@ def test_r2_t1_a_round_recorded_with_its_answer_lost_needs_no_second_press(tmp_p
 
 
 def test_r2_the_line_on_a_send_that_sent_nothing_stays_after_the_read_recovers(tmp_path, monkeypatch):
-    from test_page_budget import _long_history
-
-    directory = _page(tmp_path)
-    _long_history(directory, 2)  # older cards the page view leaves out: a whole-store read can land after the result
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=directory) as (page, directory, _, sends):
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_page(tmp_path)) as (page, directory, base, sends):
         page.set_default_timeout(40000)
         feedback(page)
-        reads = Hold(page, re.compile(r"comments\.json\?view=poll"))  # whole-store reads wait, then recover
-        page.evaluate("() => window.AA.rail.setTab('history')")  # History asks for the whole store
-        reads.wait()
-        page.evaluate("() => window.AA.rail.setTab('feedback')")
         _box(page, 1).fill(_words(1))
         page.route("**/api/rounds/submit*", _refusal)
         _send_click(page)
         note = _send_done(page) or ""
         assert note.startswith("Failed to submit"), note
-        reads.release()  # within the reads' own 10 s
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")  # the read recovered and the page took it
+        reads = Hold(page, READS)  # a read is slow, brings an answer from another computer, and lands after the result
+        _reviewer(page.url.split("#")[0], "api/comments/question-2/decision", {"verdict": "comment", "text": "From the other one", "defer_push": True})
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        reads.wait()
+        reads.release()
+        page.wait_for_function("() => window.AnnotateDocs.findComment('question-2').decision?.text === 'From the other one'")
         page.wait_for_timeout(500)
         assert page.locator("#round-confirm-sub").text_content() == note
 
@@ -1463,27 +1431,6 @@ def test_r2_c2_a_late_confirmation_never_covers_a_resolution_and_a_read_never_ho
             failing.open = False
             _poll(page)  # unchanged since the read above: the page reuses what it kept of it
             _away_and_back(page)
-
-
-def test_r2_c3_a_skipped_whole_store_read_is_read_again_for_any_part_of_the_page(tmp_path):
-    from test_keep_drafts import _directory, _session
-    from test_page_budget import _long_history
-
-    directory = _directory(tmp_path)
-    _long_history(directory, 2)  # older cards the page view leaves out
-    with _session(tmp_path, directory) as (page, _base, _):
-        gate = Gate(page, re.compile(r"comments\.json\?view=poll"))
-        gate.mode = "hold"
-        page.evaluate("() => window.AA.rail.setTab('history')")  # History asks for the whole store; Earlier feedback stays shut
-        gate.wait(page)
-        page.evaluate("() => window.AA.rail.setTab('feedback')")
-        gate.mode = "fail"  # the reply's own read fails
-        page.locator('#comment-list [data-reply-for="reply-card"]').fill("A reply")
-        page.locator('#comment-list [data-action="reply"][data-id="reply-card"]').click()
-        page.wait_for_function("() => (window.AnnotateDocs.comments().find(c => c.id === 'reply-card').replies || []).some(r => r.text === 'A reply')")
-        gate.mode = "pass"
-        gate.land()  # lands after the reply's confirmation: skipped
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial", timeout=5000)
 
 
 def test_r2_n1_a_note_editor_stays_shut_while_its_save_is_on_its_way(tmp_path, monkeypatch):

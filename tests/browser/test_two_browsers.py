@@ -81,87 +81,28 @@ def test_one_press_sends_everything_once_and_both_browsers_show_it(tmp_path, mon
         other_browser.close()
 
 
-def _ask_for_all(page):
-    """History asks for the whole list, and the read goes on after he left it (#40128: Earlier feedback does not ask)."""
-    page.evaluate("() => { AA.rail.setTab('history'); AA.rail.setTab('feedback'); }")
-
-
-def test_a_long_read_of_the_whole_list_holds_up_nothing_and_lands(tmp_path, monkeypatch):
-    """12 s for the whole list, longer than the 10 s of every other read."""
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
-        base = page.url.split("#")[0]
-        _publish(tmp_path, directory, base, "v2")
-        page.context.add_init_script(SLOW)
-        page = _open(page, base, 1440)
-        asked = []
-        page.on("response", lambda r: asked.append(r.url) if "comments.json" in r.url else None)
-        _ask_for_all(page)
-        page.wait_for_timeout(500)
-        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
-        box = page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]')
-        _type(page, box, ANSWERS[1])
-        page.locator(f'#comment-list [data-comment-id="{new[1]}"] [data-note-action="add"]').click()
-        page.wait_for_function("id => window.AnnotateDocs.findComment(id).decision?.round_pending && !window.AnnotateDocs.findComment(id).decision.pending", arg=new[1], timeout=2000)
-        _open_send(page, 1440)
-        page.locator("#round-submit-btn").click()
-        page.wait_for_function("() => document.getElementById('send-count').textContent === '0' && !document.querySelector('#round-confirm-backdrop.vis')", timeout=5000)
-        wait_sends(sends, 1)
-        assert any("view=page" in url for url in asked)  # the short list went on
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial", timeout=45000)
-        assert page.locator("#send-count").text_content() == "0"
-
-
-def test_a_tab_that_has_the_whole_list_saves_and_sends_without_waiting_for_it(tmp_path, monkeypatch):
-    """A read of the whole list takes 12 s: neither a save nor a Send needs one."""
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
-        base = page.url.split("#")[0]
-        _publish(tmp_path, directory, base, "v2")
-        page.reload(wait_until="networkidle")
-        ready(page)
-        feedback(page)
-        _ask_for_all(page)
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-        page.evaluate(SLOW)  # from here on
-        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
-        card = page.locator(f'#comment-list [data-comment-id="{new[1]}"]')
-        _type(page, card.locator("[data-decision-say-ta]").first, ANSWERS[1])
-        card.locator('[data-note-action="add"]').click()
-        playwright.expect(card).to_contain_text(ANSWERS[1])
-        page.wait_for_function("id => { const d = window.AnnotateDocs.findComment(id).decision; return d && d.round_pending && !d.pending; }", arg=new[1], timeout=2000)
-        playwright.expect(page.locator("#send-count")).to_have_text("1")
-        _open_send(page, 1440)
-        page.locator("#round-submit-btn").click()
-        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')", timeout=8000)
-        playwright.expect(page.locator("#send-count")).to_have_text("0")
-        wait_sends(sends, 1)
-        assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == [ANSWERS[1]]
-        page.wait_for_timeout(13000)  # its own slow read lands: nothing comes back
-        assert page.locator("#send-count").text_content() == "0" and not page.evaluate("() => window.AnnotateDocs.store().partial")
-
-
-def test_a_send_reads_the_whole_list_once_before_and_once_after_the_round(tmp_path, monkeypatch):
+def test_a_send_reads_the_short_list_once_before_and_once_after_the_round(tmp_path, monkeypatch):
     with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
         base = page.url.split("#")[0]
         _publish(tmp_path, directory, base, "v2")
         page = _open(page, base, 1440)
-        _ask_for_all(page)
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
         new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
         _type(page, page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]'), "Go now")
         seen, held = [], []
-        page.on("request", lambda r: seen.append(r.url.split("/")[-1].split("?")[0]) if "comments.json" in r.url or "rounds/submit" in r.url else None)
+        page.on("request", lambda r: seen.append(r.url.split("/")[-1].split("?author")[0]) if "comments.json" in r.url or "rounds/submit" in r.url else None)
         _open_send(page, 1440)
         page.wait_for_timeout(500)
-        # The read after the round is slow; the page's own poll comes meanwhile and must not start another.
+        # The read after the round is slow; a check that comes meanwhile adds its own and no more.
         page.route("**/api/rounds/submit*", lambda route: (page.route("**/comments.json*", lambda r: held.append(r)), route.continue_()))
         page.locator("#round-submit-btn").click()
         page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
         wait_sends(sends, 1)
         _poll(page)
         page.wait_for_timeout(800)
-        assert seen == ["comments.json", "submit", "comments.json"], seen
+        assert seen == ["comments.json?view=page", "submit", "comments.json?view=page", "comments.json?view=page"], seen
         page.unroute("**/comments.json*")
-        held[0].continue_()
+        for route in held:
+            route.continue_()
         page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
         assert [a["text"] for r in _rounds(directory) for a in r["answers"]] == ["Go now"]
 
@@ -259,66 +200,10 @@ def test_a_reply_on_a_card_the_new_version_left_out_goes_with_one_press(tmp_path
         page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
 
 
-# The list this tab keeps, and the whole list as the server has it now.
+# The list this tab keeps, and the one the server gives now.
 KEPT = """async () => { const own = d => JSON.stringify([d.anchors, d.archived, d.current_version, d.store_mark]);
     await window.AnnotateDocs.reload(); // shows what the tab read last
-    return [own(window.AnnotateDocs.store()), own(await (await fetch('./comments.json?view=poll')).json())]; }"""
-
-
-def test_a_tab_with_the_whole_list_asks_only_for_what_changed(tmp_path, monkeypatch):
-    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
-        base = page.url.split("#")[0]
-        _publish(tmp_path, directory, base, "v2")
-        page = _open(page, base, 1440)
-        _ask_for_all(page)
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
-        asked = []
-        page.on("request", lambda r: asked.append(r.url.split("view=")[-1]) if "/comments.json" in r.url else None)
-
-        def server(method, path, data):
-            answer = page.request.fetch(base + path, method=method, data=data)
-            assert answer.ok, answer.text()
-            return answer.json()
-
-        def kept():
-            asked.clear()
-            for _ in range(20):  # a check while the read of a Send is still on its way uses that one and asks nothing
-                _poll(page)
-                page.wait_for_timeout(300)
-                if asked:
-                    break
-            assert asked and set(asked) == {"changed"}, asked
-            mine, whole = page.evaluate(KEPT)
-            assert mine == whole
-        kept()  # nothing changed
-        note = server("POST", "api/comments", {"anchor_id": "s:later", "text": "From another computer", "version": "v2"})
-        kept()
-        server("PUT", f"api/comments/{note['id']}", {"text": "Edited there"})
-        server("POST", f"api/comments/{new[2]}/reply", {"text": "A note there"})
-        kept()
-        server("DELETE", f"api/comments/{note['id']}", None)
-        kept()
-        # A Send from this tab goes the same way, and the other computer's note goes with it.
-        _type(page, page.locator(f'#comment-list [data-decision-say-ta="{new[1]}"]'), "Go now")
-        asked.clear()
-        _open_send(page, 1440)
-        page.locator("#round-submit-btn").click()
-        page.wait_for_function("() => !document.querySelector('#round-confirm-backdrop.vis')")
-        wait_sends(sends, 1)
-        page.wait_for_function("() => document.getElementById('send-count').textContent === '0'")
-        assert set(asked) == {"changed"}, asked
-        kept()
-        # An answer made for another list is not put on this one: the tab reads all of it.
-        server("POST", "api/comments", {"anchor_id": "s:last", "text": "One more", "version": "v2"})
-        page.route("**/comments.json?view=changed", lambda r: r.fulfill(json={
-            "schema_version": 2, "anchors": {}, "archived": {}, "changed_from": "another", "store_mark": "later", "order": {"anchors": []}}), times=1)
-        asked.clear()
-        _poll(page)
-        page.wait_for_timeout(500)
-        assert asked == ["changed", "poll"], asked
-        mine, whole = page.evaluate(KEPT)
-        assert mine == whole and json.loads(mine)[0]
+    return [own(window.AnnotateDocs.store()), own(await (await fetch('./comments.json?view=page')).json())]; }"""
 
 
 # Once the server has answered this tab's own save (or Send), every read of the list fails in it.
@@ -376,9 +261,6 @@ def test_the_tabs_own_change_never_hides_another_one_of_the_same_card(tmp_path, 
         if own == "note":
             server("POST", f"api/comments/{new[1]}/decision", {"verdict": "comment", "text": "Before"})
         page.evaluate("() => window.AnnotateDocs.reload()")
-        _ask_for_all(page)
-        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
-        feedback(page)
         before = file.read_text()
         cid = next((c["id"] for c in _store(directory) if c.get("text") == "Mine"), new[1])
         late = "late" in own
@@ -425,9 +307,9 @@ def test_the_tabs_own_change_never_hides_another_one_of_the_same_card(tmp_path, 
         page.on("request", lambda r: asked.append(r.url.split("view=")[-1]) if "/comments.json" in r.url else None)
         _poll(page)
         page.wait_for_timeout(500)
-        assert asked and set(asked) == {"changed"}, asked
-        kept, whole = page.evaluate(KEPT)
-        assert kept == whole
+        assert (asked or there == "nothing") and all(a.startswith("page") for a in asked), asked  # the same list is not read again
+        kept, there_now = page.evaluate(KEPT)
+        assert kept == there_now
         if own == "comment" and there != "nothing":
             playwright.expect(card(cid)).to_have_count(0)
             playwright.expect(page.locator("#send-count")).to_have_text("0", timeout=5000)

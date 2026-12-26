@@ -207,7 +207,7 @@ def test_rounds_are_readonly_and_ticket_links_preserve_current_drafts(tmp_path, 
             history(page)
             sent(page)
             page.locator(ROUNDS).wait_for()
-            assert requests == ["?latest=1", ""], "The full list loads once, when History opens"
+            assert requests[0] == "?latest=1" and len(requests) == 2 and requests[1].startswith("/now"), "One answer, when History opens"
             receipt = page.locator(ROUNDS).first
             assert "Keep the original wording for CHA-160." in receipt.inner_text()
             assert receipt.locator(".decision-btn,textarea").count() == 0
@@ -228,7 +228,7 @@ def test_rounds_are_readonly_and_ticket_links_preserve_current_drafts(tmp_path, 
             feedback(page)
             assert card.locator(".decision-say-ta").input_value() == draft
             history(page)
-            assert requests == ["?latest=1", ""]
+            assert all(r.startswith("/now") for r in requests[1:]), requests
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors
             browser.close()
@@ -426,14 +426,13 @@ def test_a_send_shows_under_its_version_before_the_server_record_arrives(tmp_pat
             page.goto(base + "#view=review&v=v1", wait_until="networkidle")
             ready(page)
             page.wait_for_function("() => document.querySelector('#content-frame').src.includes('v=v1')")
-            # The full list loads when History is first opened.
-            with page.expect_response(lambda r: r.url.endswith("/api/history")):
+            with page.expect_response("**/api/history/now*"):
                 history(page)
             feedback(page)
             page.locator('.citem[data-comment-id="question-11"] .decision-accept').click()
             section(page, "ready")
-            # History cannot refetch: only this visit's Send is known.
-            page.route("**/api/history*", lambda route: route.abort())
+            # History cannot be read: only this visit's Send is known. It says so, and shows no state from before the Send.
+            page.route("**/api/history**", lambda route: route.abort())
             page.locator("#send-btn:visible, #round-finish-btn:visible").first.click()
             page.locator("#round-submit-btn").click()
             page.locator("#round-confirm-backdrop").wait_for(state="hidden")
@@ -441,6 +440,13 @@ def test_a_send_shows_under_its_version_before_the_server_record_arrives(tmp_pat
             sent(page)
             v1 = page.locator('#vrail-body-review .vitem[data-version="v1"]')
             playwright.expect(v1.locator(".vact-block:not(.vact-agent)")).to_have_count(2)
+            playwright.expect(page.locator("#hist-note")).to_have_text("Your Send arrived. History is loading again…")
+            for state in (*v1.locator(".vrow-dots").all(), *v1.locator(".vact-chip").all()):
+                playwright.expect(state).to_have_css("visibility", "hidden")
+            page.unroute("**/api/history**")
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            playwright.expect(v1.locator(".vact-block:not(.vact-agent)")).to_have_count(2)
+            playwright.expect(page.locator("#hist-note")).to_have_text("")
             assert page.locator('#vrail-body-review .vitem[data-version="v2"] .vrow-toggle').count() == 0
             browser.close()
     finally:
@@ -517,7 +523,7 @@ def test_a_new_review_refreshes_history_only_when_opened_and_records_viewed_vers
             page = browser.new_page()
             page.set_default_timeout(5000)
             requests = []
-            page.on("request", lambda r: requests.append(r.url) if r.url.endswith("/api/history") else None)
+            page.on("request", lambda r: requests.append(r.url) if "/api/history/now" in r.url else None)
             page.goto(base, wait_until="networkidle")
             ready(page)
             history(page)
@@ -532,12 +538,15 @@ def test_a_new_review_refreshes_history_only_when_opened_and_records_viewed_vers
             page.locator("#send-btn:visible, #round-finish-btn:visible").first.click()
             page.locator("#round-submit-btn").click()
             page.locator("#round-confirm-backdrop").wait_for(state="hidden")
+            closed = len(requests)
+            page.wait_for_timeout(500)
+            assert len(requests) == closed  # not while it is closed
             history(page)
             playwright.expect(page.locator(ROUNDS)).to_have_count(2)
             recorded = [json.loads(line) for line in (directory / "rounds.ndjson").read_text().splitlines()]
             assert recorded[-1]["version"] == "v1"
             assert recorded[-1]["answers"][0]["prompt"] == "Ship CHA-160?"
-            assert len(requests) == 2
+            assert len(requests) > closed
             browser.close()
     finally:
         process.terminate()

@@ -293,6 +293,11 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 .vrail-body{display:flex;flex-direction:column;gap:1px}
 .vrail-empty{padding:12px;font-size:calc(10px * var(--aa-text, 1));color:var(--faint)}
 .vrail-more{display:block;margin:6px 8px 10px}
+.vrow-dots,.vrow-end{display:contents}
+.vrail-body.is-blank :is(.vrow-dots,.vrow-end,.vact-chip),#history-body.is-blank [data-hist-edit]{visibility:hidden}
+.hist-note{position:sticky;top:0;z-index:2;height:0;overflow:visible;pointer-events:none}.hist-note button{pointer-events:auto}
+.hist-note>div{position:absolute;inset:0 0 auto;padding:6px 10px;background:var(--color-base-100);border-bottom:1px solid var(--line);font-size:calc(11px * var(--aa-text, 1));line-height:1.4;color:var(--color-base-content)}
+.hist-note .vrail-empty{display:inline;padding:0;font-size:inherit;text-align:left}
 .vrow{display:flex;align-items:center;gap:8px;padding:7px 10px;font-size:calc(11px * var(--aa-text, 1));border-radius:var(--radius-field);cursor:pointer;color:var(--color-base-content);width:100%;border:0;background:transparent;font-family:"Roboto", sans-serif;text-align:left}
 .vrow:hover{background:var(--soft)}
 .vrow.current{background:color-mix(in oklab,var(--color-primary) 16%,transparent);font-weight:700}

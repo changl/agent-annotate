@@ -520,18 +520,21 @@
     if (filter === 'all') return AA.TABS.map(t => t.id);
     return AA.tab(view) ? [view] : [];
   }
-  function renderHistory() {
+  // `parts`: these alone are drawn again. What another answer of the server changed (readHistory in shell.js), or the entries of a tab that drew itself.
+  function renderHistory(parts) {
     const body = $('#history-body');
     if (!body) return;
     const cur = AA.tab(view);
     const f = $('#hist-filter');
     const on = (yes) => yes ? ' btn-soft btn-primary' : ' btn-ghost';
     f.hidden = AA.TABS.length < 2; // UI-28: one tab, nothing to filter
-    f.innerHTML =`<div class="join">${cur ? `<button type="button" class="btn btn-xs join-item${on(filter !== 'all')}" data-hist-filter="tab" aria-pressed="${filter !== 'all'}">${esc(cur.label)}</button>` : ''}<button type="button" class="btn btn-xs join-item${on(filter === 'all' || !cur)}" data-hist-filter="all" aria-pressed="${filter === 'all' || !cur}">All tabs</button></div>`;
-    f.querySelectorAll('[data-hist-filter]').forEach(b => b.addEventListener('click', () => setFilter(b.dataset.histFilter)));
+    if (!parts) f.innerHTML =`<div class="join">${cur ? `<button type="button" class="btn btn-xs join-item${on(filter !== 'all')}" data-hist-filter="tab" aria-pressed="${filter !== 'all'}">${esc(cur.label)}</button>` : ''}<button type="button" class="btn btn-xs join-item${on(filter === 'all' || !cur)}" data-hist-filter="all" aria-pressed="${filter === 'all' || !cur}">All tabs</button></div>`;
+    if (!parts) f.querySelectorAll('[data-hist-filter]').forEach(b => b.addEventListener('click', () => setFilter(b.dataset.histFilter)));
     const shown = cur ? shownTabs() : AA.TABS.map(t => t.id);
     const docs = window.AnnotateDocs ? window.AnnotateDocs.docs : [];
+    if (!parts) window.AnnotateDocs?.historyStarts();
     body.querySelectorAll('.hist-cat').forEach(sec => {
+      if (parts && !parts.includes(sec.dataset.cat)) return;
       // Library and Findings lines go out with the page: shown alone, they
       // sit under the Review version they were sent on.
       const sentOnly = sec.dataset.cat === 'review' && !shown.includes('review') && shown.some(t => !AA.isDoc(t));
@@ -544,12 +547,16 @@
         if (sentOnly && !rows) { sec.hidden = true; return; }
         // "All tabs": another document's versions show its latest five.
         clip(sec.querySelector('.vrail-body'), sec.dataset.cat !== view);
-      } else if (p && p.history) p.history(sec.querySelector('.hist-cat-body'));
+      } else if (p && p.history) {
+        p.history(sec.querySelector('.hist-cat-body'));
+      }
     });
-    sentSig = JSON.stringify(AA.send ? AA.send.receipts() : []);
-    const withdrawn = window.AnnotateDocs ? window.AnnotateDocs.withdrawnQuestions().filter(c => shown.includes(c.cat)) : [];
+    if (!parts && AA.tab('library')) AA.providers.library?.check(); // new texts, saved on another computer: there with the next drawing
+    if (!parts) sentSig = JSON.stringify(AA.send ? AA.send.receipts() : []);
+    if (parts && !parts.includes('withdrawn')) return;
+    const withdrawn = window.AnnotateDocs ? window.AnnotateDocs.withdrawnQuestions() : [];
     $('#hist-withdrawn').hidden = !withdrawn.length;
-    $('#hist-withdrawn-body').innerHTML = withdrawn.map(c => `<p>${esc(c.number ? '#' + c.number + ' · ' : '')}${esc(c.prompt)} (${esc(c.version)})<br>Withdrawn: ${esc(c.reason)}</p>`).join('');
+    $('#hist-withdrawn-body').innerHTML = withdrawn.map(([number, prompt, version, reason]) => `<p>${esc(number ? '#' + number + ' · ' : '')}${esc(prompt)} (${esc(version)})<br>Withdrawn: ${esc(reason)}</p>`).join('');
   }
   const unclipped = new Set();
   function clip(list, on) {

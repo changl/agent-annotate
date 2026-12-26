@@ -62,8 +62,8 @@ def test_history_is_built_and_fully_fetched_only_when_opened(tmp_path):
         body = page.locator("#vrail-body-review")
         page.wait_for_function("() => document.getElementById('vrail-body-review').textContent.includes('Older round line')")
         assert "Latest round line" in body.inner_text()
-        assert history == ["?latest=1", ""]
-        # Polls keep the full list (no fall back to the latest round) and the list stays drawn.
+        assert history[0] == "?latest=1" and len(history) == 2 and history[1].startswith("/now"), history  # one answer; every Send is not read
+        # Polls do not read the latest round again and the list stays drawn.
         _poll(page, 2)
         assert history.count("?latest=1") == 1
         assert "Older round line" in body.inner_text()

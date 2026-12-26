@@ -328,7 +328,7 @@
       <div class="sp-editor-card">
         <div class="sp-toolbar" id="sp-toolbar" role="toolbar" aria-label="Formatting">${toolbarHtml()}</div>
         <div class="sp-editor" id="sp-editor"></div>
-        <div class="sp-edit-ft"><span class="gf-hint" id="sp-edit-status" role="status">${edited ? 'Your edit · ' + esc(UI.fmtTs(mine.created_at)) + (mine.round_pending ? ' · goes out with Send' : ' · ' + D().deliveryHtml(revisionDeliveryId(mine))) : 'Goes out with Send'}</span><button type="button" class="btn btn-sm" id="sp-discard" disabled>Cancel</button><button type="button" class="btn btn-sm" id="sp-save" disabled>Save</button></div>
+        <div class="sp-edit-ft"><span class="gf-hint" id="sp-edit-status" role="status">${edited ? 'Your edit · ' + esc(UI.fmtTs(mine.created_at)) + (mine.round_pending ? ' · goes out with Send' : ' · ' + D().editDeliveryHtml(mine.id)) : 'Goes out with Send'}</span><button type="button" class="btn btn-sm" id="sp-discard" disabled>Cancel</button><button type="button" class="btn btn-sm" id="sp-save" disabled>Save</button></div>
       </div>
       ${alts.length ? `<details class="aa-details" id="sp-alts"><summary>Earlier alternatives from the agent (${alts.length})</summary><div class="wrap"><table><thead><tr><th></th><th>Text</th><th></th></tr></thead><tbody>${alts.map((a, i) => `<tr><td>${esc(a.label)}</td><td>${esc(a.text)}</td><td>${a.text && !/^— none/.test(a.text) ? `<button type="button" class="btn btn-ghost btn-xs" data-use="${i}">Use this</button>` : ''}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
       </section>`;
@@ -467,6 +467,7 @@
   async function post(path, body) {
     try {
       const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r.ok) D().historyActed();
       return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) };
     } catch { return { ok: false, status: 0, data: {} }; }
   }
@@ -625,7 +626,7 @@
       pendingQuote = null; pendingRange = null; $('#sp-compose-ta').value = ''; setCommentDraft(it.id, ''); setCommentQuote(it.id, null); $('#sp-compose-quote').hidden = true;
     });
     $('#sp-compose-save').addEventListener('click', () => saveComment(it));
-    if (AA.rail.tab === 'history') AA.rail.renderHistory();
+    if (AA.rail.tab === 'history') AA.rail.renderHistory(['library']);
   }
   function setCommentDraft(id, text) {
     UI.local.entry('lib:comment-drafts', commentDrafts, id, text.trim() ? text : undefined);
@@ -686,12 +687,9 @@
     if (cid && scrollRail) { AA.rail.setTab('feedback'); const el = document.querySelector('#rail-library [data-cid="' + CSS.escape(cid) + '"]'); if (el) el.scrollIntoView({ block: 'nearest' }); }
     if (cid && scrollDoc) { const m = document.querySelector('mark.sp-cmark[data-c="' + CSS.escape(cid) + '"]'); if (m) m.scrollIntoView({ block: 'center' }); }
   }
-  function revisionDeliveryId(revision) {
-    return (D().sentRoundsRaw().find(round => (round.edits || []).some(edit => edit.revision_id === revision.id)) || {}).id;
-  }
   function renderHistory(el) {
     const it = BY_ID[selected];
-    if (!it || !el) { if (el) el.innerHTML = ''; return; }
+    if (!it || !el) { if (el) el.innerHTML = el.drawn = ''; return; }
     const d = D();
     const entries = [];
     seedHistory(it).forEach(h => entries.push(h));
@@ -704,7 +702,7 @@
       if (r.status !== 'proposed' && (i === 0 || !APPROVALS)) return;
       const prev = it.revisions[i - 1];
       const kind = r.status === 'approved' ? 'approved' : r.status === 'draft' ? 'draft' : 'edit';
-      entries.push({ ts: r.created_at, who: d.whoName({ author: r.author.id, author_name: r.author.name }), kind, delivery_id: revisionDeliveryId(r), text: plainOfDelta(r.delta), prev: prev ? plainOfDelta(prev.delta) : '', prevId: prev ? prev.id : null, sent: !r.round_pending, reviewer: !isAgent(r) });
+      entries.push({ ts: r.created_at, who: d.whoName({ author: r.author.id, author_name: r.author.name }), kind, delivery: d.editDeliveryHtml(r.id, r.round_pending), text: plainOfDelta(r.delta), prev: prev ? plainOfDelta(prev.delta) : '', prevId: prev ? prev.id : null, sent: !r.round_pending, reviewer: !isAgent(r) });
     });
     storedComments(it).filter(c => !c.agent).forEach(c => entries.push({ ts: c.ts, who: c.name, kind: 'comment', delivery_id: c.comment.delivery_id, text: c.text, quote: c.quote, sent: !d.needsPush(c.comment) }));
     entries.sort((a, b) => (a.ts < b.ts ? 1 : -1));
@@ -716,13 +714,15 @@
       else if (h.kind === 'decision') { head = `<b>${esc(h.who)}</b> · answered copy card #${esc(h.card)}`; body = esc(h.text) + (h.prompt ? `<div class="project-detail">${esc(h.prompt)}</div>` : ''); }
       else if (h.kind === 'response') { head = `<b>${esc(h.who)}</b> · agent response`; body = esc(h.text); }
       else if (h.kind === 'draft') { head = `<b>${esc(h.who)}</b> · draft`; body = UI.diffWords(h.prev, h.text); actions = h.prevId ? `<button type="button" class="btn btn-ghost btn-xs" data-restore="${esc(h.prevId)}">Restore the earlier text</button>` : ''; }
-      else if (h.kind === 'approved') { head = `<b>${esc(h.who)}</b> · approved${h.reviewer ? ' · ' + (h.sent ? d.deliveryHtml(h.delivery_id) : 'not sent yet') : ''}`; body = h.prev === h.text ? 'Approved the draft as is.' : esc(h.text); }
-      else if (h.kind === 'edit') { head = `<b>${esc(h.who)}</b> · edited · ${h.sent ? d.deliveryHtml(h.delivery_id) : 'not sent yet'}`; body = UI.diffWords(h.prev, h.text); actions = h.prevId ? `<button type="button" class="btn btn-ghost btn-xs" data-restore="${esc(h.prevId)}">Restore the earlier text</button>` : ''; }
+      else if (h.kind === 'approved') { head = `<b>${esc(h.who)}</b> · approved${h.reviewer ? ' · ' + h.delivery : ''}`; body = h.prev === h.text ? 'Approved the draft as is.' : esc(h.text); }
+      else if (h.kind === 'edit') { head = `<b>${esc(h.who)}</b> · edited · ${h.delivery}`; body = UI.diffWords(h.prev, h.text); actions = h.prevId ? `<button type="button" class="btn btn-ghost btn-xs" data-restore="${esc(h.prevId)}">Restore the earlier text</button>` : ''; }
       else if (h.kind === 'comment') { head = `<b>${esc(h.who)}</b> · comment · ${h.sent ? d.deliveryHtml(h.delivery_id) : 'not sent yet'}`; body = (h.quote ? '“' + esc(h.quote) + '” ' : '') + esc(h.text); }
       else if (h.kind === 'q') { head = `<b>${esc(h.who)}</b> · answered #${esc(h.n || '')} · ${h.sent ? d.deliveryHtml(h.delivery_id) : 'not sent yet'}`; body = esc(h.text) + `<div class="project-detail">${esc(h.prompt)}</div>`; }
       return `<div class="hist-item"><div class="hist-head">${head}<span>· ${esc(UI.fmtTs(h.ts))}</span></div><div class="hist-text">${body}</div>${actions ? `<div class="hist-actions">${actions}</div>` : ''}</div>`;
     };
-    el.innerHTML = `<p class="project-detail hist-sub">${esc(labelOf(it))}</p>${entries.map(row).join('')}`;
+    const html = `<p class="project-detail hist-sub">${esc(labelOf(it))}</p>${entries.map(row).join('')}`;
+    if (el.drawn === html) return; // his cursor may be on one of its buttons
+    el.innerHTML = el.drawn = html;
     el.querySelectorAll('[data-restore]').forEach(b => b.addEventListener('click', () => restore(it, b.dataset.restore)));
   }
 
