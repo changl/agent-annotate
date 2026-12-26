@@ -4888,7 +4888,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             "flagged_count": flagged_count,
             "comment_ids": flagged_ids,
             "held_ids": sorted(held),
-            **left_out,
+            **left_out, **({"receipt": lines["receipt"]} if flagged_ids and "receipt" in lines else {}),
         }, ensure_ascii=False).encode(), "application/json")
         if flagged_ids:
             self._wake_feedback_owner()
@@ -4954,7 +4954,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
         ids = list(dict.fromkeys(a["comment_id"] for a in sent.get("answers") or []))
         return {"ok": True, **self._compute_delivery(), "delivery": sent.get("delivery"), "delivery_id": sent["id"],
                 "comment_ids": ids, "comment_count": len(ids), "flagged_count": len(ids), "edit_count": len(sent.get("edits") or []),
-                "gone_ids": [], "unlisted_ids": [], **(sent.get("left_out") or {})}
+                "gone_ids": [], "unlisted_ids": [], **(sent.get("left_out") or {}), **({"receipt": sent["receipt"]} if "receipt" in sent else {})}
 
     def _queue_feedback_delivery(self, delivery, comments, author, send=None, **extra):
         """Explicit Send feedback uses the same durable owner outbox as Finish review."""
@@ -5365,7 +5365,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         pending.append(c)
                         if decision.get("verdict") in verdict_counts:
                             verdict_counts[decision["verdict"]] += 1
-                    if c.get("round_pending") and c.get("reopened") and c["reopened"][-1].get("by") in reviewer_authors and c["id"] not in later:
+                    if c.get("round_pending") and c.get("reopened") and c["reopened"][-1].get("by") in reviewer_authors and c["id"] not in held:
                         reopens.append(c)
             comment_ids = list(dict.fromkeys(c["id"] for c in pending + reopens))
             # An answer sent on an older copy also answers its newer copy (below).
@@ -5466,7 +5466,8 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
 
         self._respond(200, json.dumps({"ok": True, **delivery,
                                       "comment_count": len(comment_ids), **event,
-                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **left_out, **skipped},
+                                      "undecided_count": len(undecided_ids), "held_ids": sorted(held), **left_out, **skipped,
+                                      **({"receipt": lines["receipt"]} if "receipt" in lines else {})},  # what went: the page's number of this Send
                                      ensure_ascii=False).encode(), "application/json")
         self._wake_feedback_owner()
 

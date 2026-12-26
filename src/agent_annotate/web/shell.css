@@ -395,7 +395,7 @@ svg.i{width:16px;height:16px;display:block;flex-shrink:0}
 @media (hover:hover){#round-confirm .rl-row:hover > [data-sum-edit]{opacity:1}}
 .rl-row > .sum-edit{grid-column:2 / -1;grid-row:3;padding-top:6px}
 .sum-edit{display:flex;flex-direction:column;gap:6px;padding:0 0 4px 0}
-.sum-edit[hidden]{display:none}
+.sum-edit[hidden],.sum-list[hidden]{display:none}
 .sum-opts{display:flex;flex-wrap:wrap;gap:6px}
 .sum-opts .btn{height:auto;min-height:1.75rem;white-space:normal;text-align:left}
 .sum-gf-ta{width:100%;min-height:64px;font-size:calc(12px * var(--aa-text, 1))}

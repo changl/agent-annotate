@@ -118,7 +118,7 @@
   }
   // Reviewer and agent comments on the item (page comments on copy:<id>).
   function storedComments(it) {
-    return D().comments(false).filter(c => c.anchor_id === 'copy:' + it.id && !c.decision_request && !(c.target && c.target.copy_revision))
+    return D().cardsAt('copy:' + it.id).filter(c => !c.decision_request && !(c.target && c.target.copy_revision))
       .map(c => ({ id: c.id, author: c.author, name: D().whoName(c), ts: c.created_at, text: c.text, quote: (c.target && c.target.selected_quote) || null, agent: String(c.author || '').startsWith('agent:'), comment: c }));
   }
   const commentsOf = (it) => seedComments(it).concat(storedComments(it));
@@ -804,7 +804,7 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkCopy(); });
   const ready = () => DATA ? Promise.resolve() : (loading ||= loadCopy().finally(() => { loading = null; }));
   AA.provider('library', {
-    pending: () => (DATA ? pendingItems() : []),
+    pending: () => (DATA ? D().counted('library', pendingItems) : []),
     check: () => checkCopy(true), // the Send window opens
     revisions: () => ITEMS.flatMap(it => myPendingRevs(it).map(r => 'revision|' + r.id)), // as the server names them (_written_after)
     roundPending: () => ITEMS.some(it => myPendingRevs(it).length),
