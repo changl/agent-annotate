@@ -731,18 +731,49 @@ function lostDrafts() {
   for (const area of [STORE.anchors, STORE.archived]) for (const items of Object.values(area || {})) for (const c of items) lost.delete(c.id);
   return Object.keys(DRAFTS).map(k => [k, draftCard(k), String(DRAFTS[k] || '').trim()]).filter(([, id, text]) => id && text && lost.has(id));
 }
+// agent-annotate-0bqr: the list of plans, or the plan, could not be read when the page opened. General feedback on a plan without
+// its version is not in Send. A later check loads the plan if it has kept words, as the start does.
+let opened = false, lateAt = 0, lateWait = 5000;
+const noPlanList = () => opened && !CATEGORIES;
+const planIsLate = () => opened && !pageReadOnly() && DOCS.includes('plans') && withDoc('plans', () => !CURRENT_VERSION && Object.values(DRAFTS).some(Boolean));
+async function readLatePlan() {
+  const url = './api/plans/' + encodeURIComponent(PLAN_ID), named = () => PLAN_ID + '|' + PLANS.find(p => p.id === PLAN_ID)?.current, asked = named();
+  lateAt = Infinity; // one at a time, also when Refresh is pressed
+  const got = await pollJson(url).catch(() => ({ ok: false })); // a visit meanwhile makes its own
+  // Not in the middle of a Send or of a visit that still reads: until that visit has its version, the frame shows another document.
+  let turn;
+  do { turn = docQueue; await turn; await visitRead; } while (visitRead || turn !== docQueue);
+  const same = named() === asked; // else another plan is open, or the list names a newer version: a plan loaded in time would have followed it
+  if (same && got.ok && planIsLate()) { // not when his visit has loaded it
+    withDoc('plans', () => {
+      takePlan(got.data);
+      firstVersion();
+      if (VIEW_DOC === 'plans') { loadIframe(CURRENT_VERSION); renderAll(); } // his visit could not read it: the frame is empty
+    });
+    wantDraftCards();
+  }
+  // One that stays broken is asked for once a minute in the end; one that only came too late, with the next check.
+  const late = planIsLate();
+  lateAt = late && same ? Date.now() + lateWait : 0;
+  lateWait = late ? same ? Math.min(60000, lateWait * 2) : lateWait : 5000;
+  if (!late) window.AA.changed();
+}
 // Words typed on a plan that is not open: they stay in this browser until he opens it, and the Send window says so.
+// `late`: those of a plan that could not be read yet. Words on its cards are counted without it.
 function awayDrafts() {
-  const at = draftsKey('plan:'), open = draftsKey('plans');
+  const at = draftsKey('plan:'), late = planIsLate() && draftsKey('plans'), open = late ? '' : draftsKey('plans'), noList = noPlanList();
   let keys = [];
   try { keys = Object.keys(localStorage); } catch {} // blocked: nothing is kept there
   return pageReadOnly() ? [] : keys.filter(k => k.startsWith(at) && k !== open).flatMap(k => {
     const id = k.slice(at.length), plan = PLANS.find(p => p.id === id);
-    const why = plan ? 'Typed on the plan “' + (plan.title || id) + '”. Open that plan to send it.' : 'Typed on a plan that is no longer on this page.';
+    const why = noList ? 'Typed on a plan. The list of plans could not be loaded yet; your words are kept.'
+      : k === late ? 'Typed on the plan “' + (plan.title || id) + '”, which could not be loaded yet. Your words are kept; they come as soon as it loads.'
+      : plan ? 'Typed on the plan “' + (plan.title || id) + '”. Open that plan to send it.' : 'Typed on a plan that is no longer on this page.';
     return Object.entries(readDrafts('plan:' + id)).map(([key, d]) => [key, String((d && d.text) || d || '').trim()])
-      .filter(([key, text]) => text && !(key.startsWith('say:') && String(findCommentById(key.slice(4))?.decision?.text || '').trim() === text)).map(([, text]) => ({ text, why }));
+      .filter(([key, text]) => text && (k !== late || key === 'gf') && !(key.startsWith('say:') && String(findCommentById(key.slice(4))?.decision?.text || '').trim() === text)).map(([, text]) => ({ text, why, late: noList || k === late }));
   });
 }
+const lateWords = () => (noPlanList() || planIsLate()) && awayDrafts().some(d => d.late);
 // Texts another tab on this page cleared, by document and draft key: sent there, or deleted by hand.
 const CLEARED = new Map();
 // agent-annotate-0gxn: general feedback of a plan leaves its box here when the server has this very text, by its id, whichever
@@ -1163,10 +1194,13 @@ async function loadMeta() {
       const at = history.findIndex(h => h.version === version);
       meta = { ...meta, current: version, history: at < 0 ? [...history, { version }] : history.slice(0, at + 1) };
     }
-    if (doc === 'plans') { META = { current: meta.current, history: meta.history || [], content_stamps: {}, title: meta.title }; return true; }
+    if (doc === 'plans') { takePlan(meta); return true; }
     takeVersions(meta, asked);
     return true;
   } catch { return false; }
+}
+function takePlan(meta) {
+  META = { current: meta.current, history: meta.history || [], content_stamps: {}, title: meta.title };
 }
 function takeVersions(meta, asked, summary = true) {
   versionsTaken = asked;
@@ -6724,11 +6758,14 @@ function latestVersion() {
 function projectedVersion() {
   return (DOC === 'review' && STORE.current_version) || latestVersion();
 }
+function firstVersion() {
+  const want = window.AA ? window.AA.versionFor(DOC) : null;
+  if (!CURRENT_VERSION) CURRENT_VERSION = (want && (META.history || []).some(h => h.version === want)) ? want : projectedVersion();
+}
 async function loadDocState(doc) {
   return withDocAsync(doc, async () => {
     await loadMeta();
-    const want = window.AA ? window.AA.versionFor(doc) : null;
-    if (!CURRENT_VERSION) CURRENT_VERSION = (want && (META.history || []).some(h => h.version === want)) ? want : projectedVersion();
+    firstVersion();
     await loadSeen();
   });
 }
@@ -6769,6 +6806,7 @@ function whenFrameReady() {
   if (frameIsReady()) return Promise.resolve();
   return new Promise(res => { frameWaiters.push(res); setTimeout(res, 8000); });
 }
+let visitRead = null; // the versions of the document he opens, while they are on their way (readLatePlan)
 // Show a document: its rail, its frame and its History section.
 async function activateDoc(doc, version, switching) {
   await DOCS_LOADED;
@@ -6780,7 +6818,8 @@ async function activateDoc(doc, version, switching) {
   VIEW_DOC = doc;
   VIEW_DRAFTS = DRAFTS;
   if (!CURRENT_VERSION) {
-    await loadMeta();
+    await (visitRead = loadMeta());
+    visitRead = null;
     CURRENT_VERSION = projectedVersion();
   }
   if (version && version !== CURRENT_VERSION && (META.history || []).some(h => h.version === version)) {
@@ -7068,6 +7107,7 @@ async function init() {
   await Promise.all(DOCS.map(doc => withDoc(doc, () => needsVersion() && readOld(oldList('version')))));
   wantDraftCards();
   DOCS_LOADED_resolve();
+  opened = true;
   resumeSaves();
   document.dispatchEvent(new CustomEvent('annotate:store'));
   if (window.AA) window.AA.changed();
@@ -7107,7 +7147,7 @@ async function init() {
     refreshTimer = setTimeout(refresh, ms);
   }
   // A check on its way may have read the versions before the one the button names: only then wait for it, and check again.
-  pollNow = async (behind) => { idlePolls = 0; if (behind) await refreshing; return refresh(); };
+  pollNow = async (behind) => { idlePolls = 0; if (lateAt < Infinity) lateAt = 0; if (behind) await refreshing; return refresh(); };
   async function refresh() {
     clearTimeout(refreshTimer);
     if (document.hidden) return;
@@ -7129,6 +7169,7 @@ async function init() {
       // the rest, not after it.
       const delivery = onDoc ? gated(gate, loadMeta).then(() => gated(gate, loadDelivery)) : gated(gate, loadDelivery);
       await gated(gate, () => Promise.all([backRead || pollStore(asked), loadReadState(), loadCategories(), loadSessionMonitor(), loadProject(), delivery]));
+      if (planIsLate() && Date.now() >= lateAt) readLatePlan(); // nothing waits for it
       if (historyDirty) loadHistory();
       if (versionsShown() && (!onDoc || doc !== 'review' || versionsMissing())) gated(gate, wantAllVersions); // with Review on screen, loadMeta reads it
       gated(gate, loadBoard);
@@ -7196,6 +7237,7 @@ window.AnnotateDocs = {
   readUnsent,
   lostDrafts: (doc) => withDoc(doc, () => lostDrafts().map(([, id, text]) => ({ text, loading: stillLoading(id), over: overLimit(id), why: keptWhy(id) }))),
   awayDrafts,
+  lateWords,
   cardsStuck: () => alsoFailed && DOCS.some(doc => withDoc(doc, lostDrafts).some(([, id]) => stillLoading(id))),
   discardPage,
   pageRoundPending,

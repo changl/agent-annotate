@@ -657,8 +657,9 @@
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
     $('#send-count').textContent = numberOf(p);
-    btn.disabled = (p.total === 0 && !p.loading && !p.failed) || sending; // after an error the window says what is wrong
-    btn.title = p.failed ? 'What goes out could not be counted' : p.loading ? 'Loading what you wrote…' : p.total === 0 ? 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
+    const late = !!window.AnnotateDocs?.lateWords() && 'A plan is not loaded yet; your text is kept'; // agent-annotate-0bqr
+    btn.disabled = (p.total === 0 && !p.loading && !p.failed && !late) || sending; // after an error the window says what is wrong
+    btn.title = p.failed ? 'What goes out could not be counted' : p.loading ? 'Loading what you wrote…' : p.total === 0 ? late || 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
     // B1: "x of n decided" belongs to the document on screen.
     const docs = window.AnnotateDocs;
     const doc = AA.isDoc(AA.view) && docs && docs.docs.includes(AA.view) ? AA.view : null;
@@ -674,7 +675,7 @@
     const live = note && Date.now() < note.until;
     const last = receipts()[0];
     const n = $('#send-note');
-    const stuck = p.loading && docs.cardsStuck(); // #40118: "…" never stands alone once a read has failed
+    const cards = p.loading && docs.cardsStuck(), stuck = cards ? 'Older cards not loaded; your text is kept' : late; // #40118: "…" never stands alone once a read has failed
     // av1: where that Send got to replaces "Sent", when the server's latest delivery is this Send.
     const dn = last && docs && docs.deliveryNote();
     const lastWords = dn && (last.delivery_ids || [last.delivery_id]).includes(dn.id) ? dn.text + ' (' + last.items.length + ')' : last && last.result;
@@ -683,7 +684,7 @@
     const away = (!onWay && window.AnnotateTyped?.away()) || '';
     n.title = away || live || !lastWords || lastWords === (last && last.result) ? '' : dn.title;
     if (live) { n.textContent = note.text; n.className = 'send-note' + (note.cls ? ' ' + note.cls : ''); }
-    else if (stuck) { n.textContent = 'Older cards not loaded; your text is kept'; n.className = 'send-note'; }
+    else if (stuck) { n.textContent = stuck; n.className = 'send-note'; }
     else if (away) sayAway(n, away, 'send-note');
     else if (last) { n.textContent = lastWords + ' · ' + UI.fmtTs(last.ts); n.className = 'send-note unified-durable-receipt'; }
     else { n.textContent = ''; n.className = 'send-note'; }
@@ -694,7 +695,7 @@
     bar.classList.toggle('is-on', show);
     bar.style.display = show ? '' : 'none';
     document.body.classList.toggle('has-round-bar', show);
-    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : p.failed ? 'Not counted' : p.loading ? (stuck ? 'Older cards not loaded' : 'Loading what you wrote…') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
+    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : p.failed ? 'Not counted' : p.loading ? (cards ? 'Older cards not loaded' : 'Loading what you wrote…') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
     $('#round-pending-n').textContent = numberOf(p);
     const fb = $('#round-finish-btn');
     fb.disabled = btn.disabled;
@@ -702,7 +703,7 @@
     const elsewhere = AA.TABS.filter(t => t.id !== AA.view && k[t.id].needs).map(t => t.label + ' ' + k[t.id].needs);
     const sub = $('#round-bar-sub');
     if (away) sayAway(sub, away, 'round-bar-sub');
-    else sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
+    else sub.textContent = live ? note.text : stuck || (elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || ''));
     if (!away) sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
     if (open && !sending) { if (!composing && (unsure || p.failed || contents(p) !== drawnFor)) render(); else syncCounts(p); }
   }
