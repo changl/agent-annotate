@@ -110,17 +110,18 @@ def test_an_open_question_reaches_its_coordinator_at_30_min_and_chang_only_at_60
     assert list(hb.orca_mail([q("q1", 61)], active, {}, NOW)) == ["question:q1"]
 
 
-def test_a_failed_reminder_is_tried_again(tmp_path):
+@pytest.mark.parametrize("error, tries", [(KeyError("refused"), 2), (TimeoutError("orca busy"), 1), (ValueError("cut answer"), 1)])
+def test_a_reminder_goes_again_only_when_orca_did_not_take_it(tmp_path, error, tries):
     calls, path = [], tmp_path / "reminded.json"
 
     def flaky(run, subject, body):
         calls.append(run)
         if len(calls) == 1:
-            raise TimeoutError("orca busy")
+            raise error
 
     for _ in range(3):
         hb.remind_coordinators([q("q1", 35)], {"ctx_live": "run_x"}, NOW, flaky, path)
-    assert calls == ["run_x", "run_x"]
+    assert calls == ["run_x"] * tries
 
 
 def test_workers_flag_only_those_asking_for_action():
@@ -152,7 +153,7 @@ def orca_reads(tmp_path, monkeypatch, mail=(), workers=(), retained=(), runs=(),
 
 
 @pytest.mark.parametrize("bad", [
-    {"created_at": "soon"}, {"created_at": None}, {"created_at": ago(1)[:-1]}, {"to_handle": 5}, {"subject": ["x"]}, {"payload": 7}, None, "text", 3])
+    {"created_at": "soon"}, {"created_at": None}, {"created_at": ago(1)[:-1]}, {"to_handle": 5}, {"subject": ["x"]}, {"payload": 7}, {"sequence": "x"}, {"id": 7}, None, "text", 3])
 def test_a_broken_mail_costs_only_itself(tmp_path, monkeypatch, bad):
     broken = {**q("m0", 5), **bad} if isinstance(bad, dict) else bad
     got, sent = orca_reads(tmp_path, monkeypatch, [broken, q("m1", 61), q("m2", 40, read=0)], [{"dispatchId": "ctx_live", "runId": "run_x"}])
@@ -164,6 +165,11 @@ def test_a_broken_mail_costs_only_itself(tmp_path, monkeypatch, bad):
 def test_a_payload_that_says_nothing_stops_nothing(tmp_path, monkeypatch, payload):
     got, _ = orca_reads(tmp_path, monkeypatch, [q("m0", 61, payload=payload), q("m1", 61)], [{"dispatchId": "ctx_live", "runId": "run_x"}])
     assert "question:m1" in got and "orca:mail-unreadable" not in got
+
+
+def test_a_mail_to_nobody_stops_nothing(tmp_path, monkeypatch):
+    got, _ = orca_reads(tmp_path, monkeypatch, [q("m0", 61, dispatch="ctx_gone", to_handle=None, read=0), q("m1", 61)], [{"dispatchId": "ctx_live", "runId": "run_x"}])
+    assert list(got) == ["question:m1"]
 
 
 @pytest.mark.parametrize("bad", [None, "text", {}, {"dispatchId": ["x"]}, {"dispatchId": "ctx_b", "projection": "x"},
@@ -207,32 +213,68 @@ def test_a_broken_worker_among_the_retained_ones_is_named(tmp_path, monkeypatch)
     assert sorted(got) == ["orca:unreadable", "question:q1"] and "1 of Orca's workers" in got["orca:unreadable"]
 
 
-def prompted(tmp_path, monkeypatch, minutes, **worker):
-    """One check every 10 min; the worker's flag in minute m is minutes(m). Returns (minutes reported, reminders)."""
-    reported, reminders = [], []
-    for minute in range(0, 121, 10):
-        attention = {"requiresAction": bool(minutes(minute)), "categories": minutes(minute)}
-        one = {"dispatchId": "ctx_w", "runId": "run_x", "agentTerminalHandle": "term_w", "dispatchStatus": "dispatched", "projection": {"attention": attention}, **worker}
-        got, sent = orca_reads(tmp_path, monkeypatch, retained=[one], now=NOW + datetime.timedelta(minutes=minute))
-        assert set(got) <= {"permission:ctx_w"}
-        reported += [minute] * len(got)
-        reminders += [minute] * len(sent)
-    return reported, reminders
+def test_no_flag_of_a_worker_orca_calls_retained_is_reported(tmp_path, monkeypatch):
+    for minute in range(0, 121, 30):
+        one = {**flagged_worker("ctx_w", "permission"), "dispatchStatus": "dispatched"}
+        assert orca_reads(tmp_path, monkeypatch, retained=[one], now=NOW + datetime.timedelta(minutes=minute)) == ({}, [])
 
 
-def test_a_permission_prompt_of_a_worker_orca_calls_retained_is_reported_under_one_key(tmp_path, monkeypatch):
-    # one key for as long as it stands: backlog_watch mails a key once
-    assert prompted(tmp_path, monkeypatch, lambda m: ["permission", "stale"]) == ([60, 70, 80, 90, 100, 110, 120], [30])
+@pytest.mark.parametrize("answer", ["empty", "short", "damaged", "workers empty", "workers damaged"])
+def test_reminded_questions_are_not_forgotten_when_an_answer_of_orca_lacks_them(tmp_path, monkeypatch, answer):
+    mail, workers = [q(f"q{i}", 40, dispatch="ctx_w") for i in range(50)], WORKERS
+    assert len(orca_reads(tmp_path, monkeypatch, mail, retained=workers)[1]) == 1  # more than five: one for the Run
+    less = {"empty": ([], workers), "short": (mail[:1], workers), "damaged": ([{**m, "created_at": "soon"} for m in mail], workers),
+            "workers empty": (mail, []), "workers damaged": (mail, [None] * 50)}[answer]
+    for now, (said, there) in ((10, less), (20, (mail, workers))):
+        assert orca_reads(tmp_path, monkeypatch, said, retained=there, now=NOW + datetime.timedelta(minutes=now))[1] == []
 
 
-def test_a_prompt_that_is_gone_at_the_next_check_sends_nothing_and_the_next_one_has_its_own_clock(tmp_path, monkeypatch):
-    assert prompted(tmp_path, monkeypatch, lambda m: ["permission"] if m % 20 == 0 else []) == ([], [])
-    assert prompted(tmp_path, monkeypatch, lambda m: [] if m == 50 else ["permission"]) == ([120], [30, 90])
+def test_a_reminded_question_is_forgotten_a_day_after_it_was_last_in_the_inbox(tmp_path):
+    def reminds(hours, *mail):
+        sent = []
+        hb.remind_coordinators(list(mail), {"ctx_live": "run_x"}, NOW + datetime.timedelta(hours=hours), lambda *m: sent.append(m), tmp_path / "r.json")
+        return len(sent)
+    assert [reminds(0, q("q1", 40)), reminds(30, q("q1", 40)), reminds(53), reminds(55)] == [1, 0, 0, 0]
+    assert reminds(56, q("q1", 40)) == 1  # not seen for 26 hours
 
 
-@pytest.mark.parametrize("flag, worker", [(["input", "stale"], {}), (["unverifiable"], {}), (["failure"], {}), (["permission"], {"dispatchStatus": "completed"})])
-def test_of_such_a_worker_nothing_else_is_reported(tmp_path, monkeypatch, flag, worker):
-    assert prompted(tmp_path, monkeypatch, lambda m: flag, **worker) == ([], [])
+def test_the_file_of_the_installed_version_is_still_read(tmp_path):
+    path, sent = tmp_path / "r.json", []
+    path.write_text('["q1"]')
+    hb.remind_coordinators([q("q1", 40), q("q2", 40)], {"ctx_live": "run_x"}, NOW, lambda *m: sent.append(m), path)
+    assert len(sent) == 1 and "q2" in sent[0][1] and sorted(json.loads(path.read_text())) == ["q1", "q2"]
+
+
+def test_a_worker_in_both_lists_counts_once(tmp_path, monkeypatch):
+    both = [{**flagged_worker("ctx_w"), "dispatchStatus": "dispatched"}]
+    (tmp_path / "FLAGGED.json").write_text(json.dumps({"worker:ctx_w": {"since": ago(35), "reminded": False}}))
+    got, sent = orca_reads(tmp_path, monkeypatch, [q("q1", 40, dispatch="ctx_w")], both * 2, retained=both)
+    assert got == {} and sorted(subject.split()[0] for _, subject, _ in sent) == ["Unanswered", "Worker"]
+
+
+@pytest.mark.parametrize("broken", [1, 3])
+def test_a_flagged_worker_whose_record_is_damaged_keeps_its_clock(tmp_path, monkeypatch, broken):
+    good = [flagged_worker(f"ctx_{i}") for i in range(3)]
+    checks = [good, good, [None] * broken + good[broken:], good]
+    sent = [orca_reads(tmp_path, monkeypatch, workers=w, now=NOW + datetime.timedelta(minutes=30 * i))[1] for i, w in enumerate(checks)]
+    assert [len(s) for s in sent] == [0, 3, 0, 0]
+
+
+@pytest.mark.parametrize("n, mails", [(5, 5), (6, 2)])
+def test_more_than_five_reminders_at_once_go_as_one_per_run(tmp_path, n, mails):
+    sent = []
+    mail = [q(f"q{i}", 40 + i, run_id="run_x" if i % 2 else "run_y") for i in range(n)]
+    hb.remind_coordinators(mail, {"ctx_live": "run_x"}, NOW, lambda *m: sent.append(m), tmp_path / "r.json")
+    assert len(sent) == mails and {run for run, _, _ in sent} == {"run_x", "run_y"}
+    for i in range(n):  # each question once, with its id and the words that answer it, at its own Run
+        assert [run for run, _, body in sent if f"reply --id q{i} " in body] == ["run_x" if i % 2 else "run_y"]
+
+
+def test_a_very_long_reminder_still_names_every_question(tmp_path):
+    sent = []
+    hb.remind_coordinators([q(f"q{i}", 40, subject="x" * 500) for i in range(300)], {"ctx_live": "run_x"}, NOW, lambda *m: sent.append(m), tmp_path / "r.json")
+    [(_, subject, body)] = sent
+    assert subject.startswith("300 ") and len(body) < 20_000 and all(f"q{i}" in body for i in range(300))
 
 
 def test_a_worker_whose_terminal_orca_calls_retained_still_gets_its_answer(tmp_path, monkeypatch):
