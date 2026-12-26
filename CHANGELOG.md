@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.43.16
+
+- General feedback typed on a plan is in Send again when the list of plans, or the plan itself, could not be read while the page opened. A later check loads the plan, without a press; before, the words stayed out of Send until the plan was opened once. Until it is loaded, the Send window lists them under "Not in this Send" with the reason, and the line beside Send says "A plan is not loaded yet; your text is kept". Send and the page's checks never wait for that plan, and one that stays broken is asked for less and less often, once a minute in the end (agent-annotate-0bqr).
+
 ## 2.43.15
 
 - A board can have the state `landing`: the work is done and waits for a merge or a release. The board numbers in the header count these beads as "Landing", in their own line; before, they were in no number. The line is there only when a bead is in that state, so other boards look as before. The board check writes the number into its saved summary.md too; what `annotate board` prints is as before (agent-annotate-w3qc).
