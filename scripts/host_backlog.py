@@ -33,6 +33,8 @@ WATCH = "f/ops/backlog_watch"  # mails Chang; job_failed_notice reports its fail
 USAGE_LEAD = "run_3822be7d9cd9"  # gets what belongs to no known Run, or what that Run's mailbox refuses
 MANY = 5  # more reminders than this in one check go as one per Run
 MAX_LINES = 20  # questions written out in one reminder; the rest by id
+# Orca's error codes after which a mail may have arrived all the same (its isUnknownMutationOutcomeCode), and its catch-all.
+UNSURE = "timeout|unknown|disconnected|unavailable|in_progress|invalid_runtime_response|runtime_error"
 FORGET_MIN = 24 * 60  # a reminded question is remembered this long after it was last in the inbox
 ALERT = "Backlog alert:"  # starts the subject of every message to a lead
 CHECKS = 2  # a lead's problem is sent once this many checks have seen it
@@ -181,12 +183,22 @@ def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
 
 
 def load_reminded(path: pathlib.Path, now) -> dict:
-    """{question id: when it was last in the inbox}, for questions whose coordinator was reminded. An older file is a list."""
+    """{question id: when it was last in the inbox}, for questions whose coordinator was reminded. An id without a sound
+    time counts as reminded now; an older file is a list of ids without any."""
     try:
         raw = json.loads(path.read_text())
-        return {i: stamp(now) for i in raw} if isinstance(raw, list) else {i: at for i, at in raw.items() if moment(at)}
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError):
         return {}
+    if isinstance(raw, list):
+        raw = {i: None for i in raw if isinstance(i, str)}
+    kept = {}
+    for i, at in (raw.items() if isinstance(raw, dict) else ()):
+        try:
+            moment(at)
+        except (ValueError, TypeError, AttributeError):
+            at = stamp(now)
+        kept[i] = at
+    return kept
 
 
 def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
@@ -552,7 +564,8 @@ def mac_pressure(now, save: bool) -> dict:
 
 
 def _orca(end: float, *args) -> dict:
-    """end: time.monotonic() by which every read must stop; raises TimeoutError once it has passed."""
+    """end: time.monotonic() by which every read must stop; raises TimeoutError once it has passed.
+    KeyError: Orca clearly refused, so nothing was sent. Any other failure proves nothing: the mail may have arrived."""
     left = end - time.monotonic()
     if left < 1:
         raise TimeoutError("out of time")
@@ -561,10 +574,16 @@ def _orca(end: float, *args) -> dict:
     proc = subprocess.run(["orca", "orchestration", *args, "--json", "--full"],
                           capture_output=True, text=True, timeout=min(60, left), env=env)
     answer = json.loads(proc.stdout)
-    code = str((answer.get("error") or {}).get("code"))
-    if re.search("timeout|unknown|disconnected", code):
-        raise TimeoutError(code)  # Orca may have done it all the same; any other error is a KeyError: it did not
-    return answer["result"]
+    if not isinstance(answer, dict):
+        raise ValueError("no answer of Orca")
+    if answer.get("ok") is True and "result" in answer:
+        return answer["result"]
+    error = answer.get("error") if answer.get("ok") is False else None
+    code, data = (error.get("code"), error.get("data")) if isinstance(error, dict) else (None, None)
+    unsent = isinstance(data, dict) and data.get("requestSent") is False  # Orca was down or restarting
+    if isinstance(code, str) and code and (unsent or not re.search(UNSURE, code)):
+        raise KeyError(code)
+    raise TimeoutError(code or "no result")
 
 
 def _mail(end: float, run: str, subject: str, body: str, kind: str = "status") -> dict:

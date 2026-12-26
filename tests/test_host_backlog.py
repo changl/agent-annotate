@@ -245,6 +245,15 @@ def test_the_file_of_the_installed_version_is_still_read(tmp_path):
     assert len(sent) == 1 and "q2" in sent[0][1] and sorted(json.loads(path.read_text())) == ["q1", "q2"]
 
 
+@pytest.mark.parametrize("bad", ["soon", "", None, 5, {}, "2026-12-25T10:00:00"])
+def test_a_bad_time_among_the_reminded_questions_costs_only_itself(tmp_path, bad):
+    path, sent, mail = tmp_path / "r.json", [], [q(f"q{i}", 40) for i in range(50)]
+    path.write_text(json.dumps({**{f"q{i}": hb.stamp(NOW) for i in range(50)}, "q7": bad, "gone": bad}))
+    hb.remind_coordinators(mail, {"ctx_live": "run_x"}, NOW, lambda *m: sent.append(m), path)
+    kept = json.loads(path.read_text())
+    assert sent == [] and len(kept) == 51 and kept["q7"] == kept["gone"] == hb.stamp(NOW)
+
+
 def test_a_worker_in_both_lists_counts_once(tmp_path, monkeypatch):
     both = [{**flagged_worker("ctx_w"), "dispatchStatus": "dispatched"}]
     (tmp_path / "FLAGGED.json").write_text(json.dumps({"worker:ctx_w": {"since": ago(35), "reminded": False}}))
@@ -830,8 +839,10 @@ def test_orca_answers_that_prove_nothing_are_not_a_refusal(monkeypatch):
     answer, calls = {}, []
     monkeypatch.setattr(hb.subprocess, "run", lambda command, **kw: calls.append(command) or type("Done", (), {"stdout": json.dumps(answer)}))
     end = hb.time.monotonic() + 60
-    for code, error in (("runtime_timeout", TimeoutError), ("outcome_unknown", TimeoutError), ("runtime_unavailable", KeyError), ("run_not_found", KeyError)):
-        answer = {"ok": False, "error": {"code": code}}
+    unsent = {"requestSent": False}
+    for code, data, error in (("runtime_timeout", None, TimeoutError), ("outcome_unknown", None, TimeoutError), ("run_not_found", None, KeyError),
+                              ("runtime_unavailable", None, TimeoutError), ("runtime_unavailable", unsent, KeyError)):
+        answer = {"ok": False, "error": {"code": code, "data": data}}
         with pytest.raises(error):
             hb._mail(end, "run_x", "s", "b", "question")
     answer = {"ok": True, "result": {}}
@@ -840,7 +851,28 @@ def test_orca_answers_that_prove_nothing_are_not_a_refusal(monkeypatch):
                          "--priority", "high", "--subject", "s", "--body", "b", "--json", "--full"]
     with pytest.raises(KeyError):  # no time left: not sent, so not counted as sent
         hb._mail(hb.time.monotonic(), "run_x", "s", "b")
-    assert len(calls) == 5
+    assert len(calls) == 6
+
+
+@pytest.mark.parametrize("answer, tries", [
+    ('{"ok": true}', 1), ("{}", 1), ("null", 1), ("[]", 1), ('"ok"', 1), ("", 1), ('{"ok": true, "resu', 1), ('{"ok": true, "result": null}', 1),
+    ('{"ok": false}', 1), ('{"ok": false, "error": "no"}', 1), ('{"ok": false, "error": {}}', 1), ('{"ok": false, "error": {"code": null}}', 1),
+    ('{"ok": false, "error": {"code": "runtime_unavailable"}}', 1), ('{"ok": false, "error": {"code": "runtime_error"}}', 1),
+    ('{"ok": false, "error": {"code": "run_not_found"}}', 4)])
+def test_only_a_clear_refusal_of_orca_sends_a_reminder_again(tmp_path, monkeypatch, answer, tries):
+    calls, mail = [], [q(f"q{i}", 40) for i in range(50)]
+    monkeypatch.setattr(hb.subprocess, "run", lambda command, **kw: calls.append(command) or type("Done", (), {"stdout": answer}))
+    for minute in (0, 10, 20, 30):
+        hb.remind_coordinators(mail, {"ctx_live": "run_x"}, NOW + datetime.timedelta(minutes=minute),
+                               lambda *m: hb._mail(hb.time.monotonic() + 60, *m), tmp_path / "r.json")
+    assert len(calls) == tries  # one mail for the Run
+
+
+@pytest.mark.parametrize("answer", ["null", "[]", '{"ok": false, "error": "no"}'])
+def test_an_answer_of_orca_that_is_no_answer_is_named_and_stops_nothing(tmp_path, monkeypatch, answer):
+    monkeypatch.setattr(hb, "DELIVERIES", tmp_path)
+    monkeypatch.setattr(hb.subprocess, "run", lambda command, **kw: type("Done", (), {"stdout": answer}))
+    assert list(hb.queues(NOW, hb.time.monotonic() + 60)) == ["orca:unreadable"]
 
 
 def test_both_files_name_the_same_mailed_schedules():
