@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Host queues the Windmill backlog watch cannot see from Docker. Written to the
-Windmill variable f/ops/host_backlog as {"at": ISO, "problems": {key: text}};
-f/ops/backlog_watch mails them with its own and says so when this check goes quiet.
+"""Finds work that piles up on the Macs, in Orca and in Windmill, and sends each problem to its lead through Orca
+(tell_leads). Only an unread Send and a permission prompt are Chang's: those go into the Windmill variable
+f/ops/host_backlog as {"at": ISO, "problems": {key: text}, ...}, and f/ops/backlog_watch mails them.
 
 - a Send on a page that no agent has read for 30 min
 - unread mail in an Orca coordinator's mailbox for 30 min
-- a question from a still-running worker with no reply in its thread for 30 min
-- an active Orca worker whose record asks for action
+- a question from a still-running worker with no mail to it since: its coordinator is reminded at 30 min, and
+  the question is reported at 60 min
+- an active Orca worker whose record asks for action and that is not working and has not answered for 30 min: its
+  coordinator is reminded 30 min later, and it is reported 60 min later
 - a Mac over 80% busy (CPU or memory) or at wm-test's load per core limit for 30 min, sampled by
   mac-admit, with what uses its CPU and memory
+- a Windmill job waiting over 5 min or running over 60 min, or a schedule whose last 3 runs failed
 
 usage: host_backlog.py [--dry-run]   (launchd, every 10 min, on the M1 Max)"""
 import collections
@@ -16,13 +19,31 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 WAIT_MIN = 30
+ESCALATE_MIN = 30  # an open worker question reaches its coordinator at WAIT_MIN and is reported this much later
 VARIABLE = "f/ops/host_backlog"
+WATCH = "f/ops/backlog_watch"  # mails Chang; job_failed_notice reports its failures
+USAGE_LEAD = "run_3822be7d9cd9"  # gets what belongs to no known Run, or what that Run's mailbox refuses
+ALERT = "Backlog alert:"  # starts the subject of every message to a lead
+CHECKS = 2  # a lead's problem is sent once this many checks have seen it
+MAX_SENDS = 3  # sends of one problem whose answer was lost
+# "<a problem that says a read failed> <a problem that read would have shown>": the second is unseen, not solved.
+BLINDS = [r"jobs:unreadable (wait|long|fail|missing|queue):", r"queue:full (wait|long):",
+          r"orca:unreadable (unread|question|worker|orca):", r"orca:mail-unreadable (unread|question):",
+          r"macs:unreadable (busy|quiet|reach):", r"reach:(.+) (busy|quiet):\1$", r"windmill:perf-(quiet|unreadable) windmill:"]
+WINDMILL = "http://127.0.0.1:8860/api/w/chang/"
+WMILL_LOGIN = pathlib.Path.home() / "Library/Preferences/windmill/remotes.ndjson"  # the wmill CLI's own
+QUEUE_MIN, RUN_MIN, FAIL_STREAK = 5, 60, 3
+MAILED = ("u/chang/mac_daily_update", "u/chang/windmill_weekly_update",  # OURS in backlog_watch.ts
+          "f/ops/offmac_backup_daily", "f/ops/offmac_backup_weekly")
+ROOM = 15_040  # what a Windmill variable holds: variable.value is varchar(15040)
 STATE = pathlib.Path.home() / ".claude/annotate-state/state"
 DELIVERIES = STATE / "deliveries"
 OPEN = ("pending", "accepted", "started", "uncertain")
@@ -34,9 +55,12 @@ BUSY_MIN = 30
 GAP_MIN = 25  # a gap longer than two runs (asleep, off) restarts a Mac's busy clock
 SAMPLE_S = 90  # mac-admit samples every Mac at once and each probe stops at 50 s
 CENSUS_S = 30
-READ_S = 360  # every read stops by then, leaving the 120 s upload inside launchd's 10 min interval
+READ_S = 360  # every read stops by then, leaving 60 s for the leads and 120 s for the upload in launchd's 10 min
 MAC_ADMIT = pathlib.Path.home() / ".local/bin/mac-admit"
 PRESSURE = pathlib.Path.home() / ".local/state/annotate-host-backlog/pressure.json"
+REMINDED = PRESSURE.with_name("reminded.json")  # questions whose coordinator was already reminded
+TOLD = PRESSURE.with_name("lead.json")  # per problem of a lead: checks that saw it, sends, delivered, Run
+FLAGGED = PRESSURE.with_name("flagged.json")  # workers Orca flags as needing action: since when, reminded yet
 PERF = pathlib.Path.home() / ".local/state/windmill-perf/latest.json"  # scripts/windmill/perf_check.py, daily
 PERF_AGENT = pathlib.Path.home() / "Library/LaunchAgents/com.changlee.windmill-perf-check.plist"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
@@ -56,48 +80,228 @@ def stamp(now: datetime.datetime) -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _save(path: pathlib.Path, value) -> None:
+    """Written whole: a run stopped mid-write keeps the previous file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(value, sort_keys=True))
+    os.replace(partial, path)
+
+
 def sends(journals: dict, now) -> dict:
     """journals: {page: [delivery rows, oldest first]}. A Send read after an open one settles it."""
     out = {}
     for page, rows in journals.items():
         last_read = max((i for i, r in enumerate(rows) if r.get("state") == "acknowledged"), default=-1)
-        waiting = [r for r in rows[last_read + 1:] if r.get("state") in OPEN and r.get("created_at")]
-        if waiting and (age := age_min(waiting[0]["created_at"], now)) >= WAIT_MIN:
-            out[f"send:{page}"] = f"Your Send on the {page} page has waited {int(age)} min for its agent to read it"
+        for r in rows[last_read + 1:]:
+            if r.get("state") in OPEN and r.get("created_at") and (age := age_min(r["created_at"], now)) >= WAIT_MIN:
+                out[f"send:{page}#{r['id']}"] = f"Your Send on the {page} page has waited {int(age)} min for its agent to read it"
+    return out
+
+
+def open_questions(mail: list, active: dict, now) -> list:
+    """(question, its age in min) for each question from a running worker that no mail to that worker has
+    followed. Only mail to a worker answers it; the worker's own follow-ups go to the run. Coordinators often
+    answer with `send --to dispatch:<id>` instead of `reply --id`, which leaves no thread, so any mail to the
+    worker after its question counts."""
+    to_worker = collections.defaultdict(list)
+    for m in mail:
+        if m.get("to_handle", "").startswith("dispatch:"):
+            to_worker[m["to_handle"].removeprefix("dispatch:")].append(m)
+    out = []
+    for m in mail:
+        if m.get("type") != "question":
+            continue
+        try:
+            dispatch = json.loads(m.get("payload") or "{}").get("dispatchId")
+        except ValueError:
+            dispatch = None
+        asked = moment(m["created_at"])
+        if dispatch in active and not any(r.get("thread_id") == m["id"] or moment(r["created_at"]) >= asked
+                                          for r in to_worker.get(dispatch, ())):
+            out.append((m, age_min(m["created_at"], now)))
     return out
 
 
 def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
-    """mail: full inbox records, newest first. active: {dispatch id: run id} of running workers."""
-    # Only mail to a worker answers its question; the worker's own follow-ups in the thread go to the run.
-    out, replied = {}, {m.get("thread_id") for m in mail
-                        if m.get("thread_id") and m.get("thread_id") != m["id"] and m.get("to_handle", "").startswith("dispatch:")}
+    """mail: full inbox records, newest first. active: {dispatch id: run id} of running workers.
+    An open question is reported ESCALATE_MIN after its reminder (remind_coordinators). A text for a lead starts with
+    "[<run>] " (tell_leads). An alert its own lead has not read goes to the usage lead, once: its own are not reported."""
+    out = {}
     for m in mail:
         age = age_min(m["created_at"], now)
-        if age < WAIT_MIN:
-            continue
-        run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
-        if m.get("to_handle", "").startswith("run:") and not m.get("read"):
-            out[f"unread:{m['id']}"] = f"Orca mail to the coordinator of \"{run}\" unread for {int(age)} min"
-        elif m.get("type") == "question" and m["id"] not in replied:
-            try:
-                dispatch = json.loads(m.get("payload") or "{}").get("dispatchId")
-            except ValueError:
-                dispatch = None
-            if dispatch in active:
-                out[f"question:{m['id']}"] = f"A worker in \"{run}\" has waited {int(age)} min for an answer"
+        if age >= WAIT_MIN and m.get("to_handle", "").startswith("run:") and not m.get("read"):
+            alert = (m.get("subject") or "").startswith(ALERT)
+            if alert and m.get("run_id") == USAGE_LEAD:
+                continue
+            run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
+            out[f"unread:{m['id']}"] = f"{'' if alert else to_run(m.get('run_id'))}Orca mail to the coordinator of \"{run}\" unread for {int(age)} min"
+    for m, age in open_questions(mail, active, now):
+        if age >= WAIT_MIN + ESCALATE_MIN:
+            run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
+            out[f"question:{m['id']}"] = (f"{to_run(m.get('run_id'))}A worker in \"{run}\" has waited {int(age)} min for an answer "
+                                          f"(its coordinator was reminded at {WAIT_MIN} min)")
     return out
 
 
-def orca_workers(workers: list, objectives: dict) -> dict:
+def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
+    """Mail each open question's Run once, as a high-priority status (orca-quiet-wait wakes on it), once it is WAIT_MIN
+    old. send(run, subject, body) raises on failure; a failed one is tried again next run. path keeps the ids
+    already reminded, pruned to mail still in the inbox read."""
+    try:
+        done = set(json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError):
+        done = set()
+    for m, age in open_questions(mail, active, now):
+        if age < WAIT_MIN or m["id"] in done or not m.get("run_id"):
+            continue
+        try:
+            send(m["run_id"], f"Unanswered worker question {m['id']} for {int(age)} min",
+                 f"{m.get('from_handle')} asked \"{(m.get('subject') or '')[:100]}\" at {m['created_at']} and no mail "
+                 f"has reached it since. Answer with: orca orchestration reply --id {m['id']} --body \"...\". "
+                 f"If it is still open {ESCALATE_MIN} min from now, this Run gets an alert (host_backlog.py).")
+            done.add(m["id"])
+        except Exception as error:  # noqa: BLE001 - one failed reminder must not cost the report; retried next run
+            print(f"reminder for {m['id']} failed: {str(error)[:200]}", file=sys.stderr)
+    _save(path, sorted(done & {m["id"] for m in mail}))
+
+
+def _active(p: dict, now) -> bool:
+    """By a fresh reading with a sound time, the agent is working or itself reported under WAIT_MIN ago.
+    observedAt is the agent's last state change (ms), not the time of this read, so it ages while a worker is stuck."""
+    live = p.get("liveness") or {}
+    if (live.get("verdict") != "live" or live.get("source") != "agent_status"
+            or (p.get("evidence") or {}).get("liveStatus") != "fresh"):
+        return False
+    seen, at = live.get("observedAt"), now.timestamp()
+    # it may be a few minutes after `now`, which is taken before the reads; none, zero or further ahead is a bad clock
+    if type(seen) not in (int, float) or not 0 < seen / 1000 < at + 600:
+        return False
+    return (p.get("stage") or {}).get("activity") == "working" or at - seen / 1000 < WAIT_MIN * 60
+
+
+def _flag(w: dict, now):
+    """Why Orca says this worker needs action, or None. Orca keeps `input` on live, working workers, once for a
+    week, so an active worker is not stuck, whatever its age. A permission wait always counts: only a person ends it."""
+    p = w.get("projection") or {}
+    attention = p.get("attention") or {}
+    categories = attention.get("categories") or []
+    if not attention.get("requiresAction") or ("permission" not in categories and _active(p, now)):
+        return None
+    return ", ".join(categories) or "needs action"
+
+
+def _key(w: dict, why: str) -> str:
+    """A permission prompt has its own kind, because only that one goes to Chang; its clock starts when it does."""
+    return f"{'permission' if 'permission' in why else 'worker'}:{w.get('dispatchId')}"
+
+
+def load_flagged(path: pathlib.Path) -> dict:
+    """{_key(): {"since": ISO, "reminded": bool}} for workers Orca flagged at the last check; bad entries drop."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    kept = {}
+    for dispatch, entry in (raw.items() if isinstance(raw, dict) else ()):
+        try:
+            moment(entry["since"])
+            kept[dispatch] = {"since": entry["since"], "reminded": entry.get("reminded") is True}
+        except (TypeError, KeyError, ValueError, AttributeError):
+            continue
+    return kept
+
+
+def orca_workers(workers: list, objectives: dict, now, flagged: dict) -> dict:
+    """A flagged worker is reported once flagged for WAIT_MIN + ESCALATE_MIN by this check's own clock (Orca gives
+    no start time; flagged = load_flagged()); its coordinator is reminded at WAIT_MIN (remind_flagged)."""
     out = {}
     for w in workers:
-        attention = (w.get("projection") or {}).get("attention") or {}
-        if attention.get("requiresAction"):
+        why = _flag(w, now)
+        since = (flagged.get(_key(w, why)) or {}).get("since") if why else None
+        if since and (age := age_min(since, now)) >= WAIT_MIN + ESCALATE_MIN:
             run = objectives.get(w.get("runId"), w.get("runId") or "?")
-            why = ", ".join(attention.get("categories") or []) or "needs action"
-            out[f"worker:{w['dispatchId']}"] = f"An Orca worker in \"{run}\" is stuck: {why}"
+            out[_key(w, why)] = (f"{'' if 'permission' in why else to_run(w.get('runId'))}An Orca worker in \"{run}\" is stuck: {why} "
+                                 f"for {int(age)} min (its coordinator was reminded at {WAIT_MIN} min)")
     return out
+
+
+def remind_flagged(workers: list, now, send, path: pathlib.Path) -> None:
+    """Start the clock for each newly flagged worker, mail its Run once the flag is WAIT_MIN old, drop the clock when
+    the flag clears. workers: the complete active list. send(run, subject, body) raises on failure; retried next run.
+    shortcut: a flag that clears and comes back between two checks keeps its first time; fine at a 10-min cadence."""
+    before, following = load_flagged(path), {}
+    for w in workers:
+        why, dispatch = _flag(w, now), w.get("dispatchId")
+        if not why or not dispatch:
+            continue
+        entry = before.get(_key(w, why))
+        if not entry or age_min(entry["since"], now) < 0:  # a clock in the future would hide the worker until then
+            entry = {"since": stamp(now), "reminded": False}
+        if not entry["reminded"] and w.get("runId") and (age := age_min(entry["since"], now)) >= WAIT_MIN:
+            try:
+                send(w["runId"], f"Worker {dispatch} flagged by Orca ({why}) for {int(age)} min",
+                     f"Orca marks {dispatch} (task {w.get('taskId')}) as needing action: {why}. Look: orca orchestration "
+                     f"worker-show --dispatch {dispatch}. If it is still flagged {ESCALATE_MIN} min from now, "
+                     f"{'Chang is mailed' if 'permission' in why else 'this Run gets an alert'} (host_backlog.py).")
+                entry = {**entry, "reminded": True}
+            except Exception as error:  # noqa: BLE001 - one failed reminder must not cost the report; retried next run
+                print(f"reminder for {dispatch} failed: {str(error)[:200]}", file=sys.stderr)
+        following[_key(w, why)] = entry
+    _save(path, following)
+
+
+def chang(key: str) -> bool:
+    return key.startswith(("send:", "permission:"))  # as chang() in backlog_watch.ts
+
+
+def to_run(run) -> str:
+    return f"[{run}] " if run else ""
+
+
+def tell_leads(problems: dict, send, path: pathlib.Path) -> list:
+    """Sends each problem that is not Chang's once, when CHECKS checks have seen it, and forgets it when it clears: one
+    question per lead and check, to the Run its text starts with, else to USAGE_LEAD, which also gets what a Run refuses.
+    send(run, subject, body, type) raises KeyError when Orca did not take it, anything else when its answer is lost: that one
+    is sent again, MAX_SENDS times in all. Returns the problems still open after that without an answer."""
+    new = {"seen": 0, "sends": 0, "delivered": False}
+    try:
+        old = {k: {**new, **e} for k, e in json.loads(path.read_text()).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        old = {}
+    state = {k: e for k, e in old.items() if k in problems or any(re.match(b, f"{p} {k}") for p in problems for b in BLINDS)}
+    due = collections.defaultdict(list)
+    for key, text in problems.items():
+        if chang(key):
+            continue
+        run = re.match(r"\[(run_\w+)\] ", text)
+        entry = state.setdefault(key, {**new})
+        entry.update(seen=entry["seen"] + 1, run=run[1] if run else USAGE_LEAD)
+        if entry["seen"] >= CHECKS and not entry["delivered"] and entry["sends"] < MAX_SENDS:
+            due[entry["run"]].append(key)
+    _save(path, state)
+    for run in [*(r for r in due if r != USAGE_LEAD), USAGE_LEAD]:  # last: it also gets what the others refused
+        if not (keys := due[run]):
+            continue
+        for k in keys:
+            state[k]["sends"] += 1
+        _save(path, state)  # counted first, so a run stopped while sending cannot repeat it for good
+        body = "\n".join([*(f"- {problems[k]} ({k})" for k in keys), "", "Yours to handle or pass on; no reply needed. Each is sent "
+                          "once until it clears, and Chang is not mailed (his card #498). Sent by host_backlog.py on the M1Max (no AI)."])
+        try:
+            send(run, f"{ALERT} {len(keys)} new problem{'' if len(keys) == 1 else 's'}", body, "question")
+            for k in keys:
+                state[k]["delivered"] = True
+        except KeyError as error:
+            print(f"alert to {run} not taken: {error}", file=sys.stderr)
+            for k in keys:
+                state[k]["sends"] -= 1
+            if run != USAGE_LEAD:
+                due[USAGE_LEAD] += keys
+        except Exception as error:  # noqa: BLE001 - one lost answer must not hold back the other leads
+            print(f"alert to {run} unanswered: {str(error)[:200]}", file=sys.stderr)
+        _save(path, state)
+    return sorted(k for k, e in state.items() if e["sends"] >= MAX_SENDS and not e["delivered"])
 
 
 def moment(text: str) -> datetime.datetime:
@@ -282,10 +486,7 @@ def mac_pressure(now, save: bool) -> dict:
     readings = missing | {o["target"]: reading(o) for o in observed}
     problems, following = pressure(readings, load_state(PRESSURE), now, census)
     if save:
-        PRESSURE.parent.mkdir(parents=True, exist_ok=True)
-        partial = PRESSURE.with_suffix(".partial")
-        partial.write_text(json.dumps(following, sort_keys=True))
-        os.replace(partial, PRESSURE)  # a run stopped mid-write keeps the previous clocks
+        _save(PRESSURE, following)
     return problems
 
 
@@ -298,13 +499,63 @@ def _orca(end: float, *args) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}
     proc = subprocess.run(["orca", "orchestration", *args, "--json", "--full"],
                           capture_output=True, text=True, timeout=min(60, left), env=env)
-    return json.loads(proc.stdout)["result"]
+    answer = json.loads(proc.stdout)
+    code = str((answer.get("error") or {}).get("code"))
+    if re.search("timeout|unknown|disconnected", code):
+        raise TimeoutError(code)  # Orca may have done it all the same; any other error is a KeyError: it did not
+    return answer["result"]
+
+
+def _mail(end: float, run: str, subject: str, body: str, kind: str = "status") -> dict:
+    # launchd has no Orca terminal, so the Run mails its own coordinator (Orca accepts --from run:<id>).
+    # A Run may not send an escalation (sender_not_assignee); a high-priority status wakes orca-quiet-wait, and a
+    # question wakes any lead.
+    if end - time.monotonic() < 1:
+        raise KeyError("out of time")  # not sent
+    return _orca(end, "send", "--from", f"run:{run}", "--to", f"run:{run}", "--type", kind,
+                 "--priority", "high", "--subject", subject, "--body", body)
+
+
+def _windmill(path: str):
+    logins = map(json.loads, WMILL_LOGIN.read_text().splitlines())
+    token = next(login["token"] for login in logins if login["workspaceId"] == "chang")
+    request = urllib.request.Request(WINDMILL + path, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def windmill_jobs(now, get=_windmill) -> dict:
+    """Waiting work, long runs and failing schedules; a full worker pool shows as waiting work."""
+    out, waiting, end = {}, collections.defaultdict(list), time.monotonic() + READ_S - 30  # 30: the last request's timeout
+    queue, schedules = get("jobs/queue/list?per_page=100"), get("schedules/list?per_page=100")
+    for job in queue:
+        path = job.get("script_path") or "?"
+        if not job["running"] and (age := age_min(job["scheduled_for"], now)) > QUEUE_MIN:
+            waiting[path].append(age)
+        if job["running"] and job.get("started_at") and (age := age_min(job["started_at"], now)) > RUN_MIN:
+            out[f"long:{job['id']}"] = f"{path} has been running {int(age)} min"
+    for path, ages in waiting.items():
+        out[f"wait:{path}"] = f"{path}: {len(ages)} waiting for a worker, the oldest {int(max(ages))} min"
+    if len(queue) >= 100:  # shortcut: page through if the queue ever holds more
+        out["queue:full"] = "Windmill has 100 or more jobs queued or running; only the first 100 were checked"
+    for path in set(MAILED) - {s["path"] for s in schedules}:
+        out[f"missing:{path}"] = f"Schedule {path} is gone, so its failures are no longer mailed (f/ops/backlog_watch OURS)"
+    # not WATCH: it fails on purpose while this check is silent, and job_failed_notice reports that
+    for path in (s["path"] for s in schedules if s["enabled"] and s["path"] != WATCH):
+        if time.monotonic() > end:
+            raise TimeoutError("out of time")
+        runs = get(f"jobs/completed/list?schedule_path={path}&per_page={FAIL_STREAK + 7}")
+        last = [r["success"] for r in runs if not r.get("canceled")][:FAIL_STREAK]
+        if len(last) == FAIL_STREAK and not any(last):
+            out[f"fail:{path}"] = f"{path}: its last {FAIL_STREAK} runs failed"
+    return out
 
 
 def registered(project: str) -> set:
+    """The project's published pages; raises when its file is there but cannot be read."""
     try:
         return set(json.loads((STATE / f"{project}.json").read_text()).get("slugs") or {})
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
         return set()
 
 
@@ -331,52 +582,83 @@ def windmill_perf(now) -> dict:
 
 
 def collect(now, save: bool = True) -> dict:
-    with ThreadPoolExecutor(1) as pool:
-        macs = pool.submit(mac_pressure, now, save)  # sampling the Macs over SSH overlaps the queue reads
-        problems = queues(now, time.monotonic() + READ_S) | windmill_perf(now)
+    with ThreadPoolExecutor(2) as pool:  # both overlap the queue reads
+        extra = {"macs": pool.submit(mac_pressure, now, save), "jobs": pool.submit(windmill_jobs, now)}
+        problems = queues(now, time.monotonic() + READ_S, save) | windmill_perf(now)
+    for name, read in extra.items():
         try:
-            problems |= macs.result()
-        except Exception as error:  # noqa: BLE001 - the Mac check is extra and must never cost the queue report
-            problems["macs:unreadable"] = f"The host check could not sample the Macs: {str(error)[:200] or type(error).__name__}"
+            problems |= read.result()
+        except Exception as error:  # noqa: BLE001 - they are extra and must never cost the queue report
+            what = {"macs": "sample the Macs", "jobs": "read Windmill's jobs"}[name]
+            problems[f"{name}:unreadable"] = f"The host check could not {what}: {str(error)[:200] or type(error).__name__}"
     return problems
 
 
-def queues(now, end: float) -> dict:
-    journals = {}
+def queues(now, end: float, save: bool = False) -> dict:
+    # What cannot be read is named, so it is not taken for solved (BLINDS, and source() in backlog_watch.ts).
+    journals, problems = {}, {}
     for path in sorted(DELIVERIES.glob("*/*.json")):
-        if path.stem not in registered(path.parent.name):  # an unpublished page keeps its journal
-            continue
+        page = f"{path.parent.name}/{path.stem}"
         try:
-            journals[f"{path.parent.name}/{path.stem}"] = list(json.loads(path.read_text()).get("deliveries", {}).values())
-        except (OSError, ValueError, AttributeError):
-            continue
-    problems = sends(journals, now)
+            if path.stem in registered(path.parent.name):  # an unpublished page keeps its journal
+                journals[page] = [{**r, "id": i} for i, r in json.loads(path.read_text()).get("deliveries", {}).items()]
+        except (OSError, ValueError, AttributeError, TypeError):
+            problems[f"page:{page}"] = f"The host check could not read the Sends of the {page} page"
+    problems |= sends(journals, now)
+
+    def send(*mail):
+        return _mail(end, *mail)
+    unread = "orca:unreadable"
     try:
         objectives = {r["id"]: r["objective"].splitlines()[0][:70] for r in _orca(end, "run-list")["runs"]}
+        flagged = load_flagged(FLAGGED)
         workers, cursor = [], []
         for _ in range(10):  # Orca pages at 100; follow nextCursor
             page = _orca(end, "worker-list", "--terminal-state", "active", "--limit", "100", *cursor)
             workers += page["workers"]
-            problems |= orca_workers(page["workers"], objectives)  # per page, so a later timeout keeps it
+            problems |= orca_workers(page["workers"], objectives, now, flagged)  # per page: a later timeout keeps it
             following = (page.get("page") or {}).get("nextCursor")
             if not following:
                 break
             cursor = ["--cursor", following]
+        if save:  # only with the complete list, so a worker on an unread page keeps its clock
+            remind_flagged(workers, now, send, FLAGGED)
+        unread = "orca:mail-unreadable"  # from here every worker was read, so only mail and questions can be missing
         active = {w["dispatchId"]: w.get("runId") for w in workers}
         # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
-        problems |= orca_mail(_orca(end, "inbox", "--limit", "500")["messages"], active, objectives, now)
+        mail = _orca(end, "inbox", "--limit", "500")["messages"]
+        problems |= orca_mail(mail, active, objectives, now)
+        if save:
+            remind_coordinators(mail, active, now, send, REMINDED)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError
-        problems["orca:unreadable"] = f"The host check could not read Orca: {type(error).__name__}"
+        problems[unread] = f"The host check could not read Orca: {type(error).__name__}"
     return problems
+
+
+def report(at: str, problems: dict, unanswered: list) -> str:
+    """What backlog_watch needs, always within ROOM: what is Chang's and what could not be read of it. left_out: how many had
+    no room, which it then does not take for solved. unanswered: alerts to leads given up on (tell_leads), for people.
+    shortcut: about 75 unread Sends fit; more are mailed as room comes free."""
+    keys = sorted((k for k in problems if chang(k) or k.startswith("page:") or k == "orca:unreadable"), key=lambda k: (chang(k), k))
+    for n in range(min(len(keys), 200), -1, -1):
+        value = json.dumps({"at": at, "problems": {k: problems[k] for k in keys[:n]}, "left_out": len(keys) - n,
+                            "unanswered": unanswered[:20]}, sort_keys=True)
+        if len(value) <= ROOM:
+            return value
 
 
 def main() -> int:
     now = datetime.datetime.now(datetime.timezone.utc)  # timezone.utc: launchd runs the system Python 3.9
-    body = json.dumps({"at": stamp(now), "problems": collect(now, "--dry-run" not in sys.argv)}, sort_keys=True)
+    problems = collect(now, "--dry-run" not in sys.argv)
     if "--dry-run" in sys.argv:
-        print(body)
+        print(json.dumps(problems, indent=1, sort_keys=True))
         return 0
-    return subprocess.run(["wmill", "variable", "add", body, VARIABLE, "--yes", "--no-secret",
+    end, unanswered = time.monotonic() + 60, []
+    try:
+        unanswered = tell_leads(problems, lambda *mail: _mail(end, *mail), TOLD)
+    except Exception as error:  # noqa: BLE001 - it must never cost Chang's part, the report below
+        print(f"alerts to leads failed: {str(error)[:200] or type(error).__name__}", file=sys.stderr)
+    return subprocess.run(["wmill", "variable", "add", report(stamp(now), problems, unanswered), VARIABLE, "--yes", "--no-secret",
                            "--description", "scripts/host_backlog.py on the M1 Max; read by f/ops/backlog_watch"],
                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120).returncode
 

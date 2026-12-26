@@ -2,77 +2,79 @@
 // Windmill f/ops/backlog_watch (Chang, 2026-11-26: "alert and surface ... queues that are building up and not
 // getting addressed"). Every 10 min (the host feed's own interval; agent-annotate-0ko) on the light worker that serves
 // the native tags, so a full python queue cannot hold the watch back.
-// Mails Chang when a problem lasts two checks, again only for something new or every 6 h while it lasts, and once
-// when all is clear. No AI. Off: disable schedule f/ops/backlog_watch.
+// Mails Chang each unread Send of his and each permission prompt once, when it has lasted two checks, and nothing when
+// it clears. scripts/host_backlog.py finds them; it sends every other problem to its lead itself.
+// No AI. Off: disable schedule f/ops/backlog_watch.
 // Also mails the first line of each new failure of our own scheduled jobs (OURS) at once, so our alerts do not
 // depend on FLD's f/ops/job_failed_notice (agent-annotate-anw5).
 // Sends from changbot@agentmail.to only; never from an FLD account or Chang's Gmail (Chang, 2026-11-30).
 const STATE = "f/ops/backlog_watch_state";
-const HOST = "f/ops/host_backlog"; // scripts/host_backlog.py on the M1 Max: page Sends and Orca queues Docker cannot see
+const HOST = "f/ops/host_backlog"; // written by scripts/host_backlog.py on the M1 Max
 const KEY = "f/ops/agentmail_changbot"; // AgentMail key of changbot@agentmail.to, copied from FLD Supabase Vault "agentmail"
 const FROM = "changbot@agentmail.to";
 const TO = "changl@gmail.com";
 export const OURS = ["u/chang/mac_daily_update", "u/chang/windmill_weekly_update", // schedule paths
   "f/ops/offmac_backup_daily", "f/ops/offmac_backup_weekly"];
-export const LIMITS = { waitMin: 5, runMin: 60, failStreak: 3, confirmChecks: 2, remindHours: 6, hostQuietMin: 30 };
+const CHECKS = 2, MAX_SENDS = 3, QUIET_MIN = 30;
 
-type Job = { id: string; script_path?: string; running: boolean; scheduled_for: string; started_at?: string | null };
-type Run = { success: boolean; canceled?: boolean };
-// failed: per OURS schedule, the ids of its newest failed root runs already seen (mailed, or recorded at first sight)
-type State = { seen?: Record<string, number>; mailed?: string[]; mail_at?: number; failed?: Record<string, unknown> };
+type Host = { at?: string; problems: Record<string, string>; left_out?: number }; // left_out: open ones it had no room for
+// problems: true once AgentMail accepted its mail, else the checks that saw it (up to CHECKS) plus the sends whose answer
+// was lost. At CHECKS + MAX_SENDS it is not sent again. quiet: checks the host has been silent.
+// failed: per OURS schedule, the ids of its newest failed root runs already mailed, or recorded at first sight.
+// tries: sends of the failed runs not in it yet whose answer was lost.
+type State = { problems?: Record<string, number | true>; quiet?: number; failed?: Record<string, unknown>; tries?: number };
+const chang = (k: string) => /^(send|permission):/.test(k); // as chang() in host_backlog.py
+// the problem that says the read that shows k failed: then k is unseen, not solved
+const source = (k: string) => (k.startsWith("send:") ? k.replace(/^send:(.*)#.*$/, "page:$1") : "orca:unreadable");
+const due = (p: number | true) => typeof p === "number" && p >= CHECKS && p < CHECKS + MAX_SENDS;
 
-// A full worker pool shows as waiting work; the job token may not read workers/list (403), so no pool check.
-export function problems(queue: Job[], runs: Record<string, Run[]>, now: number) {
-  const out: Record<string, string> = {};
-  const age = (t: string) => (now - Date.parse(t)) / 60000;
-  const waiting: Record<string, number[]> = {};
-  for (const j of queue) {
-    if (!j.running && age(j.scheduled_for) > LIMITS.waitMin) (waiting[j.script_path ?? "?"] ??= []).push(age(j.scheduled_for));
-    if (j.running && j.started_at && age(j.started_at) > LIMITS.runMin)
-      out[`long:${j.id}`] = `${j.script_path} has been running ${Math.round(age(j.started_at))} min`;
-  }
-  for (const [path, ages] of Object.entries(waiting))
-    out[`wait:${path}`] = `${path}: ${ages.length} waiting for a worker, the oldest ${Math.round(Math.max(...ages))} min`;
-  for (const [schedule, last] of Object.entries(runs)) {
-    const done = last.filter((r) => !r.canceled).slice(0, LIMITS.failStreak);
-    if (done.length === LIMITS.failStreak && done.every((r) => !r.success))
-      out[`fail:${schedule}`] = `${schedule}: its last ${LIMITS.failStreak} runs failed`;
-  }
-  return out;
-}
-
-export function hostProblems(raw: unknown, now: number): Record<string, string> {
-  let host: { at?: string; problems?: Record<string, string> } = {};
+// What the host check reported, or in words how long it has been silent.
+export function hostReport(raw: unknown, now: number): Host | string {
+  let host: Partial<Host> = {};
   try { host = (typeof raw === "string" ? JSON.parse(raw) : raw) ?? {}; } catch { /* unreadable reads as quiet */ }
   const quiet = host.at ? Math.round((now - Date.parse(host.at)) / 60000) : NaN;
-  if (!(quiet <= LIMITS.hostQuietMin)) // a missing or unreadable time counts as quiet too
-    return { "host:quiet": `The M1Max host check (page Sends, Orca mail) has not reported for ${Number.isNaN(quiet) ? "an unknown number of" : quiet} min` };
-  return host.problems ?? {};
+  const whole = typeof host.problems === "object" && host.problems && !Array.isArray(host.problems);
+  // a missing, unreadable or future time (over two clocks' difference), or a report without its problems, is quiet too
+  if (!whole || !(quiet >= -10 && quiet <= QUIET_MIN))
+    return `The M1Max host check has not reported for ${quiet >= 0 ? quiet : "an unknown number of"} min: no alert reaches a lead, and Chang's Sends are not checked`;
+  return host as Host;
 }
 
-export function decide(state: State, current: Record<string, string>, now: number) {
-  const seen: Record<string, number> = {};
-  for (const k of Object.keys(current)) seen[k] = (state.seen?.[k] ?? 0) + 1;
-  const confirmed = Object.keys(current).filter((k) => seen[k] >= LIMITS.confirmChecks).sort();
-  const mailed = (state.mailed ?? []).filter((k) => confirmed.includes(k));
-  const fresh = confirmed.filter((k) => !mailed.includes(k));
-  const due = confirmed.length > 0 && now - (state.mail_at ?? 0) >= LIMITS.remindHours * 3600e3;
-  if (fresh.length || due) {
-    const lines = confirmed.map((k) => `- ${current[k]}${fresh.includes(k) ? " (new)" : ""}`);
-    const subject = `Work is piling up: ${confirmed.length} problem${confirmed.length > 1 ? "s" : ""}`; // the lines name the Mac
-    const body = [`Found ${new Date(now).toISOString()}:`, ...lines, "",
-      `Windmill: waiting means queued over ${LIMITS.waitMin} min past its start time; long means running over ${LIMITS.runMin} min.`,
-      "Pages and Orca: a Send, a coordinator's mail or a worker's question untouched for 30 min, or a worker Orca marks stuck.",
-      "Macs: one at 80% CPU or memory or more, or load 2.5 per core or more, for 30 min.",
-      `No repeat unless something new appears; a reminder every ${LIMITS.remindHours} h while it lasts; one mail when clear.`,
-      "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n");
-    return { next: { seen, mailed: confirmed, mail_at: now }, mail: { subject, body } };
+const iso = (now: number) => new Date(now).toISOString();
+const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+
+// Always within what a Windmill variable holds: those the host cannot show now, last in the list, go first.
+// Open ones always fit, because the host's own report has the same limit and holds their texts too.
+const ROOM = 15_040; // variable.value is varchar(15040)
+function stored(state: State): string {
+  const kept = Object.entries(state.problems ?? {});
+  for (;; kept.pop()) {
+    const value = JSON.stringify({ ...state, problems: Object.fromEntries(kept) });
+    if (value.length <= ROOM || !kept.length) return value;
   }
-  // Clear only when nothing at all is waiting, not while a new problem is still being confirmed.
-  if (!Object.keys(current).length && state.mailed?.length)
-    return { next: { seen, mailed: [], mail_at: state.mail_at },
-             mail: { subject: "Queues and Macs are clear again", body: `Clear at ${new Date(now).toISOString()}.\n\nSent by Windmill f/ops/backlog_watch.` } };
-  return { next: { seen, mailed: confirmed.length ? mailed : state.mailed ?? [], mail_at: state.mail_at }, mail: null };
+}
+
+// One check: the problems to store, and the mail that is due. Anything saved that is not Chang's, or in an older form, is
+// dropped: the host finds it again.
+export function decide(state: State, host: Host | string, now: number) {
+  const current = typeof host === "string" ? {} : host.problems;
+  const unseen = (k: string) => typeof host === "string" || !!host.left_out || source(k) in current;
+  const saved = Object.entries(state.problems ?? {}).filter(([k, p]) => chang(k) && (p === true || p > 0));
+  const old = Object.fromEntries(saved), problems: Record<string, number | true> = {};
+  for (const k of Object.keys(current).filter(chang)) {
+    const p = old[k] ?? 0;
+    problems[k] = p === true || p >= CHECKS ? p : p + 1;
+  }
+  for (const [k, p] of saved) if (!(k in current) && unseen(k)) problems[k] = p;
+  const waiting = Object.keys(problems).filter((k) => k in current && due(problems[k])).sort();
+  if (!waiting.length) return { problems, waiting, mail: null };
+  const mailed = Object.values(problems).filter((p) => p === true).length;
+  return { problems, waiting, mail: { subject: `Work is piling up: ${waiting.length} new problem${waiting.length > 1 ? "s" : ""}`,
+    body: [`Found ${iso(now)}:`, ...waiting.map((k) => `- ${current[k]}`),
+      ...(mailed ? [`${mailed} mailed before and still open, not repeated here.`] : []), "",
+      "Only a Send of yours no agent has read for 30 min, or a worker's permission prompt open for 60 min (its coordinator is reminded at 30).",
+      "Each is mailed once. Every other problem goes to its lead in Orca.",
+      "Sent by Windmill f/ops/backlog_watch every 10 min (no AI)."].join("\n") } };
 }
 
 // Failed root runs of our schedules (newest first, FAILED_WINDOW per schedule) not yet seen. A schedule seen for the
@@ -94,8 +96,7 @@ export function newFailures(lists: Record<string, { id: string; canceled?: boole
 export const FAILED_WINDOW = 20;
 
 export function failureMail(lines: { schedule: string; line: string; url: string }[], backlog: { subject: string; body: string } | null) {
-  const cut = (s: string) => (s.length > 120 ? s.slice(0, 119) + "…" : s);
-  return { subject: cut(lines[0].line), // a Tailscale key notice is line one of the Mac check's error
+  return { subject: cut(lines[0].line, 120), // a Tailscale key notice is line one of the Mac check's error
     body: [...lines.flatMap((f) => [`${f.schedule} failed: ${f.line}`, `  ${f.url}`, ""]),
       ...(backlog ? [backlog.subject, backlog.body] : ["Sent by Windmill f/ops/backlog_watch (no AI)."])].join("\n") };
 }
@@ -111,73 +112,75 @@ export async function main(dry_run: boolean = false, test_mail: boolean = false)
     const text = await r.text();
     try { return JSON.parse(text); } catch { return text; }
   };
+  let refused = false; // AgentMail did not take the mail; any other failure is a lost answer
   const send = async (mail: { subject: string; body: string }) => {
+    refused = true;
     const key = await call(`w/${ws}/variables/get_value/${KEY}`);
+    await fetch("https://api.agentmail.to/", { signal: AbortSignal.timeout(30_000) }); // any answer proves the network; none: not sent, not counted
+    refused = false;
     const r = await fetch(`https://api.agentmail.to/v0/inboxes/${encodeURIComponent(FROM)}/messages/send`, { method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      redirect: "manual", // followed, it would fetch a page and count that as accepted
       body: JSON.stringify({ to: [TO], subject: mail.subject, text: mail.body, labels: ["backlog-watch"] }) });
-    if (!r.ok) throw new Error(`agentmail HTTP ${r.status}`);
-    return ((await r.json().catch(() => null))?.message_id ?? "accepted, unreadable reply") as string; // sent: never retry
+    refused = !r.ok;
+    if (refused) throw new Error(`agentmail HTTP ${r.status}`);
+    const id = (await r.json().catch(() => null))?.message_id;
+    return typeof id === "string" && !id.includes(key) ? id : "accepted, unreadable reply"; // sent: never retry
   };
   if (dry_run && test_mail) throw new Error("dry_run and test_mail together: pick one");
   if (test_mail) // a manual run's proof that the mail path works; touches no state
     return { message_id: await send({ subject: "Test: Windmill alerts now come from changbot@agentmail.to",
       body: "One test mail from Windmill f/ops/backlog_watch (no AI). Backlog and job-failure alerts now send from changbot@agentmail.to." }) };
   const now = Date.now();
-  // shortcut: first 100 queued jobs only; page through if the queue ever holds more than 100.
-  const [queue, schedules] = await Promise.all([call(`w/${ws}/jobs/queue/list?per_page=100`),
-    call(`w/${ws}/schedules/list?per_page=100`)]);
-  const runs = Object.fromEntries(await Promise.all(schedules.filter((s: any) => s.enabled).map(async (s: any) =>
-    [s.path, await call(`w/${ws}/jobs/completed/list?schedule_path=${encodeURIComponent(s.path)}&per_page=${LIMITS.failStreak + 7}`)])));
-  let host: unknown = null;
-  try { host = await call(`w/${ws}/variables/get_value/${HOST}`); } catch { /* missing reads as quiet */ }
-  const current: Record<string, string> = { ...problems(queue, runs, now), ...hostProblems(host, now) };
-  for (const p of OURS.filter((p) => !schedules.some((s: any) => s.path === p))) // renamed or deleted: say so
-    current[`missing:${p}`] = `Schedule ${p} is gone, so its failures are no longer mailed (f/ops/backlog_watch OURS)`;
+  let raw: unknown = null;
+  try { raw = await call(`w/${ws}/variables/get_value/${HOST}`); } catch { /* missing reads as quiet */ }
+  const host = hostReport(raw, now);
   // Failed root runs of our schedules, enabled or not; a job of a disabled schedule can still be run by hand.
   const failedRuns = Object.fromEntries(await Promise.all(OURS.map(async (p) => [p, await call(
     `w/${ws}/jobs/completed/list?schedule_path=${encodeURIComponent(p)}&success=false&has_null_parent=true&per_page=${FAILED_WINDOW}`)])));
   let state: State = {};
   let exists = true;
   try { state = JSON.parse(await call(`w/${ws}/variables/get_value/${STATE}`)); } catch { exists = false; }
-  const decided = decide(state, current, now);
+  const { problems, waiting, mail: backlog } = decide(state, host, now);
   const fails = newFailures(failedRuns, state.failed);
-  const next: State = { ...decided.next, failed: fails.failed };
-  let mail = decided.mail;
-  if (fails.out.length) {
-    const site = (process.env.BASE_URL || "").replace(/\/$/, "");
-    mail = failureMail(await Promise.all(fails.out.map(async (f) => {
-      let line = "its error could not be read; open the run";
-      try {
-        const job = await call(`w/${ws}/jobs_u/get/${f.id}`);
-        let error = job?.result?.error ?? job?.result;
-        if (error?.error) error = error.error;
-        line = String(error?.message ?? error ?? "").split("\n")[0].trim() || "no error message";
-      } catch { /* one unreadable job must not hold back the other alerts */ }
-      return { schedule: f.schedule, line, url: `${site}/run/${f.id}?workspace=${ws}` };
-    })), mail);
-  }
-  if (dry_run) return { current, mail, next };
+  const site = (process.env.BASE_URL || "").replace(/\/$/, "");
+  const unsent = await Promise.all(fails.out.map(async (f) => {
+    let line = "its error could not be read; open the run";
+    try {
+      const job = await call(`w/${ws}/jobs_u/get/${f.id}`);
+      let error = job?.result?.error ?? job?.result;
+      if (error?.error) error = error.error;
+      line = String(error?.message ?? error ?? "").split("\n")[0].trim() || "no error message";
+    } catch { /* one unreadable job must not hold back the other alerts */ }
+    return { schedule: f.schedule, line, url: `${site}/run/${f.id}?workspace=${ws}` };
+  }));
+  const mail = unsent.length ? failureMail(unsent, backlog) : backlog;
+  // Until their mail is accepted, new failed runs stay unknown, so the next check finds them again.
+  // shortcut: one count for all failed runs waiting; a new one can get fewer than MAX_SENDS sends.
+  const quiet = typeof host === "string" ? (state.quiet ?? 0) + 1 : undefined, tries = (state.tries ?? 0) + 1;
+  const held = unsent.length ? { ...fails.failed, ...state.failed } : fails.failed;
+  const marked = (to: (p: number) => number | true) => ({ ...problems, ...Object.fromEntries(waiting.map((k) => [k, to(problems[k] as number)])) });
+  const before: State = { problems, quiet, failed: held, tries: unsent.length ? state.tries : undefined };
+  const counted: State = { problems: marked((p) => p + 1), quiet, ...(unsent.length && tries < MAX_SENDS ? { failed: held, tries } : { failed: fails.failed }) };
+  const accepted: State = { problems: marked(() => true), quiet, failed: fails.failed };
+  if (dry_run) return { host, mail, next: before };
   const save = async (value: State) => {
-    await (exists ? call(`w/${ws}/variables/update/${STATE}`, { value: JSON.stringify(value) })
-      : call(`w/${ws}/variables/create`, { path: STATE, value: JSON.stringify(value), is_secret: false,
+    await (exists ? call(`w/${ws}/variables/update/${STATE}`, { value: stored(value) })
+      : call(`w/${ws}/variables/create`, { path: STATE, value: stored(value), is_secret: false,
           description: "f/ops/backlog_watch: checks each problem has lasted, and what was already mailed" }));
     exists = true;
   };
-  // shortcut: a save that applies but loses its reply, or a failed rollback below, drops that one mail; and two runs at
-  // once could mail twice. Only the 10-min schedule runs it (manual runs are test_mail or dry_run, which save nothing);
-  // add a pending-mail queue if alerts are ever found missing.
-  await save(next); // before the mail: if saving fails, no mail goes out (a failed send is retried, see below)
+  // The send is counted before it goes out, so a lost answer or a stopped run repeats a mail at most twice. A refused mail is
+  // not counted and tried at every check. No save, no mail: the run fails and the next check tries again.
+  // shortcut: two runs at once could mail twice. Only the 10-min schedule runs it (manual runs are test_mail or dry_run,
+  // which save nothing).
+  await save(mail ? counted : before);
   let message_id: string | null = null;
   if (mail) {
-    try {
-      message_id = await send(mail);
-    } catch (e) {
-      // retry the mail next check. A dropped connection after AgentMail accepted it mails twice: chosen over losing an
-      // alert (the send API has no idempotency key).
-      await save({ ...next, mailed: state.mailed ?? [], mail_at: state.mail_at, failed: state.failed ?? fails.failed });
-      throw e;
-    }
+    try { message_id = await send(mail); } catch (e) { if (refused) await save(before); throw e; }
+    await save(accepted);
   }
-  return { current, mailed: mail?.subject ?? null, message_id };
+  // A silent host cannot send: this run fails, and f/ops/job_failed_notice tells the usage lead in Orca.
+  if (typeof host === "string" && quiet! >= CHECKS) throw new Error(host);
+  return { host, mailed: mail?.subject ?? null, message_id, unanswered: Object.keys(problems).filter((k) => problems[k] === CHECKS + MAX_SENDS) };
 }
