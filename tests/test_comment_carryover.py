@@ -283,6 +283,21 @@ def test_rerunning_ask_with_the_same_question_keeps_the_verdict(server):
     assert "reposed_at" not in card
 
 
+def test_a_carried_card_that_gets_the_evidence_line_is_not_asked_again(server):
+    """agent-annotate-2t43: whether a copy of the pictures is kept is bookkeeping, no other question."""
+    httpd, slug_dir, _ = server
+    _answer_in_words_then_carry(httpd)
+    request = {k: v for k, v in _stored(slug_dir)["decision_request"].items() if k != "requested_at"}
+
+    code, _ = _call(httpd, "POST", "/api/comments/batch", {"idempotency": "anchor", "items": [
+        {"anchor_id": "s:new", "version": "v2", "text": _stored(slug_dir)["text"], "decision_request": {**request, "keep_evidence": True}}]})
+
+    assert code == 200
+    card = _stored(slug_dir)
+    assert card["decision_request"]["keep_evidence"] is True and card["decision"]["verdict"] == "comment"
+    assert "reposed_at" not in card
+
+
 def test_changing_a_card_answered_in_the_same_version_keeps_the_verdict(server):
     httpd, slug_dir, _ = server
     code, _ = _ask(httpd, "First wording?")

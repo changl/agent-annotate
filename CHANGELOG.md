@@ -1,5 +1,11 @@
 # agent-annotate — changelog
 
+## 2.43.14
+
+- An ask card can say `evidence: yes`. When the reviewer accepts it or picks an option, the page keeps the cited section with its pictures as they were at that moment, as it does for `catalog: yes`, but files nothing in Plans. It also works on a card without options, whose answer is Accept. A card that gets the line in a later version stays the same question; an answer given before that has no pictures. With both lines the card is filed as before. In a card's JSON the field is `keep_evidence` (agent-annotate-2t43).
+- Merging pages takes such kept evidence along (agent-annotate-2t43).
+- In the Send window, "Discard pending" is off, and looks off, whenever Send is off after an error. The number in the header then says "?" as the window does, until the window is closed (agent-annotate-gsec).
+
 ## 2.43.13
 
 - One Send, one number. The Send button and the Send window also count answers on a plan that is not open, and the window lists them with the name of the plan. Before, they went out without being shown. The number beside Send after it is right from the first moment; it could say 7 and change to 11 (agent-annotate-ecsz).
