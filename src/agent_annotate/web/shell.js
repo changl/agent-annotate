@@ -649,7 +649,7 @@ function clearSentDrafts() {
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
-    if (!window.AnnotateTyped?.posted({ key, card: id, doc, text })) return;
+    if (!window.AnnotateTyped?.posted({ key, card: id, doc: doc === 'plans' ? 'plan:' + PLAN_ID : doc, text })) return; // as typed.js files it
     CLEARED.delete(at);
     delete DRAFTS[key];
     hit.push(id);
