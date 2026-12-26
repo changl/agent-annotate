@@ -731,6 +731,18 @@ function lostDrafts() {
   for (const area of [STORE.anchors, STORE.archived]) for (const items of Object.values(area || {})) for (const c of items) lost.delete(c.id);
   return Object.keys(DRAFTS).map(k => [k, draftCard(k), String(DRAFTS[k] || '').trim()]).filter(([, id, text]) => id && text && lost.has(id));
 }
+// Words typed on a plan that is not open: they stay in this browser until he opens it, and the Send window says so.
+function awayDrafts() {
+  const at = draftsKey('plan:'), open = draftsKey('plans');
+  let keys = [];
+  try { keys = Object.keys(localStorage); } catch {} // blocked: nothing is kept there
+  return pageReadOnly() ? [] : keys.filter(k => k.startsWith(at) && k !== open).flatMap(k => {
+    const id = k.slice(at.length), plan = PLANS.find(p => p.id === id);
+    const why = plan ? 'Typed on the plan “' + (plan.title || id) + '”. Open that plan to send it.' : 'Typed on a plan that is no longer on this page.';
+    return Object.entries(readDrafts('plan:' + id)).map(([key, d]) => [key, String((d && d.text) || d || '').trim()])
+      .filter(([key, text]) => text && !(key.startsWith('say:') && String(findCommentById(key.slice(4))?.decision?.text || '').trim() === text)).map(([, text]) => ({ text, why }));
+  });
+}
 // Texts another tab on this page cleared, by document and draft key: sent there, or deleted by hand.
 const CLEARED = new Map();
 // agent-annotate-0gxn: general feedback of a plan leaves its box here when the server has this very text, by its id, whichever
@@ -1636,6 +1648,8 @@ function flattenStore(includeArchived) {
   }
   return all;
 }
+// Those on one anchor: the store keeps them together, so nobody goes through all of it for each finding or Library item.
+const cardsAt = aid => (STORE.anchors?.[aid] || []).map(c => c.anchor_id === aid ? c : { ...c, anchor_id: aid });
 // The comments of the document whose state is loaded (DOC).
 const isListed = c => docOf(c) === DOC && (!c.withdrawn || holdsUnsent(c) || strandedSay(c) || replyDraft(c));
 function flattenAll(includeArchived) {
@@ -2631,14 +2645,17 @@ let liveUnsent = null;
 function unsentThere() {
   if (!LIVE || LIVE === SHOWN) return [];
   if (!liveUnsent || liveUnsent.live !== LIVE) {
-    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(c => unsentMine(c) || ownUnsent(c)).map(c => ({ ...c, anchor_id: aid }))) };
+    liveUnsent = { live: LIVE, cards: Object.entries(LIVE.anchors || {}).flatMap(([aid, items]) => items.filter(takes).map(c => ({ ...c, anchor_id: aid }))) };
   }
   // A comment on its way from here may be on the server already, and is shown here under another id.
   return pendingEdits.size ? liveUnsent.cards.filter(unsentMine) : liveUnsent.cards;
 }
 const ownUnsent = c => isMine(c.author) && needsPush(c);
+// What the server takes with a Send of this reviewer.
+const takes = c => isRoundPending(c) || isReopenPending(c) || needsPush(c, true);
 // All that goes out with card `c`, to see whether two copies of it differ: also the words of a comment of his own.
-const partsOf = c => [...unsentParts(c), ...(ownUnsent(c) && !pendingEdits.size ? ['comment|' + c.text] : [])].sort().join('\n');
+// Something older, without a mark of its own, is named by its card.
+const partsOf = c => [...unsentParts(c), ...(ownUnsent(c) && !pendingEdits.size ? ['comment|' + c.text] : [])].sort().join('\n') || (takes(c) && !pendingEdits.size ? 'card|' + c.id : '');
 function savedElsewhere() {
   const cards = unsentThere();
   if (!cards.length) return [];
@@ -2665,7 +2682,22 @@ function tabElsewhere(tab, unlisted) {
     return unlisted ? !had : had !== partsOf(now);
   });
 }
-const changedCards = () => [...DOCS.flatMap(doc => withDoc(doc, changedElsewhere)), ...countOnce(() => TABS.flatMap(tab => tabElsewhere(tab)))].map(c => c.id);
+// What goes out with a Send though no tab lists it: his answer on a plan that is not open, or on a question the Library or
+// Findings no longer shows. The server takes every unsent card of his, so each is counted and has its line, in its own tab.
+function strays(tab) { return pageReadOnly() || tab === 'review' ? [] : counted('strays ' + tab, () => straysNow(tab)); }
+function straysNow(tab) {
+  const plans = tab === 'plans', listed = plans ? null : new Set((window.AA?.providers[tab]?.pending?.() || []).map(it => it.id));
+  const stray = c => commentCategory(c) === tab && (plans ? docOf(c) !== tab : !listed.has(c.id)) && takes(c);
+  const cards = new Map(flattenStore(false).filter(stray).map(c => [c.id, c]));
+  if (plans) unsentThere().filter(c => stray(c) && !cardSaves.has(c.id)).forEach(c => cards.set(c.id, c)); // the others: tabElsewhere
+  return [...cards.values()].map(c => {
+    const push = needsPush(c, true), number = NUM_MAP[c.id] || c.number;
+    return { id: c.id, doc: c.doc, kind: push ? 'push' : 'round', where: (PLANS.find(p => 'plan:' + p.id === c.doc) || {}).title || '',
+      label: (number ? '#' + number + ' · ' : '') + (hasDecisionRequest(c) ? displayPrompt(c) : firstLine(c.text)),
+      answer: push ? sendCommentText(c) : [decisionAnswer(c) ? answerLabel(c).text : '', ...goingNotes(c)].filter(Boolean).join('\n\n') };
+  });
+}
+const changedCards = () => [...DOCS.flatMap(doc => withDoc(doc, changedElsewhere)), ...countOnce(() => [...TABS.flatMap(tab => tabElsewhere(tab)), ...tabElsewhere('plans').filter(c => !docOf(c))])].map(c => c.id);
 // The Send summary opens on what the server has now: answers saved in another tab join the list.
 let summaryRead = { at: 0, done: null };
 async function readUnsent() {
@@ -5628,26 +5660,28 @@ function wireHeader() {
 // comments are pushed.
 // A comment needs pushing only if it's open AND has user-side activity newer
 // than its last push (2.20 rule, kept).
-function needsPush(c) {
-  // The server's _comment_needs_push: a pending reopen goes with the round.
+function needsPush(c, mine) {
+  // The server's _comment_needs_push: a pending reopen goes with the round. `mine`: only what a Send of this reviewer takes.
+  const his = mine ? isMine : a => !isAgentAuthor(a);
   if (c.round_pending || (c.decision && c.decision.round_pending)) return false;
   if (c.status === 'archived') return false;
   const edited = isMine(c.author) && ownEdited(c);
   if (c.status !== 'open' && !edited && !cardNotes(c).some(n => n.pending)) return false;
+  if (mine && !isAgentAuthor(c.author) && !isMine(c.author) && !c.flagged_for_session) return false; // the other one's own Send comes first
   const flaggedAt = c.flagged_at ? tsOf(c.flagged_at) : 0;
-  let latest = !isAgentAuthor(c.author) && c.created_at ? tsOf(c.created_at) : 0;
+  let latest = his(c.author) && c.created_at ? tsOf(c.created_at) : 0;
   // The server's _only_moved: up to 2.43.6 a moved pin set the edit time. One opened again since is still handled for the agent.
   // Releases before November 2026 kept no agent_snapshot, but the time of a resolution and the agent's explanation.
   const handled = c.agent_snapshot ? (c.agent_snapshot.status || 'open') !== 'open' : !!c.response_text || (!!c.resolved_at && tsOf(c.resolved_at) >= flaggedAt);
   const openedAgain = handled && c.status === 'open';
   const moved = !isAgentAuthor(c.author) && c.reanchor && c.reanchor.strategy === 'manual-repin' && !openedAgain
     && Math.abs(tsOf(c.edited_at) - tsOf(c.reanchor.ts)) <= 2000;
-  if (c.edited_at && !moved && !isAgentAuthor(c.edited_by || c.author)) latest = Math.max(latest, tsOf(c.edited_at));
+  if (c.edited_at && !moved && his(c.edited_by || c.author)) latest = Math.max(latest, tsOf(c.edited_at));
   for (const r of (c.replies || [])) {
-    if (!isAgentAuthor(r.author) && !r.discarded_at) latest = Math.max(latest, tsOf(r.ts));
+    if (his(r.author) && !r.discarded_at) latest = Math.max(latest, tsOf(r.ts));
   }
-  if (c.decision && !c.decision.discarded_at && !isAgentAuthor(c.decision.by)) latest = Math.max(latest, tsOf(c.decision.ts));
-  if (edited || (c.replies || []).some(r => goesNext(r) && !isAgentAuthor(r.author))) return true;
+  if (c.decision && !c.decision.discarded_at && his(c.decision.by)) latest = Math.max(latest, tsOf(c.decision.ts));
+  if (edited || (c.replies || []).some(r => goesNext(r) && his(r.author))) return true;
   if (!latest) return false;
   if (!c.flagged_for_session) return true;
   return latest > flaggedAt;
@@ -5992,7 +6026,7 @@ async function prepareDocCore(taken, held) {
 // A reopened finding this reviewer has not sent yet.
 function isReopenPending(c) {
   const last = (c.reopened || []).slice(-1)[0];
-  return !!(c.round_pending && last && IDENTITY && (IDENTITY.reviewer_authors || [IDENTITY.email]).includes(last.by));
+  return !!(c.round_pending && c.status !== 'archived' && last && IDENTITY && (IDENTITY.reviewer_authors || [IDENTITY.email]).includes(last.by));
 }
 // Everything this reviewer has recorded for the page's one round.
 function pageRoundPending() {
@@ -6127,11 +6161,12 @@ async function submitPageNow(alsoPending, receipt, say) {
   // em5q V1: a server that cannot hold a card back would send it with the rest.
   const stopped = held.size && !(CAPS && CAPS.held);
   if (stopped) { failed.push(...roundLines, ...pushLines); doRound = doPush = false; }
-  const already = [];
+  const already = [], recorded = [];
   // em5q T1: a reply with nothing pending sends nothing (it had already gone); the lines the server held back did not go.
   const account = (j, its) => {
     if (!j) { failed.push(...its); return; }
     last = j; delivered = delivered || j.delivery === 'active_monitor';
+    recorded.push(...j.receipt || []);
     const kept = new Set(j.held_ids || []), gone = new Set(j.gone_ids || []); // gone: sent or discarded in another tab
     const unlisted = new Set(j.unlisted_ids || []); // another copy of the question went, without these words: nothing is said of them
     its.filter(it => !unlisted.has(it.id)).forEach(it => (kept.has(it.id) ? failed : j.delivery === 'noop' || gone.has(it.id) ? already : sent).push(it));
@@ -6182,7 +6217,8 @@ async function submitPageNow(alsoPending, receipt, say) {
   // Its card arrived too late: neither sent nor failed, and no longer among the texts without a card.
   const late = Object.keys(taken).flatMap(doc => withDoc(doc, () => { const lost = new Set(lostDrafts().map(([key]) => key));
     return [...waiting[doc]].filter(([key, text]) => DRAFTS[key] === text && !lost.has(key) && !failedIds.has(doc + '|' + draftCard(key))); })).length;
-  return { ok: !failed.length, late, sent, failed, already, unknown, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
+  // The lines as the server recorded them, which History counts too: also what it took without a line of this tab.
+  return { ok: !failed.length, late, sent: recorded.length ? recorded : sent, failed, already, unknown, stopped: !!stopped, sentCount, delivered, automatic: true, any: !!last, send_id: sendId, delivery_id: last?.delivery_id, readBack: back };
 }
 // em5q: the activity each card showed when a Send's request left (`leaving`):
 // on the answer, the cards it names show that activity as sent at once; anything
@@ -6239,7 +6275,7 @@ async function discardPage() {
   // uzd.10: the one read-back of this Discard; the caller shows it with reload(result.readBack).
   const back = readBack();
   await Promise.all(Object.values(back));
-  return { count: j.comment_count != null ? j.comment_count : 0, readBack: back };
+  return { count: j.comment_count || 0, edits: j.edit_count || 0, readBack: back };
 }
 function wireRoundBar() {
   let t = null;
@@ -7140,8 +7176,11 @@ window.AnnotateDocs = {
   olderShown: (doc) => withDoc(doc, () => !!CURRENT_VERSION && !!latestVersion() && CURRENT_VERSION !== latestVersion()),
   roundStats: (doc) => withDoc(doc, roundStats),
   countOnce,
+  counted,
+  cardsAt,
   sendables: (doc) => withDoc(doc, sendables),
   elsewhere: (tab) => tabElsewhere(tab, true).length,
+  strays,
   goingNotes,
   commentLine,
   sentence: (doc) => withDoc(doc, summarySentence),
@@ -7156,6 +7195,7 @@ window.AnnotateDocs = {
   pause,
   readUnsent,
   lostDrafts: (doc) => withDoc(doc, () => lostDrafts().map(([, id, text]) => ({ text, loading: stillLoading(id), over: overLimit(id), why: keptWhy(id) }))),
+  awayDrafts,
   cardsStuck: () => alsoFailed && DOCS.some(doc => withDoc(doc, lostDrafts).some(([, id]) => stillLoading(id))),
   discardPage,
   pageRoundPending,

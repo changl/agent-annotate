@@ -1,5 +1,15 @@
 # agent-annotate — changelog
 
+## 2.43.13
+
+- One Send, one number. The Send button and the Send window also count answers on a plan that is not open, and the window lists them with the name of the plan. Before, they went out without being shown. The number beside Send after it is right from the first moment; it could say 7 and change to 11 (agent-annotate-ecsz).
+- The page and the server now use the same rule for what a Send takes. A second reviewer's note on a plan that is not open is no longer counted as yours, and an answer on a hidden plan has its line (agent-annotate-ecsz).
+- A reopened finding whose save has not arrived waits for the next Send, as answers and notes do. When the page cannot count or show what goes out, the Send window still opens, says so, offers a reload, and Send is off (agent-annotate-ecsz).
+- A comment on a place that two findings share counts once and has one line in the Send window (agent-annotate-ecsz).
+- "Discard pending" also works when the only answer was given on another computer, and the line after it also counts the Library changes it took (agent-annotate-ecsz).
+- Words typed on a plan that is not open and not saved are named in the Send window. They stay on this device and do not go out until you open that plan (agent-annotate-ecsz).
+- Counting what waits no longer goes through the whole list once for each finding and each Library item (#40128).
+
 ## 2.43.12
 
 - After Refresh to a new version, text that was typed but not sent can be off the screen. The line beside Send then says "Your text is still here. Show"; on a phone it stands in the bar at the bottom. Show opens the card and brings the text into view. The page never scrolls there by itself. While a Send is on its way or was refused, the line says that first. "Typed on this device" has the same Show (agent-annotate-ky7t).

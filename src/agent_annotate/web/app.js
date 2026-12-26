@@ -136,10 +136,11 @@
   function sendCount(id) {
     const d = DOCS();
     try {
-      if (isDoc(id)) { const s = d && d.docs.includes(id) ? d.sendables(id) : null; return { pending: s ? s.total : 0, loading: !!(s && s.loading) }; }
+      const more = d ? d.strays(id).length : 0;
+      if (isDoc(id)) { const s = d && d.docs.includes(id) ? d.sendables(id) : null; return { pending: (s ? s.total : 0) + more, loading: !!(s && s.loading) }; }
       const p = providers[id];
-      return { pending: (p && p.pending ? p.pending().length : 0) + (d ? d.elsewhere(id) : 0), loading: false };
-    } catch (e) { console.warn('[annotate] send count', id, e); return { pending: 0, loading: false }; }
+      return { pending: (p && p.pending ? p.pending().length : 0) + (d ? d.elsewhere(id) : 0) + more, loading: false };
+    } catch (e) { console.warn('[annotate] send count', id, e); return { pending: 0, loading: false, failed: true }; }
   }
   function counts() {
     const cats = DOCS() && DOCS().categories();
@@ -631,8 +632,14 @@
     lastSend.result = result;
     refresh();
   }
+  // agent-annotate-ecsz: after any error in the count or in the window's list, the window says so and Send is off.
+  let unsure = false;
+  function counted() {
+    try { return AA.counts(); } catch (e) { console.error('[annotate] send count', e); return Object.fromEntries(AA.ALL_TABS.map(t => [t.id, { needs: 0, pending: 0, failed: true }])); }
+  }
+  const numberOf = p => p.failed ? '?' : p.loading ? '…' : String(p.total);
   // What each tab would send now.
-  function plan(k = AA.counts()) {
+  function plan(k = counted()) {
     const out = [];
     let total = 0;
     AA.TABS.forEach(t => {
@@ -640,18 +647,18 @@
       out.push({ id: t.id, label: t.label, n });
       total += n;
     });
-    return { tabs: out, total, loading: Object.values(k).some(t => t.loading) };
+    return { tabs: out, total, loading: Object.values(k).some(t => t.loading), failed: Object.values(k).some(t => t.failed) };
   }
 
   // ── Header Send, progress and the phone Send bar ───────────────────────
-  function refresh(counts) { AA.once(() => refreshNow(counts)); }
+  function refresh(counts) { try { AA.once(() => refreshNow(counts)); } catch (e) { console.error('[annotate] Send', e); if (!sending) render(); } }
   function refreshNow(counts) {
-    const k = counts || AA.counts(), p = plan(k);
+    const k = counts || counted(), p = plan(k);
     const btn = $('#send-btn');
     // #40118: no number while what goes out is not known, so it never counts up and down.
-    $('#send-count').textContent = p.loading ? '…' : String(p.total);
-    btn.disabled = (p.total === 0 && !p.loading) || sending;
-    btn.title = p.loading ? 'Loading what you wrote…' : p.total === 0 ? 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
+    $('#send-count').textContent = numberOf(p);
+    btn.disabled = (p.total === 0 && !p.loading && !p.failed) || sending; // after an error the window says what is wrong
+    btn.title = p.failed ? 'What goes out could not be counted' : p.loading ? 'Loading what you wrote…' : p.total === 0 ? 'Nothing to send yet' : 'Send ' + p.total + ' item' + (p.total === 1 ? '' : 's') + ' to the agent (⌘↵)';
     // B1: "x of n decided" belongs to the document on screen.
     const docs = window.AnnotateDocs;
     const doc = AA.isDoc(AA.view) && docs && docs.docs.includes(AA.view) ? AA.view : null;
@@ -687,8 +694,8 @@
     bar.classList.toggle('is-on', show);
     bar.style.display = show ? '' : 'none';
     document.body.classList.toggle('has-round-bar', show);
-    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : p.loading ? (stuck ? 'Older cards not loaded' : 'Loading what you wrote…') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
-    $('#round-pending-n').textContent = p.loading ? '…' : String(p.total);
+    $('#round-bar-main').textContent = s && s.total ? (s.decided + ' of ' + s.total + ' decided') : p.failed ? 'Not counted' : p.loading ? (stuck ? 'Older cards not loaded' : 'Loading what you wrote…') : (p.total ? p.total + ' to send' : 'Nothing to send yet');
+    $('#round-pending-n').textContent = numberOf(p);
     const fb = $('#round-finish-btn');
     fb.disabled = btn.disabled;
     fb.title = btn.title;
@@ -697,7 +704,7 @@
     if (away) sayAway(sub, away, 'round-bar-sub');
     else sub.textContent = live ? note.text : stuck ? 'Older cards not loaded; your text is kept' : elsewhere.length ? 'Needs you: ' + elsewhere.join(' · ') : (lastWords || '');
     if (!away) sub.className = 'round-bar-sub' + (live && note.cls ? ' ' + note.cls : '');
-    if (open && !sending) { if (!composing && contents(p) !== drawnFor) render(); else syncCounts(p); }
+    if (open && !sending) { if (!composing && (unsure || p.failed || contents(p) !== drawnFor)) render(); else syncCounts(p); }
   }
   function sayAway(el, text, cls) {
     el.className = cls + ' is-away';
@@ -724,7 +731,8 @@
     if (drawnOwn === null || !box || !box.contains(document.activeElement)) drawnOwn = own ? docs.docs.flatMap(t => docs.items(t)).filter(it => it.id === own).map(it => it.kind).join() : '';
     return JSON.stringify([own, drawnOwn, c && [c.status, c.flagged_at, !!c.withdrawn, d && [d.id, d.ts, !!d.round_pending], docs.goingNotes(c)], p.tabs.map(t => !AA.isDoc(t.id) ? [t.n, AA.providers[t.id]?.pending?.().map(it => [it.id, it.label, it.answer])] : !docs || !docs.docs.includes(t.id) ? t.n
       : docs.items(t.id).filter(it => it.id !== own).map(it => [it.id, it.kind, /^gf:/.test(it.id) ? '' : it.answer])),
-    docs ? docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]) : []]); // the window says how many are not answered
+    docs ? p.tabs.flatMap(t => docs.strays(t.id)) : [],
+    docs ? [...docs.docs.flatMap(d => [docs.openQuestions(d), ...docs.lostDrafts(d)]), ...docs.awayDrafts()] : []]); // the window says how many are not answered
   }
   // A redraw keeps the cursor, and waits while an input method is composing a character.
   function place() {
@@ -762,10 +770,24 @@
     if (by < 0) pin(win, at.top - by); else pin(win, at.top, at.bottom - by);
     list.scrollTop = scroll + Math.max(0, by);
   }
-  function render() { if (open) AA.once(renderNow); }
+  function render() {
+    if (!open) return;
+    unsure = $('#sum-list').hidden = $('#sum-gf-host').hidden = false;
+    try { AA.once(renderNow); } catch (e) { console.error('[annotate] Send window', e); unsure = true; cannotShow(); }
+  }
+  // Counts and draws nothing itself, so no error can come out of here. The list is hidden, not emptied: what is typed in it stays.
+  function cannotShow() {
+    const kept = $('#typed-full')?.hidden === false ? 'copy what you typed first, this browser does not keep it.' : 'what you typed is kept.';
+    $('#round-confirm-sub').innerHTML = esc([waitLine || (shownFor && shownSay), 'The Send window could not be shown. Reload the page; ' + kept].filter(Boolean).join(' '))
+      + ' <button type="button" class="btn btn-xs btn-ghost" data-reload-page>Reload</button>';
+    $('#sum-list').hidden = $('#sum-gf-host').hidden = $('#round-submit-btn').disabled = $('#round-discard-btn').disabled = true;
+    const count = $('#sum-send-n');
+    if (count) count.textContent = '?';
+  }
   function renderNow() {
     const back = place(), still = window.AnnotateTyped?.holdAll(), held = holdTop(); // here, for any news can draw it: a delivery's too
     const p = plan();
+    if (p.failed) throw new Error('not counted');
     const docs = window.AnnotateDocs;
     const list = $('#sum-list');
     const scroll = list.scrollTop;
@@ -775,6 +797,7 @@
       <div class="sp-sum-note" data-sum-sub="${t.id}"></div>
       <div class="sum-tab-body" id="sum-body-${t.id}"></div></section>`).join('');
     const phrases = [];
+    const rows = its => its.map(it => `<div class="sum-row rl-row"><div class="rl-k"><span class="rl-num"></span><span class="rl-q">${esc((it.where ? it.where + ' · ' : '') + it.label)}</span></div><div class="rl-a"><p class="rl-note">${esc(it.answer || '')}</p></div></div>`).join('');
     p.tabs.forEach(t => {
       const body = document.getElementById('sum-body-' + t.id);
       const sub = list.querySelector(`[data-sum-sub="${t.id}"]`);
@@ -782,14 +805,16 @@
         // A document not on screen with nothing to send: one line.
         sub.textContent = 'Nothing to send yet.';
       } else if (AA.isDoc(t.id)) {
-        if (!docs.docs.includes(t.id)) { sub.textContent = 'Nothing to send yet.'; return; }
-        docs.renderSummaryInto(t.id, body);
+        const shown = docs.docs.includes(t.id); // every plan can be hidden: then none is open, and what goes has its line all the same
+        if (shown) docs.renderSummaryInto(t.id, body);
         // The tab's phrase goes into the dialog's one line.
-        const phrase = docs.sentence(t.id);
+        const others = docs.strays(t.id), rest = body.querySelector('.sum-rest-hdr');
+        if (rest) rest.insertAdjacentHTML('beforebegin', rows(others)); else body.insertAdjacentHTML('beforeend', rows(others));
+        const phrase = [shown && docs.sentence(t.id), others.length && others.length + ' on another plan'].filter(Boolean).join(' and ');
         if (phrase) phrases.push([t.label, phrase]);
         else sub.textContent = 'Nothing to send yet.';
         // The unanswered line sits just above 'Not in this Send', which lists them.
-        const w = docs.warning(t.id);
+        const w = shown && docs.warning(t.id);
         if (w) {
           const el = document.createElement('div');
           el.className = 'sum-warn';
@@ -798,15 +823,15 @@
         }
       } else {
         const pr = AA.providers[t.id];
-        const items = pr && pr.pending ? pr.pending() : [];
+        const items = (pr && pr.pending ? pr.pending() : []).concat(docs ? docs.strays(t.id) : []);
         sub.textContent = items.length ? '' : 'Nothing to send yet.';
         if (items.length) phrases.push([t.label, items.length + (items.length === 1 ? ' change' : ' changes')]);
-        body.innerHTML = items.map(it => `<div class="sum-row rl-row"><div class="rl-k"><span class="rl-num"></span><span class="rl-q">${esc(it.label)}</span></div><div class="rl-a"><p class="rl-note">${esc(it.answer || '')}</p></div></div>`).join('');
+        body.innerHTML = rows(items);
       }
       if (!sub.textContent) sub.hidden = true;
     });
     // #40118: typed text that cannot go yet, or whose card is gone, is named here and stays on this device.
-    const kept = docs ? docs.docs.flatMap(d => docs.lostDrafts(d)) : [];
+    const kept = docs ? [...docs.docs.flatMap(d => docs.lostDrafts(d)), ...docs.awayDrafts()] : [];
     if (kept.length) list.insertAdjacentHTML('afterbegin', '<section class="kept-drafts"><div class="sp-sum-cat">Not in this Send, kept on this device</div>'
       + kept.map(k => `<div class="kept-draft"><div class="kept-draft-say">${esc(k.why)}</div><p>${esc(k.text)}</p></div>`).join('') + '</section>');
     list.querySelectorAll('[data-sum-open]').forEach(a => a.addEventListener('click', () => close()));
@@ -822,9 +847,9 @@
     syncCounts(p);
   }
   function syncCounts(p) {
-    $('#round-submit-btn').disabled = p.total === 0 || sending;
+    $('#round-submit-btn').disabled = p.total === 0 || p.failed || unsure || sending;
     const count = $('#sum-send-n'); // not there while the button says "Sending…"
-    if (count) count.textContent = p.loading ? '…' : String(p.total);
+    if (count) count.textContent = numberOf(p);
     p.tabs.forEach(t => { const b = $(`#sum-list [data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
     $('#round-discard-btn').disabled = pending === 0 || sending;
@@ -895,7 +920,7 @@
       const until = Date.now() + 30000;
       for (let n = 1; !(got = await docs.askSaved(cut.id)) || !(got.sent || got.old || Date.now() > until); n++) await docs.pause(n);
     }
-    const sent = got && got.sent, n = sent ? sent.comment_count + sent.edit_count : 0;
+    const sent = got && got.sent, n = !sent ? 0 : sent.receipt ? sent.receipt.length : sent.comment_count + sent.edit_count;
     if (sent) { setNote(n ? '✅ Your Send arrived (' + n + ')' : 'Your Send arrived: everything had already been sent', 'is-success', 20000); return; }
     const line = got && got.old ? 'Not known whether your Send arrived. What still waits here has not gone: press Send again.' : 'The Send did not go out. Press Send again.';
     setNote(line, 'is-queued', 20000);
@@ -907,6 +932,7 @@
   }
   async function submit() {
     const p = plan();
+    if (p.failed || unsure) { render(); return; }
     if (p.total === 0 || sending) return;
     sending = true;
     shownFor = null;
@@ -927,7 +953,7 @@
         if (!t.n) return;
         const lines = AA.isDoc(t.id) ? docs.items(t.id) : (AA.providers[t.id] && AA.providers[t.id].pending ? AA.providers[t.id].pending() : []);
         // `kind` and `id` (UI-2) tell the shell which call carries a line.
-        lines.forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
+        lines.concat(docs.strays(t.id)).forEach(it => items.push({ cat: t.id, label: it.label, answer: it.answer || '', kind: it.kind, id: it.id, doc: it.doc }));
       });
       const libraryPending = !!(AA.providers.library && AA.providers.library.roundPending && AA.providers.library.roundPending());
       r = await docs.submitPage(libraryPending, items, say);
@@ -937,6 +963,7 @@
       submitBtn.innerHTML = submitHtml;
       sending = false;
       btns.forEach(b => { b.disabled = false; });
+      if (unsure) cannotShow();
       if (locked) lock(false);
     }
     // UI-2: the receipt lists only what was sent; what failed stays pending.
@@ -961,7 +988,7 @@
       // em5q: the result never waits for a read; while the summary shows this Send, every redraw keeps its line.
       shownFor = r;
       shownSay = failedSay || failedText;
-      $('#round-confirm-sub').textContent = shownSay;
+      if (unsure) cannotShow(); else $('#round-confirm-sub').textContent = shownSay;
       if (!open) setNote(shownSay, 'is-queued', 20000); // freed and closed meanwhile
       if (r) afterSend(r);
       return;
@@ -1015,6 +1042,7 @@
     try { r = await docs.discardPage(); } catch (e) { console.error('[annotate] discard', e); } finally {
       sending = false; // em5q: its request has the 15 s limit; whatever happens, the summary works again
       btns.forEach(b => { b.disabled = false; });
+      if (unsure) cannotShow();
     }
     if (r == null) {
       $('#round-confirm-sub').textContent = 'Failed to discard — try again.';
@@ -1022,7 +1050,7 @@
     }
     const n = r.count;
     close();
-    setNote('Discarded ' + n + ' pending verdict' + (n === 1 ? '' : 's') + ' — nothing sent', '', 5000);
+    setNote('Discarded ' + n + ' pending verdict' + (n === 1 ? '' : 's') + (r.edits ? ' and ' + r.edits + ' Library change' + (r.edits === 1 ? '' : 's') : '') + ' — nothing sent', '', 5000);
     await docs.reload(r.readBack);  // discardPage read the page back already
   }
 

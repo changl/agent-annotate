@@ -304,7 +304,7 @@ def test_words_on_an_older_copy_are_never_called_gone_when_the_question_was_sent
         last = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])
         assert [line["answer"] for line in last["receipt"]] == [x["text"] for x in last["answers"]] == [
             "Saved note\n\nDraft words" if older.startswith("a draft") else "Saved note"]
-        assert ("(2)" if older.startswith("a draft") else "(1)") in a.locator("#send-note").text_content()
+        assert "(1)" in a.locator("#send-note").text_content()  # as History: the draft and the note are one line of one question
         _shows(a, "0")
         assert _count(a) == "0"
 

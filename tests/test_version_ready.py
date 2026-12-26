@@ -466,6 +466,20 @@ def test_a_held_card_is_held_in_every_copy(round_server, tmp_path, send):
     assert status == 200 and sent["comment_ids"] == ["other"], sent
 
 
+def test_a_held_reopening_waits_for_the_next_send(round_server):
+    directory, httpd = round_server
+    def finding(cid, n):
+        return dict(_card(), id=cid, version="v1", author="agent:test", number=n, category="findings", anchor_id=f"finding:{n}", finding={"set": "design", "title": cid},
+                    round_pending=True, reopened=[{"by": "anonymous", "ts": "2026-11-10T01:00:00Z", "text": "Still wrong " + cid}])
+    (directory / "comments.json").write_text(json.dumps(
+        {"schema_version": 2, "anchors": {"finding:1": [finding("held", 1)], "finding:2": [finding("other", 2)]}, "archived": {}}))
+    for body, went in (({"held": ["held"]}, ["other"]), ({}, ["held"])):
+        status, sent = _reviewer_post(httpd, "/api/rounds/submit", body)
+        assert status == 200 and sent["comment_ids"] == went, sent
+        last = json.loads((directory / "rounds.ndjson").read_text().splitlines()[-1])
+        assert [a["text"] for a in last["answers"]] == ["Still wrong " + went[0]]
+
+
 # em5q, repair 2.
 @pytest.mark.parametrize("send", ["/api/rounds/submit", "/api/push-session"])
 def test_a_held_archived_card_holds_its_active_copy(round_server, tmp_path, send):

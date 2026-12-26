@@ -243,6 +243,8 @@ def test_a_send_asked_again_goes_once(page, server, path):  # noqa: F811
         assert again[key] == first[key], key
     rounds = (directory / "rounds.ndjson").read_text().splitlines()
     assert len(rounds) == 1 and page.events() == events
+    said = json.loads(rounds[0])["receipt"]  # the page's number of this Send is how many lines these are
+    assert first["receipt"] == again["receipt"] == page.call("GET", "/api/saved?id=send-0001")["sent"]["receipt"] == said and len(said) == 1
     assert page.card(cid)["replies"][-1]["sent_at"] is None
     assert page.call("POST", path, {**SEND, "send_id": "send-0002"})["comment_ids"] == [cid]
 
@@ -262,6 +264,14 @@ def test_a_send_with_nothing_new_stays_that_when_it_is_asked_again(page, path): 
         assert first["delivery"] == again["delivery"] == "noop" and again["comment_ids"] == [] and page.events() == events
         assert page.call("GET", f"/api/saved?id={mine['send_id']}")["sent"]["comment_count"] == 0
         assert late in page.call("POST", "/api/push-session", {**SEND, "send_id": f"send-next-{len(named)}"})["comment_ids"]
+
+
+def test_a_send_answers_with_the_lines_it_recorded_also_those_the_page_did_not_list(page):  # noqa: F811
+    listed, unlisted = page.ask(), page.ask()
+    page.answer(listed, SAVE, **A, text="A")
+    page.answer(unlisted, OTHER_SAVE, **A, text="A")
+    got = page.call("POST", "/api/rounds/submit", {"send_id": "send-0003", "receipt": [{"cat": "review", "label": "#1", "answer": "A", "id": listed}]})
+    assert sorted(got["comment_ids"]) == sorted([listed, unlisted]) and len(got["receipt"]) == 2
 
 
 def test_a_push_under_the_id_of_its_round_still_goes(page):  # noqa: F811

@@ -49,7 +49,7 @@
     if (!selected || !BY[selected]) selected = (UI.local.get('find:selected', null) in BY) ? UI.local.get('find:selected', null) : (F[0] && F[0].id);
   }
   // A reviewer's comments on a finding: plain comments on its anchor.
-  const commentsOf = (f) => D().comments(false).filter(c => c.anchor_id === f.anchor_id && !c.decision_request);
+  const commentsOf = (f) => D().cardsAt(f.anchor_id).filter(c => !c.decision_request);
   // A finding's short name: its set's item label and number ("Gap 3").
   const tag = (f) => ((SETS[f.finding.set] && SETS[f.finding.set].item_label) || 'Finding') + ' ' + (f.number || '');
   const titleOf = (f) => f.finding.title || D().displayPrompt(f);
@@ -115,7 +115,8 @@
         const notes = d.goingNotes(f).join('\n\n');
         out.push({ item: f.id, id: f.id, label, answer: notes ? 'Comment: ' + notes : d.decisionAnswer(f) ? d.answerLabel(f).text : 'Comment: ' + (f.text || ''), kind: 'push' });
       }
-      commentsOf(f).filter(c => d.needsPush(c)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: d.commentLine(c), kind: 'push' }));
+      // Two findings can share an anchor: a comment there goes out once, so it has one line.
+      commentsOf(f).filter(c => d.needsPush(c) && !out.some(x => x.id === c.id)).forEach(c => out.push({ item: f.id, id: c.id, label, answer: d.commentLine(c), kind: 'push' }));
     });
     return out;
   }
@@ -431,7 +432,7 @@
     held?.();
   });
   AA.provider('findings', {
-    pending: () => { load(); return pendingItems(); },
+    pending: () => { const make = () => { load(); return pendingItems(); }; return D() ? D().counted('findings', make) : make(); },
     afterSend() { load(); if (shown) renderAll(); },
     async show(h) { load(); shown = true; applyHash(h); },
     hide() { shown = false; },
