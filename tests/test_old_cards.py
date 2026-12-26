@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from test_page_store import PLAN, REVIEW, _kept, _q, _store
 
+from agent_annotate.categories import _follows_viewer
 from agent_annotate.cli import _item_numbers
 from agent_annotate.old_cards import old_cards
 from agent_annotate.sync_server import _page_rules, _page_store
@@ -31,6 +32,25 @@ def test_the_short_list_and_the_old_cards_together_are_all_that_is_shown(doc, ve
     assert len(set(old["ids"]) - _kept(page)) == left["earlier"] and old["next"] is None and old["total"] == len(old["ids"])
     assert len(set(_ask(store, doc, version, "rest")["ids"]) - _kept(page)) == left["rest"]
     assert "plan-v3" not in old["ids"] and "now" not in old["ids"]
+
+
+@pytest.mark.parametrize("doc,version", [("review", "v3"), ("plan:p", "v2")])
+def test_an_open_card_with_the_agents_reply_last_is_in_the_short_list_and_a_resolved_one_is_not(doc, version):
+    """agent-annotate-mmz9: it waits for the reviewer, whatever version it is on."""
+    store, sent = _store(), {"flagged_for_session": True, "flagged_at": "2026-09-05T00:00:00Z"}
+    said = [{"author": "agent:t", "text": "Which one?", "ts": "2026-09-06T00:00:00Z"}]
+    mine = {"anchor_id": "s:mine", "version": "v1", "author": "reviewer@example.test", "status": "open", "text": "Why?", "created_at": "2026-09-01T00:00:00Z", **sent}
+    answered = _q("answered", "s:mine", "v1", "Which way?", decision={"verdict": "comment", "text": "Left", "by": mine["author"], "ts": "2026-09-04T00:00:00Z"}, **sent)
+    cards = [{**mine, "id": "replied", "replies": said}, {**answered, "replies": said},
+             {**mine, "id": "no reply yet", "replies": []}, {**mine, "id": "resolved", "replies": said, "status": "resolved_in_version"},
+             {**mine, "id": "addressed", "replies": said, "status": "addressed_by_agent"},
+             {**mine, "id": "his word last", "replies": said + [{"author": mine["author"], "text": "This", "ts": "2026-09-07T00:00:00Z", "sent_at": "2026-09-08T00:00:00Z"}], "flagged_at": "2026-09-08T00:00:00Z"}]
+    store["anchors"]["s:mine"] = [c if doc == "review" else {**c, "doc": doc, "category": "plans"} for c in cards]
+    wait, rest = {"replied", "answered"}, {c["id"] for c in cards} - {"replied", "answered"}
+    page, old = _page_store(store, {}, DOCS), set(_ask(store, doc, version)["ids"])
+    assert wait <= _kept(page) and not rest & _kept(page)
+    assert rest <= old and not wait & old and len(old - _kept(page)) == page["omitted"][doc]["earlier"]
+    assert {c["id"] for c in store["anchors"]["s:mine"] if _follows_viewer(c)} == wait  # its unread mark counts too
 
 
 def _many(n=130):

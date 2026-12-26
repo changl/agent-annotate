@@ -426,7 +426,7 @@ function drawList() {
   const old = !shell() ? [] : shell().hidden().filter(d => !shell().words(d).some(w => holds(words(w.text), words(d.text)))
     && !rows.some(r => (r.card === d.card || (d.n && r.n === d.n)) && holds(words(r.text), words(d.text))));
   const lost = rows.filter(r => isLost(r, document)).length;
-  const now = JSON.stringify([bad, isOpen, lost, rows.length, old, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r)])]);
+  const now = JSON.stringify([bad, isOpen, lost, rows.length, old, isOpen && rows.map(r => [r.id, r.text, r.n, stateOf(r), canPutBack(r), canShow(r)])]);
   if (host.dataset.drawn === now) return;
   host.dataset.drawn = now;
   host.hidden = !rows.length && !old.length && !bad;
@@ -438,6 +438,7 @@ function drawList() {
     const it = el(document, 'div', 'typed-item');
     const foot = el(document, 'div', 'gf-ft');
     if (canPutBack(r)) foot.append(button(document, 'btn btn-ghost btn-xs', 'Put it back', () => putBack(r, false)));
+    else if (canShow(r)) foot.append(button(document, 'btn btn-ghost btn-xs', 'Show', () => show(r)));
     foot.append(copyButton(r.text));
     it.append(el(document, 'div', 'typed-say', [r.n ? '#' + r.n : '', r.label, clock(r.at), stateOf(r)].filter(Boolean).join(' · ')),
       el(document, 'div', 'typed-words', r.text), foot);
@@ -465,6 +466,7 @@ function drawSentToo() {
     if (say.textContent !== text) say.textContent = text;
   }
 }
+const canShow = r => isOpenText(r) && !!inList(r);
 const canPutBack = r => !r.saved && !onItsWay(r) && !inBox(r, document) && !!shell() && shell().canPutBack(r);
 const copyButton = text => button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; }));
 async function copy(text) {
@@ -472,6 +474,69 @@ async function copy(text) {
   const ta = document.body.appendChild(Object.assign(el(document, 'textarea'), { value: text }));
   ta.select();
   try { return document.execCommand('copy'); } finally { ta.remove(); }
+}
+// ── After Refresh: the reviewer's text is out of view (agent-annotate-ky7t) ──
+// The page never scrolls to it by itself. Once the new version stands, the line beside Send tells of the last text that is not
+// sent, if every place that has it was off the screen for a second; Show brings it in the list. Not certain: nothing is said.
+// Only a text that stood in a box of this tab at the press, and once for the same words: after that it is in the list below.
+let away = null, stood = null; // { id, text, doc, since, say }; the last text in a box at the press
+const TOLD = 'annotate:typed-told:' + location.pathname, told = new Set();
+try { JSON.parse(sessionStorage.getItem(TOLD) || '[]').forEach(t => told.add(t)); } catch { /* blocked */ }
+const textOf = r => r.id + ' ' + markOf(words(r.text));
+const isOpenText = r => !!r && !r.saved && !r.cut && !!words(r.text) && !/^(f-|pop)/.test(r.kind) && !onItsWay(r) && !wentOn(r);
+// Where this very text is: in a box or a row above the list that is known to hold it by its id (pins), or offered on its card.
+// Equal words can be another text, and the number of its card can be another question's by now, where the offer is drawn too.
+const cardAt = e => { const d = e?.closest('[data-comment-id], [data-strip-item]')?.dataset; return d ? d.commentId || d.stripItem : ''; };
+const isOwn = (r, id) => id === r.card || shell().sameQuestion(id, r.card);
+function placesOf(r) {
+  if (r.doc !== shell().doc()) return [];
+  const its = (box, value) => { const p = pins.get(keyOf({ doc: r.doc, ...box })); return !!p && p.id === idOf(r) && p.text === words(value) && p.text === words(r.text); };
+  const rows = [...document.querySelectorAll('.kept-draft:has([data-kept-delete])')].filter(n => its(boxFor({ key: n.querySelector('[data-kept-delete]').dataset.keptDelete, doc: r.doc }), n.querySelector('p').textContent));
+  return [document, frame()].filter(Boolean).flatMap(d => [...ids(r).flatMap(id => boxesIn(d).get(id) || []).filter(b => its(boxOf(b), b.value)).map(b => b.closest('#gf') || b),
+    ...[...d.querySelectorAll(`[data-typed-lost="${r.id}"]`)].filter(e => isOwn(r, cardAt(e)))]).concat(rows);
+}
+const inList = r => placesOf(r).find(e => e.closest('#drawer-body'));
+// true: on the screen; null: it should be, but something lies over it.
+function onScreen(e) {
+  const d = e.ownerDocument, f = d !== document && document.getElementById('content-frame').getBoundingClientRect(), at = e.getBoundingClientRect();
+  const all = [at, { left: 0, top: 0, right: d.defaultView.innerWidth, bottom: d.defaultView.innerHeight }, e.closest('#drawer-body, #sum-list')?.getBoundingClientRect() || at];
+  const edge = (side, pick) => pick(...all.map(r => r[side])), x = [edge('left', Math.max), edge('right', Math.min)], y = [edge('top', Math.max), edge('bottom', Math.min)];
+  if (x[0] >= x[1] || y[0] >= y[1]) return false;
+  const mx = (x[0] + x[1]) / 2, my = (y[0] + y[1]) / 2;
+  return (e.contains(d.elementFromPoint(mx, my)) && (!f || document.elementFromPoint(f.left + mx, f.top + my)?.id === 'content-frame')) || null;
+}
+// The text of the press, if it is still that one, not sent, and its document is on the screen.
+function stillIt(t) {
+  const r = t && records.get(t.id);
+  return isOpenText(r) && textOf(r) === t.text && shell().doc() === t.doc ? r : null;
+}
+function lookAway() {
+  if (!away) return;
+  const r = stillIt(away), said = away.say;
+  if (!r) away = null;
+  else if (shell().stands()) {
+    const seen = placesOf(r).map(onScreen), at = inList(r);
+    if (seen.includes(true) || (said ? !at : seen.includes(null))) away = null;
+    else if (!at) away.since = 0; // its card is still being read
+    else if (!said && Date.now() - (away.since = away.since || Date.now()) >= 1000) away.say = 'Your text is still here.'; // no number: another question can have it by now
+  }
+  if (said !== away?.say) window.AA.send.refresh();
+}
+function show(r) {
+  away = null;
+  settle(); // it may have been sent since the button was drawn
+  boxes = new Map();
+  const at = isOpenText(r) && inList(r);
+  if (at) {
+    const phone = shell().openList(cardAt(at), r.kind === 'gf');
+    draw(); // the list was drawn again
+    const to = inList(r);
+    to?.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const box = to?.querySelector('textarea') || to; // the box or the words, never a button beside them: one of them deletes
+    if (box && !box.matches('textarea')) box.tabIndex = -1;
+    if (!phone) box?.focus({ preventScroll: true }); // on a phone the keyboard would cover it
+  }
+  window.AA.send.refresh();
 }
 let took = 0; // ms of the last draw: with a very long list the next one waits ten times that
 function draw() {
@@ -486,6 +551,7 @@ function draw() {
   if (doc) drawOnCards(doc, { box: 'annotate-answer-note annotate-typed-lost', say: 'annotate-typed-say', words: 'annotate-answer-note-txt annotate-typed-words', btn: 'annotate-decision-btn annotate-note-add' });
   drawList();
   drawSentToo();
+  if (shell()) lookAway();
   boxes = new Map();
   drawn = new Map();
   took = performance.now() - t;
@@ -501,6 +567,25 @@ listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
   sentToo: drawSentToo,
+  // Refresh is pressed; its check can already take a box away.
+  pressed() {
+    boxes = new Map();
+    stood = [...records.values()].filter(r => isOpenText(r) && placesOf(r).some(e => !e.dataset.typedLost && !e.matches('.kept-draft')))
+      .sort((a, b) => b.at - a.at).map(r => ({ id: r.id, text: textOf(r), doc: r.doc }))[0];
+    boxes = new Map();
+  },
+  // It opened a new version: that text is looked for.
+  refreshed() { away = stillIt(stood) && !told.has(stood.text) ? { ...stood } : null; },
+  // Asked only when the line can be shown, so from then on it counts as said.
+  away() {
+    if (!away?.say || !stillIt(away)) return '';
+    if (!told.has(away.text)) {
+      told.add(away.text);
+      try { sessionStorage.setItem(TOLD, JSON.stringify([...told])); } catch { /* full */ }
+    }
+    return away.say;
+  },
+  showAway: () => show(stillIt(away)),
   room,
   hold,
   holdAll,

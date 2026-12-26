@@ -319,3 +319,109 @@ def test_the_plans_stay_on_the_page_when_the_counts_come_without_them(tmp_path):
         _poll(page, 2)
         assert old[0].startswith("plans=") and old[1:] and not any(old[1:]), old
         assert page.evaluate(shown) == [["first", "second"], True]
+
+
+def test_a_tab_reads_the_marks_again_only_when_another_one_marked_something(tmp_path):
+    # #40128: each answer brought all 2,500 read marks of a large page again with the next poll, 38 kB.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page, 2)
+        seen = _record(page)
+        state = "() => AnnotateDocs.readStateOf(AnnotateDocs.findComment('question-11'))"
+        assert page.evaluate(state) == "unread"
+        _answer(page)
+        _poll(page, 2)
+        assert page.evaluate(state) == "read" and ("POST", "/api/read-state") in [s[:2] for s in seen]
+        assert "/api/read-state" not in _paths(seen), seen
+        other = page.context.new_page()
+        other.goto(base + "#view=review", wait_until="networkidle")
+        _loaded(other)
+        assert other.evaluate(state) == "read"  # what the server has
+        assert other.evaluate("async () => { const c = AnnotateDocs.findComment('reply-card'); const r = await AnnotateDocs.markRead([c]); return !r || r.ok; }")
+        page.bring_to_front()
+        _poll(page, 2)
+        assert _paths(seen).count("/api/read-state") == 1, seen
+        assert page.evaluate("() => AnnotateDocs.readStateOf(AnnotateDocs.findComment('reply-card'))") == "read" == page.evaluate(state)
+
+
+def test_a_mark_that_overtakes_a_slow_read_of_the_marks_is_not_lost(tmp_path):
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page, 2)
+        # Another computer marked a card: the poll reads the marks, and its answer from before the tab's own mark lands after it was made.
+        page.request.post(base + "api/read-state", data={"items": [{"id": "reply-card", "sig": "other"}]})
+        page.evaluate(HOLD_ONE_GET, "/api/read-state")
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("() => !!window.releaseOld")
+        page.evaluate("""() => { const real = window.fetch; window.fetch = (url, o) => o?.method === 'POST' && String(url).includes('/api/read-state')
+            ? real(url, o).then(answer => new Promise(go => { window.releaseMark = () => go(answer); })) : real(url, o);
+            window.marked = AnnotateDocs.markRead([AnnotateDocs.findComment('question-11')]); }""")
+        page.wait_for_function("() => !!window.releaseMark")
+        page.evaluate("() => window.releaseOld()")
+        page.wait_for_timeout(400)
+        page.evaluate("async () => { window.releaseMark(); await window.marked; }")
+        _poll(page, 2)
+        assert page.evaluate("() => AnnotateDocs.readStateOf(AnnotateDocs.findComment('question-11'))") == "read"
+
+
+def test_a_mark_that_never_arrived_does_not_stay_read_here_because_another_one_did(tmp_path):
+    # Review 36: the answer to the first mark gave the list its new name, though the list here also held the second.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, _, _):
+        _manual(page)
+        _poll(page, 2)
+        state = "id => AnnotateDocs.readStateOf(AnnotateDocs.findComment(id))"
+        page.evaluate("""() => { const real = window.fetch; let n = 0; window.fetch = (url, o) => {
+            if (o?.method !== 'POST' || !String(url).includes('/api/read-state')) return real(url, o);
+            return ++n === 2 ? Promise.reject(new TypeError('lost')) : real(url, o).then(answer => new Promise(go => { window.releaseMark = () => go(answer); })); };
+          window.first = AnnotateDocs.markRead([AnnotateDocs.findComment('question-11')]);
+          window.second = AnnotateDocs.markRead([AnnotateDocs.findComment('reply-card')]); }""")
+        page.wait_for_function("() => !!window.releaseMark")
+        page.evaluate("async () => { await window.second; window.releaseMark(); await window.first; }")
+        assert page.evaluate(state, "reply-card") == "read"
+        _poll(page, 2)
+        assert [page.evaluate(state, "question-11"), page.evaluate(state, "reply-card")] == ["read", "unread"]
+        # From now on this tab reads them all after each mark, as before the shortcut.
+        seen = _record(page)
+        page.evaluate("""async () => { const done = AnnotateDocs.markRead([AnnotateDocs.findComment('reply-card')]);
+          while (!window.releaseMark) await new Promise(r => setTimeout(r, 20)); await new Promise(r => setTimeout(r, 300)); window.releaseMark(); await done; }""")
+        _poll(page, 2)
+        assert page.evaluate(state, "reply-card") == "read" and "/api/read-state" in _paths(seen), seen
+
+
+def test_a_mark_that_fails_after_another_one_arrived_is_unread_again_with_the_next_check(tmp_path):
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, _, _):
+        _manual(page)
+        _poll(page, 2)
+        page.evaluate("""async () => { const real = window.fetch; window.fetch = (url, o) => o?.method === 'POST' && o.body?.includes?.('lost')
+            ? Promise.reject(new TypeError('lost')) : real(url, o);
+          for (const id of ['fine', 'lost']) await AnnotateDocs.markReadItems([{ id, sig: 'x' }]); }""")
+        held = "() => ['lost', 'fine'].filter(id => AnnotateDocs.readRecord(id))"
+        assert page.evaluate(held) == ["lost", "fine"]
+        _poll(page)
+        assert page.evaluate(held) == ["fine"]
+
+
+def test_two_marks_that_fail_around_a_whole_read_leave_nothing_read_that_the_server_does_not_have(tmp_path):
+    # Review 36, second look: the first one failed last, and its failure hid the other's.
+    directory = _directory(tmp_path)
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page, 2)
+        page.evaluate("""() => { const real = window.fetch; window.fetch = (url, o) => {
+            if (o?.method !== 'POST' || !String(url).includes('/api/read-state')) return real(url, o);
+            if (o.body.includes('late')) return new Promise((_, no) => { window.failLate = () => no(new TypeError('lost')); });
+            return o.body.includes('lost') ? Promise.reject(new TypeError('lost')) : real(url, o); };
+          window.mark = id => AnnotateDocs.markReadItems([{ id, sig: 'x' }]);
+          window.late = mark('late'); }""")
+        held = "() => ['late', 'lost', 'fine', 'other'].filter(id => AnnotateDocs.readRecord(id))"
+        page.request.post(base + "api/read-state", data={"items": [{"id": "other", "sig": "x"}]})
+        _poll(page, 2)
+        assert page.evaluate(held) == ["other"]  # the whole read, without the one still on its way
+        page.evaluate("async () => { await mark('lost'); window.failLate(); await window.late; await mark('fine'); }")
+        assert page.evaluate(held) == ["lost", "fine", "other"]
+        _poll(page, 2)
+        assert page.evaluate(held) == ["fine", "other"]

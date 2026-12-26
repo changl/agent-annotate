@@ -188,6 +188,29 @@ def test_category_unread_uses_the_same_declared_aliases_as_read_state(server, mo
     assert next(c for c in categories if c["id"] == "findings")["counts"]["unread"] == 0
 
 
+def test_a_marks_answer_names_the_marks_before_and_after_it(server):
+    # #40128: a tab that had the marks before its own one does not read them all again.
+    httpd, _, _ = server
+
+    def ask(path="", body=None, gzip=True):
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+        conn.request("POST" if body else "GET", "/api/read-state" + path, body and json.dumps(body), {
+            "Content-Type": "application/json", "Host": "review.example.test", "Origin": "https://review.example.test", "Cf-Access-Authenticated-User-Email": "one@example.com",
+            "Cf-Access-Jwt-Assertion": "inert-proxy-validated-assertion", **({"Accept-Encoding": "gzip"} if gzip else {})})
+        answer = conn.getresponse()
+        assert answer.status == 200, answer.read()
+        return answer.headers
+    for gzip in (True, False):  # the ETag is another one for each
+        was = ask(gzip=gzip)["ETag"]
+        for n in range(2):
+            before, after = ask("?counts=1", {"items": [{"id": f"card-{gzip}-{n}", "sig": "s"}]}, gzip=gzip)["X-Annotate-Marks"].split(" ")
+            assert (before, after) == (was, ask(gzip=gzip)["ETag"]) and before != after
+            was = after
+        ask("", {"items": [{"id": f"elsewhere-{gzip}", "sig": "s"}]}, gzip=gzip)  # another tab, an older one
+        before, after = ask("?counts=1", {"items": [{"id": "last", "sig": str(gzip)}]}, gzip=gzip)["X-Annotate-Marks"].split(" ")
+        assert before != was and after == ask(gzip=gzip)["ETag"]
+
+
 def test_the_counts_leave_out_the_plans_a_page_already_has(server):
     # #40128: a read mark answered with every plan of the page, 66 kB, and a slow line carried that for each card he opened.
     httpd, directory, _ = server

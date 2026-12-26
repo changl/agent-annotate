@@ -79,7 +79,7 @@ def test_first_load_and_send_stay_under_a_tenth_of_the_store(tmp_path):
         assert posts and sum(posts) < 4096, posts
 
 
-FIRST_READS = ("current.meta.json", "comments.json?view=page", "api/categories", "api/project")
+FIRST_READS = ("current.meta.json?view=page", "comments.json?view=page", "api/categories", "api/project")
 
 
 def test_first_screen_reads_leave_before_the_scripts_and_only_once(tmp_path):

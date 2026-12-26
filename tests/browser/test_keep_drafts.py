@@ -136,7 +136,7 @@ def test_shell_meta_polls_revalidate_then_refresh_injected_delivery_changes(tmp_
     with _session(tmp_path, directory) as (page, base, restart):
         _poll(page, 2)  # content bootstrap can have populated metadata content stamps; the second asks /api/poll first
         responses, polls = [], []
-        meta_url = base + "current.meta.json"
+        meta_url = base + "current.meta.json?view=page"
 
         def seen(response):
             if response.url == meta_url:

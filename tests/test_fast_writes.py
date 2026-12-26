@@ -441,6 +441,41 @@ def test_poll_validators_never_bypass_review_key_authentication(server, monkeypa
     assert request(httpd, "/current.meta.json", headers={**headers, "If-None-Match": cached["ETag"]})[0] == 403
 
 
+def test_the_page_gets_the_names_of_older_versions_and_an_older_tab_the_whole_list(server, monkeypatch):
+    httpd, root, _, _ = server
+    monkeypatch.setattr(httpd.RequestHandlerClass, "_project_payload", lambda self: {"name": "Page", "modules": []})
+    path = root / "current.meta.json"
+    page = "/current.meta.json?view=page"
+
+    def read(url, n=None, **change):
+        if n is not None:
+            history = [{"version": f"v{i}", "ts": f"2026-12-01T00:{i % 60:02d}:00Z", "label": f"Label {i}"} for i in range(n)]
+            history[3]["fixes"] = "v2"
+            path.write_text(json.dumps({"current": f"v{n - 1}", "history": history, "content_stamps": {"v1": {"whole": "a"}}, **change}))
+        return json.loads(request(httpd, url)[2])
+
+    # As many as History lists at first: one answer for both.
+    assert read(page, 20) == read("/current.meta.json") and "history_mark" not in read(page)
+    short, whole = read(page, 21), read("/current.meta.json")
+    assert short["history"] == [{"version": f"v{i}", **({"fixes": "v2"} if i == 3 else {})} for i in range(20)] + [whole["history"][-1]]
+    assert short["history_short"] and "content_stamps" not in short
+    assert whole["content_stamps"] and whole["history"][1]["label"] == "Label 1" and "history_short" not in whole
+    # The mark is one for both, and changes with anything in the list, also what the short one leaves out.
+    assert short["history_mark"] == whole["history_mark"]
+    assert {k: v for k, v in short.items() if k not in ("history", "history_short")} == {
+        k: v for k, v in whole.items() if k not in ("history", "content_stamps")}
+    path.write_text(path.read_text().replace("Label 1\"", "Another\""))
+    assert read(page)["history_mark"] == read("/current.meta.json")["history_mark"] != short["history_mark"]
+    # Of the content stamps the page has a mark of their own.
+    one = read(page)
+    path.write_text(path.read_text().replace('"whole": "a"', '"whole": "b"'))
+    two = read(page)
+    assert two["stamps_mark"] == read("/current.meta.json")["stamps_mark"] != one["stamps_mark"] and two["history_mark"] == one["history_mark"]
+    # The latest is the published one, wherever it stands, or the last.
+    assert [h["version"] for h in read(page, 30, current="v7")["history"] if "label" in h] == ["v7"]
+    assert [h["version"] for h in read(page, 30, current=None)["history"] if "label" in h] == ["v29"]
+
+
 @pytest.mark.parametrize("encoding", ["identity", "gzip"])
 def test_meta_cache_tracks_file_and_all_injected_inputs(server, monkeypatch, encoding):
     httpd, root, _, _ = server

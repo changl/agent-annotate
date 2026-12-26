@@ -283,8 +283,11 @@ def test_a_tab_with_the_whole_list_asks_only_for_what_changed(tmp_path, monkeypa
 
         def kept():
             asked.clear()
-            _poll(page)
-            page.wait_for_timeout(300)
+            for _ in range(20):  # a check while the read of a Send is still on its way uses that one and asks nothing
+                _poll(page)
+                page.wait_for_timeout(300)
+                if asked:
+                    break
             assert asked and set(asked) == {"changed"}, asked
             mine, whole = page.evaluate(KEPT)
             assert mine == whole

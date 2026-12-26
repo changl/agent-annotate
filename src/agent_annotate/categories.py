@@ -538,12 +538,12 @@ def comment_can_be_unread(comment: dict) -> bool:
 
 
 def _follows_viewer(comment: dict) -> bool:
-    """shell.js followsViewer: an unanswered or round-pending card is shown on
-    every version of its document."""
+    """shell.js inScope: an unanswered or round-pending card, and an open one whose last
+    reply is the agent's, is shown on every version of its document."""
     decision = answer_of(comment)
     if decision.get("round_pending"):
         return True
-    return bool(comment.get("decision_request") and not decision.get("verdict")
+    return comment_needs_reviewer(comment) or bool(comment.get("decision_request") and not decision.get("verdict")
                 and comment.get("status") not in ("archived", "resolved_in_version", "addressed_by_agent"))
 
 

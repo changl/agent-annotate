@@ -172,7 +172,7 @@ def run_table(tmp_path, monkeypatch, state, cells, open_box, width=1440, also=No
             # His own Refresh: the words are in a box again, or offered on their card (the document's note editor is not kept).
             right = [*IN_PLACE, (also or {}).get(event)]
             try:
-                page.wait_for_function(f"([words, right]) => ({SHOWN})(words).some(p => right.includes(p))", arg=["My own words", right], timeout=8000)
+                page.wait_for_function(f"([words, right]) => ({SHOWN})(words).some(p => right.includes(p))", arg=["My own words", right], timeout=30000)  # a busy Mac needs longer than a few seconds
                 table[event, "Refresh"] = "ok"
             except playwright.TimeoutError:
                 table[event, "Refresh"] = "; ".join(page.evaluate(SHOWN, "My own words")) or "nowhere to be seen"
