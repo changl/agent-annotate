@@ -33,8 +33,7 @@ WATCH = "f/ops/backlog_watch"  # mails Chang; job_failed_notice reports its fail
 USAGE_LEAD = "run_3822be7d9cd9"  # gets what belongs to no known Run, or what that Run's mailbox refuses
 MANY = 5  # more reminders than this in one check go as one per Run
 MAX_LINES = 20  # questions written out in one reminder; the rest by id
-# Orca's error codes after which a mail may have arrived all the same (its isUnknownMutationOutcomeCode), and its catch-all.
-UNSURE = "timeout|unknown|disconnected|unavailable|in_progress|invalid_runtime_response|runtime_error"
+REFUSED = ("run_not_found", "sender_not_assignee")  # Orca's clear refusals of a mail; any other error may have sent it
 FORGET_MIN = 24 * 60  # a reminded question is remembered this long after it was last in the inbox
 ALERT = "Backlog alert:"  # starts the subject of every message to a lead
 CHECKS = 2  # a lead's problem is sent once this many checks have seen it
@@ -183,8 +182,9 @@ def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
 
 
 def load_reminded(path: pathlib.Path, now) -> dict:
-    """{question id: when it was last in the inbox}, for questions whose coordinator was reminded. An id without a sound
-    time counts as reminded now; an older file is a list of ids without any."""
+    """{question id: {"at": when it was last in the inbox, "again": bool}}, for questions whose coordinator was reminded;
+    again: the answer to that was unclear, so one more try is left. An entry without a sound time counts as reminded now;
+    an older file is a list of ids."""
     try:
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -192,23 +192,24 @@ def load_reminded(path: pathlib.Path, now) -> dict:
     if isinstance(raw, list):
         raw = {i: None for i in raw if isinstance(i, str)}
     kept = {}
-    for i, at in (raw.items() if isinstance(raw, dict) else ()):
+    for i, entry in (raw.items() if isinstance(raw, dict) else ()):
         try:
-            moment(at)
-        except (ValueError, TypeError, AttributeError):
-            at = stamp(now)
-        kept[i] = at
+            moment(entry["at"])
+            kept[i] = {"at": entry["at"], "again": entry.get("again") is True}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            kept[i] = {"at": stamp(now), "again": False}
     return kept
 
 
 def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
     """Mail each open question's Run once, as a high-priority status (orca-quiet-wait wakes on it), once it is WAIT_MIN
     old; more than MANY at once go as one mail per Run. send(run, subject, body) raises KeyError when Orca did not take it:
-    tried again next run. Any other failure can have arrived and counts as sent: one missed is better than one at every check.
+    tried again next run. Any other failure can have arrived: tried once more next run, then it counts as sent.
     path keeps the ids already reminded by age, so an empty or short inbox forgets none."""
     here = {m["id"] for m in mail}
-    done = {i: stamp(now) if i in here else at for i, at in load_reminded(path, now).items() if i in here or age_min(at, now) < FORGET_MIN}
-    due = {m["id"]: (m, age) for m, age in open_questions(mail, active, now) if age >= WAIT_MIN and m["id"] not in done and m.get("run_id")}
+    done = {i: {**e, "at": stamp(now)} if i in here else e for i, e in load_reminded(path, now).items() if i in here or age_min(e["at"], now) < FORGET_MIN}
+    due = {m["id"]: (m, age) for m, age in open_questions(mail, active, now)
+           if age >= WAIT_MIN and m.get("run_id") and (m["id"] not in done or done[m["id"]]["again"])}
     batches = collections.defaultdict(list)
     for i, (m, age) in due.items():
         batches[m["run_id"] if len(due) > MANY else i].append((m, age))
@@ -221,14 +222,17 @@ def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path)
                  f"Answer with: orca orchestration reply --id {m['id']} --body \"...\"." for m, _ in batch]
         if len(lines) > MAX_LINES:
             lines[MAX_LINES:] = [f"And {len(lines) - MAX_LINES} more: {', '.join(ids[MAX_LINES:])}"]
-        done.update(dict.fromkeys(ids, stamp(now)))
-        _save(path, done)  # first, so a check stopped while sending does not send it again
+        before = {i: done[i] for i in ids if i in done}
+        done |= {i: {"at": stamp(now), "again": i not in before} for i in ids}
+        _save(path, done)  # first, so a check stopped while sending counts as an unclear answer
         try:
             send(batch[0][0]["run_id"], subject, "\n".join([*lines, f"What is still open {ESCALATE_MIN} min from now is reported to this Run as an alert (host_backlog.py)."]))
+            done |= {i: {"at": stamp(now), "again": False} for i in ids}
         except KeyError as error:
             print(f"reminder for {', '.join(ids)} not taken: {str(error)[:200]}", file=sys.stderr)
             for i in ids:
                 del done[i]
+            done |= before
         except Exception as error:  # noqa: BLE001 - one uncertain reminder must not cost the report
             print(f"reminder for {', '.join(ids)} unanswered: {str(error)[:200]}", file=sys.stderr)
     _save(path, done)
@@ -580,8 +584,7 @@ def _orca(end: float, *args) -> dict:
         return answer["result"]
     error = answer.get("error") if answer.get("ok") is False else None
     code, data = (error.get("code"), error.get("data")) if isinstance(error, dict) else (None, None)
-    unsent = isinstance(data, dict) and data.get("requestSent") is False  # Orca was down or restarting
-    if isinstance(code, str) and code and (unsent or not re.search(UNSURE, code)):
+    if code in REFUSED or isinstance(data, dict) and data.get("requestSent") is False:  # false: Orca was down or restarting
         raise KeyError(code)
     raise TimeoutError(code or "no result")
 

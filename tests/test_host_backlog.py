@@ -110,18 +110,36 @@ def test_an_open_question_reaches_its_coordinator_at_30_min_and_chang_only_at_60
     assert list(hb.orca_mail([q("q1", 61)], active, {}, NOW)) == ["question:q1"]
 
 
-@pytest.mark.parametrize("error, tries", [(KeyError("refused"), 2), (TimeoutError("orca busy"), 1), (ValueError("cut answer"), 1)])
-def test_a_reminder_goes_again_only_when_orca_did_not_take_it(tmp_path, error, tries):
-    calls, path = [], tmp_path / "reminded.json"
+NO, LOST, CUT = KeyError("refused"), TimeoutError("orca busy"), ValueError("cut answer")
 
-    def flaky(run, subject, body):
-        calls.append(run)
-        if len(calls) == 1:
+
+@pytest.mark.parametrize("answers, tries", [
+    ([None], 1), ([LOST, None], 2), ([CUT, None], 2), ([SystemExit(), None], 2),  # one bad moment: exactly one more
+    ([LOST], 2), ([CUT], 2), ([SystemExit()], 2),  # for ever: two, then quiet
+    ([NO], 6), ([NO, None], 2), ([LOST, NO, NO, None], 4), ([NO, LOST, LOST], 3)])  # a refusal uses up no try
+def test_a_refused_reminder_goes_again_and_an_unclear_one_once_more(tmp_path, answers, tries):
+    calls = []
+
+    def send(*mail):
+        calls.append(mail)
+        if error := answers[min(len(calls), len(answers)) - 1]:
             raise error
 
-    for _ in range(3):
-        hb.remind_coordinators([q("q1", 35)], {"ctx_live": "run_x"}, NOW, flaky, path)
-    assert calls == ["run_x"] * tries
+    for minute in range(0, 60, 10):
+        try:
+            hb.remind_coordinators([q("q1", 35)], {"ctx_live": "run_x"}, NOW + datetime.timedelta(minutes=minute), send, tmp_path / "r.json")
+        except SystemExit:  # the check is stopped while Orca answers
+            pass
+    assert len(calls) == tries
+
+
+def test_a_deadline_that_passes_just_before_the_sending_costs_no_reminder(tmp_path, monkeypatch):
+    calls, clock = [], iter([99.0, 99.001, 0, 0])  # 1 s left for _mail, less than 1 for _orca; then a healthy check
+    monkeypatch.setattr(hb.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(hb.subprocess, "run", lambda command, **kw: calls.append(command) or type("Done", (), {"stdout": '{"ok": true, "result": {}}'}))
+    for sent in (0, 1, 1):
+        hb.remind_coordinators([q("q1", 35)], {"ctx_live": "run_x"}, NOW, lambda *m: hb._mail(100, *m), tmp_path / "r.json")
+        assert len(calls) == sent
 
 
 def test_workers_flag_only_those_asking_for_action():
@@ -245,13 +263,14 @@ def test_the_file_of_the_installed_version_is_still_read(tmp_path):
     assert len(sent) == 1 and "q2" in sent[0][1] and sorted(json.loads(path.read_text())) == ["q1", "q2"]
 
 
-@pytest.mark.parametrize("bad", ["soon", "", None, 5, {}, "2026-12-25T10:00:00"])
+@pytest.mark.parametrize("bad", ["soon", "", None, 5, {}, "2026-12-25T10:00:00", {"at": "soon", "again": True}])
 def test_a_bad_time_among_the_reminded_questions_costs_only_itself(tmp_path, bad):
     path, sent, mail = tmp_path / "r.json", [], [q(f"q{i}", 40) for i in range(50)]
-    path.write_text(json.dumps({**{f"q{i}": hb.stamp(NOW) for i in range(50)}, "q7": bad, "gone": bad}))
+    good = {"at": hb.stamp(NOW), "again": False}
+    path.write_text(json.dumps({**dict.fromkeys((f"q{i}" for i in range(50)), good), "q7": bad, "gone": {"at": bad}}))
     hb.remind_coordinators(mail, {"ctx_live": "run_x"}, NOW, lambda *m: sent.append(m), path)
     kept = json.loads(path.read_text())
-    assert sent == [] and len(kept) == 51 and kept["q7"] == kept["gone"] == hb.stamp(NOW)
+    assert sent == [] and len(kept) == 51 and kept["q7"] == kept["gone"] == good
 
 
 def test_a_worker_in_both_lists_counts_once(tmp_path, monkeypatch):
@@ -841,7 +860,7 @@ def test_orca_answers_that_prove_nothing_are_not_a_refusal(monkeypatch):
     end = hb.time.monotonic() + 60
     unsent = {"requestSent": False}
     for code, data, error in (("runtime_timeout", None, TimeoutError), ("outcome_unknown", None, TimeoutError), ("run_not_found", None, KeyError),
-                              ("runtime_unavailable", None, TimeoutError), ("runtime_unavailable", unsent, KeyError)):
+                              ("a_new_code", None, TimeoutError), ("runtime_unavailable", None, TimeoutError), ("runtime_unavailable", unsent, KeyError)):
         answer = {"ok": False, "error": {"code": code, "data": data}}
         with pytest.raises(error):
             hb._mail(end, "run_x", "s", "b", "question")
@@ -851,15 +870,17 @@ def test_orca_answers_that_prove_nothing_are_not_a_refusal(monkeypatch):
                          "--priority", "high", "--subject", "s", "--body", "b", "--json", "--full"]
     with pytest.raises(KeyError):  # no time left: not sent, so not counted as sent
         hb._mail(hb.time.monotonic(), "run_x", "s", "b")
-    assert len(calls) == 6
+    assert len(calls) == 7
 
 
 @pytest.mark.parametrize("answer, tries", [
-    ('{"ok": true}', 1), ("{}", 1), ("null", 1), ("[]", 1), ('"ok"', 1), ("", 1), ('{"ok": true, "resu', 1), ('{"ok": true, "result": null}', 1),
-    ('{"ok": false}', 1), ('{"ok": false, "error": "no"}', 1), ('{"ok": false, "error": {}}', 1), ('{"ok": false, "error": {"code": null}}', 1),
-    ('{"ok": false, "error": {"code": "runtime_unavailable"}}', 1), ('{"ok": false, "error": {"code": "runtime_error"}}', 1),
-    ('{"ok": false, "error": {"code": "run_not_found"}}', 4)])
-def test_only_a_clear_refusal_of_orca_sends_a_reminder_again(tmp_path, monkeypatch, answer, tries):
+    ('{"ok": true, "result": {}}', 1), ('{"ok": true, "result": null}', 1),
+    ('{"ok": true}', 2), ("{}", 2), ("null", 2), ("[]", 2), ('"ok"', 2), ("", 2), ('{"ok": true, "resu', 2),
+    ('{"ok": false}', 2), ('{"ok": false, "error": "no"}', 2), ('{"ok": false, "error": {}}', 2), ('{"ok": false, "error": {"code": null}}', 2),
+    ('{"ok": false, "error": {"code": ["x"]}}', 2),
+    ('{"ok": false, "error": {"code": "runtime_unavailable"}}', 2), ('{"ok": false, "error": {"code": "runtime_error"}}', 2),
+    ('{"ok": false, "error": {"code": "run_not_found"}}', 4), ('{"ok": false, "error": {"code": "runtime_unavailable", "data": {"requestSent": false}}}', 4)])
+def test_only_a_clear_refusal_of_orca_sends_a_reminder_at_every_check(tmp_path, monkeypatch, answer, tries):
     calls, mail = [], [q(f"q{i}", 40) for i in range(50)]
     monkeypatch.setattr(hb.subprocess, "run", lambda command, **kw: calls.append(command) or type("Done", (), {"stdout": answer}))
     for minute in (0, 10, 20, 30):
