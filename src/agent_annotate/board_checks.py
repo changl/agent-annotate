@@ -520,7 +520,8 @@ def latest_board_sweep(board):
 def board_summary(board, findings, planned, followups):
     counts = findings["counts"]
     line = (f"boards: {board['prefix']} ({board['project']}/{board['slug']}) · "
-            + " · ".join(f"{counts.get(k, 0)} {k}" for k in ("open", "ready", "in_progress", "blocked", "closed"))
+            + " · ".join(f"{counts.get(k, 0)} {k}" for k in ("open", "ready", "in_progress", "landing", "blocked", "closed")
+                         if k != "landing" or k in counts)
             + f" · {len(planned['actions'])} actions ({findings['mode']}) · {len(followups)} follow-ups")
     lines = [line, f"Board: {board['path']}", f"Repo: {board['repo']}"]
     lines += [f"{a['mode']}: {a['bead']} {a['before']} -> {a['after']} [{a['rule']}] {a['reason']}"

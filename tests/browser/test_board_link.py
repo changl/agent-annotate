@@ -180,14 +180,18 @@ def _summary(page):
 
 
 # #109: the summary, one count per line, on mouse hover; it leaves with the mouse.
-def test_board_summary_shows_on_mouse_hover(tmp_path, board_page):
+# agent-annotate-w3qc: Landing has its line only when a bead is in that state.
+@pytest.mark.parametrize("landing", [0, 4])
+def test_board_summary_shows_on_mouse_hover(tmp_path, board_page, landing):
+    fake = tmp_path / "bd"
+    fake.write_text(fake.read_text().replace('{"id":"jump-b1"', '{"id":"jump-w","status":"landing"},' * landing + '{"id":"jump-b1"'))
     with browser_page(tmp_path, board_page) as (page, _):
         link = _link(page)
         _wait(lambda: link.get_attribute("aria-describedby") == "aa-board-sum", page, timeout_ms=10_000)
         assert page.locator("#aa-board-sum").is_hidden()
         link.hover()
         _wait(lambda: page.locator("#aa-board-sum").is_visible(), page)
-        assert _summary(page) == SUMMARY
+        assert _summary(page) == SUMMARY[:3] + ["Landing 4"] * bool(landing) + SUMMARY[3:]
         box, sum_box = link.bounding_box(), page.locator("#aa-board-sum").bounding_box()
         assert sum_box["y"] >= box["y"] + box["height"]
         page.mouse.move(5, 500)

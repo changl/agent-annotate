@@ -1,7 +1,7 @@
 """The project's issue board link and its counts, for the page header.
 
 The count is `bd ready --json` without epics, as the board's Ready column
-shows it; the header's summary adds Backlog, In progress and Blocked. It
+shows it; the header's summary adds Backlog, In progress, Landing and Blocked. It
 runs in the board's directory: `board.dir` when the agent set one, else the path Bead Me Up Scotty lists for the board project
 (GET <ANNOTATE_BOARD_API>/api/projects). `bd` can take seconds, so a request
 never waits for it: it gets the cached count (None until the first one lands)
@@ -51,11 +51,13 @@ def _bd(executable: str, directory: str, *args: str) -> list | None:
 
 
 def board_counts(board: dict) -> dict | None:
-    """{ready, backlog, in_progress, blocked} without epics; None when bd cannot be read.
+    """{ready, backlog, in_progress, blocked, landing?} without epics; None when bd cannot be read.
 
     Ready is `bd ready`, as the board's Ready column shows it. Every other
     open item is In progress, Blocked (its stored status, or `bd blocked`), or
-    else Backlog. The summary keys are left out when `bd list` fails.
+    else Backlog. Landing is a board's own state (done, waits for a merge or a
+    release) and has a key only when a bead is in it. The summary keys are left
+    out when `bd list` fails.
     """
     directory = board.get("dir") or _listed_dir(board["project"])
     executable = os.environ.get("ANNOTATE_BD") or shutil.which("bd")
@@ -65,8 +67,8 @@ def board_counts(board: dict) -> dict | None:
     if ready is None:
         return None
     out = {"ready": len(ready)}
-    rows = _bd(executable, directory, "list", "--brief", "--flat", "-n", "0", "--exclude-type", "epic",
-               "--status", "open,in_progress,blocked,deferred")
+    # No --status: bd refuses the whole question for a state the board does not know, and without one it lists all that is not done.
+    rows = _bd(executable, directory, "list", "--brief", "--flat", "-n", "0", "--exclude-type", "epic")
     if rows is None:
         return out
     ready_ids = {r.get("id") for r in ready}
@@ -76,8 +78,10 @@ def board_counts(board: dict) -> dict | None:
         if row.get("id") in ready_ids:
             continue
         status = row.get("status")
-        key = "in_progress" if status == "in_progress" else "blocked" if status == "blocked" or row.get("id") in held else "backlog"
-        out[key] += 1
+        if status in ("closed", "pinned", "hooked"):
+            continue
+        key = status if status in ("in_progress", "landing") else "blocked" if status == "blocked" or row.get("id") in held else "backlog"
+        out[key] = out.get(key, 0) + 1
     return out
 
 
