@@ -4,7 +4,6 @@
 
 - An ask card can say `evidence: yes`. When the reviewer accepts it or picks an option, the page keeps the cited section with its pictures as they were at that moment, as it does for `catalog: yes`, but files nothing in Plans. It also works on a card without options, whose answer is Accept. A card that gets the line in a later version stays the same question; an answer given before that has no pictures. With both lines the card is filed as before. In a card's JSON the field is `keep_evidence` (agent-annotate-2t43).
 - Merging pages takes such kept evidence along (agent-annotate-2t43).
-- When a fault empties a box, the card says within about two seconds that the words are not saved, also after one slow redraw. Before, a redraw of 0.7 seconds made that line come after more than five (agent-annotate-gsec).
 - In the Send window, "Discard pending" is off, and looks off, whenever Send is off after an error. The number in the header then says "?" as the window does, until the window is closed (agent-annotate-gsec).
 
 ## 2.43.13

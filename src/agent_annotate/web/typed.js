@@ -538,7 +538,7 @@ function show(r) {
   }
   window.AA.send.refresh();
 }
-let took = 0; // ms of the last draw: with a very long list the next one waits ten times that, 2 s at most
+let took = 0; // ms of the last draw: with a very long list the next one waits ten times that
 function draw() {
   clearTimeout(timer);
   timer = 0;
@@ -556,7 +556,7 @@ function draw() {
   drawn = new Map();
   took = performance.now() - t;
 }
-function soon() { if (!timer) timer = setTimeout(() => { const held = holdAll(); draw(); held(); }, Math.min(2000, Math.max(150, took * 10))); }
+function soon() { if (!timer) timer = setTimeout(() => { const held = holdAll(); draw(); held(); }, Math.max(150, took * 10)); }
 // A redraw of the page's cards asks for a look; the timer sees a box changed by script, and a new store read.
 function watch(root) {
   new root.ownerDocument.defaultView.MutationObserver(list => {
