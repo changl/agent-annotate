@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.43.17
+
+- History no longer loads the whole list of cards, of Sends and of versions. The server answers with the versions that are listed and their lines, all from one moment, so what stands there fits together. Words, dots and numbers are put right in place with every check. After a Send, a Refresh or a failed read a state is blank until it is known; the texts stay, and a line says when a read has failed. What you send yourself is there at once, also when History cannot be read. Lines from another computer (its Send, a card the agent closed, a withdrawn question) come with the next thing you do yourself or with a new version, in all lists together, so nothing moves under the pointer meanwhile. Whether an edit of a Library text has gone out ("not sent yet") is put right in place too (#40128).
+
 ## 2.43.16
 
 - General feedback typed on a plan is in Send again when the list of plans, or the plan itself, could not be read while the page opened. A later check loads the plan, without a press; before, the words stayed out of Send until the plan was opened once. Until it is loaded, the Send window lists them under "Not in this Send" with the reason, and the line beside Send says "A plan is not loaded yet; your text is kept". Send and the page's checks never wait for that plan, and one that stays broken is asked for less and less often, once a minute in the end (agent-annotate-0bqr).

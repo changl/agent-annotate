@@ -221,9 +221,10 @@ def _restore_legacy_round(identifier, event, versions, records):
 
 def review_history(directory: Path, bus: Path | None = None, archive: Path | None = None,
                    *, meta_bytes: bytes | None = None, store_bytes: bytes | None = None,
-                   bus_cache: dict | None = None, latest: bool = False) -> dict:
+                   bus_cache: dict | None = None, latest: bool = False, sends_only: bool = False) -> dict:
+    """`sends_only`: every Send, without the answers sorted by version, which take a pass over every card."""
     versions = records = None
-    if not latest:
+    if not latest and not sends_only:
         versions = _versions(directory, meta_bytes, check_availability=True)
         records = _records(directory, store_bytes)
         _add_version_answers(versions, records)

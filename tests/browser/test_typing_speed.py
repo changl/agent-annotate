@@ -13,12 +13,9 @@ PASSES = """() => { const store = AnnotateDocs.store(), anchors = store.anchors;
   Object.defineProperty(store, 'anchors', { configurable: true, enumerable: true, get() { window.__passes++; return anchors; } }); }"""
 
 
-def _whole_list(page):
+def _long_list(page):
     page.locator('#comment-list [data-section-toggle="earlier"]').click()
     page.locator("#sec-body-earlier .citem").first.wait_for()
-    page.locator("#tab-history").click()  # History still reads every card
-    page.wait_for_function("() => !AnnotateDocs.store().partial")
-    page.locator("#tab-feedback").click()
 
 
 def _row(page):
@@ -38,7 +35,7 @@ def test_a_key_in_the_send_window_counts_the_cards_once(tmp_path, where):
     directory = _directory(tmp_path)
     _long_history(directory, 100)
     with _session(tmp_path, directory) as (page, _base, _):
-        _whole_list(page)
+        _long_list(page)
         box = _row(page)
         if where == "general":
             box = page.locator("#sum-gf-ta")
@@ -94,7 +91,7 @@ def test_an_answer_saved_elsewhere_redraws_its_card_only(tmp_path):
     directory = _directory(tmp_path)
     _long_history(directory, 100)
     with _session(tmp_path, directory) as (page, base, _):
-        _whole_list(page)
+        _long_list(page)
         box = _row(page)
         other = "reply-card"
         page.evaluate("() => { window.__old = document.querySelector('#sec-body-earlier .citem'); }")

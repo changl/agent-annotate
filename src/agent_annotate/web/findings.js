@@ -343,7 +343,7 @@
     on('f-reopen-cancel', () => { reopening = false; setDraft('reopen', f.id, ''); renderRail(); });
     on('f-reopen-save', async () => {
       const text = $('#f-reopen-ta').value.trim() || 'Reopened';
-      try { await UI.api('./api/comments/' + encodeURIComponent(f.id) + '/reopen', { text }); }
+      try { await UI.api('./api/comments/' + encodeURIComponent(f.id) + '/reopen', { text }); D().historyActed(); }
       catch { fail('Failed to reopen — try again.'); return; }
       reopening = false;
       setDraft('reopen', f.id, '');
@@ -351,7 +351,7 @@
     });
     const sel = rail.querySelector('.citem.hl');
     if (sel && !rail.hidden) sel.scrollIntoView({ block: 'nearest' });
-    if (AA.rail.tab === 'history') AA.rail.renderHistory();
+    if (AA.rail.tab === 'history') AA.rail.renderHistory(['findings']);
   }
   function renderHistory(el) {
     const f = BY[selected];
