@@ -132,3 +132,17 @@ def test_reset_age_survives_many_turns_without_a_timer():
         assert state["since"]["reset:FLD-gone"] == bsc.iso(NOW)
     planned, _ = bsc.plan(f, state, [], 0, NOW + datetime.timedelta(minutes=55))
     assert [action["bead"] for action in planned["actions"]] == ["FLD-gone"]
+
+
+def test_a_landing_bead_is_counted_and_never_reset():
+    """agent-annotate-w3qc: done work that waits for a merge has no worker, and is neither idle nor blocked."""
+    bead = {"id": "FLD-land", "status": "in_progress", "assignee": "GONE", "notes": "BLOCKED BY: FLD-x1 | waits for the train"}
+    done = {"id": "FLD-x1", "status": "closed"}
+    _, state = bsc.plan(run([bead, done]), None, [], 0, NOW)
+    f = run([dict(bead, status="landing"), done])  # it lands after the first flag
+    assert f["in_progress_without_live_worker"] == f["blocked_with_closed_blocker"] == [] and f["blocked_sort"] == {}
+    planned, _ = bsc.plan(f, state, [], 0, NOW + datetime.timedelta(hours=1))
+    assert planned["actions"] == [] and planned["cleared_flags"] == ["reset:FLD-land"]
+    board = {"prefix": "FLD", "project": "p", "slug": "s", "path": "b", "repo": "r"}
+    said = [bsc.board_summary(board, dict(run(beads), mode="dry-run", unchecked=[]), planned, [])[0] for beads in ([dict(bead, status="landing"), done], [done])]
+    assert " · 0 in_progress · 1 landing · 0 blocked · " in said[0] and "landing" not in said[1]

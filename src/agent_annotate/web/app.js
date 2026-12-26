@@ -359,7 +359,7 @@
     const sum = summary(b);
     return `<a class="tab aa-board-link" href="${esc(b.url)}" target="_blank" rel="noopener noreferrer"${sum ? ' aria-describedby="aa-board-sum"' : ` title="${esc(title)}"`}>${esc(b.label)}${typeof b.ready === 'number' ? ` <span class="aa-board-count">${b.ready}</span>` : ''}${ICON_EXT}</a>`;
   }
-  const SUMMARY = [['backlog', 'Backlog'], ['ready', 'Ready'], ['in_progress', 'In progress'], ['blocked', 'Blocked']];
+  const SUMMARY = [['backlog', 'Backlog'], ['ready', 'Ready'], ['in_progress', 'In progress'], ['landing', 'Landing'], ['blocked', 'Blocked']];
   function summary(b) {
     const c = b && b.counts;
     return c ? SUMMARY.filter(([key]) => typeof c[key] === 'number').map(([key, word]) => [word, c[key]]) : null;

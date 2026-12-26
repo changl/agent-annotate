@@ -1,5 +1,9 @@
 # agent-annotate — changelog
 
+## 2.43.15
+
+- A board can have the state `landing`: the work is done and waits for a merge or a release. The board numbers in the header count these beads as "Landing", in their own line; before, they were in no number. The line is there only when a bead is in that state, so other boards look as before. The board check writes the number into its saved summary.md too; what `annotate board` prints is as before (agent-annotate-w3qc).
+
 ## 2.43.14
 
 - An ask card can say `evidence: yes`. When the reviewer accepts it or picks an option, the page keeps the cited section with its pictures as they were at that moment, as it does for `catalog: yes`, but files nothing in Plans. It also works on a card without options, whose answer is Accept. A card that gets the line in a later version stays the same question; an answer given before that has no pictures. With both lines the card is filed as before. In a card's JSON the field is `keep_evidence` (agent-annotate-2t43).

@@ -393,6 +393,14 @@ def test_board_counts_run_bd_in_the_board_directory(tmp_path, monkeypatch):
     calls = (tmp_path / "args").read_text().splitlines()
     assert calls[:11] == ["-C", str(tmp_path), "ready", "--brief", "-n", "0", "--exclude-type", "epic", "--json", "--readonly", "-C"]
     assert "list" in calls and "blocked" in calls
+    assert "--status" not in calls  # bd refuses a question that names a state the board does not know
+    # agent-annotate-w3qc: a board's own state has its own number, also when `bd blocked` names the bead. A bead in another new
+    # state still counts; what is closed, pinned or hooked does not, whatever bd lists.
+    more = "".join(',{"id":"%s","status":"%s"}' % row for row in (
+        ("x-5b", "landing"), ("x-7", "landing"), ("x-8", "polishing"), ("x-9", "closed"), ("x-10", "pinned"), ("x-11", "hooked")))
+    fake.write_text(FAKE_BD.replace('{"id":"x-6","status":"open"}', '{"id":"x-6","status":"open"}' + more).replace('[{"id":"x-5"}]', '[{"id":"x-5"},{"id":"x-5b"}]'))
+    assert board_module.board_counts({"project": "x", "dir": str(tmp_path)}) == {
+        "ready": 2, "backlog": 2, "in_progress": 1, "blocked": 2, "landing": 2}
     # bd list failing leaves the ready count alone.
     fake.write_text(FAKE_BD.replace("list) echo", "list) exit 1; echo"))
     assert board_module.board_counts({"project": "x", "dir": str(tmp_path)}) == {"ready": 2}
