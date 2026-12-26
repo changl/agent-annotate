@@ -311,3 +311,122 @@ def test_a_tab_with_the_whole_list_asks_only_for_what_changed(tmp_path, monkeypa
         assert asked == ["changed", "poll"], asked
         mine, whole = page.evaluate(KEPT)
         assert mine == whole and json.loads(mine)[0]
+
+
+# Once the server has answered this tab's own save (or Send), every read of the list fails in it.
+CUT = """own => { const real = window.fetch; let cut = window.__cut = { on: false, reads: 0 };
+    window.fetch = async (url, options = {}) => {
+        if (cut.on && String(url).includes('comments.json')) throw new TypeError('cut off');
+        const answer = await real(url, options);
+        if (String(url).includes('comments.json')) cut.reads++;
+        if (own === 'api/rounds/submit' && window.__first && String(url).includes(own)) { // the list is read before the Send's own answer is
+            cut.reads = 0;
+            document.dispatchEvent(new Event('visibilitychange'));
+            await new Promise(go => setTimeout(go, 1000));
+            cut.early = cut.reads;
+        }
+        if (options.method && !cut.done && String(url).includes(own)) cut.on = true;
+        return answer;
+    }; }"""
+
+
+@pytest.mark.parametrize("own", ["comment", "answer", "note", "edit", "delete", "send", "send, answered late"])
+@pytest.mark.parametrize("there", ["nothing", "changed", "put back"])
+def test_the_tabs_own_change_never_hides_another_one_of_the_same_card(tmp_path, monkeypatch, own, there):
+    """The list this tab asks about is the one the server sent, not the one with its own save, edit, delete or Send in it."""
+    with sandbox_page(tmp_path, monkeypatch, ["input_accepted"], directory=_old_page(tmp_path)) as (page, directory, _, sends):
+        base, file = page.url.split("#")[0], directory / "comments.json"
+        _publish(tmp_path, directory, base, "v2")
+        page = _open(page, base, 1440)
+        page.on("dialog", lambda d: d.accept())
+        new = {c["number"]: c["id"] for c in _store(directory) if c["version"] == "v2"}
+
+        def server(method, path, data=None):
+            answer = page.request.fetch(base + path, method=method, data=data)
+            assert answer.ok, answer.text()
+            return answer.json()
+
+        def card(cid):
+            return page.locator(f'#comment-list [data-comment-id="{cid}"]')
+
+        def write(text):  # a comment on a paragraph of the document
+            page.frame_locator("#content-frame").get_by_text("Build passed on both machines.").first.click()
+            page.locator("#popover.vis").wait_for()
+            _type(page, page.locator("#pop-ta"), text)
+            page.locator("#pop-save").click()
+
+        def until(ready):
+            for _ in range(100):
+                if ready(_store(directory)):
+                    return page.wait_for_timeout(500)
+                page.wait_for_timeout(50)
+            raise AssertionError("not saved")
+
+        if own in ("edit", "delete"):
+            write("Mine")
+            until(lambda cards: any(c.get("text") == "Mine" for c in cards))
+        if own == "note":
+            server("POST", f"api/comments/{new[1]}/decision", {"verdict": "comment", "text": "Before"})
+        page.evaluate("() => window.AnnotateDocs.reload()")
+        page.locator('[data-section-toggle="earlier"]').click()
+        page.wait_for_function("() => !window.AnnotateDocs.store().partial")
+        feedback(page)
+        before = file.read_text()
+        cid = next((c["id"] for c in _store(directory) if c.get("text") == "Mine"), new[1])
+        late = "late" in own
+        page.evaluate("first => { window.__first = first; }", late)
+        own = own.split(",")[0]
+        page.evaluate(CUT, "api/rounds/submit" if own == "send" else "api/comments")
+        if own == "comment":
+            write("Mine")
+            until(lambda cards: any(c.get("text") == "Mine" for c in cards))
+            cid = next(c["id"] for c in _store(directory) if c.get("text") == "Mine")
+        elif own in ("answer", "note", "send"):
+            if own == "note":
+                card(cid).locator('[data-action="open-card"]').first.click()
+            _type(page, card(cid).locator("[data-decision-say-ta]").first, "Own words")
+            if own == "send":
+                _open_send(page, 1440)
+                page.locator("#round-submit-btn").click()
+                wait_sends(sends, 1)
+                page.wait_for_timeout(500)
+            else:
+                card(cid).locator('[data-note-action="add"]').click()
+            until(lambda cards: "Own words" in json.dumps(cards))
+        elif own == "edit":
+            card(cid).locator('[data-action="edit"]').dispatch_event("click")
+            _type(page, card(cid).locator(".edit-ta"), " more")
+            card(cid).locator('[data-action="edit-save"]').click()
+            until(lambda cards: any(c.get("text") == "Mine more" for c in cards))
+        else:
+            card(cid).locator('[data-action="delete"]').dispatch_event("click")
+            until(lambda cards: all(c["id"] != cid for c in cards))
+        if there == "put back":  # everything exactly as it was before this tab's change
+            file.write_text(before)
+        elif there == "changed" and own == "comment":
+            server("DELETE", f"api/comments/{cid}")
+        elif there == "changed" and own == "delete":
+            server("POST", "api/comments", {"anchor_id": "s:checks", "text": "Written there", "version": "v2"})
+        elif there == "changed" and own == "edit":
+            server("PUT", f"api/comments/{cid}", {"text": "Edited there"})
+        elif there == "changed":
+            server("POST", f"api/comments/{cid}/reply", {"text": "A note there"})
+        assert page.evaluate("() => window.__cut.on") and (not late or page.evaluate("() => window.__cut.early"))
+        look = """id => { const s = window.AnnotateDocs.store(); const c = Object.values(s.anchors).flat().find(c => c.id === id);
+            return JSON.stringify([s.store_mark, c.flagged_at, c.delivery_id, (c.decision || {}).round_pending, (c.replies || []).map(r => r.sent_at)]); }"""
+        print("KEPT ", page.evaluate(look, cid))
+        fresh = page.request.get(base + "comments.json?view=poll").json()
+        c = next(c for items in fresh["anchors"].values() for c in items if c["id"] == cid)
+        print("SERVER", json.dumps([fresh["store_mark"], c.get("flagged_at"), c.get("delivery_id"), (c.get("decision") or {}).get("round_pending")]))
+        page.evaluate("() => Object.assign(window.__cut, { on: false, done: true })")
+        asked = []
+        page.on("request", lambda r: asked.append(r.url.split("view=")[-1]) if "/comments.json" in r.url else None)
+        _poll(page)
+        page.wait_for_timeout(500)
+        assert asked and set(asked) == {"changed"}, asked
+        kept, whole = page.evaluate(KEPT)
+        print('AFTER', page.evaluate(look, cid))
+        assert kept == whole and not late
+        if own == "comment" and there != "nothing":
+            playwright.expect(card(cid)).to_have_count(0)
+            assert page.locator("#send-count").text_content() == "0"
