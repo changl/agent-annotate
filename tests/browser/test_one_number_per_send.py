@@ -266,7 +266,7 @@ def _is_off(page, directory):
     """The open window has its one sentence, no list, and no way to send."""
     playwright.expect(page.locator("#round-confirm-sub")).to_have_text("The Send window could not be shown. Reload the page; what you typed is kept. Reload")
     assert page.locator("#round-confirm").is_visible() and not page.locator("#sum-list").is_visible() and not page.locator("#sum-gf-host").is_visible()
-    assert page.locator("#sum-send-n").text_content() == "?"
+    assert [page.locator(at).text_content() for at in ("#sum-send-n", "#send-count", "#round-pending-n")] == ["?"] * 3
     assert page.locator("#round-submit-btn").is_disabled() and page.locator("#round-discard-btn").is_disabled()
     page.evaluate("() => AA.send.submit()")
     page.keyboard.press("Meta+Enter")
@@ -295,6 +295,7 @@ def test_an_error_in_the_count_or_the_list_turns_send_off(tmp_path, monkeypatch,
             _is_off(page, directory)
             page.locator("#round-cancel-btn").click()
             assert not page.locator("#round-confirm").is_visible()
+            rows._shows(page, "3" if part == "AnnotateDocs.awayDrafts" else "?")  # only the window was at fault, or the count
         _open_send(page, width)
         with page.expect_navigation(wait_until="networkidle"):
             page.locator("#round-confirm-sub button").click()
@@ -313,6 +314,38 @@ def test_an_error_in_the_count_or_the_list_turns_send_off(tmp_path, monkeypatch,
         assert "Ship now" in shown and "Item 1" in shown
         assert page.locator("#sum-gf-ta").input_value() == "Typed, not saved" and "could not be shown" not in page.locator("#round-confirm-sub").text_content()
         _send_it(page, directory, "3")
+
+
+@WIDTHS
+@pytest.mark.parametrize("part", ["AnnotateDocs.sendables", "AnnotateDocs.awayDrafts"])
+def test_discard_is_off_and_looks_off_after_an_error_while_a_character_is_composed(tmp_path, monkeypatch, width, part):
+    """Review 39, last look: the window is not drawn again while an input method composes, and Discard still worked."""
+    owner, name = part.rsplit(".", 1)
+    with rows._computers(tmp_path, monkeypatch, width) as (computer, directory, base, _sends):
+        _say(base, "question-1", "Ship now")
+        page = computer()
+        rows._shows(page, "1")
+        _open_send(page, width)
+        discard, color = page.locator("#round-discard-btn"), "b => getComputedStyle(b).color"
+        assert discard.is_enabled()
+        on = discard.evaluate(color)
+        page.locator("#sum-gf-ta").click()
+        fire = "kind => document.getElementById('sum-gf-ta').dispatchEvent(new CompositionEvent(kind, { bubbles: true }))"
+        page.evaluate(fire, "compositionstart")
+        page.evaluate(f"() => {{ const o = {owner}; window.__whole = o.{name}; o.{name} = () => {{ throw new Error('broken'); }}; AA.changed(); }}")
+        if part == "AnnotateDocs.sendables":  # a count that fails is known while composing; a fault in the drawing shows with the next draw
+            playwright.expect(discard).to_be_disabled()
+            assert page.locator("#round-submit-btn").is_disabled() and page.locator("#sum-list").is_visible()  # not drawn again yet
+        page.evaluate(fire, "compositionend")
+        _is_off(page, directory)
+        page.mouse.move(0, 0)
+        playwright.expect(discard).not_to_have_css("color", on)
+        discard.evaluate("b => { b.disabled = false; b.click(); }")  # not by a press either
+        page.wait_for_timeout(500)
+        assert _store(directory)[0]["decision"].get("round_pending") and discard.is_disabled()
+        page.evaluate(f"() => {{ {part} = window.__whole; AA.changed(); }}")
+        playwright.expect(discard).to_be_enabled()
+        playwright.expect(discard).to_have_css("color", on)
 
 
 def test_a_count_asks_for_all_cards_once_and_not_for_each_item(tmp_path, monkeypatch):

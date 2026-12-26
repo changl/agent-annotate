@@ -171,16 +171,21 @@ def test_reissued_number_carries_private_notes_and_a_pending_choice_only_to_the_
     assert "PRIVATE" not in json.dumps(_http(httpd, "GET", "/api/comments")[1])
 
 
-@pytest.mark.parametrize("same", [True, False], ids=["same-question", "consequence-changed"])
-def test_a_carried_pending_choice_is_sent_once_from_the_newer_copy(round_server, tmp_path, same):
+@pytest.mark.parametrize("change", ["none", "consequence", "evidence on both", "evidence added"])
+def test_a_carried_pending_choice_is_sent_once_from_the_newer_copy(round_server, tmp_path, change):
     directory, httpd = round_server
+    same = change != "consequence"  # agent-annotate-2t43: the evidence line is no part of the question
     prior = dict(_card(), id="prior", version="v1", author="agent:test", status="open")
+    if change == "evidence on both":
+        prior["decision_request"]["keep_evidence"] = True
     (directory / "comments.json").write_text(json.dumps({"schema_version": 2, "anchors": {"d:q1": [prior]}, "archived": {}}))
     assert _reviewer_post(httpd, "/api/comments/prior/decision",
                           {"verdict": "select", "option_id": "yes", "text": "Yes", "defer_push": True})[0] == 200
     card = _card()
-    if not same:
+    if change == "consequence":
         card["decision_request"]["options"][0]["consequence"] = "Ship to production"
+    elif change != "none":
+        card["decision_request"]["keep_evidence"] = True
     _, draft = _stage_round(directory, tmp_path, cards=[card])
     assert _ready(httpd, draft, [card])[0] == 200
     status, sent = _reviewer_post(httpd, "/api/rounds/submit")

@@ -274,11 +274,12 @@ def parse_blocks(body: str) -> list[dict]:
 #     - Keep current: Payment stays …       another option; id = slugify(label)
 #     see: cmp:checkout, s:plan             evidence (default: the enclosing section)
 #     impact: high                          also blocking: yes, catalog: yes
+#     evidence: yes                         keeps the pictures of the answer; also on a card without options
 #     ```
 # ────────────────────────────────────────────────────────────────────────────
 _ASK_NUMBER = re.compile(r"^#(\d+)\s+(.*\S)$")
 _ASK_OPTION = re.compile(r"^([+-])\s+(.*\S)$")
-_ASK_KEY = re.compile(r"^(see|impact|blocking|catalog):\s*(.*)$", re.IGNORECASE)
+_ASK_KEY = re.compile(r"^(see|impact|blocking|catalog|evidence):\s*(.*)$", re.IGNORECASE)
 _ASK_YES = {"yes": True, "true": True, "no": False, "false": False}
 
 
@@ -294,13 +295,18 @@ def parse_ask(raw: str) -> dict:
         card["number"], prompt = int(numbered.group(1)), numbered.group(2)
         if card["number"] < 1:
             raise PageGenError(f"ask card {prompt!r}: #0 is not a question number · fix: use the number the page shows")
-    if _ASK_OPTION.match(prompt) or _ASK_KEY.match(prompt):
+    key = _ASK_KEY.match(prompt)
+    # "Evidence: which one?" is a question; older pages may ask it.
+    if _ASK_OPTION.match(prompt) or key and (key.group(1).lower() != "evidence" or key.group(2).strip().lower() in _ASK_YES):
         raise PageGenError(f"ask card starts with {prompt!r} · fix: put the question on the fence's first line")
     dr: dict = {"prompt": prompt}
     context, options, recommended, keys = [], [], [], False
     for line in rest:
         option = _ASK_OPTION.match(line)
-        key = _ASK_KEY.match(line) if options else None
+        key = _ASK_KEY.match(line)
+        # Before the first option, or without any (Accept is then the page's own), a line is context; only `evidence: yes` never is.
+        if key and not options and not (key.group(1).lower() == "evidence" and key.group(2).strip().lower() in _ASK_YES):
+            key = None
         if option and not keys:
             # The first colon followed by a space ends the label, so "10:30 start" stays whole.
             split = re.match(r"(.*?):(?:\s+|$)(.*)", option.group(2))
@@ -314,7 +320,7 @@ def parse_ask(raw: str) -> dict:
             if option.group(1) == "+":
                 recommended.append(oid)
         elif key:
-            keys = True
+            keys = bool(options)
             name, value = key.group(1).lower(), key.group(2).strip()
             if name == "see":
                 anchors = [a for a in re.split(r"[\s,]+", value) if a]
@@ -328,10 +334,11 @@ def parse_ask(raw: str) -> dict:
             elif value.lower() not in _ASK_YES:
                 raise PageGenError(f"ask card {prompt!r}: {name} {value!r} · fix: {name}: yes or no")
             else:
-                dr[name] = _ASK_YES[value.lower()]
+                # `evidence` in the card is the list from see:
+                dr["keep_evidence" if name == "evidence" else name] = _ASK_YES[value.lower()]
         elif options:
             raise PageGenError(f"ask card {prompt!r}: {clip(line, 60)!r} comes after the options · fix: "
-                               "context goes before the options; after them only see:, impact:, blocking:, catalog:")
+                               "context goes before the options; after them only see:, impact:, blocking:, catalog:, evidence:")
         else:
             context.append(line)
     if len(recommended) > 1:

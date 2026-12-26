@@ -1485,12 +1485,12 @@ def _assign_item_number(store: dict, comment: dict, number: int | None = None, *
 def _decision_request_changed(old: Any, new: Any) -> bool:
     """True when two decision_requests pose different questions.
 
-    requested_at is stamped on every `ask`, so it never counts as a change.
+    requested_at is stamped on every `ask`, so it never counts as a change; keep_evidence is bookkeeping.
     """
     def _question(dr: Any) -> Any:
         if not isinstance(dr, dict):
             return dr
-        return {k: v for k, v in dr.items() if k != "requested_at"}
+        return {k: v for k, v in dr.items() if k not in ("requested_at", "keep_evidence")}
     return _question(old) != _question(new)
 
 
@@ -1532,6 +1532,11 @@ def _normalize_decision_request(dr: Any) -> dict:
         raise DecisionRequestError("decision_request.blocking must be a boolean")
     if "catalog" in out and not isinstance(out["catalog"], bool):
         raise DecisionRequestError("decision_request.catalog must be a boolean")
+    if "keep_evidence" in out:
+        if not isinstance(out["keep_evidence"], bool):
+            raise DecisionRequestError("decision_request.keep_evidence must be a boolean")
+        if not out["keep_evidence"] or out.get("catalog"):  # a filed card keeps its evidence anyway
+            del out["keep_evidence"]
     if "item_id" in out:
         from .categories import validate_plan_id
         try:
@@ -5156,7 +5161,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
             c["decision"]["catalog_eligible"] = identity["authenticated"]
             c["decision"]["evidence"] = evidence
             if (identity["authenticated"] and verdict in {"accept", "select"}
-                    and (c.get("decision_request") or {}).get("catalog") is True
+                    and True in ((c.get("decision_request") or {}).get("catalog"), (c.get("decision_request") or {}).get("keep_evidence"))
                     and c.get("category", "review") == "review"):
                 persist_evidence(self.artifact_dir, c, evidence)
             if isinstance(payload.get("option_id"), str):

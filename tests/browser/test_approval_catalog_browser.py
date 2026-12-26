@@ -203,3 +203,50 @@ def test_same_card_can_be_accepted_selected_and_accepted_again(tmp_path, reload)
     finally:
         process.terminate()
         process.wait(timeout=5)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="Google Chrome is not installed")
+@pytest.mark.parametrize("options", [True, False], ids=["options", "no options"])
+def test_an_evidence_card_keeps_the_picture_that_was_seen_and_is_not_filed(tmp_path, options):
+    """agent-annotate-2t43: `evidence: yes`, by real clicks."""
+    from agent_annotate.approval_catalog import read_bundle
+    process, base, directory = _serve(tmp_path, card=_card("v0"), anchor="d:q1")
+    output = Path(os.environ.get("ANNOTATE_APPROVAL_SCREENSHOTS", tmp_path / "screenshots"))
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        _publish(directory, "v1", "Initial routing")
+        store = json.loads((directory / "comments.json").read_text())
+        request = next(c for c in store["anchors"]["d:q1"] if c["id"] == "design-v1")["decision_request"]
+        del request["catalog"]
+        request["keep_evidence"] = True
+        if not options:
+            del request["options"]
+        (directory / "comments.json").write_text(json.dumps(store))
+        picture = directory / "assets/routing.svg"
+        seen = picture.read_bytes()
+        with playwright.sync_playwright() as runner:
+            browser = runner.chromium.launch(executable_path=str(CHROME), headless=True, args=["--use-mock-keychain", "--password-store=basic"])
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(8000)
+            page.goto(base, wait_until="networkidle")
+            ready(page)
+            feedback(page)
+            with page.expect_response(lambda r: "/api/comments/design-v1/decision" in r.url) as saved:
+                page.locator('.citem[data-comment-id="design-v1"] .decision-accept').click()
+            assert saved.value.ok
+            picture.write_bytes(seen.replace(b"Initial routing", b"Changed later"))
+            _send(page)
+            page.reload(wait_until="networkidle")
+            ready(page)
+            page.screenshot(path=str(output / f"evidence-{'options' if options else 'accept'}.png"))
+            assert "Filed in Plans" not in page.locator("body").inner_text()
+            assert page.request.get(base + "api/categories").json()["plans"] == []
+            browser.close()
+        card = next(c for c in json.loads((directory / "comments.json").read_text())["anchors"]["d:q1"] if c["id"] == "design-v1")
+        assert card["decision"]["verdict"] == "accept" and "round_pending" not in card["decision"] and "catalog_plan" not in card
+        bundle = read_bundle(directory, card["decision"]["evidence"]["revision"])
+        [kept] = bundle["assets"]
+        assert (directory / kept).read_bytes() == seen and kept in bundle["html"] and not bundle["incomplete"]
+    finally:
+        process.terminate()
+        process.wait(timeout=5)

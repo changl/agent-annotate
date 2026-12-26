@@ -30,6 +30,16 @@ The receipt remains visible in the comparison.
          "prompt": "Start at 10:30?", "context": "Two lines of context.", "recommendation": "10-30-start",
          "options": [{"id": "10-30-start", "label": "10:30 start", "consequence": "Everyone can attend."},
                      {"id": "later", "label": "Later", "consequence": ""}]}}),
+    ("Ship it?\n- Ship\n- Hold\nsee: s:plan\nevidence: yes", {"source_kind": "ask", "decision_request": {
+        "prompt": "Ship it?", "options": [{"id": "ship", "label": "Ship", "consequence": ""}, {"id": "hold", "label": "Hold", "consequence": ""}],
+        "evidence": [{"label": "s:plan", "anchor": "s:plan"}], "keep_evidence": True}}),
+    ("Accept this design?\nWide and phone.\nevidence: yes", {"source_kind": "ask", "decision_request": {
+        "prompt": "Accept this design?", "context": "Wide and phone.", "keep_evidence": True}}),
+    ("Ship it?\nevidence: yes\n+ Ship\n- Hold\nimpact: low", {"source_kind": "ask", "decision_request": {
+        "prompt": "Ship it?", "recommendation": "ship", "options": [{"id": "ship", "label": "Ship", "consequence": ""}, {"id": "hold", "label": "Hold", "consequence": ""}],
+        "impact": "low", "keep_evidence": True}}),
+    ("Ship it?\nevidence: see the table", {"source_kind": "ask", "decision_request": {"prompt": "Ship it?", "context": "evidence: see the table"}}),
+    ("Evidence: which one?", {"source_kind": "ask", "decision_request": {"prompt": "Evidence: which one?"}}),
     ("Keep going?\nsee: s:plan is context before any option", {"source_kind": "ask", "decision_request": {
         "prompt": "Keep going?", "context": "see: s:plan is context before any option"}}),
 ])
@@ -47,6 +57,8 @@ def test_every_line_kind_becomes_todays_card_dict(raw, expected):
     ("Option after keys?\n- A: a\nimpact: low\n- B: b", "comes after the options"),
     ("Bad impact?\n- A: a\nimpact: huge", "impact: low, medium or high"),
     ("Bad flag?\n- A: a\nblocking: maybe", "blocking: yes or no"),
+    ("Bad evidence?\n- A: a\nevidence: s:plan", "evidence: yes or no"),
+    ("evidence: yes\n- A: a", "put the question on the fence's first line"),
     ("No anchor?\n- A: a\nsee:", "see: names no anchor"),
     ("No label?\n- : a", "an option has no label"),
 ])

@@ -781,8 +781,11 @@
     $('#round-confirm-sub').innerHTML = esc([waitLine || (shownFor && shownSay), 'The Send window could not be shown. Reload the page; ' + kept].filter(Boolean).join(' '))
       + ' <button type="button" class="btn btn-xs btn-ghost" data-reload-page>Reload</button>';
     $('#sum-list').hidden = $('#sum-gf-host').hidden = $('#round-submit-btn').disabled = $('#round-discard-btn').disabled = true;
-    const count = $('#sum-send-n');
-    if (count) count.textContent = '?';
+    sayNumber('?');
+  }
+  // On the window's button, in the header and in the phone's bar: always the same one.
+  function sayNumber(n) {
+    for (const id of ['sum-send-n', 'send-count', 'round-pending-n']) { const at = document.getElementById(id); if (at) at.textContent = n; } // the first is gone while its button says "Sending…"
   }
   function renderNow() {
     const back = place(), still = window.AnnotateTyped?.holdAll(), held = holdTop(); // here, for any news can draw it: a delivery's too
@@ -848,11 +851,10 @@
   }
   function syncCounts(p) {
     $('#round-submit-btn').disabled = p.total === 0 || p.failed || unsure || sending;
-    const count = $('#sum-send-n'); // not there while the button says "Sending…"
-    if (count) count.textContent = numberOf(p);
+    sayNumber(unsure ? '?' : numberOf(p));
     p.tabs.forEach(t => { const b = $(`#sum-list [data-sum-tab="${t.id}"] .sp-sum-cat .badge`); if (b) b.textContent = String(t.n); });
     const pending = window.AnnotateDocs ? window.AnnotateDocs.discardable() : 0;
-    $('#round-discard-btn').disabled = pending === 0 || sending;
+    $('#round-discard-btn').disabled = pending === 0 || p.failed || unsure || sending;
   }
   function openSummary() {
     if (open) { render(); return; }
@@ -875,6 +877,7 @@
     document.body.classList.remove('has-summary');
     const p = AA.params();
     if (p.get('send') || p.get('sumedit')) { p.delete('send'); p.delete('sumedit'); history.replaceState(null, '', '#' + p.toString()); }
+    if (unsure) { unsure = false; refresh(); } // the header has its own number again
   }
 
   // ── Sending ────────────────────────────────────────────────────────────
@@ -1035,6 +1038,7 @@
   async function discard() {
     const docs = window.AnnotateDocs;
     if (!docs || sending) return;
+    if (plan().failed || unsure) { render(); return; }
     sending = true;
     const btns = ['round-submit-btn', 'round-discard-btn', 'round-cancel-btn'].map(id => document.getElementById(id));
     btns.forEach(b => { b.disabled = true; });

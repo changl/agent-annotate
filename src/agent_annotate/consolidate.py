@@ -306,6 +306,7 @@ def build(target_dir: Path, target: tuple[str, str], sources: list[Source], *, n
     project = load_project(primary.dir)
     assets: dict = {}
     attachments: dict = {}
+    kept: dict = {}
     seen_ids: dict = {}
     per_source = {}
     origins: dict = {}
@@ -442,6 +443,10 @@ def build(target_dir: Path, target: tuple[str, str], sources: list[Source], *, n
                     if attachments.get(path.name, body) != body or (primary.dir / "attachments" / path.name).exists():
                         raise ValueError(f"attachment {path.name} exists in two pages")
                     attachments[path.name] = body
+            # What an answer kept of the page it was given on (approval_catalog); the names are content hashes.
+            folder = source.dir / "approval-evidence"
+            kept.update({str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*"))
+                         if path.is_file() and not path.is_symlink()})
         # Kept only in the old page, which stays readable with ?archived=1.
         left = [] if source.tab == "review" else [
             name for name in ("project.json", "seen.json", "cards.json", "source", "archive",
@@ -487,7 +492,7 @@ def build(target_dir: Path, target: tuple[str, str], sources: list[Source], *, n
     return {"target": {"project": target[0], "slug": target[1], "dir": str(Path(target_dir).resolve())},
             "primary": primary, "sources": sources, "store": store, "read_state": read_state,
             "rounds": rounds, "plans": plans, "findings_sets": findings_sets, "copy": copy,
-            "project": project, "assets": assets, "attachments": attachments, "per_source": per_source, "origins": origins,
+            "project": project, "assets": assets, "attachments": attachments, "approval-evidence": kept, "per_source": per_source, "origins": origins,
             "hashes": hashes, "at": now}
 
 
@@ -537,11 +542,11 @@ def write_target(result: dict) -> Path:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
             _write_json(staging / "plans" / plan_id / "meta.json", plan["meta"])
-        for folder in ("assets", "attachments"):
+        for folder in ("assets", "attachments", "approval-evidence"):
             for name, body in result[folder].items():
                 path = staging / folder / name
                 if path.exists() and path.read_bytes() != body:
-                    raise ValueError(f"{folder[:-1]} {name} differs between the Review page and another page")
+                    raise ValueError(f"{folder.removesuffix('s')} {name} differs between the Review page and another page")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(body)
         _write_json(staging / MANIFEST, manifest(result))

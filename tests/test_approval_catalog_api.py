@@ -3,10 +3,12 @@ import json
 import mmap
 import os
 import re
+import subprocess
 import threading
+from pathlib import Path
 
 import pytest
-from test_decision_api import _call, _card, _events, _store
+from test_decision_api import _call, _card, _events, _request, _store
 from test_decision_api import server as server
 
 from agent_annotate.approval_catalog import item_id
@@ -560,3 +562,84 @@ def test_unnumbered_reask_does_not_merge_ambiguous_shared_anchor_cards(server):
     comments = _call(httpd, "GET", "/api/comments")[1]
     third = next(c for c in comments if c["text"] == "Another?")
     assert item_id(third) not in {item_id(first), item_id(second)}
+
+
+# ── agent-annotate-2t43: `evidence: yes` keeps the pictures and files nothing ──
+
+@pytest.mark.parametrize("verdict", ["accept", "select"])
+@pytest.mark.parametrize("path", ["immediate", "round", "single"])
+@pytest.mark.parametrize("flags, kept, filed", [
+    ({"catalog": False, "keep_evidence": True}, True, False), ({"catalog": True, "keep_evidence": True}, True, True),
+    ({"catalog": True}, True, True), ({"catalog": False}, False, False), ({"catalog": False, "keep_evidence": False}, False, False)])
+def test_kept_evidence_has_the_pictures_and_only_a_cataloged_card_is_filed(server, flags, kept, filed, path, verdict):
+    from agent_annotate.approval_catalog import read_bundle
+    httpd, directory, _ = server
+    comment = seed(server, **flags)
+    assert comment["decision_request"].get("keep_evidence") == (True if kept and not filed else None)  # with catalog it means catalog
+    (directory / "assets").mkdir()
+    (directory / "assets/cited.png").write_bytes(b"reviewed-image")
+    source = directory / "content/v1.html"
+    source.write_text(source.read_text().replace("Complete evidence", '<img src="assets/cited.png">'))
+    vote(httpd, comment, token(httpd, comment), verdict, text="Yes" if verdict == "select" else None, defer_push=path != "immediate")
+    (directory / "assets/cited.png").write_bytes(b"changed after the answer")
+    if path != "immediate":
+        route = "/api/rounds/submit" if path == "round" else f"/api/comments/{comment['id']}/push"
+        assert _call(httpd, "POST", route, {}, author="chang@example.com")[0] == 200
+    card = _store(directory)["anchors"]["d:q1"][0]
+    evidence = card["decision"]["evidence"]
+    assert bool(evidence.get("committed")) == kept == (directory / "approval-evidence").exists()
+    if kept:
+        bundle = read_bundle(directory, evidence["revision"])
+        [picture] = bundle["assets"]
+        assert (directory / picture).read_bytes() == b"reviewed-image" and picture in bundle["html"] and not bundle["incomplete"]
+    assert bool(plans(httpd)) == bool(_store(directory).get("approved_plans")) == ("catalog_plan" in card) == filed
+
+
+def test_kept_evidence_is_only_for_an_accept_or_a_choice_and_a_boolean(server):
+    httpd, directory, _ = server
+    comment = seed(server, catalog=False, keep_evidence=True)
+    vote(httpd, comment, token(httpd, comment), "changes", text="Not yet")
+    assert not (directory / "approval-evidence").exists()
+    bad = {**_card("d:q2", keep_evidence="yes"), "version": "v1"}
+    assert _call(httpd, "POST", "/api/comments/batch", {"items": [bad]})[0] == 400
+
+
+@pytest.mark.parametrize("ask", ["Accept this design?\nevidence: yes", "Accept this design?\n- Ship\n- Hold\nevidence: yes"], ids=["no options", "options"])
+def test_from_the_page_text_to_the_kept_picture(server, tmp_path, ask):
+    """Review 41: on a card without options the line was read as context, and an Accept kept nothing."""
+    from test_pagegen_images import png
+
+    from agent_annotate import pagegen
+    from agent_annotate.approval_catalog import read_bundle
+    from agent_annotate.review_versions import fingerprint, read_draft
+    httpd, directory, _ = server
+    (tmp_path / "shot.png").write_bytes(png(20, 10))
+    source = tmp_path / "page.md"
+    source.write_text(f"---\ntitle: Design\n---\n\n## Look\n\n![Board](shot.png)\n\n```ask\n{ask}\n```\n")
+    result = pagegen.generate(source, directory, "v2")
+    [card] = json.loads(result["cards_json"].read_text())
+    draft = {**read_draft(directory, "v2"), "verified": True, "fingerprint": fingerprint(directory, "v2")}
+    (directory / ".review-drafts/v2.json").write_text(json.dumps(draft))
+    assert _request(httpd, "POST", "/api/comments/batch", {  # not _call: it puts the old version list back
+        "idempotency": "anchor", "items": [{**card, "version": "v2"}], "publish_version": {"version": "v2", "preview": draft["preview"]}})[0] == 200
+    [stored] = _store(directory)["anchors"][card["anchor_id"]]
+    vote(httpd, stored, token(httpd, stored), defer_push=True)
+    assert _call(httpd, "POST", "/api/rounds/submit", {}, author="chang@example.com")[0] == 200
+    [sent] = _store(directory)["anchors"][card["anchor_id"]]
+    bundle = read_bundle(directory, sent["decision"]["evidence"]["revision"])
+    [picture] = bundle["assets"]
+    assert (directory / picture).read_bytes() == png(20, 10) and picture in bundle["html"] and not bundle["incomplete"]
+    assert plans(httpd) == [] and "catalog_plan" not in sent
+
+
+def test_the_evidence_line_is_no_part_of_the_question_on_either_side():
+    """Review 41: tabs of an older version, new ones and the server agree; typed texts are stored with a mark of this key."""
+    from agent_annotate import sync_server
+    plain = {"decision_request": {"prompt": "Ship?", "options": [{"id": "a", "label": "A"}], "catalog": True}}
+    line = {"decision_request": {**plain["decision_request"], "keep_evidence": True}}
+    shell = (Path(sync_server.__file__).parent / "web/shell.js").read_text()
+    key = re.search(r"^function questionKey\(c\) \{.*?^\}", shell, re.M | re.S)[0]
+    out = subprocess.run(["node", "-e", f"{key}; console.log(JSON.stringify({json.dumps([plain, line])}.map(questionKey)))"],
+                         capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == ['["Ship?",["[\\"a\\",\\"A\\",null]"],null,null,true]'] * 2
+    assert sync_server._same_question(plain, line) and not sync_server._decision_request_changed(plain["decision_request"], line["decision_request"])

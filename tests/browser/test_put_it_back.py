@@ -38,6 +38,21 @@ def _lose(page, box=None):
     playwright.expect(_card(page, 1).locator(LOST)).to_contain_text(WORDS)
 
 
+@pytest.mark.parametrize("width", [1440], ids=["desk"])
+def test_one_slow_redraw_does_not_hold_the_line_back(typed, width):
+    """agent-annotate-gsec: the next draw waited ten times as long as the last one took: 7 s after one of 0.7 s."""
+    page = typed
+    _box(page, 1).click()
+    page.evaluate("""() => { const all = document.getElementsByTagName.bind(document); let left = 1;
+        document.getElementsByTagName = n => { if (n === 'textarea' && left && document.activeElement.value) { left = 0; const t = performance.now(); while (performance.now() - t < 700); window.__slowed = 1; } return all(n); }; }""")
+    page.keyboard.type(WORDS, delay=12)
+    page.wait_for_function("() => window.__slowed")
+    page.evaluate("""() => { for (const d of [document, document.getElementById('content-frame').contentDocument])
+        d.querySelectorAll('textarea').forEach(t => { t.value = ''; }); }""")
+    page.evaluate("() => window.AnnotateDocs.reload()")
+    playwright.expect(_card(page, 1).locator(LOST)).to_contain_text(WORDS, timeout=4000)
+
+
 def _again(page):
     page.reload(wait_until="networkidle")
     ready(page)

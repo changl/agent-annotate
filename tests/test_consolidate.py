@@ -419,3 +419,19 @@ def test_source_syntax():
     assert consolidate.tab_fragment({"tab": "library"}, "v=v3") == "view=library"
     assert consolidate.tab_fragment({"tab": "review"}, "v=../x") == "view=review"
     assert consolidate.marker(Path("/nonexistent")) is None
+
+
+def test_kept_evidence_of_every_page_comes_along(estate, capsys):
+    """agent-annotate-2t43: the answer moves, so what it kept of its page moves with it."""
+    from agent_annotate.approval_catalog import _save_bundle, read_bundle
+    kept = {}
+    for name, page in estate["pages"].items():
+        (page / "attachments").mkdir(exist_ok=True)
+        (page / f"attachments/approval-{name}.png").write_bytes(name.encode())
+        kept[name] = _save_bundle(page, {"html": name, "styles": f"<style>.{name}{{}}</style>", "assets": {f"attachments/approval-{name}.png": name}})
+    assert _run(estate) == 0
+    for name, revision in kept.items():
+        bundle = read_bundle(estate["target"], revision)
+        [picture] = bundle["assets"]
+        assert bundle["html"] == name and (estate["target"] / picture).read_bytes() == name.encode()
+        assert (estate["target"] / f"approval-evidence/styles/{bundle['styles_revision']}.css").exists()
