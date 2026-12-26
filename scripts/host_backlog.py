@@ -31,6 +31,10 @@ ESCALATE_MIN = 30  # an open worker question reaches its coordinator at WAIT_MIN
 VARIABLE = "f/ops/host_backlog"
 WATCH = "f/ops/backlog_watch"  # mails Chang; job_failed_notice reports its failures
 USAGE_LEAD = "run_3822be7d9cd9"  # gets what belongs to no known Run, or what that Run's mailbox refuses
+MANY = 5  # more reminders than this in one check go as one per Run
+MAX_LINES = 20  # questions written out in one reminder; the rest by id
+REFUSED = ("run_not_found", "sender_not_assignee")  # Orca's clear refusals of a mail; any other error may have sent it
+FORGET_MIN = 24 * 60  # a reminded question is remembered this long after it was last in the inbox
 ALERT = "Backlog alert:"  # starts the subject of every message to a lead
 CHECKS = 2  # a lead's problem is sent once this many checks have seen it
 MAX_SENDS = 3  # sends of one problem whose answer was lost
@@ -88,15 +92,53 @@ def _save(path: pathlib.Path, value) -> None:
     os.replace(partial, path)
 
 
+def sound(records: list, use) -> tuple:
+    """(the records that use() can read, how many it cannot): one broken record costs only itself."""
+    good = []
+    for r in records:
+        try:
+            use(r)
+            good.append(r)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return good, len(records) - len(good)
+
+
 def sends(journals: dict, now) -> dict:
-    """journals: {page: [delivery rows, oldest first]}. A Send read after an open one settles it."""
+    """journals: {page: [delivery rows, oldest first]}. A Send read after an open one settles it. An open one without a
+    readable time is named with its page, so it is not taken for solved."""
     out = {}
     for page, rows in journals.items():
         last_read = max((i for i, r in enumerate(rows) if r.get("state") == "acknowledged"), default=-1)
         for r in rows[last_read + 1:]:
-            if r.get("state") in OPEN and r.get("created_at") and (age := age_min(r["created_at"], now)) >= WAIT_MIN:
+            if r.get("state") not in OPEN:
+                continue
+            try:
+                age = age_min(r["created_at"], now)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                out[f"page:{page}"] = f"The host check could not read one of the Sends of the {page} page"
+                continue
+            if age >= WAIT_MIN:
                 out[f"send:{page}#{r['id']}"] = f"Your Send on the {page} page has waited {int(age)} min for its agent to read it"
     return out
+
+
+def read_mail(m: dict) -> None:
+    """Raises when a mail has no sound time, or no text where the check reads one."""
+    moment(m["created_at"]), hash(m["id"])
+    for field in ("type", "run_id", "from_handle", "to_handle", "subject", "payload"):
+        if not isinstance(m.get(field) or "", str):
+            raise TypeError(field)
+    if type(m.get("sequence") or 0) is not int or not isinstance(m["id"], str):
+        raise TypeError("sequence or id")
+
+
+def asker(m: dict):
+    """The dispatch id in a worker's question, or None."""
+    try:
+        return json.loads(m.get("payload") or "{}").get("dispatchId")
+    except (ValueError, AttributeError):
+        return None
 
 
 def open_questions(mail: list, active: dict, now) -> list:
@@ -106,31 +148,27 @@ def open_questions(mail: list, active: dict, now) -> list:
     worker after its question counts."""
     to_worker = collections.defaultdict(list)
     for m in mail:
-        if m.get("to_handle", "").startswith("dispatch:"):
+        if (m.get("to_handle") or "").startswith("dispatch:"):
             to_worker[m["to_handle"].removeprefix("dispatch:")].append(m)
+
+    def order(m):  # the time is in whole seconds; within one, sequence is Orca's own order
+        return moment(m["created_at"]), m.get("sequence") or 0
     out = []
     for m in mail:
-        if m.get("type") != "question":
-            continue
-        try:
-            dispatch = json.loads(m.get("payload") or "{}").get("dispatchId")
-        except ValueError:
-            dispatch = None
-        asked = moment(m["created_at"])
-        if dispatch in active and not any(r.get("thread_id") == m["id"] or moment(r["created_at"]) >= asked
-                                          for r in to_worker.get(dispatch, ())):
+        dispatch = str(asker(m)) if m.get("type") == "question" else None
+        if dispatch in active and not any(r.get("thread_id") == m["id"] or order(r) > order(m) for r in to_worker[dispatch]):
             out.append((m, age_min(m["created_at"], now)))
     return out
 
 
 def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
-    """mail: full inbox records, newest first. active: {dispatch id: run id} of running workers.
+    """mail: full inbox records. active: {dispatch id: run id} of running workers.
     An open question is reported ESCALATE_MIN after its reminder (remind_coordinators). A text for a lead starts with
     "[<run>] " (tell_leads). An alert its own lead has not read goes to the usage lead, once: its own are not reported."""
     out = {}
     for m in mail:
         age = age_min(m["created_at"], now)
-        if age >= WAIT_MIN and m.get("to_handle", "").startswith("run:") and not m.get("read"):
+        if age >= WAIT_MIN and (m.get("to_handle") or "").startswith("run:") and not m.get("read"):
             alert = (m.get("subject") or "").startswith(ALERT)
             if alert and m.get("run_id") == USAGE_LEAD:
                 continue
@@ -139,31 +177,65 @@ def orca_mail(mail: list, active: dict, objectives: dict, now) -> dict:
     for m, age in open_questions(mail, active, now):
         if age >= WAIT_MIN + ESCALATE_MIN:
             run = objectives.get(m.get("run_id"), m.get("run_id") or "?")
-            out[f"question:{m['id']}"] = (f"{to_run(m.get('run_id'))}A worker in \"{run}\" has waited {int(age)} min for an answer "
-                                          f"(its coordinator was reminded at {WAIT_MIN} min)")
+            out[f"question:{m['id']}"] = (f"{to_run(m.get('run_id'))}" + f"A worker in \"{run}\" has waited {int(age)} min for an answer (its coordinator was reminded at {WAIT_MIN} min)")
     return out
+
+
+def load_reminded(path: pathlib.Path, now) -> dict:
+    """{question id: {"at": when it was last in the inbox, "again": bool}}, for questions whose coordinator was reminded;
+    again: the answer to that was unclear, so one more try is left. An entry without a sound time counts as reminded now;
+    an older file is a list of ids."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(raw, list):
+        raw = {i: None for i in raw if isinstance(i, str)}
+    kept = {}
+    for i, entry in (raw.items() if isinstance(raw, dict) else ()):
+        try:
+            moment(entry["at"])
+            kept[i] = {"at": entry["at"], "again": entry.get("again") is True}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            kept[i] = {"at": stamp(now), "again": False}
+    return kept
 
 
 def remind_coordinators(mail: list, active: dict, now, send, path: pathlib.Path) -> None:
     """Mail each open question's Run once, as a high-priority status (orca-quiet-wait wakes on it), once it is WAIT_MIN
-    old. send(run, subject, body) raises on failure; a failed one is tried again next run. path keeps the ids
-    already reminded, pruned to mail still in the inbox read."""
-    try:
-        done = set(json.loads(path.read_text()))
-    except (OSError, ValueError, TypeError):
-        done = set()
-    for m, age in open_questions(mail, active, now):
-        if age < WAIT_MIN or m["id"] in done or not m.get("run_id"):
-            continue
+    old; more than MANY at once go as one mail per Run. send(run, subject, body) raises KeyError when Orca did not take it:
+    tried again next run. Any other failure can have arrived: tried once more next run, then it counts as sent.
+    path keeps the ids already reminded by age, so an empty or short inbox forgets none."""
+    here = {m["id"] for m in mail}
+    done = {i: {**e, "at": stamp(now)} if i in here else e for i, e in load_reminded(path, now).items() if i in here or age_min(e["at"], now) < FORGET_MIN}
+    due = {m["id"]: (m, age) for m, age in open_questions(mail, active, now)
+           if age >= WAIT_MIN and m.get("run_id") and (m["id"] not in done or done[m["id"]]["again"])}
+    batches = collections.defaultdict(list)
+    for i, (m, age) in due.items():
+        batches[m["run_id"] if len(due) > MANY else i].append((m, age))
+    for batch in batches.values():
+        ids = [m["id"] for m, _ in batch]
+        oldest = int(max(age for _, age in batch))
+        subject = (f"Unanswered worker question {ids[0]} for {oldest} min" if len(ids) == 1 else
+                   f"{len(ids)} unanswered worker questions, the oldest for {oldest} min")
+        lines = [f"{m.get('from_handle')} asked \"{(m.get('subject') or '')[:100]}\" at {m['created_at']} and no mail has reached it since. "
+                 f"Answer with: orca orchestration reply --id {m['id']} --body \"...\"." for m, _ in batch]
+        if len(lines) > MAX_LINES:
+            lines[MAX_LINES:] = [f"And {len(lines) - MAX_LINES} more: {', '.join(ids[MAX_LINES:])}"]
+        before = {i: done[i] for i in ids if i in done}
+        done |= {i: {"at": stamp(now), "again": i not in before} for i in ids}
+        _save(path, done)  # first, so a check stopped while sending counts as an unclear answer
         try:
-            send(m["run_id"], f"Unanswered worker question {m['id']} for {int(age)} min",
-                 f"{m.get('from_handle')} asked \"{(m.get('subject') or '')[:100]}\" at {m['created_at']} and no mail "
-                 f"has reached it since. Answer with: orca orchestration reply --id {m['id']} --body \"...\". "
-                 f"If it is still open {ESCALATE_MIN} min from now, this Run gets an alert (host_backlog.py).")
-            done.add(m["id"])
-        except Exception as error:  # noqa: BLE001 - one failed reminder must not cost the report; retried next run
-            print(f"reminder for {m['id']} failed: {str(error)[:200]}", file=sys.stderr)
-    _save(path, sorted(done & {m["id"] for m in mail}))
+            send(batch[0][0]["run_id"], subject, "\n".join([*lines, f"What is still open {ESCALATE_MIN} min from now is reported to this Run as an alert (host_backlog.py)."]))
+            done |= {i: {"at": stamp(now), "again": False} for i in ids}
+        except KeyError as error:
+            print(f"reminder for {', '.join(ids)} not taken: {str(error)[:200]}", file=sys.stderr)
+            for i in ids:
+                del done[i]
+            done |= before
+        except Exception as error:  # noqa: BLE001 - one uncertain reminder must not cost the report
+            print(f"reminder for {', '.join(ids)} unanswered: {str(error)[:200]}", file=sys.stderr)
+    _save(path, done)
 
 
 def _active(p: dict, now) -> bool:
@@ -189,6 +261,11 @@ def _flag(w: dict, now):
     if not attention.get("requiresAction") or ("permission" not in categories and _active(p, now)):
         return None
     return ", ".join(categories) or "needs action"
+
+
+def read_worker(w: dict, now) -> None:
+    """Raises when a worker has no id, or a state the check cannot read."""
+    hash((w["dispatchId"], w.get("runId"))), _flag(w, now)
 
 
 def _key(w: dict, why: str) -> str:
@@ -491,7 +568,8 @@ def mac_pressure(now, save: bool) -> dict:
 
 
 def _orca(end: float, *args) -> dict:
-    """end: time.monotonic() by which every read must stop; raises TimeoutError once it has passed."""
+    """end: time.monotonic() by which every read must stop; raises TimeoutError once it has passed.
+    KeyError: Orca clearly refused, so nothing was sent. Any other failure proves nothing: the mail may have arrived."""
     left = end - time.monotonic()
     if left < 1:
         raise TimeoutError("out of time")
@@ -500,10 +578,15 @@ def _orca(end: float, *args) -> dict:
     proc = subprocess.run(["orca", "orchestration", *args, "--json", "--full"],
                           capture_output=True, text=True, timeout=min(60, left), env=env)
     answer = json.loads(proc.stdout)
-    code = str((answer.get("error") or {}).get("code"))
-    if re.search("timeout|unknown|disconnected", code):
-        raise TimeoutError(code)  # Orca may have done it all the same; any other error is a KeyError: it did not
-    return answer["result"]
+    if not isinstance(answer, dict):
+        raise ValueError("no answer of Orca")
+    if answer.get("ok") is True and "result" in answer:
+        return answer["result"]
+    error = answer.get("error") if answer.get("ok") is False else None
+    code, data = (error.get("code"), error.get("data")) if isinstance(error, dict) else (None, None)
+    if code in REFUSED or isinstance(data, dict) and data.get("requestSent") is False:  # false: Orca was down or restarting
+        raise KeyError(code)
+    raise TimeoutError(code or "no result")
 
 
 def _mail(end: float, run: str, subject: str, body: str, kind: str = "status") -> dict:
@@ -594,6 +677,18 @@ def collect(now, save: bool = True) -> dict:
     return problems
 
 
+def _workers(end: float, state: str, now):
+    """Each page of Orca's workers whose terminal is in that state, with how many of its records cannot be read."""
+    cursor = []
+    for _ in range(50):  # Orca pages at 100; follow nextCursor
+        page = _orca(end, "worker-list", "--terminal-state", state, "--limit", "100", *cursor)
+        yield sound(page["workers"], lambda w: read_worker(w, now))
+        following = (page.get("page") or {}).get("nextCursor")
+        if not following:
+            return
+        cursor = ["--cursor", following]
+
+
 def queues(now, end: float, save: bool = False) -> dict:
     # What cannot be read is named, so it is not taken for solved (BLINDS, and source() in backlog_watch.ts).
     journals, problems = {}, {}
@@ -601,7 +696,8 @@ def queues(now, end: float, save: bool = False) -> dict:
         page = f"{path.parent.name}/{path.stem}"
         try:
             if path.stem in registered(path.parent.name):  # an unpublished page keeps its journal
-                journals[page] = [{**r, "id": i} for i, r in json.loads(path.read_text()).get("deliveries", {}).items()]
+                journals[page] = [{**(r if isinstance(r, dict) else {"state": OPEN[0]}), "id": i}  # no record: sends() names it
+                                  for i, r in json.loads(path.read_text()).get("deliveries", {}).items()]
         except (OSError, ValueError, AttributeError, TypeError):
             problems[f"page:{page}"] = f"The host check could not read the Sends of the {page} page"
     problems |= sends(journals, now)
@@ -610,24 +706,28 @@ def queues(now, end: float, save: bool = False) -> dict:
         return _mail(end, *mail)
     unread = "orca:unreadable"
     try:
-        objectives = {r["id"]: r["objective"].splitlines()[0][:70] for r in _orca(end, "run-list")["runs"]}
-        flagged = load_flagged(FLAGGED)
-        workers, cursor = [], []
-        for _ in range(10):  # Orca pages at 100; follow nextCursor
-            page = _orca(end, "worker-list", "--terminal-state", "active", "--limit", "100", *cursor)
-            workers += page["workers"]
-            problems |= orca_workers(page["workers"], objectives, now, flagged)  # per page: a later timeout keeps it
-            following = (page.get("page") or {}).get("nextCursor")
-            if not following:
-                break
-            cursor = ["--cursor", following]
-        if save:  # only with the complete list, so a worker on an unread page keeps its clock
-            remind_flagged(workers, now, send, FLAGGED)
+        runs, _ = sound(_orca(end, "run-list")["runs"], lambda r: hash(r["id"]))
+        objectives = {r["id"]: str(r.get("objective") or r["id"]).splitlines()[0][:70] for r in runs}
+        flagged, workers = load_flagged(FLAGGED), {}  # by dispatch: a worker that Orca lists twice counts once
+        for page, broken in _workers(end, "active", now):
+            workers.update({w["dispatchId"]: w for w in page})
+            problems |= orca_workers(page, objectives, now, flagged)  # per page: a later timeout keeps it
+            if broken:
+                problems[unread] = f"The host check could not read {broken} of Orca's workers"
+        if save and unread not in problems:  # only with the complete list, so a worker that was not read keeps its clock
+            remind_flagged(list(workers.values()), now, send, FLAGGED)
+        # Orca calls the terminal of most running workers "retained", not "active": they ask too, and wait for an answer.
+        for page, broken in _workers(end, "retained", now):
+            workers.update({w["dispatchId"]: w for w in page if w.get("dispatchStatus") == "dispatched"})
+            if broken:
+                problems[unread] = f"The host check could not read {broken} of Orca's workers"
         unread = "orca:mail-unreadable"  # from here every worker was read, so only mail and questions can be missing
-        active = {w["dispatchId"]: w.get("runId") for w in workers}
-        # shortcut: the newest 500 messages reach back about 39 h (2026-11-26); mail older than that is not seen.
-        mail = _orca(end, "inbox", "--limit", "500")["messages"]
+        active = {i: w.get("runId") for i, w in workers.items()}
+        # shortcut: the newest 2000 messages reach back about 5 h on a busy day (2026-12-25); mail older than that is not seen.
+        mail, broken = sound(_orca(end, "inbox", "--limit", "2000")["messages"], read_mail)
         problems |= orca_mail(mail, active, objectives, now)
+        if broken:
+            problems[unread] = f"The host check could not read {broken} of Orca's mails"
         if save:
             remind_coordinators(mail, active, now, send, REMINDED)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:  # TimeoutError is OSError

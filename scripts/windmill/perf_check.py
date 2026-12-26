@@ -9,7 +9,7 @@ Over the last 24 h:
   repeats  the same runnable with the same arguments started over 48 times by something other than a schedule
   waits    jobs that waited over 5 min for a worker
 Writes ~/.local/state/windmill-perf/latest.json {"at", "numbers", "problems"} and appends history.jsonl.
-scripts/host_backlog.py carries the problems to f/ops/backlog_watch, which mails them.
+scripts/host_backlog.py sends the problems to the usage lead through Orca.
 usage: perf_check.py [--window 600] [--dry-run]   (dry run: print, save no result; it still runs the preview jobs)
 """
 import argparse

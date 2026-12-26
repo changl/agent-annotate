@@ -4,7 +4,7 @@
      No AI. Install: copy scripts/windmill/perf_check.py and scripts/windmill/start_delay.py to
      ~/.local/share/annotate-sweeps/windmill/ and this file to ~/Library/LaunchAgents/, then
      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.changlee.windmill-perf-check.plist
-     Problems reach the mail through scripts/host_backlog.py and f/ops/backlog_watch.
+     scripts/host_backlog.py sends its problems to the usage lead through Orca.
      Stop: launchctl bootout gui/$(id -u)/com.changlee.windmill-perf-check and move the file to ~/attic. -->
 <plist version="1.0">
 <dict>
