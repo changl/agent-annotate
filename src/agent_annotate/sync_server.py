@@ -5661,11 +5661,12 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                         rows = memo[2]
                     cached = type(self)._plans_listed
                     if cached[0] == plans_key:
-                        plans, topics = cached[1]  # read-only below
+                        plans, topics, plans_mark = cached[1]  # read-only below
                     else:
                         plans = list_plans(self.artifact_dir, store=store)
                         topics = file_plans(self.artifact_dir, plans)
-                        type(self)._plans_listed = (plans_key, (plans, topics))
+                        plans_mark = hashlib.sha256(json.dumps([plans, topics]).encode()).hexdigest()[:16]
+                        type(self)._plans_listed = (plans_key, (plans, topics, plans_mark))
                     versions = _current_versions(self.artifact_dir, plans)
                     tallies = [tally(store, versions, rows)]
                     if KEY in raw:
@@ -5692,6 +5693,7 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                                  "plans": any(p["section"] != "hidden" for p in plans) or "plans" in present}
                     result = {"categories": [{"id": c, "label": c.title(), "available": available[c], "counts": counts[c]} for c in CATEGORIES],
                               "findings_sets": category_data["findings_sets"], "plans": plans, "plan_topics": topics,
+                              "plans_mark": plans_mark,
                               "library": {"groups": library.get("groups", []),
                                           **({"error": library["error"]} if "error" in library else {})}}
                     # One slot per reader, the last 8; replaced whole, so readers on other threads never see it change.
@@ -5705,6 +5707,9 @@ class AnnotateHandler(http.server.BaseHTTPRequestHandler):
                 for page in links:
                     page["url"] = redact_review_key(page["url"])
             result.update(linked_pages=links, read_only=self._moved() is not None)
+            if f"plans={result['plans_mark']}" in urllib.parse.urlsplit(self.path).query.split("&"):
+                # #40128: nearly all of the answer, and the page has them already (plansHeld in shell.js).
+                del result["plans"], result["plan_topics"]
             body = json.dumps(result, ensure_ascii=False).encode()
         except (ValueError, OSError, LookupError, TypeError, AttributeError) as exc:
             # Unexpected page data is reported, never a dropped connection.

@@ -5,7 +5,7 @@ import pytest
 import test_send_window_rows as rows
 from single_page import CHROME, feedback, ready
 from test_earlier_pages import EARLIER, WIDTHS
-from test_keep_drafts import _directory, _session
+from test_keep_drafts import _directory, _publish_v2, _session
 from test_page_budget import _long_history
 from test_send_small_fix import _open_send
 from test_sure_saves import POSTS, Line
@@ -196,14 +196,16 @@ def _refused(page):
     page.wait_for_timeout(500)
 
 
-def _a_send_waits(page, width):
-    """A Send of a note on Beta waits for the save of another; after ten seconds the page is free."""
+def _a_send_waits(page, width, box='#comment-list [data-decision-say-ta="beta-open-2"]'):
+    """A Send of a text in `box` on Beta waits for the save of another; after ten seconds the page is free."""
     line = Line(page.context)
     _go(page, "plans", "beta")
     line.how = "dead"
     _note(page, "beta-open-1")
     line.wait(page, 1)
-    page.locator('#comment-list [data-decision-say-ta="beta-open-2"]').fill(WORDS)
+    if box == "#gf-ta" and not page.locator(box).is_visible():
+        page.locator("#general-feedback-toggle").click()
+    page.locator(box).fill(WORDS)
     _open_send(page, width)
     page.locator("#round-submit-btn").click()
     page.wait_for_function("() => !AA.send.locked() && !document.body.querySelector(':scope > [inert]')", timeout=20000)
@@ -243,6 +245,25 @@ def test_a_waiting_send_takes_the_words_of_the_press_after_another_plan_and_back
         box = page.locator('#comment-list [data-decision-say-ta="beta-open-2"]')
         assert box.is_visible() and box.input_value() == "Other words"
     assert _drafts(page) == left
+
+
+@WIDTHS
+def test_the_same_words_typed_anew_during_a_send_stay(plans, width):
+    """Another text with the same words: the Send that waits takes the one of the press, and the box keeps the new one."""
+    page, directory = plans
+    line, box = _a_send_waits(page, width, "#gf-ta"), page.locator("#gf-ta")
+    feedback(page)
+    for words in ("", WORDS):
+        box.fill(words)
+    line.how = "good"
+    for _ in range(600):
+        went = [c for aid, items in json.loads((directory / "comments.json").read_text())["anchors"].items() if aid.startswith("general:") for c in items if c["text"] == WORDS]
+        if went:
+            break
+        page.wait_for_timeout(50)
+    page.wait_for_function("() => !Object.keys(localStorage).some(k => k.startsWith('annotate:saves:'))", timeout=40000)
+    page.wait_for_timeout(1500)
+    assert len(went) == 1 and box.input_value() == WORDS and _drafts(page) == {"plan:beta": {"gf": WORDS}}
 
 
 def _drafts(page):
@@ -288,3 +309,54 @@ def test_words_a_send_saves_keep_their_plan_when_he_goes_to_another(plans, width
         page.wait_for_timeout(50)
     docs = page.evaluate("() => Object.entries(localStorage).filter(([k]) => k.startsWith('annotate:saves:')).map(([, v]) => JSON.parse(v)).filter(s => s.card === 'beta-open-2').map(s => s.doc)")
     assert docs == ["plan:beta"]
+
+
+@pytest.mark.parametrize("width", [1440], ids=["desk"])
+@pytest.mark.parametrize("pressed", ["alpha", "review", "review-then-beta"])
+def test_refresh_is_for_the_document_it_was_pressed_in(plans, tmp_path, width, pressed):
+    """agent-annotate-gtuk: he presses it during a check and goes to Beta before the check ends. The press waits for
+    the check in the Review, whose button names a version the page does not have yet; in Alpha it does not."""
+    page, directory = plans
+    review = pressed.startswith("review")
+    frame, fresh, newer = page.locator("#content-frame"), page.locator("#aa-fresh"), page.locator("#aa-fresh .aa-fresh-v")
+
+    def revise(plan):
+        publish_plan_revision(directory, plan, f"<h1>{plan} 3</h1><p>Plan.</p>", title=plan.title())
+
+    if review:
+        _publish_v2(tmp_path, directory)
+    else:
+        _go(page, "plans", "alpha")
+        revise("alpha")
+    kept, let_go = _hold(page, "**/current.meta.json*" if review else "**/api/plans/alpha*")
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+    _wait_for(page, kept)
+    if review:
+        page.wait_for_function("""() => { AnnotateDocs.renderHistoryInto('review');  // the store is read, the versions are not
+            return document.querySelector('#aa-fresh .aa-fresh-v').textContent === 'v2'; }""")
+    fresh.click()
+    expect(page.locator("#aa-fresh.is-checking")).to_have_count(1 if review else 0)
+    _go(page, "plans", "beta")
+    expect(frame).to_have_attribute("data-version", "v2")
+    revise("beta")
+    if pressed == "review-then-beta":
+        fresh.click()  # this one is for Beta
+    let_go()
+    expect(page.locator("#aa-fresh.is-checking")).to_have_count(0)
+    if pressed == "review-then-beta":
+        expect(frame).to_have_attribute("data-version", "v3")
+        return
+    rows._polls(page, 1)
+    expect(newer).to_have_text("v3")
+    page.wait_for_timeout(500)
+    assert frame.get_attribute("data-plan") == "beta" and frame.get_attribute("data-version") == "v2"
+    if pressed == "alpha":  # a plan opens on its latest revision: nothing newer to name
+        _go(page, "plans", "alpha")
+        expect(frame).to_have_attribute("data-version", "v3")
+        expect(newer).to_be_hidden()
+    else:
+        _go(page, "review")
+        expect(frame).to_have_attribute("data-version", "v1")
+        expect(newer).to_have_text("v2")
+        fresh.click()
+        expect(frame).to_have_attribute("data-version", "v2")

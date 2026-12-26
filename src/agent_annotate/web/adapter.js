@@ -2998,7 +2998,7 @@ function initPlanChanges() {
     flush();
     return out;
   }
-  let applied = null; // [{el, html}] originals to restore
+  let applied = null; // what show() changes and puts back
   // Snapshot the document as authored, before pins and strips are added.
   function sectionsOf(doc) {
     const map = new Map();
@@ -3030,8 +3030,7 @@ function initPlanChanges() {
         const [op, i, j] = ops[k];
         if (op === '-' && ops[k + 1] && ops[k + 1][0] === '+') {
           const el = nl[ops[k + 1][2]];
-          applied.push({ el, html: el.innerHTML, mark: true });
-          el.dataset.spNew = el.innerHTML;
+          applied.push({ el, now: [...el.childNodes] }); // not as text: a picture held back meanwhile would stay blank
           el.dataset.spDiff = wordDiff(o.texts[i], c.texts[ops[k + 1][2]]);
           k++;
         } else if (op === '+') {
@@ -3055,7 +3054,8 @@ function initPlanChanges() {
   function show(on) {
     document.body.classList.toggle('sp-show-changes', on);
     (applied || []).forEach(a => {
-      if (a.mark) a.el.innerHTML = on ? a.el.dataset.spDiff : a.el.dataset.spNew;
+      if (a.now && on) a.el.innerHTML = a.el.dataset.spDiff;
+      else if (a.now) a.el.replaceChildren(...a.now);
       else if (a.cls) a.el.classList.toggle(a.cls, on);
       else if (a.ghost) a.el.hidden = !on;
     });
@@ -3302,11 +3302,13 @@ function imagePixels(img, big) {
 }
 
 // The preview while it holds every pixel this scale draws on this screen, else the original.
+// A picture the shell holds back shows a blank one of the original's size (holdPictures), also for a moment
+// after it is let go: neither its address nor its size counts.
 function scaleSource(img, pct) {
-  const shown = img.currentSrc || img.src, full = img.getAttribute('data-full');
+  const shown = img.currentSrc.startsWith('data:') ? '' : img.currentSrc, full = img.getAttribute('data-full');
   const px = imagePixels(img);
-  if (!full) return shown;
-  return px && img.naturalWidth >= px[0] * pct / 100 * (window.devicePixelRatio || 1) ? shown : full;
+  if (!full) return shown || img.src;
+  return shown && px && img.naturalWidth >= px[0] * pct / 100 * (window.devicePixelRatio || 1) ? shown : full;
 }
 
 let viewer = null; // {box, img, big, aid, id, css, stage, frame, pins, pct, scrollY, imgTop}

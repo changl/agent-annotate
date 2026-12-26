@@ -21,6 +21,7 @@ playwright = pytest.importorskip("playwright.sync_api")
 
 from test_keep_drafts import _agent, _directory, _poll, _publish_v2  # noqa: E402
 from test_live_updates import _box, _open  # noqa: E402
+from test_other_plan import _hold, _wait_for  # noqa: E402
 
 from agent_annotate.pagegen import generate  # noqa: E402
 
@@ -172,3 +173,54 @@ def test_tabs_stay_side_by_side_on_ipad_portrait_in_the_busiest_state(tmp_path):
             browser.close()
     finally:
         _stop(server)
+
+
+@pytest.mark.parametrize("card", ["counted", "on its way"])
+def test_a_tap_during_a_slow_check_keeps_what_the_button_says_at_once(tmp_path, card):
+    """2.43.11: no newer version, so the tap does not wait for the check: it shows the card the button counts, or this version again."""
+    directory = _directory(tmp_path)
+    with _open(tmp_path, directory, "chrome") as (page, base):
+        _poll(page, 2)
+        _agent(base, "api/comments/batch", {"items": [dict(QUESTION, version="v1")]})
+        if card == "counted":
+            _poll(page, 2)
+        assert _state(page)["count"] == ("1" if card == "counted" else None)
+        kept, let_go = _hold(page, "**/api/poll*")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+        _wait_for(page, kept)
+        if card == "counted":
+            page.locator("#aa-fresh").click()
+            page.locator("#comment-list", has_text="New question 12?").wait_for(timeout=8000)
+            let_go()
+            return
+        assert _state(page)["label"] == "Reload this version"
+        page.evaluate("() => { document.getElementById('content-frame').contentWindow.__before = 1; }")
+        page.locator("#aa-fresh").click()
+        page.wait_for_function("() => !document.getElementById('content-frame').contentWindow.__before", timeout=8000)
+        let_go()
+        page.wait_for_function("() => document.querySelector('#aa-fresh .aa-fresh-n').textContent === '1'")
+        page.locator("#aa-fresh").click()
+        page.locator("#comment-list", has_text="New question 12?").wait_for()
+
+
+def test_a_tap_opens_a_newer_version_the_page_knows_than_its_button_names(tmp_path):
+    """The check has read the versions, up to v3, and still waits for the cards: the button names v2, the tap opens v3 at once."""
+    directory = _directory(tmp_path)
+    with _open(tmp_path, directory, "chrome") as (page, _):
+        _publish_v2(tmp_path, directory)
+        _poll(page, 2)
+        assert _state(page)["version"] == "v2"
+        kept, let_go = _hold(page, "**/comments.json*")
+        source = tmp_path / "review.md"
+        source.write_text(source.read_text().replace("version: v2", "version: v3"))
+        generate(source, directory)
+        from review_fixtures import complete
+        complete(directory)
+        page.evaluate("() => AA.rail.setTab('history')")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+        _wait_for(page, kept)
+        page.wait_for_function("""() => { AnnotateDocs.renderHistoryInto('review'); return !!document.querySelector('.vrow[data-version="v3"]'); }""")
+        assert _state(page)["version"] == "v2"
+        page.locator("#aa-fresh").click()
+        page.wait_for_function("() => document.getElementById('content-frame').dataset.version === 'v3'", timeout=8000)
+        let_go()

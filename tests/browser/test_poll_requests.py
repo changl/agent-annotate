@@ -4,11 +4,14 @@ Over Funnel each request in a chain is a round trip Chang waits for, and every
 open tab's poll is load on the M1.
 """
 
+import json
 from urllib.parse import urlsplit
 
 import pytest
 from test_fix_ui_shell import MANUAL_REVIEW_POLL
 from test_keep_drafts import _agent, _directory, _loaded, _poll, _session
+
+from agent_annotate.categories import publish_plan_revision
 
 playwright = pytest.importorskip("playwright.sync_api")
 expect = playwright.expect
@@ -284,3 +287,35 @@ def test_a_poll_asked_after_the_action_clears_the_recovery_when_its_read_back_fa
                 page.evaluate("() => window.releaseOld()")
             page.wait_for_timeout(350)
         assert _pending(page) == 0  # this poll, not one more
+
+
+def test_the_plans_stay_on_the_page_when_the_counts_come_without_them(tmp_path):
+    # #40128: the list of plans came with each count and each read mark, 66 kB a time on a large page.
+    directory = _directory(tmp_path)
+    publish_plan_revision(directory, "first", "<html><body>One</body></html>", title="First plan")
+    shown = "() => [AnnotateDocs.plans().map(p => p.id), (AnnotateDocs.categories().plan_topics || []).length > 0]"
+    with _session(tmp_path, directory) as (page, base, _):
+        _manual(page)
+        _poll(page)
+        bodies, old = [], []
+        page.on("response", lambda r: bodies.append(r.json()) if urlsplit(r.url).path in ("/api/read-state", "/api/categories")
+                and r.status == 200 and "categories" in r.text() else None)
+        _answer(page)  # its read mark brings the counts
+        assert bodies and not any("plans" in b for b in bodies), bodies
+        assert page.evaluate(shown) == [["first"], True]
+        # A plan that is new comes with the next poll, and stays when the counts come without it again.
+        publish_plan_revision(directory, "second", "<html><body>Two</body></html>", title="Second plan")
+        for _ in range(3):
+            _poll(page)
+            assert page.evaluate(shown) == [["first", "second"], True]
+        # An older server, put back while the page is open, knows no mark: it sends them all, and is not asked with one again.
+        def older(route):
+            old.append(urlsplit(route.request.url).query)
+            whole = route.fetch(url=base + "api/categories", headers={**route.request.headers, "if-none-match": ""}).json()
+            whole.pop("plans_mark")
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(whole))
+        page.route("**/api/categories*", older)
+        page.route("**/api/poll?*", lambda route: route.fulfill(status=404, content_type="application/json", body="{}"))
+        _poll(page, 2)
+        assert old[0].startswith("plans=") and old[1:] and not any(old[1:]), old
+        assert page.evaluate(shown) == [["first", "second"], True]

@@ -186,3 +186,34 @@ def test_category_unread_uses_the_same_declared_aliases_as_read_state(server, mo
     assert _call(httpd, "POST", "/api/read-state", {"items": [{"id": card["id"], "sig": comment_sig(card)}]}, author="old@example.com")[0] == 200
     categories = _call(httpd, "GET", "/api/categories", author="new@example.com")[1]["categories"]
     assert next(c for c in categories if c["id"] == "findings")["counts"]["unread"] == 0
+
+
+def test_the_counts_leave_out_the_plans_a_page_already_has(server):
+    # #40128: a read mark answered with every plan of the page, 66 kB, and a slow line carried that for each card he opened.
+    httpd, directory, _ = server
+    publish_plan_revision(directory, "first", "<html><body>One</body></html>", title="First plan")
+
+    def read(mark=None, **kwargs):
+        status, got = _call(httpd, "GET", "/api/categories" + (f"?plans={mark}" if mark else ""), **kwargs)
+        assert status == 200 and [c["id"] for c in got["categories"]]
+        return got
+
+    whole = read()
+    assert [p["id"] for p in whole["plans"]] == ["first"] and whole["plan_topics"]
+    short = read(whole["plans_mark"])
+    assert short == {k: v for k, v in whole.items() if k not in ("plans", "plan_topics")}
+    assert read("another") == whole == read()  # a page with other plans, or none, gets them all
+    # A read mark answers as that read does, for the same plans.
+    def mark(query):
+        return _call(httpd, "POST", "/api/read-state?counts=1" + query, {"items": []}, author="chang@example.com")[1]
+    assert "plans" not in mark("&plans=" + whole["plans_mark"]) and mark("")["plans"] == whole["plans"]
+    # A new plan, a new version of one and a moved one each bring the whole list again.
+    held = whole["plans_mark"]
+    for change in (lambda: publish_plan_revision(directory, "second", "<html><body>Two</body></html>", title="Second plan"),
+                   lambda: publish_plan_revision(directory, "first", "<html><body>One more</body></html>"),
+                   lambda: (directory / "plan-topics.json").write_text(json.dumps({
+                       "topics": [{"name": "Shop", "words": ["shop"]}], "learned": [], "placed": {"first": "Shop"}}))):
+        change()
+        now = read(held)
+        assert now["plans"] and now["plans_mark"] != held
+        held = now["plans_mark"]

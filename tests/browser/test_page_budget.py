@@ -328,6 +328,42 @@ def test_a_version_published_while_typed_texts_cards_are_read_waits_for_refresh(
         assert not whole
 
 
+def test_refresh_tapped_during_a_check_shows_the_version_the_button_names(tmp_path):
+    # agent-annotate-gtuk: the read of an older card names v2 before the check has the versions; the tap waits for the check.
+    directory = _directory(tmp_path)
+    _long_history(directory, 2)
+    _stage_review(tmp_path, directory, "v2")
+
+    with _session(tmp_path, directory) as (first, base, restart):
+        page = first.context.new_page()
+        page.add_init_script(MANUAL_REVIEW_POLL)
+        page.add_init_script("""localStorage.setItem('annotate:drafts:/:review',
+            JSON.stringify({'say:old-0': 'Saved older draft'}));""")
+
+        def publish_during_read(route):
+            with page_storage.transaction(directory):
+                activate(directory, "v2")
+            restart()
+            route.continue_()
+
+        page.route("**/comments.json?view=page&also=*", publish_during_read, times=1)
+        page.goto(base + "#view=review", wait_until="networkidle")
+        frame = page.locator("#content-frame")
+        playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_have_text("v2")
+        playwright.expect(frame).to_have_attribute("data-version", "v1")
+        page.evaluate("""() => { const read = window.fetch, open = new Promise(done => { window.letGo = done; });
+          window.fetch = async (url, options) => {
+            if (String(url.url || url).includes('current.meta.json')) { window.held = true; await open; }
+            return read(url, options);
+          }; }""")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")  # a check starts
+        page.wait_for_function("() => window.held")
+        page.locator("#aa-fresh").click()
+        page.evaluate("() => window.letGo()")
+        playwright.expect(frame).to_have_attribute("data-version", "v2")
+        playwright.expect(page.locator("#aa-fresh .aa-fresh-v")).to_be_hidden()
+
+
 def test_refresh_excludes_questions_withdrawn_during_earlier_load(tmp_path):
     directory = _directory(tmp_path)
     _long_history(directory, 2)

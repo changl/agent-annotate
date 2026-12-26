@@ -182,7 +182,7 @@ function loadDrafts(doc) {
   const drafts = readDrafts(doc);
   DRAFTS_KEY.set(drafts, draftsKey(doc));
   DRAFTS_OF.set(draftsKey(doc), drafts);
-  for (const [key, d] of Object.entries(drafts)) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
+  for (const [key, d] of Object.entries({ gf: '', ...drafts })) window.AnnotateTyped?.shows({ key, doc: typedDoc(doc), text: (d && d.text) || d });
   return drafts;
 }
 // #40118: the id of the text in a box (named by its draft key), for the save that leaves with it now. See typed.js.
@@ -218,7 +218,7 @@ function setDraft(key, value, drafts = DRAFTS) {
     const k = DRAFTS_KEY.get(drafts) || draftsKey(DOC), now = latestDrafts(drafts);
     if (!value && now !== drafts && JSON.stringify(now[key]) === mine) delete now[key]; // the plan was opened again since
     const stored = JSON.parse(localStorage.getItem(k) || '{}') || {};
-    if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine) delete stored[key]; // else another tab typed there since
+    if (value) stored[key] = value; else if (JSON.stringify(stored[key]) === mine && !(key === 'gf' && window.AnnotateTyped?.shared({ key, doc: k.slice(draftsKey('').length), text: JSON.parse(mine) }))) delete stored[key]; // else another tab typed there since
     const put = () => localStorage.setItem(k, JSON.stringify(stored));
     try { put(); } catch { if (value) window.AnnotateTyped?.room(put, k, key, value.text || value); }
   } catch {}
@@ -414,14 +414,14 @@ async function askPoll() {
 // arrive, so each one says too little: the largest of the last eight is the closest.
 let serverAhead = 0, aheads = [];
 async function pollJson(url, quiet, headers = {}, limit = 10000) {
-  const gate = pollGate;
+  const gate = pollGate, key = url.split('?plans=')[0]; // the counts are one read, whichever plans are held (plansHeld)
   if (gate) {
     gate.reads.push(url);
-    const was = pollLast[url];
+    const was = pollLast[key];
     if (gate.etags && was?.etag && gate.etags[url] === was.etag) return { ok: true, same: true, data: was.data };
   }
   const asked = ++pollAsked;
-  const last = pollLast[url];
+  const last = pollLast[key];
   if (last?.etag) headers['If-None-Match'] = last.etag;
   // uzd: a page's first read revalidates the browser's copy (a 304 when the meta or categories are unchanged).
   const r = (!last && !Object.keys(headers).length && await headRead(url))
@@ -431,7 +431,7 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
   const serverNow = Number(r.headers.get('X-Annotate-Now')) || Date.parse(r.headers.get('Date'));
   if (serverNow) serverAhead = Math.max(...(aheads = [serverNow - Date.now(), ...aheads].slice(0, 8)));
   const text = await r.text();
-  const current = pollLast[url];
+  const current = pollLast[key];
   if (current && asked < current.asked) return { ok: true, same: true, data: current.data };
   // A 304 validates the entry used by this request, even if the cache moved on.
   let answer = last;
@@ -441,7 +441,7 @@ async function pollJson(url, quiet, headers = {}, limit = 10000) {
     // Keep the raw text only when it serves as the validator.
     answer = { etag, text: etag ? null : text, data };
   }
-  pollLast[url] = { ...answer, asked };
+  pollLast[key] = { ...answer, asked };
   const same = current?.data === answer.data;
   if (!quiet && !same) pollChanged = true;
   return { ok: true, same, data: answer.data };
@@ -482,9 +482,9 @@ async function pollStore(asked = ++storeAsked, whole = false) {
   const from = !whole && STORE_VIEW === 'poll' && !STORE.partial && SERVED && !SERVED.partial && SERVED.store_mark ? SERVED : null;
   const view = whole ? 'poll' : from ? 'changed' : STORE_VIEW;
   const baseMark = STORE.partial ? STORE.store_mark : null;
-  const also = alsoNow();
+  const also = alsoNow(), names = [...goneText(), ...also];
   try {
-    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && also.length ? '&also=' + also.join(',') : ''), !!from,
+    const got = await pollJson('./comments.json?view=' + view + (view === 'page' && names.length ? '&also=' + names.join(',') : ''), !!from,
       from || baseMark ? { 'X-Annotate-Store-Mark': from ? from.store_mark : baseMark } : {}, whole ? bigSignal() : view === 'page' ? 10000 : 60000);
     if (!got.ok) return readFailed(also);
     // The 8 s poll and a read after Save can overlap; an older read that
@@ -546,6 +546,7 @@ function tidyList(got) {
   for (const area of ['anchors', 'archived']) for (const items of Object.values(got?.[area] || {})) for (const c of (Array.isArray(items) ? items : []).filter(row)) {
     if (c.replies) c.replies = rows(c.replies);
     if (c.reopened) c.reopened = rows(c.reopened);
+    if (c.typed) c.typed = rows(c.typed);
     if (c.decision && !row(c.decision)) c.decision = null;
     words(c, 'author', 'edited_by');
     if (c.replies) c.replies.forEach(r => words(r, 'author', 'edited_by', 'text'));
@@ -732,9 +733,30 @@ function lostDrafts() {
 }
 // Texts another tab on this page cleared, by document and draft key: sent there, or deleted by hand.
 const CLEARED = new Map();
+// agent-annotate-0gxn: general feedback of a plan leaves its box here when the server has this very text, by its id, whichever
+// tab sent it. Not while the cursor is in the box: when he has left it (wireGeneralFeedback).
+function clearSentPlan() {
+  return DOCS.includes('plans') && withDoc('plans', () => {
+    const text = DRAFTS.gf;
+    if (!planTextWent()) return false;
+    const at = VIEW_DOC === 'plans' ? boxesOf('gf') : [];
+    if (document.hasFocus() && at.includes(document.activeElement)) return false;
+    setDraft('gf', '');
+    window.AnnotateTyped.shows({ key: 'gf', doc: typedDoc('plans'), text: '' });
+    at.forEach(ta => { if (ta.value === text) ta.value = ''; });
+    return true;
+  });
+}
+const planText = () => DRAFTS.gf ? window.AnnotateTyped?.named({ key: 'gf', doc: typedDoc('plans'), text: DRAFTS.gf }) : undefined;
+const planTextWent = () => { const it = planText(); return !!it && liveTexts().typed.has(it.id + '|' + it.mark); };
+// Its stored copy is gone: another tab took it out. The read names it, for the short list leaves out what went from an older version.
+function goneText() {
+  const it = DOCS.includes('plans') && withDoc('plans', planText);
+  try { return it && !(JSON.parse(localStorage.getItem(draftsKey('plans')) || '{}') || {}).gf ? ['t:' + it.id] : []; } catch { return []; }
+}
 // Such a text goes here too once the server's list shows it, and only while this tab holds exactly that text.
 function clearSentDrafts() {
-  const hit = []; // their cards, '' for general feedback
+  const hit = clearSentPlan() ? [''] : []; // their cards, '' for general feedback
   for (const [at, { doc, key, text }] of [...CLEARED]) withDoc(doc, () => {
     if ((DRAFTS[key] || '') !== text) { CLEARED.delete(at); return; }
     const id = draftCard(key);
@@ -846,7 +868,55 @@ function takeLive(ids) {
 // joins the page as shown when we can compare the two snapshots.
 // It gives way to a save and to a Send: one that runs is dropped, and it is asked again when they are done.
 let bigRead = null, sendingNow = null;
-function giveWay() { if (bigRead) { bigRead.dropped = true; bigRead.abort(); } }
+function giveWay() {
+  if (bigRead) { bigRead.dropped = true; bigRead.abort(); }
+  holdTimer = holdTimer || setTimeout(holdPictures, 1000);
+  clearTimeout(freeTimer);
+  freeTimer = setTimeout(freePictures, 60000);
+}
+// #40128: on a slow line the saves and the Send waited behind the document's pictures, 26 seconds of 29. When one takes
+// over a second, pictures out of view (or folded away) that are not there yet wait, a clear one in the very room
+// they have, until no save or Send does; 60 seconds after the last one began at the latest. One in view is never broken off;
+// one he presses is asked for at once. A blank `srcset` holds it back: `src` stays its own address for whoever reads it.
+// shortcut: a document opened meanwhile asks for its pictures as ever, until the next save.
+let holdTimer = 0, freeTimer = 0;
+const heldPictures = new Map(), pressedPictures = new WeakSet(); // held: picture -> its style
+function holdPictures() {
+  holdTimer = 0;
+  const doc = frameDoc(), win = doc && doc.defaultView;
+  if (!win) return;
+  const away = [...doc.querySelectorAll('img[loading="lazy"][src][width][height]:not([srcset])')].filter(img => {
+    if (img.complete || pressedPictures.has(img)) return false;
+    const at = img.getBoundingClientRect();
+    return at.bottom <= 0 || at.top >= win.innerHeight;
+  }).map(img => { const { width, height } = win.getComputedStyle(img); return [img, { width, height }]; });
+  for (const [img, room] of away) {
+    heldPictures.set(img, img.style.cssText);
+    Object.assign(img.style, room); // an upright one has no height before it is there: its own size would push the page down
+    img.srcset = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${+img.getAttribute('width')}" height="${+img.getAttribute('height')}"/>`);
+  }
+  // The same listener again is no second one. The browser's own menu, a copy and a print take what is shown.
+  for (const type of ['click', 'contextmenu']) win.addEventListener(type, pressPicture, true);
+  for (const type of ['copy', 'beforeprint']) win.addEventListener(type, freePictures, true);
+}
+function pressPicture(e) {
+  const img = e.target.closest?.('.aa-img-bar')?.previousElementSibling || e.target;
+  pressedPictures.add(img);
+  freePicture(img);
+}
+function freePicture(img) {
+  if (!heldPictures.has(img)) return;
+  img.style.cssText = heldPictures.get(img);
+  heldPictures.delete(img);
+  img.removeAttribute('srcset');
+}
+function freePictures() {
+  clearTimeout(holdTimer);
+  clearTimeout(freeTimer);
+  holdTimer = 0;
+  [...heldPictures.keys()].forEach(freePicture);
+}
+const picturesMayGo = () => { if (!pendingPosts && !sendingNow) freePictures(); };
 function bigSignal() {
   const read = bigRead = new AbortController();
   setTimeout(() => read.abort(), 60000); // FLD: 12 s on a good line
@@ -1170,7 +1240,7 @@ function postReadItems(items) {
   if (!items.length) return Promise.resolve(null);
   const asked = ++pollAsked;
   const q = authorQuery();
-  return fetch(apiUrl('./api/read-state' + q + (q ? '&' : '?') + 'counts=1'), {
+  return fetch(apiUrl('./api/read-state' + q + (q ? '&' : '?') + 'counts=1' + (plansHeld() && '&' + plansHeld())), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
@@ -1355,7 +1425,10 @@ const notSaved = (words = true) => 'Not saved: ' + refusedWhy + '.' + (words ? '
 function giveBack(save, drafts) {
   if (!save.kept || !save.words) return;
   drafts = latestDrafts(drafts);
+  if (drafts[save.key] === save.words && holdsOther(save, drafts)) return;
   setDraft(save.key, mergeDraft(drafts[save.key], save.key === 'pop' ? Object.assign({}, save.place, { text: save.words }) : save.words), drafts);
+  const now = drafts[save.key], its = save.body.typed || [];
+  if (its.length === 1 && (now.text || now) === save.words) window.AnnotateTyped?.shows({ key: save.key, doc: save.doc, text: save.words, id: its[0].id, tried: true });
   // The next redraw reads a box on screen back into its draft, so the box gets them as well. They go above what is in it:
   // counted from the end, the cursor stays where it was.
   if (save.key !== 'pop' && drafts === typedDrafts(save.key)) boxesOf(save.key).forEach(ta => {
@@ -1364,13 +1437,19 @@ function giveBack(save, drafts) {
     ta.setSelectionRange(ta.value.length - from, ta.value.length - to);
   });
 }
+// The box of a plan's general feedback has the words of this save, but as another text, or it is not known which one it is.
+function holdsOther(save, drafts) {
+  if (save.key !== 'gf' || !String(save.doc).startsWith('plan:')) return false;
+  const it = window.AnnotateTyped?.named({ key: 'gf', doc: save.doc, text: drafts.gf });
+  return !(it && (save.body.typed || []).some(t => t.id === it.id));
+}
 // After a load: the saves this device still holds go on, in their order, shown on their cards as being saved.
 function resumeSaves() {
   for (const save of [...SAVES.values()].sort((a, b) => a.at - b.at)) {
     const doc = DOCS.find(d => typedDoc(d) === save.doc), drafts = doc ? withDoc(doc, () => DRAFTS) : loadDrafts(save.doc); // of a plan that is not selected
     const c = save.card && storedComment(save.card);
     if (save.card && !c) { ALSO.add(save.card); RESUMED.add(save.card); }
-    if (drafts[save.key] === save.words) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
+    if (drafts[save.key] === save.words && !holdsOther(save, drafts)) setDraft(save.key, '', drafts); // a Send saves an open box as it stands
     save.again = true;
     if (save.key === 'pop' || save.key === 'gf') carryComment(save, drafts);
     else if (/\/decision$/.test(save.path)) carryAnswer(document, save, drafts);
@@ -2104,11 +2183,16 @@ function renderVersionBanner() {
 // One tap: check now, then show what waits: the latest version, the new
 // cards, or this version again. Typed text is kept (v9o drafts).
 let pollNow = async () => {};
+let freshFor = null; // the document of the last tap: one opened during the check is left alone
 async function freshTap() {
+  freshFor = typedDoc(VIEW_DOC);
   const btn = document.getElementById('aa-fresh');
   if (btn.classList.contains('is-checking')) return;
   btn.classList.add('is-checking');
-  try { await pollNow(); } finally { btn.classList.remove('is-checking'); }
+  const named = btn.querySelector('.aa-fresh-v').textContent; // a version the page may not have yet
+  const known = () => named === latestVersion() || (META.history || []).some(h => h.version === named);
+  try { await pollNow(named && VIEW_DOC && !withDoc(VIEW_DOC, known)); } finally { btn.classList.remove('is-checking'); }
+  if (typedDoc(VIEW_DOC) !== freshFor) return;
   if (!VIEW_DOC) return;
   withDoc(VIEW_DOC, () => {
     const latest = latestVersion();
@@ -4803,7 +4887,7 @@ async function settlePending(promise) {
   if (!pendingPosts++) postsSince = Date.now();
   giveWay();
   posting.add(promise);
-  try { return await promise; } finally { pendingPosts--; posting.delete(promise); }
+  try { return await promise; } finally { pendingPosts--; posting.delete(promise); picturesMayGo(); }
 }
 // The comment as the store holds it (findCommentById gives a copy).
 function storedComment(id) {
@@ -4874,7 +4958,20 @@ function myWords(c) {
   const said = [c.decision, ...(c.decision_history || [])].filter(d => d && isMine(d.by))
     .map(d => ({ text: d.text, ts: d.ts, pending: !!d.pending, sent: !d.pending && !d.round_pending && !d.discarded }));
   const notes = (c.replies || []).filter(r => isMine(r.author)).map(r => ({ text: r.text, ts: r.edited_at || r.ts, pending: !!r.pending, sent: !r.pending && !r.discarded_at && !noteUnsent(c, r) }));
-  return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
+  return [...said, ...notes, ...(isMine(c.author) ? [{ text: c.text, typed: Array.isArray(c.typed) ? c.typed : [], ts: c.edited_at || c.created_at, pending: !!c.pending, sent: !c.pending && !!c.flagged_for_session && !needsPush(c) }] : [])];
+}
+// The last read list by card id and number, the reviewer's own comments and the typed texts they came with.
+function liveTexts() {
+  if (typedLive.of === LIVE) return typedLive;
+  typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [], typed: new Set() };
+  for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
+    typedLive.ids.set(c.id, c);
+    if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
+    if (!isMine(c.author)) continue;
+    typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
+    if (Array.isArray(c.typed)) c.typed.forEach(t => typedLive.typed.add(t.id + '|' + t.mark));
+  }
+  return typedLive;
 }
 // A short mark of the question a text was typed on, 0 without one.
 const questionMark = c => [...String((c && questionKey(c)) || '')].reduce((h, x) => (h * 31 + x.codePointAt(0)) | 0, 0);
@@ -4884,19 +4981,13 @@ const TYPED = {
   question: id => questionMark(findCommentById(id)),
   popAt: () => pendingAnchor && Object.assign({}, pendingAnchor),
   store: () => LIVE,
+  planTextWent: () => DOCS.includes('plans') && withDoc('plans', planTextWent),
   ids: typedIds,
   // A save with this very text is still being asked for (SAVES), here or in another tab, however long that takes.
   onWay: r => [...SAVES.values()].some(s => String(s.words || '').trim() === String(r.text).trim() && (s.card ? !!r.card && typedIds(r).includes(s.card) : !r.card)),
   // The reviewer's words the server has for a typed text, in the last read; `recent` ones may still be on their way.
   words(r, recent) {
-    if (typedLive.of !== LIVE) {
-      typedLive = { of: LIVE, ids: new Map(), numbers: new Map(), own: [] };
-      for (const area of ['anchors', 'archived']) for (const [aid, items] of Object.entries((LIVE && LIVE[area]) || {})) for (const c of items) {
-        typedLive.ids.set(c.id, c);
-        if (typedLive.numbers.has(c.number)) typedLive.numbers.get(c.number).push(c); else if (c.number) typedLive.numbers.set(c.number, [c]);
-        if (isMine(c.author)) typedLive.own.push(c.anchor_id ? c : { ...c, anchor_id: aid });
-      }
-    }
+    liveTexts();
     const kept = r.card ? [typedLive.ids.get(r.card), ...(typedLive.numbers.get(r.n) || [])] : typedLive.own;
     const now = !recent ? [] : r.card ? typedIds(r).map(storedComment) : flattenStore(false).filter(c => c.pending);
     // General feedback and a new comment are proved only by words in their own document and place.
@@ -4955,7 +5046,7 @@ const TYPED = {
     const now = [...shown.filter(b => !inDoc(b)).map(b => b.value), (was && was.text) || was || ''].filter(t => typeof t === 'string' && t.trim()).sort((a, b) => b.length - a.length)[0] || '';
     const next = add(now);
     typeDraft(key, r.kind === 'pop' ? Object.assign({}, r.where, was && was.anchorId ? was : {}, { text: next }) : next);
-    window.AnnotateTyped.shows({ key, doc: TYPED.doc(), text: next });
+    if (next !== now) window.AnnotateTyped.shows({ key, doc: TYPED.doc(), text: next, id: next === r.text ? r.typed || r.id : undefined }); // of two with the same words, the one he picked
     boxes.forEach(b => { b.value = inDoc(b) ? DOC_CARD.editing[id + '|' + r.part] = add(b.value) : next; });
     if (r.kind === 'gf') setGeneralFeedbackOpen(true);
     else if (r.kind === 'pop') { if (!shown.length) reopenPopDraft(); }
@@ -5277,6 +5368,10 @@ function wireGeneralFeedback() {
   document.getElementById('gf-ta').addEventListener('input', (e) => {
     typeDraft('gf', e.target.value || '');
     updateSendState();
+  });
+  // What another tab sent leaves the box when the cursor does (clearSentPlan), here and in the Send window.
+  document.addEventListener('focusout', e => {
+    if (e.target.matches?.('#gf-ta, #sum-gf-ta')) setTimeout(() => { if (clearSentPlan()) { withDoc('plans', renderGeneralFeedback); updateSendState(); if (isRoundConfirmOpen()) window.AA.send.refresh(); } });
   });
   renderGeneralFeedback();
 }
@@ -5658,7 +5753,7 @@ function renderSummaryInto(list, editable) {
   const gfHost = editable ? document.getElementById('sum-gf-host') : null;
   if (gfHost) {
     gfHost.innerHTML = `<label class="rl-gf"><span class="rl-gf-lbl">General feedback</span>
-      <textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea></label>`;
+      <textarea class="textarea sum-gf-ta rl-gf-ta" id="sum-gf-ta" rows="2" placeholder="Anything else for the agent? (optional)"></textarea><span class="gf-hint" id="sum-gf-ta-say" data-hint="" role="status"></span></label>`;
   } else if (gf) {
     html += group('General feedback', 1);
     html += `<div class="sum-row" data-sum-id="gf-${doc}">
@@ -5713,6 +5808,7 @@ function renderSummaryInto(list, editable) {
   const grow = () => { gta.style.height = 'auto'; gta.style.height = (gta.scrollHeight + 2) + 'px'; };
   if (gta) {
     gta.value = DRAFTS.gf || '';
+    window.AnnotateTyped?.sentToo();
     gta.addEventListener('input', () => {
       typeDraft('gf', gta.value || '');
       const box = document.getElementById('gf-ta');
@@ -5822,7 +5918,10 @@ async function prepareDocCore(taken, held) {
     const created = IDENTITY ? await save(undefined, 'comments', 'gf', taken.gf, taken.gfTyped,
       Object.assign({ anchor_id: at, anchor_label: 'General feedback', version: taken.version, target: null }, taken.place), { anchorId: at, anchorLabel: 'General feedback' }) : null;
     if (!created) { ok = false; failed.push('gf:' + DOC); }
-    else { ok = keepConfirmed(at, created, true) && ok; if (taken.drafts.gf === taken.gf) setDraft('gf', '', taken.drafts); }
+    else { ok = keepConfirmed(at, created, true) && ok;
+      // The text that went has no id here any more: one that has was typed or put back meanwhile, with the same words.
+      if (taken.drafts.gf === taken.gf && !window.AnnotateTyped?.named({ key: 'gf', doc: taken.doc, text: taken.gf })) setDraft('gf', '', taken.drafts);
+    }
   }
   if (DOC === VIEW_DOC) {
     const g = document.getElementById('gf-ta');
@@ -5875,7 +5974,7 @@ function named(c) {
 async function submitPage(alsoPending, receipt, say) {
   sendingNow = { at: Date.now(), parts: new Map() };
   giveWay();
-  try { return await submitPageNow(alsoPending, receipt, say); } finally { sendingNow = null; keepSend(null); }
+  try { return await submitPageNow(alsoPending, receipt, say); } finally { sendingNow = null; keepSend(null); picturesMayGo(); }
 }
 async function submitPageNow(alsoPending, receipt, say) {
   let sentCount = 0, delivered = false, last = null, unknown = false;
@@ -6622,9 +6721,11 @@ function parkDoc() {
 // ./api/categories: which tabs exist, the server's counts per tab (so every
 // device agrees), the findings sets, the plans and the linked pages.
 let CATEGORIES = null;
+// #40128: the plans are nearly all of it and seldom change. Asked with the mark of those held here, the server leaves them out.
+const plansHeld = () => CATEGORIES?.plans_mark ? 'plans=' + CATEGORIES.plans_mark : '';
 async function loadCategories() {
   try {
-    const got = await pollJson('./api/categories');
+    const got = await pollJson('./api/categories' + (plansHeld() && '?' + plansHeld()));
     if (!got.ok) return false;
     if (!got.same) takeCategories(got.data);
     return true;
@@ -6632,7 +6733,8 @@ async function loadCategories() {
 }
 // The page's counts, plans and tabs from an api/categories answer (a read, or a read mark's: see postReadItems).
 function takeCategories(data) {
-  CATEGORIES = data;
+  const { plans, plan_topics, plans_mark } = data.plans ? data : CATEGORIES || {};
+  CATEGORIES = { ...data, plans, plan_topics, plans_mark };
   if (typeof CATEGORIES.read_only === 'boolean') {
     CAPS = Object.assign({}, CAPS, { read_only: CATEGORIES.read_only });
     document.body.classList.toggle('page-read-only', pageReadOnly());
@@ -6897,7 +6999,7 @@ async function init() {
   // reads the store into LIVE and updates only History and the banner at the
   // top, which says what is waiting; the cards, the document and typed text
   // change when he taps it, picks a version, or acts on a card.
-  let refreshing = false;
+  let refreshing = null; // the check on its way: a promise that ends with it
   let refreshTimer;
   let nextAt = 0;
   let idlePolls = 0;
@@ -6908,7 +7010,8 @@ async function init() {
     nextAt = Date.now() + ms;
     refreshTimer = setTimeout(refresh, ms);
   }
-  pollNow = () => { idlePolls = 0; return refresh(); };
+  // A check on its way may have read the versions before the one the button names: only then wait for it, and check again.
+  pollNow = async (behind) => { idlePolls = 0; if (behind) await refreshing; return refresh(); };
   async function refresh() {
     clearTimeout(refreshTimer);
     if (document.hidden) return;
@@ -6917,7 +7020,8 @@ async function init() {
     // cycle: under load two skips put a delivery receipt 16 s late (agent-annotate-pla).
     if (refreshing) return;
     if (docBusy || (pendingPosts && Date.now() - postsSince < 60000)) { schedule(1000); return; }
-    refreshing = true;
+    let ended;
+    refreshing = new Promise(done => { ended = done; });
     let changed = false;
     try {
       pollChanged = false;
@@ -6938,7 +7042,8 @@ async function init() {
         if (window.AA) window.AA.changed();
       }
     } finally {
-      refreshing = false;
+      refreshing = null;
+      ended();
       idlePolls = changed ? 0 : idlePolls + 1;
       schedule(pollDelay());
     }

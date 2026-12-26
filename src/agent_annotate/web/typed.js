@@ -122,9 +122,56 @@ const same = (a, b) => a.kind === b.kind && (a.part || '') === (b.part || '')
 // carries it with a mark of the very words, so the server knows a second try. An id stands for one state of the words
 // only: typed on after a save was tried, the text has a new one. A box whose text has no known id saves without one.
 const pins = new Map(); // box → { id, text, tried }: the text in it
+// agent-annotate-0gxn: general feedback of a plan is known by its id. Equal words prove nothing: they may have been typed
+// on two of its versions. So its id is noted for a reload, with the mark of its words: in sessionStorage the text in this
+// tab's box, in localStorage the text of the stored draft, which all tabs share. Without a mark: the last one, which has left.
+const ofPlan = key => key.startsWith('gf|plan:');
+const NOTE = 'annotate:typed-box:' + location.pathname + ':';
+function noted(where, key) { try { return JSON.parse(window[where].getItem(NOTE + key)) || {}; } catch { return {}; } }
+function note(where, key, p) {
+  try { window[where].removeItem(NOTE + key); if (p) window[where].setItem(NOTE + key, JSON.stringify({ id: p.id, mark: p.text && markOf(p.text) })); } catch { /* blocked or full: not known */ }
+}
+function pin(key, p, stored = true) {
+  pins.set(key, p);
+  if (!ofPlan(key)) return;
+  note('sessionStorage', key, p);
+  if (stored) note('localStorage', key, p);
+}
+function unpin(key) {
+  const p = pins.get(key);
+  pins.delete(key);
+  if (!ofPlan(key)) return;
+  note('sessionStorage', key);
+  if (p && [p.id, p.from].includes(noted('localStorage', key).id)) note('localStorage', key, { id: p.id });
+}
 const newId = () => TAB + '-' + (++made) + '-' + Date.now().toString(36);
 const idOf = r => r.typed || r.id;
+// Without an id a save stands for such a text only when no other open one has the same words.
+const byId = r => ofPlan(keyOf(r)) && !r.cut;
+const twins = r => [...records.values()].filter(o => byId(o) && !o.saved && same(o, r) && words(o.text) === words(r.text) && idOf(o) !== idOf(r));
+function isIt(r, typed) {
+  if (!byId(r)) return true;
+  const ids = (typed || []).filter(t => t.mark !== 'save');
+  return ids.length ? ids.some(t => t.id === idOf(r)) : !twins(r).length;
+}
 const markOf = t => { let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 0x01000193); return t.length + ':' + (h >>> 0).toString(36); };
+// Which text a stored draft with these words is, now in `box`: the one this tab had there while that is open, else the one noted
+// beside the draft, else (none is, or that one went) the only open text with these words. In every other case
+// it is a text of its own, never one that was sent. Its id is worked out from what all tabs of this device read: the box, the
+// words, the id noted last (`from`), and the texts typed there that these words are or were joined from; their ids are of
+// this device only. So two tabs have one id without waiting for each other, and once it went, it is the one noted last:
+// a later draft with the same words gets another.
+// shortcut: sent texts are forgotten after a day (prune): a tab opened after that may work out another id for the same draft.
+function draftOf(box, text) {
+  const key = keyOf(box), mark = markOf(text), mine = noted('sessionStorage', key), its = noted('localStorage', key);
+  const all = [...records.values()].filter(r => same(r, box) && words(r.text) && holds(text, words(r.text))), only = list => [...new Set(list.map(idOf))].sort();
+  const open = only(all.filter(r => !r.saved && !r.cut && words(r.text) === text));
+  if (mine.mark === mark && open.includes(mine.id)) return { id: mine.id };
+  const went = all.some(r => r.saved && idOf(r) === its.id); // sent by a tab of an older release, which leaves the note as it is
+  if (its.mark === mark && !went && open.every(id => id === its.id)) return { id: its.id };
+  if ((its.mark !== mark || went) && open.length === 1) return { id: open[0] };
+  return { id: 'draft-' + markOf(JSON.stringify([key, text, its.id, only(all)])).replace(':', '-'), from: its.id, own: true };
+}
 // The box a draft key names.
 function boxFor({ key, doc }) {
   const [, kind, rest] = /^(say|edit|note):(.*)$/s.exec(key) || [null, /^(gf|pop)$/.test(key) ? key : 'reply', key], at = kind === 'note' ? rest.indexOf('|') : -1;
@@ -133,9 +180,9 @@ function boxFor({ key, doc }) {
 // After a key: the box read `was` before it (null: not known) and reads `now`.
 function typedOn(key, was, now) {
   const p = pins.get(key), from = words(was), text = words(now);
-  if (!text) { pins.delete(key); return; }
-  const goesOn = p && from && p.text === from && (text === from || !(p.tried || [...records.values()].some(r => r.saved && idOf(r) === p.id)));
-  pins.set(key, goesOn ? Object.assign(p, { text }) : { id: newId(), text });
+  if (!text) return unpin(key);
+  const goesOn = p && from && p.text === from && (text === from || !(p.own || p.tried || [...records.values()].some(r => r.saved && idOf(r) === p.id)));
+  pin(key, goesOn ? Object.assign(p, { text }) : { id: newId(), text });
   return pins.get(key).id;
 }
 
@@ -195,7 +242,8 @@ function onClick(e) {
     boxes = new Map();
     drawn = new Map();
     for (const r of [...records.values()]) {
-      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && inBox(r, t.ownerDocument)) tell(r, { cut: true });
+      const p = pins.get(keyOf(r)), other = byId(r) && (p ? p.id !== idOf(r) : twins(r).length > 0); // the same words typed on another version of the plan are not cancelled with it
+      if (r.kind === CANCEL[sel] && !r.saved && !r.cut && (!b.dataset.id || r.card === b.dataset.id) && !other && inBox(r, t.ownerDocument)) tell(r, { cut: true });
     }
     for (const [key, c] of live) if ((records.get(c.id) || {}).cut) live.delete(key);
   }
@@ -263,7 +311,7 @@ function settle() {
     for (const w of s.words(r, r.tab === TAB && Date.now() - r.at < 60000)) {
       // Saved after its last key: an older "OK" never stands for a new one. A cut text may have been saved before the cut.
       const after = Date.parse(w.ts) - s.ahead() - (r.cut ? r.start : r.at); // the clocks agree within 3 s
-      if (!(after >= -3000) || !holds(words(w.text), text)) continue;
+      if (!(after >= -3000) || !holds(words(w.text), text) || !isIt(r, w.typed)) continue;
       if (w.pending) { pending = true; continue; }
       // Within those 3 s only words that came after its own save left (`had`: what the server had by then).
       if (!r.saved && after < 3000 && !(r.had && !r.had.includes(w.ts))) continue;
@@ -403,6 +451,20 @@ function drawList() {
   }
   host.replaceChildren(...(bad ? [Object.assign(el(document, 'div', 'decision-feedback is-error', full.textContent.trim()), { role: 'alert' })] : []), row, ...(isOpen ? [list] : []));
 }
+// Below the general feedback of a plan, while it stands there: the same words went, and nothing proves they are these.
+// Typed after that they are new. The box above it does not move.
+function drawSentToo() {
+  const doc = shell() && shell().doc() || '';
+  for (const id of ['gf-ta', 'sum-gf-ta']) {
+    const ta = document.getElementById(id), say = document.getElementById(id + '-say');
+    if (!ta || !say) continue;
+    const box = { kind: 'gf', doc }, all = !byId(box) || !words(ta.value) || shell().planTextWent() ? [] : [...records.values()].filter(r => byId(r) && same(r, box) && words(r.text) === words(ta.value));
+    const typed = Math.max(0, ...all.filter(r => !r.saved).map(r => r.at));
+    const gone = all.filter(r => r.sent && r.saved > typed).sort((a, b) => b.saved - a.saved)[0];
+    const text = gone ? `The same words were sent at ${clock(gone.saved)}. These are still here because they may be another text.` : say.dataset.hint;
+    if (say.textContent !== text) say.textContent = text;
+  }
+}
 const canPutBack = r => !r.saved && !onItsWay(r) && !inBox(r, document) && !!shell() && shell().canPutBack(r);
 const copyButton = text => button(document, 'btn btn-ghost btn-xs', 'Copy', b => copy(text).then(ok => { b.textContent = ok ? 'Copied' : 'Could not copy'; }));
 async function copy(text) {
@@ -423,6 +485,7 @@ function draw() {
   drawOnCards(document, { box: 'typed-lost', say: 'typed-say', words: 'typed-words', btn: 'btn btn-xs' });
   if (doc) drawOnCards(doc, { box: 'annotate-answer-note annotate-typed-lost', say: 'annotate-typed-say', words: 'annotate-answer-note-txt annotate-typed-words', btn: 'annotate-decision-btn annotate-note-add' });
   drawList();
+  drawSentToo();
   boxes = new Map();
   drawn = new Map();
   took = performance.now() - t;
@@ -437,16 +500,29 @@ function watch(root) {
 listen(window);
 // For the page's own code: a text it takes out of a box itself is offered again, on its card and in the list.
 window.AnnotateTyped = {
+  sentToo: drawSentToo,
   room,
   hold,
   holdAll,
-  // The page filled the box `key` with `text`, a draft or one put back: it goes on under its record's id. With no such
-  // record, or two texts of the same words, the id is not known.
-  shows({ key, doc, text }) {
-    const box = boxFor({ key, doc }), of = words(text);
-    const found = new Set([...records.values()].filter(r => !r.saved && !r.cut && same(r, box) && words(r.text) === of).map(idOf));
-    if (of && found.size === 1) pins.set(keyOf(box), { id: [...found][0], text: of }); else pins.delete(keyOf(box));
+  // The page filled the box `key` with `text`: it goes on under its id. Who knows which text it is says so with `id` (one put
+  // back, one of a refused save: `tried`); without it `text` is the stored draft, or several texts joined. The words alone
+  // name the only record that has them; for a plan's general feedback, whose id can empty the box, see draftOf().
+  shows({ key, doc, text, id, tried }) {
+    const box = boxFor({ key, doc }), at = keyOf(box), of = words(text), was = pins.get(at);
+    if (!of) return unpin(at);
+    const found = id || ofPlan(at) ? [] : [...new Set([...records.values()].filter(r => !r.saved && !r.cut && same(r, box) && words(r.text) === of).map(idOf))];
+    const it = id ? { id, tried } : ofPlan(at) ? draftOf(box, of) : { id: found.length === 1 && found[0] };
+    if (!it.id) return unpin(at);
+    const p = was && was.id === it.id && was.text === of ? was : { ...it, text: of };
+    pin(at, p, !p.own && (!!id || noted('localStorage', at).mark !== markOf(of)));
   },
+  // The id and mark of the words in this box, as a save would carry them; undefined when they are not known for certain.
+  named({ key, doc, text }) {
+    const p = pins.get(keyOf(boxFor({ key, doc })));
+    return p && p.text === words(text) ? { id: p.id, mark: markOf(p.text) } : undefined;
+  },
+  // Whether the stored draft of this box is still wanted when one tab empties it: another open text there has the same words.
+  shared: ({ key, doc, text }) => { const box = boxFor({ key, doc }), p = pins.get(keyOf(box)); return byId(box) && twins({ ...box, text, id: p && p.id }).length > 0; },
   // The id and mark a save of this box's text takes along, as [{ id, mark }].
   typed({ key, doc, text }) {
     const p = pins.get(keyOf(boxFor({ key, doc })));
@@ -457,11 +533,11 @@ window.AnnotateTyped = {
   // A save with this text leaves now; the function returned is called when the server has it.
   going({ kind, card, doc, text, typed = [] }) {
     if (!shell() || !words(text)) return () => {};
-    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)));
+    const mine = [...records.values()].filter(r => !r.saved && (card ? !!r.card && ids(r).includes(card) : r.kind === kind && r.doc === doc) && holds(words(text), words(r.text)) && isIt(r, typed));
     for (const r of mine) tell(r, { had: shell().words(r).filter(w => !w.pending && holds(words(w.text), words(r.text))).map(w => w.ts) });
     const as = mine.map(r => r.at);
     return () => {
-      for (const [key, p] of pins) if (typed.some(t => t.id === p.id)) pins.delete(key); // its id is closed
+      for (const [key, p] of [...pins]) if (typed.some(t => t.id === p.id)) unpin(key); // its id is closed
       // The record as it is now: another tab may have replaced it, and newer words typed since are not saved.
       mine.map(r => records.get(r.id)).forEach((r, i) => { if (r && r.at === as[i]) tell(r, { saved: Date.now() }); });
       look = true;
